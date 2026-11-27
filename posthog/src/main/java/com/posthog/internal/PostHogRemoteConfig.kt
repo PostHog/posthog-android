@@ -23,6 +23,7 @@ import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogPreferences.Companion.SURVEYS
 import com.posthog.internal.replay.PostHogTriggerGroupsConfig
 import com.posthog.internal.replay.PostHogTriggerGroupsEvaluator
+import com.posthog.internal.replay.flagLegKeys
 import com.posthog.internal.replay.normalizeTriggerGroupNullSampleRates
 import com.posthog.internal.replay.parseTriggerGroupsConfig
 import com.posthog.surveys.Survey
@@ -292,6 +293,14 @@ public class PostHogRemoteConfig(
 
     private fun reportLinkedFlagExposures(exposures: List<LinkedFlagExposure>) {
         exposures.forEach { featureFlagCalledProvider.onFeatureFlagCalled(it.key, it.value) }
+    }
+
+    private fun triggerGroupFlagLegExposures(
+        triggerGroups: PostHogTriggerGroupsConfig?,
+        featureFlags: Map<String, Any>,
+    ): List<LinkedFlagExposure> {
+        if (triggerGroups == null || PostHogSessionManager.isReactNative) return emptyList()
+        return triggerGroups.flagLegKeys().mapNotNull { key -> featureFlags[key]?.let { LinkedFlagExposure(key, it) } }
     }
 
     @JvmName("asSingleInternalCallback")
@@ -665,8 +674,9 @@ public class PostHogRemoteConfig(
                     // path already holds it (reentrant); the /config path holds only remoteConfigLock,
                     // so this is load-bearing there.
                     synchronized(featureFlagsLock) {
-                        val decision = isRecordingActive(this.featureFlags ?: mapOf(), decisionConfig)
-                        exposures = decision.exposures
+                        val currentFlags = this.featureFlags ?: mapOf()
+                        val decision = isRecordingActive(currentFlags, decisionConfig)
+                        exposures = decision.exposures + triggerGroupFlagLegExposures(triggerGroups, currentFlags)
                         sessionReplayLinkedFlagConfigured = decisionConfig["linkedFlag"] != null
                         sessionReplayFlagActive = decision.active
                     }

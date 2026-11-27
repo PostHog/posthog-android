@@ -5716,6 +5716,108 @@ internal class PostHogTest {
         sut.close()
     }
 
+    private fun v2FlagLegRecording(vararg flags: String) =
+        mapOf(
+            "endpoint" to "/b/",
+            "version" to 2,
+            "triggerGroups" to
+                flags.mapIndexed { index, flag ->
+                    mapOf("id" to "g$index", "sampleRate" to 1.0, "conditions" to mapOf("flag" to flag))
+                },
+        )
+
+    // Reloads the flags against a v2 cached recording config, starts replay, and returns every
+    // $feature_flag_called event that was sent for the given key.
+    private fun featureFlagCalledEventsAfterReloads(
+        cachedRecording: Map<String, Any?>,
+        reloads: Int = 1,
+        sendFeatureFlagEvent: Boolean = true,
+    ): List<PostHogEvent> {
+        val flagsResponse = File("src/test/resources/json/basic-flags-recording-bool-linked-enabled.json").readText()
+        val http = mockHttp(total = reloads + 3, response = MockResponse().setBody(flagsResponse))
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(SESSION_REPLAY, cachedRecording)
+
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                integration = PostHogSessionReplayHandlerFake(true),
+                sendFeatureFlagEvent = sendFeatureFlagEvent,
+                cachePreferences = cachePreferences,
+            )
+
+        val requests = mutableListOf<RecordedRequest>()
+        repeat(reloads) {
+            val loaded = CountDownLatch(1)
+            sut.reloadFeatureFlags { loaded.countDown() }
+            assertTrue(loaded.await(5, TimeUnit.SECONDS), "flags reload should complete")
+            requests.add(http.takeRequest())
+        }
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+
+        sut.startSessionReplay()
+        queueExecutor.shutdownAndAwaitTermination()
+
+        while (true) {
+            requests.add(http.takeRequest(1, TimeUnit.SECONDS) ?: break)
+        }
+        sut.close()
+
+        val events = mutableListOf<PostHogEvent>()
+        for (request in requests) {
+            events.addAll(serializer.deserialize<PostHogBatchEvent>(request.body.unGzip().reader()).batch.orEmpty())
+        }
+
+        return events.filter { it.event == "\$feature_flag_called" }
+    }
+
+    @Test
+    fun `send feature flag called for a v2 trigger group flag leg`() {
+        val events = featureFlagCalledEventsAfterReloads(v2FlagLegRecording("session-replay-flag"))
+
+        val theEvent = events.first()
+        assertEquals("session-replay-flag", theEvent.properties?.get("\$feature_flag"))
+        assertEquals(true, theEvent.properties?.get("\$feature_flag_response"))
+    }
+
+    @Test
+    fun `does not send feature flag called for a v2 flag leg if sendFeatureFlagEvent is false`() {
+        val events =
+            featureFlagCalledEventsAfterReloads(
+                v2FlagLegRecording("session-replay-flag"),
+                sendFeatureFlagEvent = false,
+            )
+
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun `v2 flag leg reported again with the same value sends no second event`() {
+        val events = featureFlagCalledEventsAfterReloads(v2FlagLegRecording("session-replay-flag"), reloads = 2)
+
+        assertEquals(1, events.count { it.properties?.get("\$feature_flag") == "session-replay-flag" })
+    }
+
+    @Test
+    fun `two v2 groups with the same flag send one feature flag called event`() {
+        val events =
+            featureFlagCalledEventsAfterReloads(v2FlagLegRecording("session-replay-flag", "session-replay-flag"))
+
+        assertEquals(1, events.count { it.properties?.get("\$feature_flag") == "session-replay-flag" })
+    }
+
+    @Test
+    fun `v1 linkedFlag next to v2 groups sends no feature flag called event for the linkedFlag`() {
+        val events =
+            featureFlagCalledEventsAfterReloads(
+                v2FlagLegRecording("4535-funnel-bar-viz") + mapOf("linkedFlag" to "session-replay-flag"),
+            )
+
+        assertTrue(events.none { it.properties?.get("\$feature_flag") == "session-replay-flag" })
+        assertTrue(events.any { it.properties?.get("\$feature_flag") == "4535-funnel-bar-viz" })
+    }
+
     @Test
     fun `startSessionReplay starts session with resumeCurrent false`() {
         val http = mockHttp()
