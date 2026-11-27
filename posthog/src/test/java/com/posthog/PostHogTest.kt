@@ -5726,8 +5726,6 @@ internal class PostHogTest {
                 },
         )
 
-    // Reloads the flags against a v2 cached recording config, starts replay, and returns every
-    // $feature_flag_called event that was sent for the given key.
     private fun featureFlagCalledEventsAfterReloads(
         cachedRecording: Map<String, Any?>,
         reloads: Int = 1,
