@@ -434,6 +434,93 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `captureException sends the map id and the release id from posthog-meta properties`() {
+        for (withOptions in listOf(false, true)) {
+            val (mapIds, releaseId) = captureWithBuildMeta(releaseIdentifier = null, withOptions = withOptions)
+            assertEquals(listOf("built-map-id"), mapIds, "withOptions=$withOptions")
+            assertEquals("built-release-id", releaseId, "withOptions=$withOptions")
+        }
+    }
+
+    @Test
+    fun `explicit releaseIdentifier wins over posthog-meta properties`() {
+        val (mapIds, releaseId) = captureWithBuildMeta(releaseIdentifier = "release-123")
+        assertEquals(listOf("release-123"), mapIds)
+        assertNull(releaseId)
+    }
+
+    @Test
+    fun `a release id passed with the exception wins over the build's`() {
+        for (withOptions in listOf(false, true)) {
+            val (_, releaseId) =
+                captureWithBuildMeta(
+                    releaseIdentifier = null,
+                    withOptions = withOptions,
+                    properties = mapOf("\$release_id" to "caller-release-id"),
+                )
+            assertEquals("caller-release-id", releaseId, "withOptions=$withOptions")
+        }
+    }
+
+    /**
+     * Captures one exception with a context class loader that serves a posthog-meta.properties
+     * holding a map id and a release id. Returns the distinct map_id values on its frames, and its
+     * `$release_id`. [withOptions] captures through the [PostHogCaptureOptions] overload.
+     */
+    private fun captureWithBuildMeta(
+        releaseIdentifier: String?,
+        withOptions: Boolean = false,
+        properties: Map<String, Any>? = null,
+    ): Pair<List<Any?>, Any?> {
+        val metaDir = java.nio.file.Files.createTempDirectory("posthog-meta").toFile()
+        java.io.File(metaDir, "posthog-meta.properties")
+            .writeText("io.posthog.proguard.mapid=built-map-id\nio.posthog.release.id=built-release-id\n")
+        // Parented by the test loader so libraries that load classes through the context loader
+        // during setup still work. The test classpath has no posthog-meta.properties of its own.
+        val metaLoader = java.net.URLClassLoader(arrayOf(metaDir.toURI().toURL()), PostHogTest::class.java.classLoader)
+
+        val mockServer = MockWebServer()
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val thread = Thread.currentThread()
+        val previousLoader = thread.contextClassLoader
+        thread.contextClassLoader = metaLoader
+        try {
+            val postHog =
+                PostHog.with(
+                    PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                        .host(mockServer.url("/").toString())
+                        .flushAt(1)
+                        .releaseIdentifier(releaseIdentifier)
+                        .build(),
+                )
+            if (withOptions) {
+                val options = PostHogCaptureOptions.builder()
+                properties?.let { options.properties(it) }
+                postHog.captureException(RuntimeException("boom"), "user123", options.build())
+            } else {
+                postHog.captureException(RuntimeException("boom"), "user123", properties)
+            }
+
+            val request = mockServer.takeRequest(5, TimeUnit.SECONDS)
+            assertNotNull(request, "Expected /batch request within 5 seconds")
+            postHog.close()
+
+            val props = request.parseBatch().firstEventProperties()
+            val exceptionList = props["\$exception_list"] as List<*>
+            val stacktrace = (exceptionList.first() as Map<*, *>)["stacktrace"] as Map<*, *>
+            val frames = stacktrace["frames"] as List<*>
+            assertTrue(frames.isNotEmpty())
+            return frames.map { (it as Map<*, *>)["map_id"] }.distinct() to props["\$release_id"]
+        } finally {
+            thread.contextClassLoader = previousLoader
+            mockServer.shutdown()
+            metaDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `close flushes pending events before tearing down`() {
         val mockServer = MockWebServer()
         mockServer.enqueue(MockResponse().setResponseCode(200))

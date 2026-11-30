@@ -4,10 +4,12 @@ import com.posthog.FeatureFlagResult
 import com.posthog.PostHogStateless
 import com.posthog.errortracking.PostHogErrorTrackingAutoCaptureIntegration
 import com.posthog.internal.FeatureFlag
+import com.posthog.internal.PostHogLogger
 import com.posthog.server.internal.EvaluationsHost
 import com.posthog.server.internal.KnownAbsentPropertyKeys
 import com.posthog.server.internal.PostHogFeatureFlags
 import com.posthog.server.internal.PostHogUncaughtExceptionCapture
+import com.posthog.server.internal.loadBuildMetaFromClasspath
 import com.posthog.server.internal.withActiveTraceContext
 
 @Suppress("DEPRECATION")
@@ -36,6 +38,14 @@ public class PostHog : PostHogStateless(), PostHogInterface {
      */
     private var uncaughtExceptionIntegration: PostHogErrorTrackingAutoCaptureIntegration? = null
 
+    /**
+     * The release id the build wrote into posthog-meta.properties, sent as `$release_id` on
+     * exception events. Null when the file holds none, or when [PostHogConfig.releaseIdentifier] is
+     * set and the file is not read. Volatile because exception captures read it without setupLock.
+     */
+    @Volatile
+    private var buildReleaseId: String? = null
+
     override fun <T : PostHogConfig> setup(config: T) {
         // Hold setupLock across the whole lifecycle so the enabled-transition check and the handler
         // install stay atomic with the base's own setup. The monitor is reentrant, so super.setup
@@ -48,10 +58,29 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             // config), so only wire anything on top when THIS call is the one that enabled the client —
             // otherwise a second setup() could install a handler bound to a config the base discarded.
             val alreadySetUp = isEnabled()
-            super.setup(config.asCoreConfig())
+            val coreConfig = config.asCoreConfig()
+            // Fall back to the ids the build wrote. An explicitly configured releaseIdentifier
+            // always wins, and then the file is not read at all, so its release id cannot describe
+            // another build than the configured map id. The ids are in place before super.setup
+            // publishes the config, because a thread that captures an exception reads them without
+            // setupLock. The debug logger only exists after super.setup, so the lookup's messages
+            // wait until then.
+            val buildMetaMessages = mutableListOf<String>()
+            if (!alreadySetUp) {
+                val buildMeta =
+                    if (coreConfig.releaseIdentifier.isNullOrEmpty()) {
+                        loadBuildMetaFromClasspath(MessageCollector(buildMetaMessages))
+                    } else {
+                        null
+                    }
+                buildMeta?.mapId?.let { coreConfig.releaseIdentifier = it }
+                buildReleaseId = buildMeta?.releaseId
+            }
+            super.setup(coreConfig)
             if (alreadySetUp || !isEnabled()) {
                 return
             }
+            buildMetaMessages.forEach { coreConfig.logger.log(it) }
 
             // Core setup never installs integrations for the stateless base, so wire the uncaught
             // handler explicitly (all mechanics live in PostHogUncaughtExceptionCapture).
@@ -550,7 +579,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         super.captureExceptionStateless(
             exception,
             distinctId = captureContext.distinctId,
-            properties = withActiveTraceContext(captureContext.properties),
+            properties = withBuildReleaseId(withActiveTraceContext(captureContext.properties)),
         )
     }
 
@@ -581,7 +610,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             ) {
                 mergeCaptureProperties(
                     distinctId = captureContext.distinctId,
-                    properties = withActiveTraceContext(captureContext.properties),
+                    properties = withBuildReleaseId(withActiveTraceContext(captureContext.properties)),
                     userProperties = options.userProperties,
                     groups = options.groups,
                     appendFeatureFlags = options.appendFeatureFlags,
@@ -592,6 +621,16 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             // error capture must never throw into user code (parity with captureExceptionStateless)
             getConfig<com.posthog.PostHogConfig>()?.logger?.log("captureException has thrown an exception: $e.")
         }
+    }
+
+    // Adds the build's release id as `$release_id`, which PostHog reports as the exception's
+    // release. A `$release_id` the caller passes wins.
+    private fun withBuildReleaseId(properties: Map<String, Any>?): Map<String, Any>? {
+        val releaseId = buildReleaseId ?: return properties
+        if (properties?.containsKey(RELEASE_ID_PROPERTY) == true) {
+            return properties
+        }
+        return properties.orEmpty() + (RELEASE_ID_PROPERTY to releaseId)
     }
 
     private fun mergeFeatureFlagProperties(
@@ -739,4 +778,14 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             return instance
         }
     }
+}
+
+private const val RELEASE_ID_PROPERTY = "\$release_id"
+
+private class MessageCollector(private val messages: MutableList<String>) : PostHogLogger {
+    override fun log(message: String) {
+        messages.add(message)
+    }
+
+    override fun isEnabled(): Boolean = true
 }
