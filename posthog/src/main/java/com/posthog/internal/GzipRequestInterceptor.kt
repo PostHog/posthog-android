@@ -28,8 +28,6 @@ import okhttp3.RequestBody
 import okhttp3.Response
 import okio.Buffer
 import okio.BufferedSink
-import okio.GzipSink
-import okio.buffer
 import java.io.IOException
 
 // https://square.github.io/okhttp/features/interceptors/
@@ -63,7 +61,7 @@ public class GzipRequestInterceptor
                     try {
                         originalRequest.newBuilder()
                             .header("Content-Encoding", "gzip")
-                            .method(originalRequest.method, forceContentLength(gzip(body)))
+                            .method(originalRequest.method, forceContentLength(gzipped(body)))
                             .build()
                     } catch (e: Throwable) {
                         config.logger.log("Failed to gzip the request body: $e.")
@@ -74,7 +72,7 @@ public class GzipRequestInterceptor
             }
         }
 
-        private fun gzip(body: RequestBody): RequestBody {
+        private fun gzipped(body: RequestBody): RequestBody {
             return object : RequestBody() {
                 override fun contentType(): MediaType? {
                     return body.contentType()
@@ -86,9 +84,7 @@ public class GzipRequestInterceptor
 
                 @Throws(IOException::class)
                 override fun writeTo(sink: BufferedSink) {
-                    val gzipSink = GzipSink(sink).buffer()
-                    body.writeTo(gzipSink)
-                    gzipSink.close()
+                    gzip(sink) { body.writeTo(it) }
                 }
             }
         }
