@@ -1098,6 +1098,9 @@ public class PostHogRemoteConfig(
                     // re-checks this flag under featureFlagsLock) can't overwrite them afterwards.
                     isFeatureFlagsLoaded = true
                 }
+                // Outside the lock and after isFeatureFlagsLoaded, so the report's flag reads can't hydrate
+                // the disk cache over the fresh flags; before persisting, so a failed write can't skip it.
+                reportLinkedFlagExposures(linkedFlagExposures)
                 config.cachePreferences?.let { preferences ->
                     val flags = this.flags ?: mapOf()
                     preferences.setValue(FLAGS, flags)
@@ -1142,7 +1145,6 @@ public class PostHogRemoteConfig(
                 }
                 setFlagsLoadedFromRemote()
                 errorsLoading = false
-                reportLinkedFlagExposures(linkedFlagExposures)
 
                 if (notifyRemoteConfigLoaded) {
                     // The flags path also resolves the remote config for the current identity (it's

@@ -4292,6 +4292,36 @@ internal class PostHogRemoteConfigTest {
         assertEquals(listOf<Pair<String, Any?>>("4535-funnel-bar-viz" to true), reports.toList())
     }
 
+    private class ThrowingFlagsPreferences(
+        private val delegate: PostHogPreferences,
+    ) : PostHogPreferences by delegate {
+        @Volatile
+        var armed = false
+
+        override fun setValue(
+            key: String,
+            value: Any,
+        ) {
+            if (armed && key == FEATURE_FLAGS) throw IllegalStateException("disk full")
+            delegate.setValue(key, value)
+        }
+    }
+
+    @Test
+    fun `flags load reports the linked flag even when persisting the flags throws`() {
+        val throwing = ThrowingFlagsPreferences(PostHogMemoryPreferences())
+        throwing.setValue(SESSION_REPLAY, mapOf("endpoint" to "/s/", "linkedFlag" to "4535-funnel-bar-viz"))
+        val http = linkedFlagServer()
+        val reports = CopyOnWriteArrayList<LinkedFlagReport>()
+        val sut = linkedFlagReportingSut(http.url("/").toString(), reports, cachePreferences = throwing)
+        throwing.armed = true
+
+        sut.loadFeatureFlags("user", null, null)
+        executor.awaitExecution()
+
+        assertEquals(listOf(LinkedFlagReport("4535-funnel-bar-viz", true, 4535)), reports.toList())
+    }
+
     @Test
     fun `config without flags reports the linked flag with the flag details it was decided on`() {
         val http =
