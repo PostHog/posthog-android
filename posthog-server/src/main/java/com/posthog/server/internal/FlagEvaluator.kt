@@ -91,8 +91,9 @@ internal class FlagEvaluator(
         key: String,
         distinctId: String,
         salt: String = "",
-    ): Double {
-        val hashKey = "$key.$distinctId$salt"
+    ): Double = sha1Fraction("$key.$distinctId$salt")
+
+    private fun sha1Fraction(hashKey: String): Double {
         val digest = MessageDigest.getInstance("SHA-1")
         val hashBytes = digest.digest(hashKey.toByteArray(Charsets.UTF_8))
 
@@ -455,9 +456,6 @@ internal class FlagEvaluator(
         }
         val aggregationGroupIndex = flag.filters.aggregationGroupTypeIndex
         if (aggregationGroupIndex != null && groupTypeMapping[aggregationGroupIndex.toString()] == null) {
-            return PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION
-        }
-        if (hasHoldout(flag)) {
             return PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION
         }
         val visitedCohortIds = mutableSetOf<String>()
@@ -1642,8 +1640,14 @@ internal class FlagEvaluator(
         val aggregationGroupIndex = flag.filters.aggregationGroupTypeIndex
         val knownAbsent = context.knownAbsent
         if (aggregationGroupIndex == null) {
-            assertNoHoldout(flag)
-            return matchFeatureFlagProperties(
+            val holdoutBucketingValue = if (isDeviceBucketed(flag)) context.deviceId else context.distinctId
+            val holdoutVariant =
+                if (holdoutBucketingValue == null) {
+                    holdoutVariantWithoutDeviceId(flag)
+                } else {
+                    holdoutVariant(flag, holdoutBucketingValue)
+                }
+            return holdoutVariant ?: matchFeatureFlagProperties(
                 flag,
                 context.distinctId,
                 context.personProperties,
@@ -1666,7 +1670,7 @@ internal class FlagEvaluator(
 
         val groupKey = context.groups?.get(groupTypeName)
         if (groupKey.isNullOrEmpty() && hasHoldout(flag)) {
-            // The flags service buckets the holdout on the missing key, which can't be reproduced locally.
+            // The flags service hashes the missing key for the holdout, which can't be reproduced locally.
             throw InconclusiveMatchException(
                 "Can't compute the holdout of group flag '${flag.key}' without group '$groupTypeName'",
                 PostHogUnresolvedFlagReason.MISSING_CONTEXT,
@@ -1677,9 +1681,7 @@ internal class FlagEvaluator(
             config.logger.log("Can't compute group flag '${flag.key}' without group '$groupTypeName'")
             return false
         }
-        assertNoHoldout(flag)
-
-        return matchFeatureFlagProperties(
+        return holdoutVariant(flag, groupKey) ?: matchFeatureFlagProperties(
             flag,
             groupKey,
             context.groupProperties?.get(groupTypeName).orEmpty(),
@@ -1693,17 +1695,45 @@ internal class FlagEvaluator(
 
     // A holdout above 0% excludes part of the aggregation before the conditions. A missing or
     // malformed holdout is read as none.
-    private fun hasHoldout(flag: FlagDefinition): Boolean = (flag.filters.holdout?.exclusionPercentage ?: 0.0) > 0.0
+    private fun hasHoldout(flag: FlagDefinition): Boolean = holdoutPercentage(flag) > 0.0
 
-    // Local evaluation doesn't evaluate holdouts, so the flags service decides a flag with one.
-    private fun assertNoHoldout(flag: FlagDefinition) {
-        if (hasHoldout(flag)) {
-            throw InconclusiveMatchException(
-                "Flag '${flag.key}' has a holdout, which local evaluation doesn't support",
-                PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+    // The flags service clamps the exclusion percentage instead of rejecting it.
+    private fun holdoutPercentage(flag: FlagDefinition): Double = (flag.filters.holdout?.exclusionPercentage ?: 0.0).coerceIn(0.0, 100.0)
+
+    /**
+     * `holdout-<id>` when the flag-level [bucketingValue] is held out, or null to continue with the
+     * release conditions. A 100% holdout holds out everyone without hashing; otherwise membership is
+     * inclusive: `hash <= percentage / 100`.
+     */
+    private fun holdoutVariant(
+        flag: FlagDefinition,
+        bucketingValue: String,
+    ): String? {
+        val holdout = flag.filters.holdout ?: return null
+        val percentage = holdoutPercentage(flag)
+        if (percentage < 100.0 && holdoutHash(bucketingValue) > percentage / 100.0) {
+            return null
+        }
+        return "holdout-${holdout.id}"
+    }
+
+    // A device-bucketed person flag without a device ID: a partial holdout can't hash another identity.
+    private fun holdoutVariantWithoutDeviceId(flag: FlagDefinition): String? {
+        val holdout = flag.filters.holdout ?: return null
+        val percentage = holdoutPercentage(flag)
+        return when {
+            percentage >= 100.0 -> "holdout-${holdout.id}"
+            percentage <= 0.0 -> null
+            else -> throw InconclusiveMatchException(
+                "Can't compute the holdout of device-bucketed flag '${flag.key}' without a device ID",
+                PostHogUnresolvedFlagReason.MISSING_CONTEXT,
             )
         }
     }
+
+    // Like the flags service: `holdout-<value>` without the flag key, separator or salt, so one identity
+    // lands in the same holdout population on every flag.
+    private fun holdoutHash(bucketingValue: String): Double = sha1Fraction("holdout-$bucketingValue")
 
     /**
      * Main evaluation function to match feature flag properties

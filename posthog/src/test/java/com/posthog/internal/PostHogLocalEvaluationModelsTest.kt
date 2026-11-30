@@ -382,7 +382,7 @@ public class PostHogLocalEvaluationModelsTest {
     }
 
     @Test
-    public fun testFlagHoldoutReadsTheExclusionPercentageAndTreatsAMalformedHoldoutAsNone() {
+    public fun testFlagHoldoutReadsTheIdAndExclusionPercentageAndTreatsAMalformedHoldoutAsNone() {
         val serializer = PostHogSerializer(com.posthog.PostHogConfig("test"))
 
         fun holdout(value: String): FlagHoldout? {
@@ -392,12 +392,20 @@ public class PostHogLocalEvaluationModelsTest {
             return serializer.deserialize<LocalEvaluationResponse>(java.io.StringReader(json)).flags!!.single().filters.holdout
         }
 
-        assertEquals(50.0, holdout("""{"id": 7, "exclusion_percentage": 50}""")!!.exclusionPercentage, 0.0)
+        val parsed = holdout("""{"id": 7, "exclusion_percentage": 50}""")!!
+        assertEquals(7L, parsed.id)
+        assertEquals(50.0, parsed.exclusionPercentage, 0.0)
+        assertEquals(12.5, holdout("""{"id": 7, "exclusion_percentage": 12.5}""")!!.exclusionPercentage, 0.0)
         assertNull(holdout("null"))
         assertNull(holdout("\"bad\""))
         assertNull(holdout("[]"))
         assertNull(holdout("""{"id": 7}"""))
+        assertNull(holdout("""{"id": 7, "exclusion_percentage": null}"""))
         assertNull(holdout("""{"id": 7, "exclusion_percentage": "50"}"""))
+        assertNull(holdout("""{"exclusion_percentage": 50}"""))
+        assertNull(holdout("""{"id": null, "exclusion_percentage": 50}"""))
+        assertNull(holdout("""{"id": "7", "exclusion_percentage": 50}"""))
+        assertNull(holdout("""{"id": 7.5, "exclusion_percentage": 50}"""))
     }
 
     @Test
