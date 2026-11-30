@@ -1,5 +1,11 @@
 ## Next
 
+## 7.2.2
+
+### Patch Changes
+
+- da56822: Compress request bodies and the React Native plugin's capture requests with the same internal gzip code. Requests are unchanged.
+
 ## 7.2.1
 
 ### Patch Changes
