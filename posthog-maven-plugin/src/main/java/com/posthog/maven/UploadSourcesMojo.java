@@ -24,9 +24,10 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
 
 /**
  * Uploads the project's sources to PostHog, so error tracking can show source code on the frames
- * of exceptions this build throws, and writes the id they were uploaded under into {@code
- * posthog-meta.properties}. The PostHog server SDK reads that file at startup and sends the id on
- * every exception frame.
+ * of exceptions this build throws. Writes the id they were uploaded under, and the id of the
+ * build's release, into {@code posthog-meta.properties}. The PostHog server SDK reads that file at
+ * startup, sends the first id on every exception frame, and sends the release id with every
+ * exception.
  *
  * <p>Runs {@code posthog-cli jvm upload} after compilation, so the upload includes the sources that
  * annotation processors generate. The file goes into the classes directory, never into {@code
@@ -77,7 +78,7 @@ public class UploadSourcesMojo extends AbstractMojo {
     @Parameter(property = "posthog.dotenvFile")
     File dotenvFile;
 
-    /** The release the uploaded sources are associated with. */
+    /** The release the build belongs to. Exceptions from the build report it. */
     @Parameter(property = "posthog.releaseName", defaultValue = "${project.artifactId}")
     String releaseName;
 
@@ -85,7 +86,7 @@ public class UploadSourcesMojo extends AbstractMojo {
      * The version of that release. When unset, posthog-cli uses the current git commit, from the
      * repository or from the CI environment, so every deployed commit is its own release. A
      * project version such as {@code 0.0.1-SNAPSHOT} often stays the same across deploys. A build
-     * with no git commit and no version uploads its sources without a release.
+     * with no git commit and no version has no release, so its exceptions report none.
      */
     @Parameter(property = "posthog.releaseVersion")
     String releaseVersion;
