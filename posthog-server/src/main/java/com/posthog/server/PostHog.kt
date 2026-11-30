@@ -281,7 +281,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         options: PostHogFeatureFlagOptions,
     ): Boolean {
         val value =
-            getFeatureFlagWithKnownAbsent(distinctId, key, options, options.defaultValue as? Boolean ?: false)
+            getFeatureFlagWithLookupInputs(distinctId, key, options, options.defaultValue as? Boolean ?: false)
                 ?: return super<PostHogInterface>.isFeatureEnabled(distinctId, key, options)
         return when (val flagValue = value.value) {
             is Boolean -> flagValue
@@ -299,7 +299,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         options: PostHogFeatureFlagOptions,
     ): Any? {
         val lookupValue =
-            getFeatureFlagWithKnownAbsent(distinctId, key, options, options.defaultValue)
+            getFeatureFlagWithLookupInputs(distinctId, key, options, options.defaultValue)
                 ?: return super<PostHogInterface>.getFeatureFlag(distinctId, key, options)
         return lookupValue.value
     }
@@ -313,19 +313,19 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         options: PostHogFeatureFlagOptions,
     ): Any? {
         val lookup =
-            resolveKnownAbsentLookup(
+            resolveFlagLookupInputs(
                 options.personPropertyKeysKnownAbsent,
                 options.groupPropertyKeysKnownAbsent,
+                options.deviceId,
             ) ?: return super<PostHogInterface>.getFeatureFlagPayload(distinctId, key, options)
-        val knownAbsent = lookup.knownAbsent ?: return options.defaultValue
-        if (!isEnabled()) return options.defaultValue
-        return getFeatureFlagResultWithKnownAbsent(
+        if (lookup.invalid || !isEnabled()) return options.defaultValue
+        return getFeatureFlagResultWithLookupInputs(
             distinctId,
             key,
             options.groups,
             options.personProperties,
             options.groupProperties,
-            knownAbsent,
+            lookup,
             sendFeatureFlagEvent = false,
         )?.payload ?: options.defaultValue
     }
@@ -341,67 +341,74 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         options: PostHogFeatureFlagResultOptions,
     ): FeatureFlagResult? {
         val lookup =
-            resolveKnownAbsentLookup(
+            resolveFlagLookupInputs(
                 options.personPropertyKeysKnownAbsent,
                 options.groupPropertyKeysKnownAbsent,
+                options.deviceId,
             ) ?: return super<PostHogInterface>.getFeatureFlagResult(distinctId, key, options)
-        val knownAbsent = lookup.knownAbsent ?: return null
-        if (!isEnabled()) return null
-        return getFeatureFlagResultWithKnownAbsent(
+        if (lookup.invalid || !isEnabled()) return null
+        return getFeatureFlagResultWithLookupInputs(
             distinctId,
             key,
             options.groups,
             options.personProperties,
             options.groupProperties,
-            knownAbsent,
+            lookup,
             options.sendFeatureFlagEvent,
         )
     }
 
     /**
-     * A known-absent listing for one evaluation. [knownAbsent] is null when a list is over the
-     * `/flags` limit or holds a null key, in which case the caller returns its unavailable result.
+     * The server-only inputs of one evaluation: known-absent keys and a device ID. [invalid] is
+     * true when a known-absent list is over the `/flags` limit or holds a null key, in which case
+     * the caller returns its unavailable result.
      */
-    private class KnownAbsentLookup(val knownAbsent: KnownAbsentPropertyKeys?)
+    private class FlagLookupInputs(
+        val invalid: Boolean,
+        val knownAbsent: KnownAbsentPropertyKeys?,
+        val deviceId: String?,
+    )
 
     /**
-     * Returns null when nothing is listed, so the call keeps the existing path unchanged.
-     * Over the limit or with a null key this logs a warning and nothing is evaluated or sent; lists
-     * are never truncated or filtered.
+     * Returns null when nothing is listed and no device ID is given, so the call keeps the existing
+     * path unchanged. Over the limit or with a null key this logs a warning and nothing is evaluated
+     * or sent; lists are never truncated or filtered. An empty device ID counts as none.
      */
-    private fun resolveKnownAbsentLookup(
+    private fun resolveFlagLookupInputs(
         personPropertyKeysKnownAbsent: List<String>?,
         groupPropertyKeysKnownAbsent: Map<String, List<String>>?,
-    ): KnownAbsentLookup? {
+        deviceId: String?,
+    ): FlagLookupInputs? {
         val error = KnownAbsentPropertyKeys.inputError(personPropertyKeysKnownAbsent, groupPropertyKeysKnownAbsent)
         if (error != null) {
             getConfig<com.posthog.PostHogConfig>()?.logger?.logWarning(
                 "PostHog: $error. No feature flags were evaluated and no request was sent.",
             )
-            return KnownAbsentLookup(null)
+            return FlagLookupInputs(invalid = true, knownAbsent = null, deviceId = null)
         }
-        val knownAbsent =
-            KnownAbsentPropertyKeys.of(personPropertyKeysKnownAbsent, groupPropertyKeysKnownAbsent) ?: return null
-        return KnownAbsentLookup(knownAbsent)
+        val knownAbsent = KnownAbsentPropertyKeys.of(personPropertyKeysKnownAbsent, groupPropertyKeysKnownAbsent)
+        val usableDeviceId = deviceId?.takeIf { it.isNotEmpty() }
+        if (knownAbsent == null && usableDeviceId == null) return null
+        return FlagLookupInputs(invalid = false, knownAbsent = knownAbsent, deviceId = usableDeviceId)
     }
 
     /**
      * Mirrors the core flag getter for a lookup with known-absent keys. Returns null when nothing
      * is listed; otherwise wraps the value, which is [defaultValue] when the flag is unavailable.
      */
-    private fun getFeatureFlagWithKnownAbsent(
+    private fun getFeatureFlagWithLookupInputs(
         distinctId: String,
         key: String,
         options: PostHogFeatureFlagOptions,
         defaultValue: Any?,
     ): FeatureFlagLookupValue? {
         val lookup =
-            resolveKnownAbsentLookup(
+            resolveFlagLookupInputs(
                 options.personPropertyKeysKnownAbsent,
                 options.groupPropertyKeysKnownAbsent,
+                options.deviceId,
             ) ?: return null
-        val knownAbsent = lookup.knownAbsent ?: return FeatureFlagLookupValue(defaultValue)
-        if (!isEnabled()) return FeatureFlagLookupValue(defaultValue)
+        if (lookup.invalid || !isEnabled()) return FeatureFlagLookupValue(defaultValue)
         val resolvedDistinctId = PostHogRequestContext.resolveDistinctId(distinctId) ?: distinctId
         val featureFlagsImpl = featureFlags as? PostHogFeatureFlags ?: return FeatureFlagLookupValue(defaultValue)
         val result =
@@ -411,7 +418,8 @@ public class PostHog : PostHogStateless(), PostHogInterface {
                 options.groups,
                 options.personProperties,
                 options.groupProperties,
-                knownAbsent,
+                lookup.knownAbsent,
+                lookup.deviceId,
             )
         val flagValue = result?.value ?: defaultValue
         val failed =
@@ -421,16 +429,17 @@ public class PostHog : PostHogStateless(), PostHogInterface {
                     options.groups,
                     options.personProperties,
                     options.groupProperties,
-                    knownAbsent,
+                    lookup.knownAbsent,
+                    lookup.deviceId,
                 )?.flags?.get(key)?.failed == true
-        sendFeatureFlagCalledWithKnownAbsent(
+        sendFeatureFlagCalledWithLookupInputs(
             resolvedDistinctId,
             key,
             if (failed) null else flagValue,
             options.groups,
             options.personProperties,
             options.groupProperties,
-            knownAbsent,
+            lookup,
             sendFeatureFlagEvent = null,
         )
         return FeatureFlagLookupValue(flagValue)
@@ -438,13 +447,13 @@ public class PostHog : PostHogStateless(), PostHogInterface {
 
     private class FeatureFlagLookupValue(val value: Any?)
 
-    private fun getFeatureFlagResultWithKnownAbsent(
+    private fun getFeatureFlagResultWithLookupInputs(
         distinctId: String,
         key: String,
         groups: Map<String, String>?,
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
-        knownAbsent: KnownAbsentPropertyKeys,
+        lookup: FlagLookupInputs,
         sendFeatureFlagEvent: Boolean?,
     ): FeatureFlagResult? {
         val resolvedDistinctId = PostHogRequestContext.resolveDistinctId(distinctId) ?: distinctId
@@ -456,39 +465,49 @@ public class PostHog : PostHogStateless(), PostHogInterface {
                 groups,
                 personProperties,
                 groupProperties,
-                knownAbsent,
+                lookup.knownAbsent,
+                lookup.deviceId,
             )
-        sendFeatureFlagCalledWithKnownAbsent(
+        sendFeatureFlagCalledWithLookupInputs(
             resolvedDistinctId,
             key,
             result?.value,
             groups,
             personProperties,
             groupProperties,
-            knownAbsent,
+            lookup,
             sendFeatureFlagEvent,
         )
         return result
     }
 
-    // Same properties as the core `$feature_flag_called` path, read from the known-absent cache entry.
-    private fun sendFeatureFlagCalledWithKnownAbsent(
+    // Same properties as the core `$feature_flag_called` path, read from the cache entry of these lookup inputs.
+    private fun sendFeatureFlagCalledWithLookupInputs(
         distinctId: String,
         key: String,
         value: Any?,
         groups: Map<String, String>?,
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
-        knownAbsent: KnownAbsentPropertyKeys,
+        lookup: FlagLookupInputs,
         sendFeatureFlagEvent: Boolean?,
     ) {
         if (!(sendFeatureFlagEvent ?: getConfig<com.posthog.PostHogConfig>()?.sendFeatureFlagEvent ?: true)) return
         val featureFlagsImpl = featureFlags as? PostHogFeatureFlags ?: return
-        val entry = featureFlagsImpl.getCacheEntry(distinctId, groups, personProperties, groupProperties, knownAbsent)
+        val entry =
+            featureFlagsImpl.getCacheEntry(distinctId, groups, personProperties, groupProperties, lookup.knownAbsent, lookup.deviceId)
         val props = mutableMapOf<String, Any>()
         entry?.requestId?.let { props["\$feature_flag_request_id"] = it }
         entry?.evaluatedAt?.let { props["\$feature_flag_evaluated_at"] = it }
-        featureFlagsImpl.getFeatureFlagError(key, distinctId, groups, personProperties, groupProperties, knownAbsent)
+        featureFlagsImpl.getFeatureFlagError(
+            key,
+            distinctId,
+            groups,
+            personProperties,
+            groupProperties,
+            lookup.knownAbsent,
+            lookup.deviceId,
+        )
             ?.let { props["\$feature_flag_error"] = it }
         entry?.flags?.get(key)?.let { details ->
             props["\$feature_flag_id"] = details.metadata.id
@@ -656,18 +675,19 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         onlyEvaluateLocally: Boolean,
         disableGeoip: Boolean,
     ): PostHogFeatureFlagEvaluations =
-        evaluateFlags(distinctId, groups, personProperties, groupProperties, flagKeys, onlyEvaluateLocally, disableGeoip, null)
+        evaluateFlags(distinctId, groups, personProperties, groupProperties, flagKeys, onlyEvaluateLocally, disableGeoip, null, null)
 
     override fun evaluateFlags(
         distinctId: String?,
         options: PostHogEvaluateFlagsOptions,
     ): PostHogFeatureFlagEvaluations {
         val lookup =
-            resolveKnownAbsentLookup(
+            resolveFlagLookupInputs(
                 options.personPropertyKeysKnownAbsent,
                 options.groupPropertyKeysKnownAbsent,
+                options.deviceId,
             ) ?: return super<PostHogInterface>.evaluateFlags(distinctId, options)
-        val knownAbsent = lookup.knownAbsent ?: return PostHogFeatureFlagEvaluations.empty(evaluationsHost)
+        if (lookup.invalid) return PostHogFeatureFlagEvaluations.empty(evaluationsHost)
         return evaluateFlags(
             distinctId,
             options.groups,
@@ -676,7 +696,8 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             options.flagKeys,
             options.onlyEvaluateLocally,
             options.disableGeoip,
-            knownAbsent,
+            lookup.knownAbsent,
+            lookup.deviceId,
         )
     }
 
@@ -689,6 +710,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         onlyEvaluateLocally: Boolean,
         disableGeoip: Boolean,
         knownAbsent: KnownAbsentPropertyKeys?,
+        deviceId: String?,
     ): PostHogFeatureFlagEvaluations {
         val resolvedDistinctId = PostHogRequestContext.resolveDistinctId(distinctId)
         if (resolvedDistinctId.isNullOrBlank()) {
@@ -709,6 +731,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
                 onlyEvaluateLocally = onlyEvaluateLocally,
                 disableGeoip = disableGeoip,
                 knownAbsent = knownAbsent,
+                deviceId = deviceId,
             )
 
         return PostHogFeatureFlagEvaluations(

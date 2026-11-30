@@ -4142,6 +4142,34 @@ internal class FlagEvaluatorTest {
     }
 
     @Test
+    internal fun testDeviceBucketedFlagHashesTheContextDeviceIdAndIsInconclusiveWithoutIt() {
+        // sha1("device-rollout.<id>"): distinct-1 0.0544, device-1 0.8543, device-3 0.1104
+        val flag =
+            config.serializer.gson.fromJson(
+                """
+                {"id":1,"name":"device-rollout","key":"device-rollout","active":true,"version":1,
+                 "bucketing_identifier":"device_id",
+                 "filters":{"groups":[{"properties":[],"rollout_percentage":50}]}}
+                """.trimIndent(),
+                FlagDefinition::class.java,
+            )
+        assertEquals("device_id", flag.bucketingIdentifier)
+
+        fun compute(deviceId: String?) =
+            evaluator.computeFlag(
+                flag,
+                FlagEvaluationContext("distinct-1", null, emptyMap(), null, null, null, deviceId),
+                emptyMap(),
+                mapOf(flag.key to flag),
+                mutableMapOf(),
+            )
+        assertEquals(false, compute("device-1"))
+        assertEquals(true, compute("device-3"))
+        val error = kotlin.test.assertFailsWith<InconclusiveMatchException> { compute(null) }
+        assertEquals(PostHogUnresolvedFlagReason.MISSING_CONTEXT, error.reason)
+    }
+
+    @Test
     internal fun testKnownAbsentPropertyKeysKeepPersonMetadataKeysAndDropEmptyLists() {
         val keys =
             KnownAbsentPropertyKeys.of(

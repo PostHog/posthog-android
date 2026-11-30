@@ -1512,6 +1512,7 @@ internal class FlagEvaluator(
         evaluationCache: MutableMap<String, Any?>?,
         knownAbsentKeys: KnownAbsentKeyScope = KnownAbsentKeyScope.NONE,
         context: FlagEvaluationContext? = null,
+        bucketingValue: String = distinctId,
     ): ConditionMatch {
         val rolloutPercentage = condition.rolloutPercentage
         val conditionProperties = condition.properties ?: emptyList()
@@ -1599,7 +1600,7 @@ internal class FlagEvaluator(
         // Check rollout percentage
         if (rolloutPercentage != null && hash(
                 featureFlag.key,
-                distinctId,
+                bucketingValue,
             ) > (rolloutPercentage / 100.0)
         ) {
             return ConditionMatch.OUT_OF_ROLLOUT
@@ -1739,9 +1740,19 @@ internal class FlagEvaluator(
         val flagVariants = flag.filters.multivariate?.variants ?: emptyList()
         val validVariantKeys = flagVariants.map { it.key }.toSet()
 
+        // Group-aggregated flags hash the group key passed as distinctId; person flags may bucket on the device.
+        val deviceBucketed = flag.filters.aggregationGroupTypeIndex == null && isDeviceBucketed(flag)
+        val bucketingValue = if (deviceBucketed) context?.deviceId else distinctId
+
         // Condition groups are ordered alternatives, evaluated in the order they are stored, as
         // /flags does: a group with a variant override is not moved ahead of earlier groups.
         for (condition in flagConditions) {
+            // Like the flags service, a condition that needs the missing device ID is not bucketed on
+            // another identifier. One the hash can't change still evaluates without it.
+            if (bucketingValue == null && conditionNeedsBucketingHash(flag, condition, validVariantKeys)) {
+                inconclusiveReason = pickUnresolvedReason(inconclusiveReason, PostHogUnresolvedFlagReason.MISSING_CONTEXT)
+                continue
+            }
             val outcome =
                 try {
                     evaluateCondition(
@@ -1754,6 +1765,7 @@ internal class FlagEvaluator(
                         evaluationCache,
                         knownAbsentKeys,
                         context,
+                        bucketingValue ?: distinctId,
                     )
                 } catch (e: InconclusiveMatchException) {
                     inconclusiveReason = pickUnresolvedReason(inconclusiveReason, e.reason)
@@ -1766,7 +1778,7 @@ internal class FlagEvaluator(
                         if (variantOverride != null && variantOverride in validVariantKeys) {
                             variantOverride
                         } else {
-                            getMatchingVariant(flag, distinctId)
+                            getMatchingVariant(flag, bucketingValue ?: distinctId)
                         }
                     return variant ?: true
                 }
@@ -1784,6 +1796,28 @@ internal class FlagEvaluator(
 
         // We can only return False when either all conditions are False, or no condition was inconclusive
         return false
+    }
+
+    private fun isDeviceBucketed(flag: FlagDefinition): Boolean =
+        (flag.bucketingIdentifier ?: flag.filters.bucketingIdentifier) == "device_id"
+
+    /**
+     * Whether the bucketing hash can change the condition's outcome: a rollout below 100%, or a
+     * hash-selected variant whose first variant with a share above 0% has less than 100%.
+     * Mirrors the flags service's `condition_needs_bucketing_hash`.
+     */
+    private fun conditionNeedsBucketingHash(
+        flag: FlagDefinition,
+        condition: FlagConditionGroup,
+        validVariantKeys: Set<String>,
+    ): Boolean {
+        if ((condition.rolloutPercentage ?: 100.0) < 100.0) {
+            return true
+        }
+        val firstLiveVariant = flag.filters.multivariate?.variants?.firstOrNull { it.rolloutPercentage > 0.0 }
+        return firstLiveVariant != null &&
+            firstLiveVariant.rolloutPercentage < 100.0 &&
+            condition.variant !in validVariantKeys
     }
 
     // A listed enrollment key means not enrolled, even over a supplied value, so the flag goes

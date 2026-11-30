@@ -228,8 +228,9 @@ public final class com/posthog/server/PostHogConfig$Companion {
 
 public final class com/posthog/server/PostHogEvaluateFlagsOptions {
 	public static final field Companion Lcom/posthog/server/PostHogEvaluateFlagsOptions$Companion;
-	public synthetic fun <init> (Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;Ljava/util/List;ZZLjava/util/List;Ljava/util/Map;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;Ljava/util/List;ZZLjava/util/List;Ljava/util/Map;Ljava/lang/String;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public static final fun builder ()Lcom/posthog/server/PostHogEvaluateFlagsOptions$Builder;
+	public final fun getDeviceId ()Ljava/lang/String;
 	public final fun getDisableGeoip ()Z
 	public final fun getFlagKeys ()Ljava/util/List;
 	public final fun getGroupProperties ()Ljava/util/Map;
@@ -243,8 +244,10 @@ public final class com/posthog/server/PostHogEvaluateFlagsOptions {
 public final class com/posthog/server/PostHogEvaluateFlagsOptions$Builder {
 	public fun <init> ()V
 	public final fun build ()Lcom/posthog/server/PostHogEvaluateFlagsOptions;
+	public final fun deviceId (Ljava/lang/String;)Lcom/posthog/server/PostHogEvaluateFlagsOptions$Builder;
 	public final fun disableGeoip (Z)Lcom/posthog/server/PostHogEvaluateFlagsOptions$Builder;
 	public final fun flagKeys (Ljava/util/List;)Lcom/posthog/server/PostHogEvaluateFlagsOptions$Builder;
+	public final fun getDeviceId ()Ljava/lang/String;
 	public final fun getDisableGeoip ()Z
 	public final fun getFlagKeys ()Ljava/util/List;
 	public final fun getGroupProperties ()Ljava/util/Map;
@@ -263,6 +266,7 @@ public final class com/posthog/server/PostHogEvaluateFlagsOptions$Builder {
 	public final fun personProperties (Ljava/util/Map;)Lcom/posthog/server/PostHogEvaluateFlagsOptions$Builder;
 	public final fun personProperty (Ljava/lang/String;Ljava/lang/Object;)Lcom/posthog/server/PostHogEvaluateFlagsOptions$Builder;
 	public final fun personPropertyKeysKnownAbsent (Ljava/util/Collection;)Lcom/posthog/server/PostHogEvaluateFlagsOptions$Builder;
+	public final fun setDeviceId (Ljava/lang/String;)V
 	public final fun setDisableGeoip (Z)V
 	public final fun setFlagKeys (Ljava/util/List;)V
 	public final fun setGroupProperties (Ljava/util/Map;)V
@@ -327,9 +331,10 @@ public final class com/posthog/server/PostHogFeatureFlagFilter$Companion {
 
 public final class com/posthog/server/PostHogFeatureFlagOptions {
 	public static final field Companion Lcom/posthog/server/PostHogFeatureFlagOptions$Companion;
-	public synthetic fun <init> (Ljava/lang/Object;Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;Ljava/util/List;Ljava/util/Map;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (Ljava/lang/Object;Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;Ljava/util/List;Ljava/util/Map;Ljava/lang/String;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public static final fun builder ()Lcom/posthog/server/PostHogFeatureFlagOptions$Builder;
 	public final fun getDefaultValue ()Ljava/lang/Object;
+	public final fun getDeviceId ()Ljava/lang/String;
 	public final fun getGroupProperties ()Ljava/util/Map;
 	public final fun getGroupPropertyKeysKnownAbsent ()Ljava/util/Map;
 	public final fun getGroups ()Ljava/util/Map;
@@ -341,7 +346,9 @@ public final class com/posthog/server/PostHogFeatureFlagOptions$Builder {
 	public fun <init> ()V
 	public final fun build ()Lcom/posthog/server/PostHogFeatureFlagOptions;
 	public final fun defaultValue (Ljava/lang/Object;)Lcom/posthog/server/PostHogFeatureFlagOptions$Builder;
+	public final fun deviceId (Ljava/lang/String;)Lcom/posthog/server/PostHogFeatureFlagOptions$Builder;
 	public final fun getDefaultValue ()Ljava/lang/Object;
+	public final fun getDeviceId ()Ljava/lang/String;
 	public final fun getGroupProperties ()Ljava/util/Map;
 	public final fun getGroupPropertyKeysKnownAbsent ()Ljava/util/Map;
 	public final fun getGroups ()Ljava/util/Map;
@@ -357,6 +364,7 @@ public final class com/posthog/server/PostHogFeatureFlagOptions$Builder {
 	public final fun personProperty (Ljava/lang/String;Ljava/lang/Object;)Lcom/posthog/server/PostHogFeatureFlagOptions$Builder;
 	public final fun personPropertyKeysKnownAbsent (Ljava/util/Collection;)Lcom/posthog/server/PostHogFeatureFlagOptions$Builder;
 	public final fun setDefaultValue (Ljava/lang/Object;)V
+	public final fun setDeviceId (Ljava/lang/String;)V
 	public final fun setGroupProperties (Ljava/util/Map;)V
 	public final fun setGroupPropertyKeysKnownAbsent (Ljava/util/Map;)V
 	public final fun setGroups (Ljava/util/Map;)V
@@ -370,8 +378,9 @@ public final class com/posthog/server/PostHogFeatureFlagOptions$Companion {
 
 public final class com/posthog/server/PostHogFeatureFlagResultOptions {
 	public static final field Companion Lcom/posthog/server/PostHogFeatureFlagResultOptions$Companion;
-	public synthetic fun <init> (Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;Ljava/lang/Boolean;Ljava/util/List;Ljava/util/Map;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;Ljava/lang/Boolean;Ljava/util/List;Ljava/util/Map;Ljava/lang/String;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public static final fun builder ()Lcom/posthog/server/PostHogFeatureFlagResultOptions$Builder;
+	public final fun getDeviceId ()Ljava/lang/String;
 	public final fun getGroupProperties ()Ljava/util/Map;
 	public final fun getGroupPropertyKeysKnownAbsent ()Ljava/util/Map;
 	public final fun getGroups ()Ljava/util/Map;
@@ -383,6 +392,8 @@ public final class com/posthog/server/PostHogFeatureFlagResultOptions {
 public final class com/posthog/server/PostHogFeatureFlagResultOptions$Builder {
 	public fun <init> ()V
 	public final fun build ()Lcom/posthog/server/PostHogFeatureFlagResultOptions;
+	public final fun deviceId (Ljava/lang/String;)Lcom/posthog/server/PostHogFeatureFlagResultOptions$Builder;
+	public final fun getDeviceId ()Ljava/lang/String;
 	public final fun getGroupProperties ()Ljava/util/Map;
 	public final fun getGroupPropertyKeysKnownAbsent ()Ljava/util/Map;
 	public final fun getGroups ()Ljava/util/Map;
@@ -399,6 +410,7 @@ public final class com/posthog/server/PostHogFeatureFlagResultOptions$Builder {
 	public final fun personProperty (Ljava/lang/String;Ljava/lang/Object;)Lcom/posthog/server/PostHogFeatureFlagResultOptions$Builder;
 	public final fun personPropertyKeysKnownAbsent (Ljava/util/Collection;)Lcom/posthog/server/PostHogFeatureFlagResultOptions$Builder;
 	public final fun sendFeatureFlagEvent (Ljava/lang/Boolean;)Lcom/posthog/server/PostHogFeatureFlagResultOptions$Builder;
+	public final fun setDeviceId (Ljava/lang/String;)V
 	public final fun setGroupProperties (Ljava/util/Map;)V
 	public final fun setGroupPropertyKeysKnownAbsent (Ljava/util/Map;)V
 	public final fun setGroups (Ljava/util/Map;)V

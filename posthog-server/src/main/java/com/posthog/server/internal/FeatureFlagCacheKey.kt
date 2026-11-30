@@ -11,4 +11,5 @@ internal data class FeatureFlagCacheKey(
     val flagKeys: List<String>? = null,
     val disableGeoip: Boolean = false,
     val knownAbsent: KnownAbsentPropertyKeys? = null,
+    val deviceId: String? = null,
 )

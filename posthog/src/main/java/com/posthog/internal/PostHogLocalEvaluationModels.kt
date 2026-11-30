@@ -35,6 +35,12 @@ public class FlagDefinition(
     public val hasExperiment: Boolean? = null,
     @SerializedName("evaluation_runtime")
     public val evaluationRuntime: String? = null,
+    /**
+     * The identifier person-aggregated conditions hash: `device_id` buckets on the device ID, any
+     * other value or none on the distinct ID.
+     */
+    @SerializedName("bucketing_identifier")
+    public val bucketingIdentifier: String? = null,
 )
 
 /**
@@ -64,6 +70,9 @@ public class FlagFilters(
      * holdouts, so a flag with one above 0% is left to the flags service.
      */
     public val holdout: FlagHoldout? = null,
+    /** Older definitions carry the bucketing identifier here instead of on the flag. */
+    @SerializedName("bucketing_identifier")
+    public val bucketingIdentifier: String? = null,
 )
 
 /**

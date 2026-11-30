@@ -14,6 +14,7 @@ package com.posthog.server
  * @property groupPropertyKeysKnownAbsent Group property keys known to be absent for this
  *   evaluation, keyed by group type. See [PostHogEvaluateFlagsOptions.groupPropertyKeysKnownAbsent].
  * @property sendFeatureFlagEvent Whether to send `$feature_flag_called`, or null to use the SDK config default.
+ * @property deviceId Device ID for device-bucketed flags. See [PostHogEvaluateFlagsOptions.deviceId].
  */
 public class PostHogFeatureFlagResultOptions private constructor(
     public val groups: Map<String, String>?,
@@ -22,6 +23,7 @@ public class PostHogFeatureFlagResultOptions private constructor(
     public val sendFeatureFlagEvent: Boolean?,
     public val personPropertyKeysKnownAbsent: List<String>?,
     public val groupPropertyKeysKnownAbsent: Map<String, List<String>>?,
+    public val deviceId: String?,
 ) {
     /**
      * Mutable builder for [PostHogFeatureFlagResultOptions].
@@ -44,6 +46,9 @@ public class PostHogFeatureFlagResultOptions private constructor(
 
         /** Group property keys known to be absent for this evaluation, keyed by group type. */
         public var groupPropertyKeysKnownAbsent: MutableMap<String, MutableList<String>>? = null
+
+        /** Device ID for device-bucketed flags. */
+        public var deviceId: String? = null
 
         /**
          * Sets whether to send the `$feature_flag_called` event when the flag is evaluated.
@@ -179,6 +184,17 @@ public class PostHogFeatureFlagResultOptions private constructor(
         }
 
         /**
+         * Sets the device ID for flags that bucket on the device instead of the distinct ID.
+         *
+         * @param deviceId Device ID, or null to use the `$device_id` person property.
+         * @return This builder.
+         */
+        public fun deviceId(deviceId: String?): Builder {
+            this.deviceId = deviceId
+            return this
+        }
+
+        /**
          * Builds an immutable [PostHogFeatureFlagResultOptions] instance.
          *
          * @return Feature-flag result lookup options containing the accumulated values.
@@ -191,6 +207,7 @@ public class PostHogFeatureFlagResultOptions private constructor(
                 sendFeatureFlagEvent = sendFeatureFlagEvent,
                 personPropertyKeysKnownAbsent = personPropertyKeysKnownAbsent.toBuilderListSnapshot(),
                 groupPropertyKeysKnownAbsent = groupPropertyKeysKnownAbsent.toBuilderGroupKeysSnapshot(),
+                deviceId = deviceId,
             )
     }
 
