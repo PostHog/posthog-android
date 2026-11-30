@@ -209,6 +209,36 @@ internal class FeatureEnrollmentTest {
         assertEquals(PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION, error.reason)
     }
 
+    @Test
+    fun `a dependency chain deeper than the limit is inconclusive instead of overflowing the stack`() {
+        val depth = 5000
+        val flags =
+            (0..depth).map { i ->
+                val conditions =
+                    if (i == 0) {
+                        "[]"
+                    } else {
+                        // Each flag lists only its parent, so the chain is deep without a quadratic definition.
+                        "[${chained("flag-${i - 1}", "flag-${i - 1}")}]"
+                    }
+                parse(
+                    """{"id": $i, "key": "flag-$i", "active": true,
+                       "filters": {"groups": [{"properties": $conditions, "rollout_percentage": 100}]}}""",
+                )
+            }
+        val error =
+            assertFailsWith<InconclusiveMatchException> {
+                evaluator.matchFeatureFlagProperties(
+                    flags.last(),
+                    "user-123",
+                    emptyMap(),
+                    flagsByKey = flags.associateBy { it.key },
+                    evaluationCache = mutableMapOf(),
+                )
+            }
+        assertEquals(PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY, error.reason)
+    }
+
     private fun groupFlagClient(
         rollout: Int,
         remoteEnabled: Boolean,

@@ -13,4 +13,7 @@ internal class FlagEvaluationContext(
     val groupTypeMapping: Map<String, String>?,
     /** Non-empty device ID for device-bucketed flags, or null when the call supplied none. */
     val deviceId: String? = null,
-)
+) {
+    /** How many flag dependencies are being evaluated above the current flag. */
+    var dependencyDepth: Int = 0
+}

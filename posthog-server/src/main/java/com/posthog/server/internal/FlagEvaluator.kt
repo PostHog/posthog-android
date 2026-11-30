@@ -33,6 +33,9 @@ internal class FlagEvaluator(
     companion object {
         private const val LONG_SCALE = 0xFFFFFFFFFFFFFFF.toDouble()
 
+        // Same bound as the other server SDKs.
+        private const val MAX_DEPENDENCY_DEPTH = 100
+
         // Conservative admission policy, not an estimate of the service's compiler budget.
         private const val MAX_LOCAL_REGEX_REPEAT_BOUND = 1000
         private val NONE_VALUES_ALLOWED_OPERATORS = setOf(PropertyOperator.EXACT, PropertyOperator.IS_NOT)
@@ -1944,8 +1947,16 @@ internal class FlagEvaluator(
                         "Cannot evaluate flag dependency '$depFlagKey' - flag not found in local flags",
                         PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION,
                     )
+            if (dependencyContext.dependencyDepth >= MAX_DEPENDENCY_DEPTH) {
+                // Deeper chains are inconclusive, so a long chain can't exhaust the stack.
+                throw InconclusiveMatchException(
+                    "Flag dependency chain for '$depFlagKey' is deeper than $MAX_DEPENDENCY_DEPTH",
+                    PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
+                )
+            }
             // Marked inconclusive while it is evaluated, so a malformed chain that leads back to it can't recurse.
             evaluationCache[depFlagKey] = null
+            dependencyContext.dependencyDepth++
             try {
                 evaluationCache[depFlagKey] =
                     computeFlag(depFlag, dependencyContext, cohortProperties, flagsByKey, evaluationCache)
@@ -1955,6 +1966,8 @@ internal class FlagEvaluator(
                     unresolvedChainReason(),
                     e,
                 )
+            } finally {
+                dependencyContext.dependencyDepth--
             }
         }
 
