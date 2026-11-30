@@ -20,11 +20,22 @@ internal class PostHogMetaPropertiesTest {
     }
 
     @Test
-    fun `reads the map id from the first class loader that has the file`() {
-        val loader = loaderWith("io.posthog.proguard.mapid=3f9a1c2e-0000-5000-8000-000000000001\n")
+    fun `reads both ids from the first class loader that has the file`() {
+        val loader =
+            loaderWith(
+                "io.posthog.proguard.mapid=3f9a1c2e-0000-5000-8000-000000000001\n" +
+                    "io.posthog.release.id=0199a1c2-0000-7000-8000-000000000002\n",
+            )
 
-        assertEquals("3f9a1c2e-0000-5000-8000-000000000001", loadMapIdFromClasspath(logger, listOf(loader)))
+        assertEquals(
+            PostHogBuildMeta(
+                mapId = "3f9a1c2e-0000-5000-8000-000000000001",
+                releaseId = "0199a1c2-0000-7000-8000-000000000002",
+            ),
+            loadBuildMetaFromClasspath(logger, listOf(loader)),
+        )
         assertTrue(logger.messages.any { it.contains("3f9a1c2e-0000-5000-8000-000000000001") })
+        assertTrue(logger.messages.any { it.contains("0199a1c2-0000-7000-8000-000000000002") })
     }
 
     @Test
@@ -32,23 +43,26 @@ internal class PostHogMetaPropertiesTest {
         val empty = loaderWith(null)
         val withFile = loaderWith("io.posthog.proguard.mapid=fallback-id\n")
 
-        assertEquals("fallback-id", loadMapIdFromClasspath(logger, listOf(empty, withFile)))
+        assertEquals(PostHogBuildMeta(mapId = "fallback-id", releaseId = null), loadBuildMetaFromClasspath(logger, listOf(empty, withFile)))
     }
 
     @Test
-    fun `skips a blank value and keeps looking`() {
-        val blank = loaderWith("io.posthog.proguard.mapid=   \n")
-        val withFile = loaderWith("io.posthog.proguard.mapid=  trimmed-id  \n")
+    fun `skips blank values and keeps looking`() {
+        val blank = loaderWith("io.posthog.proguard.mapid=   \nio.posthog.release.id=\n")
+        val withFile = loaderWith("io.posthog.proguard.mapid=  trimmed-id  \nio.posthog.release.id= trimmed-release \n")
 
-        assertEquals("trimmed-id", loadMapIdFromClasspath(logger, listOf(blank, withFile)))
+        assertEquals(
+            PostHogBuildMeta(mapId = "trimmed-id", releaseId = "trimmed-release"),
+            loadBuildMetaFromClasspath(logger, listOf(blank, withFile)),
+        )
     }
 
     @Test
-    fun `returns null when no loader has the key`() {
+    fun `returns null when no loader has either key`() {
         val otherKey = loaderWith("some.other.key=value\n")
 
-        assertNull(loadMapIdFromClasspath(logger, listOf(null, otherKey, loaderWith(null))))
-        assertTrue(logger.messages.any { it.contains("carry no map_id") })
+        assertNull(loadBuildMetaFromClasspath(logger, listOf(null, otherKey, loaderWith(null))))
+        assertTrue(logger.messages.any { it.contains("carry no map_id and no \$release_id") })
     }
 
     private fun loaderWith(content: String?): ClassLoader {
