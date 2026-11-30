@@ -2182,6 +2182,7 @@ internal class PostHogReplayIntegrationTest {
         preloadFeatureFlags: Boolean = true,
         integrationContext: Context = mock<Context>(),
         captureExecutor: ExecutorService? = null,
+        beforeBufferMigrate: (() -> Unit)? = null,
     ): RealQueueFixture {
         val remoteConfig =
             mock<PostHogRemoteConfig> {
@@ -2205,7 +2206,7 @@ internal class PostHogReplayIntegrationTest {
                 EndpointSpec.snapshot(config, PostHogApi(config), storagePrefix),
                 executor,
             )
-        val replayQueue = PostHogReplayQueue(config, innerQueue, storagePrefix, executor)
+        val replayQueue = PostHogReplayQueue(config, innerQueue, storagePrefix, executor, beforeBufferMigrate)
         config.replayQueueHolder = replayQueue
         val sut = PostHogReplayIntegration(integrationContext, config, MainHandler(), captureExecutor ?: createReplayExecutor())
         return RealQueueFixture(sut, replayQueue, innerQueue, config, remoteConfig)
@@ -4093,22 +4094,22 @@ internal class PostHogReplayIntegrationTest {
 
     @Test
     fun `in-flight migrate that passed the pending check does not persist frames a masking drop discards`() {
-        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false)
+        val hookEntered = CountDownLatch(1)
+        val hookRelease = CountDownLatch(1)
+        val releaseQueue = CountDownLatch(1)
+        val fx =
+            createIntegrationWithRealQueue(flagActive = true, hasFetched = false) {
+                hookEntered.countDown()
+                hookRelease.await(5, TimeUnit.SECONDS)
+            }
         fx.config.sessionReplayConfig.maskAllTextInputs = false
         val postHog = mock<PostHogInterface>()
         whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
         fx.sut.install(postHog)
-        val hookEntered = CountDownLatch(1)
-        val hookRelease = CountDownLatch(1)
-        val releaseQueue = CountDownLatch(1)
         try {
             bufferTwoSnapshots(fx)
             val queueExecutor = ReflectionHelpers.getField<ExecutorService>(fx.replayQueue, "executor")
             val integrationExecutor = ReflectionHelpers.getField<ExecutorService>(fx.sut, "injectedExecutor")
-            PostHogReplayBufferQueue.testHook = {
-                hookEntered.countDown()
-                hookRelease.await(5, TimeUnit.SECONDS)
-            }
             val migrator = Thread { fx.replayQueue.migrateBufferToQueue() }
             migrator.start()
             assertTrue(hookEntered.await(2, TimeUnit.SECONDS))
@@ -4132,7 +4133,6 @@ internal class PostHogReplayIntegrationTest {
             assertEquals(0, fx.replayQueue.bufferDepth)
             assertEquals(0, fx.replayQueue.depth, "old-mask frames reached the persisted queue")
         } finally {
-            PostHogReplayBufferQueue.testHook = null
             hookRelease.countDown()
             releaseQueue.countDown()
             fx.sut.uninstall()
@@ -4231,6 +4231,64 @@ internal class PostHogReplayIntegrationTest {
             awaitReplayExecutors()
 
             assertEquals(2, fx.replayQueue.bufferDepth)
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `masking turned on by a config parse drops the buffer before the next migrate`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = 10L)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        try {
+            fx.replayQueue.add(createTestEvent("snapshot_1"))
+            awaitReplayExecutors()
+            Thread.sleep(30)
+            assertEquals(1, fx.replayQueue.bufferDepth)
+
+            // /config has been parsed but /flags has not returned, so onRemoteConfig has not run.
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            fx.replayQueue.add(createTestEvent("snapshot_2"))
+            // Twice: the add schedules the clear behind the first wait.
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.depth, "unmasked buffered frames reached the replay queue")
+            assertEquals(0, fx.replayQueue.bufferDepth)
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `a frame captured unmasked is dropped when remote masking turns on before it is buffered`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = 60_000L)
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        try {
+            fx.config.sessionReplayConfig.maskAllTextInputs = false
+            val captureMasking = ReflectionHelpers.getField<ThreadLocal<ReplayCaptureMasking?>>(fx.sut, "captureMasking")
+            val generation = ReflectionHelpers.getField<AtomicInteger>(fx.sut, "maskingGeneration").get()
+            captureMasking.set(ReplayCaptureMasking(generation, maskAllText = false, maskAllImages = true))
+            try {
+                whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+                fx.replayQueue.add(createTestEvent("snapshot_1"))
+            } finally {
+                captureMasking.remove()
+            }
+            awaitReplayExecutors()
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.bufferDepth, "unmasked frame stayed in the buffer")
+            assertEquals(0, fx.replayQueue.depth)
         } finally {
             fx.sut.uninstall()
         }

@@ -786,6 +786,37 @@ internal class PostHogReplayQueueTest {
         override fun currentCaptureMaskingGeneration(): Int? = captureGeneration
 
         override fun isMaskingGenerationStale(generation: Int): Boolean = generation != this.generation
+
+        override fun currentMaskingGeneration(): Int = generation
+    }
+
+    @Test
+    fun `migrate leaves a buffer captured under an older masking generation for the clear`() {
+        val fx = createRealReplayQueue()
+        awaitReplayExecutors()
+        val delegate = MaskingDelegate(isBuffering = true)
+        fx.queue.bufferDelegate = delegate
+
+        delegate.captureGeneration = 0
+        fx.queue.add(createTestEvent("old"))
+        awaitReplayExecutors()
+        delegate.generation = 1
+        delegate.captureGeneration = 1
+        fx.queue.add(createTestEvent("current"))
+        awaitReplayExecutors()
+
+        assertFalse(fx.queue.migrateBufferToQueue())
+        awaitReplayExecutors()
+        assertEquals(2, fx.queue.bufferDepth)
+        assertTrue(eventNamesInDirectory(fx.config, fx.targetDir).isEmpty())
+
+        fx.queue.clearBuffer()
+        fx.queue.add(createTestEvent("after_clear"))
+        awaitReplayExecutors()
+
+        assertTrue(fx.queue.migrateBufferToQueue())
+        awaitReplayExecutors()
+        assertEquals(listOf("after_clear"), eventNamesInDirectory(fx.config, fx.targetDir))
     }
 
     @Test

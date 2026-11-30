@@ -51,4 +51,10 @@ internal interface PostHogReplayBufferDelegate {
      * was taken, so the queue must discard it.
      */
     fun isMaskingGenerationStale(generation: Int): Boolean = false
+
+    /**
+     * The masking generation now, or null when the delegate has none. It moves each time a mask
+     * flag turns on, so a buffer labelled with an older value must not migrate.
+     */
+    fun currentMaskingGeneration(): Int? = null
 }

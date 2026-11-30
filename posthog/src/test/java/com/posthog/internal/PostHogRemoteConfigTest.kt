@@ -2256,6 +2256,21 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
+    fun `masking from a live config is applied on the next launch`() {
+        val http = mockHttp(response = MockResponse().setBody(remoteConfigWithMasking("""{"mobile": {"maskAllText": true}}""")))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfigAndAwait()
+
+        val nextLaunch = getSut(host = http.url("/").toString())
+        assertTrue(nextLaunch.isSessionRecordingMaskAllTextEnabled())
+        assertFalse(nextLaunch.isSessionRecordingMaskAllImagesEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
     fun `sessionRecording false keeps masking getters latched and drops the cache for the next launch`() {
         val http = mockHttp(response = MockResponse().setBody(remoteConfigWithMasking))
         http.enqueue(MockResponse().setBody(File("src/test/resources/json/basic-remote-config-features-disabled.json").readText()))

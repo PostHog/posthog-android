@@ -17,6 +17,7 @@ import java.util.UUID
 internal class PostHogReplayBufferQueue(
     private val config: PostHogConfig,
     private val bufferDir: File,
+    private val beforeMigrateForTesting: (() -> Unit)? = null,
 ) {
     private val items = mutableListOf<String>()
     private val itemsLock = Any()
@@ -107,11 +108,11 @@ internal class PostHogReplayBufferQueue(
             return 0
         }
 
-        testHook?.invoke()
+        beforeMigrateForTesting?.invoke()
         val migratedCount =
             synchronized(bufferIoLock) {
                 if (shouldAbort()) {
-                    config.logger.log("Replay buffer migration aborted: a buffer clear is pending")
+                    config.logger.log("Replay buffer migration aborted")
                     return 0
                 }
                 moveBufferedItems(targetDir)
@@ -171,9 +172,6 @@ internal class PostHogReplayBufferQueue(
     }
 
     companion object {
-        @Volatile
-        internal var testHook: (() -> Unit)? = null
-
         /**
          * Extracts the millisecond epoch timestamp from a UUID v7 filename.
          *
