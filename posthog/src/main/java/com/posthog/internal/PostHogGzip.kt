@@ -7,11 +7,10 @@ import okio.GzipSink
 import okio.buffer
 
 /**
- * Gzips what [write] writes into [sink], then closes [sink]. The SDK's one gzip implementation:
- * [GzipRequestInterceptor] compresses request bodies with it, and the React Native plugin through [gzip] for bytes.
+ * Gzips what [write] writes into [sink], then closes [sink]. The SDK's only gzip code: request bodies and
+ * the byte arrays the React Native plugin compresses both go through it.
  */
-@PostHogInternal
-public fun gzip(
+internal fun gzip(
     sink: BufferedSink,
     write: (BufferedSink) -> Unit,
 ) {
