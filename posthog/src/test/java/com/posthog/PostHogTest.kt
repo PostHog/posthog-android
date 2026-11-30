@@ -5669,6 +5669,25 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `a first flags load with a v2 flag leg keeps the response flags in memory and on disk`() {
+        val (sut, cachePreferences, flagLegCalled) =
+            loadFlagsWithCachedReplayConfig(v2FlagLegRecording("session-replay-flag"), resetFirst = false)
+
+        assertResponseFlagsServedAndPersisted(sut, cachePreferences)
+        assertEquals(1, flagLegCalled.size)
+        assertEquals(true, flagLegCalled.single().properties?.get("\$feature_flag_response"))
+    }
+
+    @Test
+    fun `a flags load after reset with a v2 flag leg serves the new flags`() {
+        val (sut, cachePreferences, flagLegCalled) =
+            loadFlagsWithCachedReplayConfig(v2FlagLegRecording("session-replay-flag"), resetFirst = true)
+
+        assertResponseFlagsServedAndPersisted(sut, cachePreferences)
+        assertEquals(1, flagLegCalled.size)
+    }
+
+    @Test
     fun `does not send feature flag called when session starts if sendFeatureFlagEvent is false`() {
         val file = File("src/test/resources/json/basic-flags-recording-bool-linked-enabled.json")
         val responseFlagsApi = file.readText()
