@@ -6,6 +6,7 @@ import com.posthog.PostHogConfig
 import com.posthog.PostHogFeatureFlagsCallback
 import com.posthog.PostHogFeatureFlagsLoaded
 import com.posthog.TestHttpServers
+import com.posthog.awaitExecution
 import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
 import com.posthog.internal.PostHogPreferences.Companion.ERROR_TRACKING
 import com.posthog.internal.PostHogPreferences.Companion.FEATURE_FLAGS
@@ -20,6 +21,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Rule
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -83,6 +85,7 @@ internal class PostHogRemoteConfigTest {
         bootstrap: PostHogBootstrapConfig? = null,
         onRemoteConfigLoaded: PostHogOnRemoteConfigLoaded? = null,
         cachePreferences: PostHogPreferences = preferences,
+        featureFlagCalledProvider: PostHogFeatureFlagCalledProvider = PostHogFeatureFlagCalledProvider { _, _ -> },
     ): PostHogRemoteConfig {
         config =
             PostHogConfig(PROJECT_TOKEN, host).apply {
@@ -97,6 +100,7 @@ internal class PostHogRemoteConfigTest {
             api,
             executor = executor,
             defaultPersonPropertiesProvider = { emptyMap() },
+            featureFlagCalledProvider = featureFlagCalledProvider,
             onRemoteConfigLoaded = onRemoteConfigLoaded,
         ).also { clients.add(it) }
     }
@@ -4216,5 +4220,63 @@ internal class PostHogRemoteConfigTest {
 
             assertEquals(payload, sut.getFeatureFlagResult("beta-ui")?.payload)
         }
+    }
+
+    private data class LinkedFlagReport(
+        val key: String,
+        val value: Any?,
+        val flagId: Int?,
+    )
+
+    private val linkedFlagFlagsBody = File("src/test/resources/json/basic-flags-v2-no-errors.json").readText()
+
+    private fun linkedFlagServer(
+        configBody: String = "",
+        flagsResponse: () -> MockResponse = {
+            MockResponse().setBody(
+                linkedFlagFlagsBody,
+            )
+        },
+    ) = servers.create().apply {
+        dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    when {
+                        request.path?.startsWith("/flags") == true -> flagsResponse()
+                        request.path?.endsWith("/config") == true -> MockResponse().setBody(configBody)
+                        else -> MockResponse().setBody("")
+                    }
+            }
+        start()
+    }
+
+    private fun linkedFlagReportingSut(
+        host: String,
+        reports: MutableList<LinkedFlagReport>,
+        cachePreferences: PostHogPreferences = preferences,
+    ): PostHogRemoteConfig {
+        lateinit var sut: PostHogRemoteConfig
+        sut =
+            getSut(host, cachePreferences = cachePreferences, featureFlagCalledProvider = { key, value ->
+                reports.add(LinkedFlagReport(key, value, sut.getFlagDetails(key)?.metadata?.id))
+            })
+        return sut
+    }
+
+    @Test
+    fun `config without flags reports the linked flag with the flag details it was decided on`() {
+        val http =
+            linkedFlagServer(
+                configBody = """{"sessionRecording":{"endpoint":"/s/","linkedFlag":"4535-funnel-bar-viz"},"hasFeatureFlags":false}""",
+            )
+        val reports = CopyOnWriteArrayList<LinkedFlagReport>()
+        val sut = linkedFlagReportingSut(http.url("/").toString(), reports)
+
+        sut.loadFeatureFlags("user", null, null)
+        executor.awaitExecution()
+        sut.loadRemoteConfig("user", null, null)
+        executor.awaitExecution()
+
+        assertEquals(listOf(LinkedFlagReport("4535-funnel-bar-viz", true, 4535)), reports.toList())
     }
 }

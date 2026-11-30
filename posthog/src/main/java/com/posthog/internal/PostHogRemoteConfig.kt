@@ -377,7 +377,6 @@ public class PostHogRemoteConfig(
 
                 response?.let {
                     var shouldLoadFeatureFlags = false
-                    var linkedFlagExposures = emptyList<LinkedFlagExposure>()
                     synchronized(remoteConfigLock) {
                         // The server keeps sessionRecording enabled here because web recording is still allowed.
                         if (it.quotaLimited?.contains("mobile_recordings") == true) {
@@ -388,7 +387,8 @@ public class PostHogRemoteConfig(
                             processSessionRecordingConfig(false)
                             sessionRecordingRemotelyDisabled = true
                         } else {
-                            linkedFlagExposures = processSessionRecordingConfig(it.sessionRecording)
+                            // Before the no-flags clear below, so the report reads the flag details the decision used.
+                            reportLinkedFlagExposures(processSessionRecordingConfig(it.sessionRecording))
                             sessionRecordingRemotelyDisabled = it.sessionRecording == false
                         }
                         processSurveys(it.surveys)
@@ -419,8 +419,6 @@ public class PostHogRemoteConfig(
                             }
                         }
                     }
-
-                    reportLinkedFlagExposures(linkedFlagExposures)
 
                     // Load flags and run the callbacks outside remoteConfigLock: the callbacks call back
                     // into PostHog, which takes setupLock, while optIn() holds setupLock and reads surveys
