@@ -296,10 +296,10 @@ public class PostHogRemoteConfig(
     }
 
     private fun triggerGroupFlagLegExposures(
-        triggerGroups: PostHogTriggerGroupsConfig?,
+        triggerGroups: PostHogTriggerGroupsConfig,
         featureFlags: Map<String, Any>,
     ): List<LinkedFlagExposure> {
-        if (triggerGroups == null || PostHogSessionManager.isReactNative) return emptyList()
+        if (PostHogSessionManager.isReactNative) return emptyList()
         return triggerGroups.flagLegKeys().mapNotNull { key -> featureFlags[key]?.let { LinkedFlagExposure(key, it) } }
     }
 
@@ -676,7 +676,7 @@ public class PostHogRemoteConfig(
                     synchronized(featureFlagsLock) {
                         val currentFlags = this.featureFlags ?: mapOf()
                         val decision = isRecordingActive(currentFlags, decisionConfig)
-                        exposures = decision.exposures + triggerGroupFlagLegExposures(triggerGroups, currentFlags)
+                        exposures = decision.exposures + triggerGroups?.let { triggerGroupFlagLegExposures(it, currentFlags) }.orEmpty()
                         sessionReplayLinkedFlagConfigured = decisionConfig["linkedFlag"] != null
                         sessionReplayFlagActive = decision.active
                     }
