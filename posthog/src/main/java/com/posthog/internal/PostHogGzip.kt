@@ -2,16 +2,28 @@ package com.posthog.internal
 
 import com.posthog.PostHogInternal
 import okio.Buffer
+import okio.BufferedSink
 import okio.GzipSink
 import okio.buffer
 
 /**
- * Gzips [bytes] with okio's [GzipSink], the same compressor [GzipRequestInterceptor] uses for request bodies.
+ * Gzips what [write] writes into [sink], then closes [sink]. The SDK's only gzip code: request bodies and
+ * the byte arrays the React Native plugin compresses both go through it.
+ */
+internal fun gzip(
+    sink: BufferedSink,
+    write: (BufferedSink) -> Unit,
+) {
+    GzipSink(sink).buffer().use(write)
+}
+
+/**
+ * Gzips [bytes] the way [GzipRequestInterceptor] gzips request bodies.
  * Lets the React Native plugin compress posthog-react-native's capture requests with the SDK's code.
  */
 @PostHogInternal
 public fun gzip(bytes: ByteArray): ByteArray {
     val buffer = Buffer()
-    GzipSink(buffer).buffer().use { it.write(bytes) }
+    gzip(buffer) { it.write(bytes) }
     return buffer.readByteArray()
 }
