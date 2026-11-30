@@ -28,8 +28,6 @@ import okhttp3.RequestBody
 import okhttp3.Response
 import okio.Buffer
 import okio.BufferedSink
-import okio.GzipSink
-import okio.buffer
 import java.io.IOException
 
 // https://square.github.io/okhttp/features/interceptors/
@@ -86,9 +84,7 @@ public class GzipRequestInterceptor
 
                 @Throws(IOException::class)
                 override fun writeTo(sink: BufferedSink) {
-                    val gzipSink = GzipSink(sink).buffer()
-                    body.writeTo(gzipSink)
-                    gzipSink.close()
+                    gzip(sink) { body.writeTo(it) }
                 }
             }
         }
