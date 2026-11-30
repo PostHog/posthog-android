@@ -33,6 +33,14 @@ internal class NativeSymbolsUploadFunctionalTest(
     val projectDir = TemporaryFolder()
 
     companion object {
+        private const val HOG = "hog"
+        private const val POSTHOG_CLI = "posthog-cli"
+        private const val FAKE_CLI_ENVIRONMENT_LOG = "fake-cli-environment.txt"
+        private const val MAP_ID_FILE = "posthog-proguard-map-id.properties"
+        private const val MAP_ID_PROPERTY = "io.posthog.proguard.mapid"
+        private const val HOG_NATIVE_UPLOAD = "error-tracking upload"
+        private const val HOG_TEXT_OUTPUT = "-o text"
+
         // AGP 8.0.x cannot run on Gradle 9 (it calls the removed
         // DependencyHandler.module), so that leg pins the last Gradle 8
         // this repo built with; null runs the current TestKit Gradle.
@@ -63,10 +71,17 @@ internal class NativeSymbolsUploadFunctionalTest(
         minifyEnabled: Boolean = false,
         skipOnConflict: Boolean? = null,
         force: Boolean? = null,
+        cliName: String = HOG,
     ): File {
         val fakeCliLog = File(projectDir.root, "fake-cli-args.txt")
-        val fakeCli = File(projectDir.root, "fake-posthog-cli")
-        fakeCli.writeText("#!/bin/sh\necho \"$@\" >> ${fakeCliLog.absolutePath}\n")
+        // The task picks hog's or posthog-cli's command line from the file name.
+        val fakeCli = File(projectDir.root, "fake-bin/$cliName")
+        fakeCli.parentFile.mkdirs()
+        fakeCli.writeText(
+            "#!/bin/sh\necho \"$@\" >> ${fakeCliLog.absolutePath}\n" +
+                "env | grep '^HOG_' | sort >> ${File(projectDir.root, FAKE_CLI_ENVIRONMENT_LOG).absolutePath}\n" +
+                "exit 0\n",
+        )
         fakeCli.setExecutable(true)
 
         File(projectDir.root, "settings.gradle").writeText(
@@ -182,11 +197,13 @@ internal class NativeSymbolsUploadFunctionalTest(
         assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogNativeSymbolsDebug")?.outcome)
 
         val cliArgs = fakeCliLog.readText()
-        assertTrue(cliArgs.contains("symbol-sets upload --directory"), "got: $cliArgs")
+        assertTrue(cliArgs.startsWith("$HOG_NATIVE_UPLOAD "), "got: $cliArgs")
+        assertTrue(cliArgs.contains("--kind elf"), "got: $cliArgs")
         assertTrue(cliArgs.contains("--include-source"), "got: $cliArgs")
+        assertTrue(cliArgs.trim().endsWith(HOG_TEXT_OUTPUT), "got: $cliArgs")
         assertFalse(cliArgs.contains("--skip-on-conflict"), "got: $cliArgs")
         assertFalse(cliArgs.contains("--force"), "got: $cliArgs")
-        val directory = cliArgs.substringAfter("--directory ").trim().split(" ").first()
+        val directory = cliArgs.substringAfter("$HOG_NATIVE_UPLOAD ").trim().split(" ").first()
         val mergedLibs = File(directory).walkTopDown().filter { it.extension == "so" }.toList()
         assertTrue(mergedLibs.any { it.name == "libfake.so" }, "merged dir $directory had: $mergedLibs")
     }
@@ -208,7 +225,7 @@ internal class NativeSymbolsUploadFunctionalTest(
         assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
         val invocations = fakeCliLog.readLines()
         assertEquals(2, invocations.size, "got: $invocations")
-        assertTrue(invocations.single { it.startsWith("symbol-sets upload") }.contains("--include-source"))
+        assertTrue(invocations.single { it.contains("--kind elf") }.contains("--include-source"))
         assertTrue(invocations.all { it.contains("--skip-on-conflict") }, "got: $invocations")
         assertFalse(invocations.any { it.contains("--force") }, "got: $invocations")
     }
@@ -293,8 +310,8 @@ internal class NativeSymbolsUploadFunctionalTest(
         assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogNativeSymbolsRelease")?.outcome)
         assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
         val invocations = fakeCliLog.readLines()
-        val nativeArgs = invocations.single { it.startsWith("symbol-sets upload") }
-        val proguardArgs = invocations.single { it.startsWith("exp proguard upload") }
+        val nativeArgs = invocations.single { it.contains("--kind elf") }
+        val proguardArgs = invocations.single { it.contains("--kind proguard") }
         assertTrue(nativeArgs.contains("--skip-on-conflict"), "got: $nativeArgs")
         assertFalse(nativeArgs.contains("--force"), "got: $nativeArgs")
         assertTrue(proguardArgs.contains("--force"), "got: $proguardArgs")
@@ -431,5 +448,56 @@ internal class NativeSymbolsUploadFunctionalTest(
         val invocations = fakeCliLog.readLines()
         assertEquals(2, invocations.size, "got: $invocations")
         assertTrue(invocations.all { it.contains("--skip-on-conflict") }, "got: $invocations")
+    }
+
+    @Test
+    fun `a configured posthog-cli runs with its command lines`() {
+        val fakeCliLog =
+            setUpProject(
+                uploadNativeSymbols = false,
+                minifyEnabled = true,
+                cliName = POSTHOG_CLI,
+            )
+
+        val result =
+            runner(":app:uploadPostHogNativeSymbolsRelease", ":app:uploadPostHogProguardMappingsRelease").build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogNativeSymbolsRelease")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
+        val invocations = fakeCliLog.readLines()
+        assertEquals(2, invocations.size, "got: $invocations")
+        assertTrue(invocations.any { it.startsWith("symbol-sets upload --directory ") }, "got: $invocations")
+        assertTrue(invocations.any { it.startsWith("exp proguard upload --path ") }, "got: $invocations")
+        assertFalse(invocations.any { it.contains(HOG_TEXT_OUTPUT) }, "got: $invocations")
+    }
+
+    @Test
+    fun `proguard upload passes the map id and release to hog`() {
+        val fakeCliLog = setUpProject(uploadNativeSymbols = false, minifyEnabled = true)
+        File(projectDir.root, "app/build.gradle").appendText(
+            """
+
+            tasks.withType(com.posthog.android.PostHogCliExecTask).configureEach {
+                postHogHost = 'https://eu.posthog.com'
+            }
+            """.trimIndent(),
+        )
+
+        val result = runner(":app:uploadPostHogProguardMappingsRelease").build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
+        val mapIdFile = projectDir.root.walkTopDown().single { it.name == MAP_ID_FILE }
+        val mapId = mapIdFile.inputStream().use { Properties().apply { load(it) } }.getProperty(MAP_ID_PROPERTY)
+        val cliArgs = fakeCliLog.readText().trim()
+        assertTrue(cliArgs.startsWith("error-tracking upload "), "got: $cliArgs")
+        assertTrue(cliArgs.contains("mapping.txt --kind proguard --map-id $mapId "), "got: $cliArgs")
+        assertTrue(
+            cliArgs.contains("--release-name com.posthog.test --release-version 1.0 --build 1 "),
+            "got: $cliArgs",
+        )
+        assertTrue(cliArgs.endsWith(HOG_TEXT_OUTPUT), "got: $cliArgs")
+        // Without a configured key, hog must keep its OIDC or saved login.
+        val hogEnvironment = File(projectDir.root, FAKE_CLI_ENVIRONMENT_LOG).readLines()
+        assertEquals(listOf("HOG_HOST=https://eu.posthog.com"), hogEnvironment)
     }
 }

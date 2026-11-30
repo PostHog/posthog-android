@@ -96,8 +96,6 @@ internal fun DirectoryProperty.getAndDelete(): File {
     return file
 }
 
-internal const val POSTHOG_CLI_DEFAULT_EXECUTABLE = "posthog-cli"
-
 internal const val POSTHOG_RELEASE_MODE_PROPERTY = "posthog.releaseMode"
 
 /**
@@ -122,9 +120,10 @@ internal const val POSTHOG_DOTENV_FILE_PROPERTY = "posthog.dotenvFile"
 /**
  * Value of the posthog.dotenvFile gradle property as an absolute path, or null
  * when unset/blank. Relative values resolve against the root project so a
- * single gradle.properties entry works from any module. The path reaches
- * posthog-cli (>= 0.8.4) as POSTHOG_CLI_DOTENV_FILE — process env still wins
- * inside the CLI, and a missing file is a warning there, not a failure.
+ * single gradle.properties entry works from any module. The path reaches hog
+ * as HOG_DOTENV_FILE, or posthog-cli (>= 0.8.4) as POSTHOG_CLI_DOTENV_FILE.
+ * Process env still wins inside either CLI, and a missing file is a warning
+ * there, not a failure.
  */
 internal fun resolvePostHogDotenvFile(project: Project): String? {
     val value = project.findProperty(POSTHOG_DOTENV_FILE_PROPERTY)?.toString()?.trim()
@@ -136,40 +135,119 @@ internal fun resolvePostHogDotenvFile(project: Project): String? {
 }
 
 /**
- * Locates posthog-cli for builds whose environment lacks the shell PATH —
- * IDE-launched Gradle daemons don't source shell profiles, so a CLI installed
- * via nvm/npm is invisible to a plain PATH lookup. An explicitly configured
- * executable is used verbatim. The existing PATH and global install lookup keeps
- * its precedence, with project-local npm launchers added as the final fallback.
- *
- * [workingDirectory] is the Android Gradle root. Its parent is checked as well
- * because React Native projects normally keep node_modules beside android/.
+ * The command lines the upload tasks can run, with the environment variables each reads. hog
+ * replaces posthog-cli and uploads the same bytes, content hashes and releases.
  */
-internal fun resolvePostHogCliExecutable(
-    configured: String,
+internal enum class PostHogCli(
+    val executableName: String,
+    val hostVariable: String,
+    val projectIdVariable: String,
+    val apiKeyVariable: String,
+    val dotenvFileVariable: String,
+) {
+    HOG(
+        executableName = "hog",
+        hostVariable = "HOG_HOST",
+        projectIdVariable = "HOG_PROJECT_ID",
+        apiKeyVariable = "HOG_PERSONAL_API_KEY",
+        dotenvFileVariable = "HOG_DOTENV_FILE",
+    ),
+    POSTHOG_CLI(
+        executableName = "posthog-cli",
+        hostVariable = "POSTHOG_CLI_HOST",
+        projectIdVariable = "POSTHOG_CLI_PROJECT_ID",
+        apiKeyVariable = "POSTHOG_CLI_API_KEY",
+        dotenvFileVariable = "POSTHOG_CLI_DOTENV_FILE",
+    ),
+}
+
+internal data class ResolvedPostHogCli(
+    val cli: PostHogCli,
+    val executable: String,
+)
+
+/**
+ * Picks the CLI the upload tasks run and locates it for builds whose environment
+ * lacks the shell PATH: IDE-launched Gradle daemons don't source shell profiles,
+ * so a CLI installed via nvm/npm is invisible to a plain PATH lookup.
+ *
+ * With nothing configured, hog wins wherever it is installed, and posthog-cli is
+ * the fallback so builds that only have posthog-cli keep uploading. A bare `hog`
+ * or `posthog-cli` searches for that CLI only. Any other value is used verbatim,
+ * and runs with hog's command line only when its file is named hog, because a
+ * path configured before hog existed points at posthog-cli.
+ *
+ * For each CLI, PATH and global installs keep precedence over project-local npm
+ * launchers. [workingDirectory] is the Android Gradle root. Its parent is checked
+ * as well because React Native projects normally keep node_modules beside android/.
+ */
+internal fun resolvePostHogCli(
+    configured: String?,
     logger: Logger,
     environment: Map<String, String> = System.getenv(),
     home: File = File(System.getProperty("user.home")),
     workingDirectory: File? = null,
     isWindows: Boolean = Os.isFamily(Os.FAMILY_WINDOWS),
-    cliInstallLocations: List<File>? = null,
+    installLocations: Map<PostHogCli, List<File>>? = null,
     nodeInstallLocations: List<File>? = null,
-): String {
-    if (configured != POSTHOG_CLI_DEFAULT_EXECUTABLE) {
-        return configured
-    }
-    if (isWindows) {
-        // A native posthog-cli.exe on PATH runs directly, so its arguments never pass through
-        // cmd. Otherwise keep the bare name, which cmd resolves (e.g. to the npm .cmd shim).
-        val exeName = "$configured.exe"
-        return pathValue(environment)
-            ?.split(File.pathSeparator)
-            ?.map { File(it, exeName) }
-            ?.firstOrNull { it.isRunnableFile(isWindows = true) }
-            ?.absolutePath ?: configured
+): ResolvedPostHogCli {
+    val requested = PostHogCli.entries.firstOrNull { it.executableName == configured }
+    if (configured != null && requested == null) {
+        return ResolvedPostHogCli(postHogCliForExecutable(configured), configured)
     }
 
-    val launcherName = configured
+    val searched = requested?.let { listOf(it) } ?: PostHogCli.entries
+    for (cli in searched) {
+        val found =
+            findPostHogCli(
+                cli = cli,
+                logger = logger,
+                environment = environment,
+                home = home,
+                workingDirectory = workingDirectory,
+                isWindows = isWindows,
+                installLocations = installLocations?.let { it[cli].orEmpty() },
+                nodeInstallLocations = nodeInstallLocations,
+            )
+        if (found != null) {
+            return ResolvedPostHogCli(cli, found)
+        }
+    }
+
+    val fallback = requested ?: PostHogCli.HOG
+    logger.warn(
+        "[PostHog] ${fallback.executableName} not found in the project, on PATH, or in known install " +
+            "locations. Install hog (npm install --save-dev hog, brew install posthog/tap/hog, or " +
+            "curl -fsSL https://releases.posthog.com/hog/install.sh | sh), or set postHogExecutable on the task.",
+    )
+    return ResolvedPostHogCli(fallback, fallback.executableName)
+}
+
+private val WINDOWS_LAUNCHER_EXTENSIONS = listOf(".exe", ".cmd", ".bat")
+
+internal fun postHogCliForExecutable(executable: String): PostHogCli {
+    val fileName = executable.substringAfterLast('/').substringAfterLast('\\').lowercase(Locale.ROOT)
+    val stem = WINDOWS_LAUNCHER_EXTENSIONS.firstOrNull { fileName.endsWith(it) }?.let { fileName.removeSuffix(it) } ?: fileName
+    return if (stem == PostHogCli.HOG.executableName) PostHogCli.HOG else PostHogCli.POSTHOG_CLI
+}
+
+private fun findPostHogCli(
+    cli: PostHogCli,
+    logger: Logger,
+    environment: Map<String, String>,
+    home: File,
+    workingDirectory: File?,
+    isWindows: Boolean,
+    installLocations: List<File>?,
+    nodeInstallLocations: List<File>?,
+): String? {
+    val launcherName = cli.executableName
+    if (isWindows) {
+        return findOnWindowsPath(launcherName, environment)
+            ?: (installLocations ?: windowsInstallLocations(cli, home))
+                .firstOrNull { it.isRunnableFile(isWindows = true) }
+                ?.absolutePath
+    }
 
     // Resolve a PATH hit to an absolute path instead of keeping the bare name:
     // a bare name is resolved against the daemon process's own environment,
@@ -177,49 +255,155 @@ internal fun resolvePostHogCliExecutable(
     val onPathDir =
         environment["PATH"]
             ?.split(File.pathSeparator)
-            ?.firstOrNull { File(it, launcherName).isRunnableFile(isWindows) }
+            ?.firstOrNull { File(it, launcherName).isRunnableFile(isWindows = false) }
     if (onPathDir != null) {
         return File(onPathDir, launcherName).absolutePath
     }
 
-    if (!isWindows) {
-        val candidates =
-            cliInstallLocations ?: buildList {
-                add(File(home, ".posthog/posthog-cli"))
-                addAll(nodeVersionBins(File(home, ".nvm/versions/node")))
-                File("/opt/homebrew/Cellar/nvm").listFilesSafe().forEach { cellar ->
-                    addAll(nodeVersionBins(File(cellar, "versions/node")))
-                }
-                add(File("/usr/local/bin/posthog-cli"))
-                add(File("/opt/homebrew/bin/posthog-cli"))
-                add(File(home, ".cargo/bin/posthog-cli"))
-                add(File(home, ".local/bin/posthog-cli"))
-            }
-
-        val found = candidates.firstOrNull { it.isRunnableFile(isWindows = false) }
-        if (found != null) {
-            logger.info("posthog-cli not on PATH, using ${found.absolutePath}")
-            return found.absolutePath
-        }
+    val installed =
+        (installLocations ?: unixInstallLocations(cli, home))
+            .firstOrNull { it.isRunnableFile(isWindows = false) }
+    if (installed != null) {
+        logger.info("$launcherName not on PATH, using ${installed.absolutePath}")
+        return installed.absolutePath
     }
 
     val localLauncher =
         listOfNotNull(workingDirectory, workingDirectory?.parentFile)
             .distinct()
             .map { File(it, "node_modules/.bin/$launcherName") }
-            .firstOrNull { it.isRunnableFile(isWindows) }
-    val nodeExecutable = resolveNodeExecutable(environment, home, isWindows, nodeInstallLocations)
+            .firstOrNull { it.isRunnableFile(isWindows = false) }
+    val nodeExecutable = resolveNodeExecutable(environment, home, isWindows = false, nodeInstallLocations)
     if (localLauncher != null && nodeExecutable != null) {
-        logger.info("using project-local posthog-cli at ${localLauncher.absolutePath}")
+        logger.info("using project-local $launcherName at ${localLauncher.absolutePath}")
         return localLauncher.absolutePath
     }
+    return null
+}
 
-    logger.warn(
-        "posthog-cli not found in the project, on PATH, or in known install locations; " +
-            "install it (npm install --save-dev @posthog/cli or npm install -g @posthog/cli) " +
-            "or set postHogExecutable on the task.",
+private const val WINDOWS_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+
+/**
+ * Finds [launcherName] the way cmd does, trying each PATHEXT extension in each PATH folder. A
+ * native .exe runs directly, so its arguments never pass through cmd. Any other hit, such as an npm
+ * .cmd shim, keeps the bare name, which only cmd can find and run.
+ */
+private fun findOnWindowsPath(
+    launcherName: String,
+    environment: Map<String, String>,
+): String? {
+    val extensions =
+        (variableValue(environment, "PATHEXT") ?: WINDOWS_DEFAULT_PATHEXT)
+            .split(";")
+            .filter { it.isNotBlank() }
+            .map { it.lowercase(Locale.ROOT) }
+    for (directory in pathValue(environment)?.split(File.pathSeparator).orEmpty()) {
+        for (extension in extensions) {
+            val launcher = File(directory, launcherName + extension)
+            if (launcher.isRunnableFile(isWindows = true)) {
+                return if (extension == ".exe") launcher.absolutePath else launcherName
+            }
+        }
+    }
+    return null
+}
+
+private fun windowsInstallLocations(
+    cli: PostHogCli,
+    home: File,
+): List<File> =
+    when (cli) {
+        // install.ps1 puts hog.exe here and adds the folder to the user PATH, which a daemon
+        // started before the install doesn't see.
+        PostHogCli.HOG -> listOf(File(home, ".local/bin/hog.exe"))
+        PostHogCli.POSTHOG_CLI -> emptyList()
+    }
+
+private fun unixInstallLocations(
+    cli: PostHogCli,
+    home: File,
+): List<File> {
+    val name = cli.executableName
+    return buildList {
+        when (cli) {
+            PostHogCli.HOG -> add(File(home, ".local/bin/$name"))
+            PostHogCli.POSTHOG_CLI -> add(File(home, ".posthog/$name"))
+        }
+        addAll(nodeVersionExecutables(File(home, ".nvm/versions/node"), name))
+        File("/opt/homebrew/Cellar/nvm").listFilesSafe().forEach { cellar ->
+            addAll(nodeVersionExecutables(File(cellar, "versions/node"), name))
+        }
+        add(File("/usr/local/bin/$name"))
+        add(File("/opt/homebrew/bin/$name"))
+        if (cli == PostHogCli.POSTHOG_CLI) {
+            add(File(home, ".cargo/bin/$name"))
+            add(File(home, ".local/bin/$name"))
+        }
+    }
+}
+
+/**
+ * The variables the upload task sets for [cli] from its properties. hog gets no
+ * HOG_PERSONAL_API_KEY without a configured key, because that variable wins over
+ * the CI's OIDC login and the saved `hog auth login`.
+ */
+internal fun postHogCliEnvironment(
+    cli: PostHogCli,
+    host: String?,
+    projectId: String?,
+    apiKey: String?,
+    dotenvFile: String?,
+): Map<String, String> {
+    fun configured(value: String?): String? = if (cli == PostHogCli.HOG) value?.takeIf { it.isNotBlank() } else value
+    return buildMap {
+        configured(host)?.let { put(cli.hostVariable, it) }
+        configured(projectId)?.let { put(cli.projectIdVariable, it) }
+        configured(apiKey)?.let { put(cli.apiKeyVariable, it) }
+        configured(dotenvFile)?.let { put(cli.dotenvFileVariable, it) }
+    }
+}
+
+private val HOG_VARIABLE_RENAMES =
+    listOf(
+        "POSTHOG_CLI_API_KEY" to "HOG_PERSONAL_API_KEY",
+        "POSTHOG_CLI_TOKEN" to "HOG_PERSONAL_API_KEY",
+        "POSTHOG_CLI_PROJECT_ID" to "HOG_PROJECT_ID",
+        "POSTHOG_CLI_ENV_ID" to "HOG_PROJECT_ID",
+        "POSTHOG_CLI_HOST" to "HOG_HOST",
+        "POSTHOG_CLI_DOTENV_FILE" to "HOG_DOTENV_FILE",
+        "POSTHOG_CLI_DRY_RUN" to "HOG_DRY_RUN",
+        "POSTHOG_CLIENT_RATE_LIMIT" to "HOG_RATE_LIMIT",
+        "POSTHOG_HOME" to "HOG_HOME",
     )
-    return configured
+
+private val DOTENV_KEY = Regex("""^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=""")
+
+/**
+ * hog reads only HOG_ variables, so a build that still sets posthog-cli's names
+ * runs hog without them, which usually shows up as a login error. These warnings
+ * name the rename, for the task's [environment] and for the [dotenvFile] hog reads.
+ */
+internal fun hogVariableRenameWarnings(
+    environment: Map<String, String>,
+    dotenvFile: File?,
+): List<String> {
+    val fromEnvironment =
+        HOG_VARIABLE_RENAMES
+            .filter { (old, new) -> !environment[old].isNullOrBlank() && environment[new].isNullOrBlank() }
+            .map { (old, new) -> "[PostHog] $old is set, but hog reads $new. Rename it." }
+
+    val dotenvKeys =
+        dotenvFile?.takeIf { it.isFile }
+            ?.readLines()
+            ?.mapNotNull { DOTENV_KEY.find(it)?.groupValues?.get(1) }
+            ?.toSet()
+            .orEmpty()
+    val fromDotenvFile =
+        HOG_VARIABLE_RENAMES
+            .filter { (old, new) -> old in dotenvKeys && new !in dotenvKeys }
+            .map { (old, new) -> "[PostHog] ${dotenvFile?.path} sets $old, but hog reads $new. Rename it in the file." }
+
+    return fromEnvironment + fromDotenvFile
 }
 
 internal fun resolveNodeExecutable(
@@ -265,16 +449,19 @@ internal fun prependExecutableDirectoriesToPath(
     return pathKey to entries.joinToString(File.pathSeparator)
 }
 
-private fun pathValue(environment: Map<String, String>): String? =
-    environment.entries.firstOrNull { it.key.equals("PATH", ignoreCase = true) }?.value
+private fun pathValue(environment: Map<String, String>): String? = variableValue(environment, "PATH")
+
+// Windows variable names are case-insensitive, and Java keeps whichever case the system used.
+private fun variableValue(
+    environment: Map<String, String>,
+    name: String,
+): String? = environment.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
 
 private fun File.isRunnableFile(isWindows: Boolean): Boolean = isFile && (isWindows || canExecute())
 
 private fun File.listFilesSafe(): List<File> = listFiles()?.toList() ?: emptyList()
 
-/** `<root>/vX.Y.Z/bin/posthog-cli` candidates, newest node version first. */
-private fun nodeVersionBins(root: File): List<File> = nodeVersionExecutables(root, "posthog-cli")
-
+/** `<root>/vX.Y.Z/bin/<executableName>` candidates, newest node version first. */
 private fun nodeVersionExecutables(
     root: File,
     executableName: String,
