@@ -148,6 +148,8 @@ internal class PostHogDeviceIdBucketingTest {
                     options().personProperty("\$device_id", ""),
                     options().personProperty("\$device_id", 42),
                     options().personProperty("\$device_id", null),
+                    options(" "),
+                    options().personProperty("\$device_id", " "),
                 )
             for (input in inputs) {
                 val snapshot = postHog.evaluateFlags("distinct-1", input.build())
@@ -333,6 +335,44 @@ internal class PostHogDeviceIdBucketingTest {
             assertEquals(2, dispatcher.flagsBodies.size, "the device id is part of the cache key")
             assertEquals("device-1", dispatcher.flagsBodies[0]["\$device_id"])
             assertFalse(dispatcher.flagsBodies[1].containsKey("\$device_id"))
+        }
+    }
+
+    private fun gatedRolloutFlag(operator: String = "exact"): String =
+        """
+        {"id": 3, "key": "device-gated", "name": "device-gated", "active": true, "version": 1,
+         "bucketing_identifier": "device_id",
+         "filters": {"groups": [{"properties": [
+           {"key": "plan", "value": "pro", "operator": "$operator", "type": "person"}
+         ], "rollout_percentage": 50}]}}
+        """.trimIndent()
+
+    @Test
+    fun `without a device id the condition filters are read first`() {
+        withPostHog(definitions(gatedRolloutFlag())) { postHog, _ ->
+            val excluded = postHog.evaluateFlags("distinct-1", options().personProperty("plan", "free").build())
+            assertFalse(excluded.isEnabled("device-gated"))
+            assertEquals(emptyMap(), excluded.unresolvedFlags)
+
+            val included = postHog.evaluateFlags("distinct-1", options().personProperty("plan", "pro").build())
+            assertEquals(mapOf("device-gated" to PostHogUnresolvedFlagReason.MISSING_CONTEXT), included.unresolvedFlags)
+        }
+    }
+
+    @Test
+    fun `without a device id a higher definition reason is kept`() {
+        withPostHog(definitions(gatedRolloutFlag("operator_from_the_future"))) { postHog, _ ->
+            val snapshot = postHog.evaluateFlags("distinct-1", options().personProperty("plan", "pro").build())
+            assertEquals(mapOf("device-gated" to PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION), snapshot.unresolvedFlags)
+        }
+    }
+
+    @Test
+    fun `a whitespace device id is not sent to flags`() {
+        withPostHog(definitions(emailGatedFlagDefinition("gated")), createMultipleFlagsResponse("gated" to true)) { postHog, dispatcher ->
+            assertTrue(postHog.evaluateFlags("distinct-1", options(" ", localOnly = false).build()).isEnabled("gated"))
+            assertEquals(1, dispatcher.flagsBodies.size)
+            assertFalse(dispatcher.flagsBodies[0].containsKey("\$device_id"))
         }
     }
 }

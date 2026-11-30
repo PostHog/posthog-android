@@ -37,10 +37,10 @@ package com.posthog.server
  *   aggregated on its own group type and wins over any value in [groupProperties] for that type. Otherwise this follows [personPropertyKeysKnownAbsent],
  *   with the limit of 1000 keys applying to each group type. A null group type is rejected like a null key.
  * @property deviceId Device ID for flags that bucket on the device instead of the distinct ID
- *   (`bucketing_identifier` set to `device_id`). When null or empty, a non-empty string
+ *   (`bucketing_identifier` set to `device_id`). When null or blank, a non-blank string
  *   `$device_id` person property is used instead. Without either, local evaluation of a
  *   device-bucketed person condition whose rollout or variant depends on the hash is
- *   inconclusive with `missing_context`. A non-empty value is sent to `/flags` as `$device_id`
+ *   inconclusive with `missing_context`. A non-blank value is sent to `/flags` as `$device_id`
  *   when the evaluation falls back to it.
  *
  * Known-absent keys are not available on [PostHogCaptureOptions]; evaluate a snapshot with these

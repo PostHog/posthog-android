@@ -387,7 +387,8 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             return FlagLookupInputs(invalid = true, knownAbsent = null, deviceId = null)
         }
         val knownAbsent = KnownAbsentPropertyKeys.of(personPropertyKeysKnownAbsent, groupPropertyKeysKnownAbsent)
-        val usableDeviceId = deviceId?.takeIf { it.isNotEmpty() }
+        // A blank device id is dropped like the /flags request serializer drops it, so local and remote agree.
+        val usableDeviceId = deviceId?.takeIf { it.isNotBlank() }
         if (knownAbsent == null && usableDeviceId == null) return null
         return FlagLookupInputs(invalid = false, knownAbsent = knownAbsent, deviceId = usableDeviceId)
     }

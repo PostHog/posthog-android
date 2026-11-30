@@ -1511,6 +1511,7 @@ internal class FlagEvaluator(
         knownAbsentKeys: KnownAbsentKeyScope = KnownAbsentKeyScope.NONE,
         context: FlagEvaluationContext? = null,
         bucketingValue: String = distinctId,
+        missingDeviceId: Boolean = false,
     ): ConditionMatch {
         val rolloutPercentage = condition.rolloutPercentage
         val conditionProperties = condition.properties ?: emptyList()
@@ -1590,9 +1591,16 @@ internal class FlagEvaluator(
             }
 
             // All properties matched, check rollout
-            if (rolloutPercentage == null) {
+            if (rolloutPercentage == null && !missingDeviceId) {
                 return ConditionMatch.MATCH
             }
+        }
+
+        if (missingDeviceId) {
+            throw InconclusiveMatchException(
+                "Can't bucket a device-bucketed condition of flag '${featureFlag.key}' without a device id",
+                PostHogUnresolvedFlagReason.MISSING_CONTEXT,
+            )
         }
 
         // Check rollout percentage
@@ -1778,11 +1786,9 @@ internal class FlagEvaluator(
         // /flags does: a group with a variant override is not moved ahead of earlier groups.
         for (condition in flagConditions) {
             // Like the flags service, a condition that needs the missing device ID is not bucketed on
-            // another identifier. One the hash can't change still evaluates without it.
-            if (bucketingValue == null && conditionNeedsBucketingHash(flag, condition, validVariantKeys)) {
-                inconclusiveReason = pickUnresolvedReason(inconclusiveReason, PostHogUnresolvedFlagReason.MISSING_CONTEXT)
-                continue
-            }
+            // another identifier. Its filters are still read first, so a filter mismatch or a higher
+            // definition reason decides it. One the hash can't change still evaluates without it.
+            val missingDeviceId = bucketingValue == null && conditionNeedsBucketingHash(flag, condition, validVariantKeys)
             val outcome =
                 try {
                     evaluateCondition(
@@ -1796,6 +1802,7 @@ internal class FlagEvaluator(
                         knownAbsentKeys,
                         context,
                         bucketingValue ?: distinctId,
+                        missingDeviceId,
                     )
                 } catch (e: InconclusiveMatchException) {
                     inconclusiveReason = pickUnresolvedReason(inconclusiveReason, e.reason)

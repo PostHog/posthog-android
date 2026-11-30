@@ -1037,7 +1037,7 @@ internal class PostHogFeatureFlags(
                     knownAbsent = knownAbsent,
                     groupTypeMapping = snapshot.groupTypeMapping,
                     // Like the flags service, an explicit device ID wins over the `$device_id` person property.
-                    deviceId = deviceId ?: (personProperties?.get("\$device_id") as? String)?.takeIf { it.isNotEmpty() },
+                    deviceId = deviceId ?: (personProperties?.get("\$device_id") as? String)?.takeIf { it.isNotBlank() },
                 ),
             cohortProperties = snapshot.cohorts ?: EMPTY_COHORT_PROPERTIES,
             flagsByKey = flags,
