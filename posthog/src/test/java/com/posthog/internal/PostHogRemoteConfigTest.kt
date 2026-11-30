@@ -4255,12 +4255,41 @@ internal class PostHogRemoteConfigTest {
         reports: MutableList<LinkedFlagReport>,
         cachePreferences: PostHogPreferences = preferences,
     ): PostHogRemoteConfig {
-        lateinit var sut: PostHogRemoteConfig
+        var sut: PostHogRemoteConfig? = null
         sut =
             getSut(host, cachePreferences = cachePreferences, featureFlagCalledProvider = { key, value ->
-                reports.add(LinkedFlagReport(key, value, sut.getFlagDetails(key)?.metadata?.id))
+                reports.add(LinkedFlagReport(key, value, sut?.getFlagDetails(key)?.metadata?.id))
             })
         return sut
+    }
+
+    @Test
+    fun `quota limited flags response still reports the linked flag from the cached flags`() {
+        preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/s/", "linkedFlag" to "4535-funnel-bar-viz"))
+        preferences.setValue(FEATURE_FLAGS, mapOf("4535-funnel-bar-viz" to true))
+        val quotaLimited = File("src/test/resources/json/basic-flags-quota-limited.json").readText()
+        val http = linkedFlagServer(flagsResponse = { MockResponse().setBody(quotaLimited) })
+        val reports = CopyOnWriteArrayList<LinkedFlagReport>()
+        val sut = linkedFlagReportingSut(http.url("/").toString(), reports)
+        sut.getFeatureFlag("4535-funnel-bar-viz")
+        reports.clear()
+
+        sut.loadFeatureFlags("user", null, null)
+        executor.awaitExecution()
+
+        assertEquals(listOf("4535-funnel-bar-viz" to true), reports.map { it.key to it.value })
+        assertEquals(true, sut.getFeatureFlag("4535-funnel-bar-viz", defaultValue = false))
+    }
+
+    @Test
+    fun `preload reports the linked flag from the cached flags`() {
+        preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/s/", "linkedFlag" to "4535-funnel-bar-viz"))
+        preferences.setValue(FEATURE_FLAGS, mapOf("4535-funnel-bar-viz" to true))
+        val reports = CopyOnWriteArrayList<Pair<String, Any?>>()
+
+        getSut("http://localhost/", featureFlagCalledProvider = { key, value -> reports.add(key to value) })
+
+        assertEquals(listOf<Pair<String, Any?>>("4535-funnel-bar-viz" to true), reports.toList())
     }
 
     @Test
