@@ -12,6 +12,7 @@ import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
 import com.posthog.internal.PostHogPreferences.Companion.DEVICE_ID
 import com.posthog.internal.PostHogPreferences.Companion.DISTINCT_ID
 import com.posthog.internal.PostHogPreferences.Companion.ERROR_TRACKING
+import com.posthog.internal.PostHogPreferences.Companion.FEATURE_FLAGS
 import com.posthog.internal.PostHogPreferences.Companion.GROUPS
 import com.posthog.internal.PostHogPreferences.Companion.GROUP_PROPERTIES_FOR_FLAGS
 import com.posthog.internal.PostHogPreferences.Companion.IS_IDENTIFIED
@@ -5565,6 +5566,106 @@ internal class PostHogTest {
         assertEquals("\$feature_flag_called", theEvent.event)
 
         sut.close()
+    }
+
+    private fun linkedFlagFlagsServer(): MockWebServer {
+        val flagsBody = File("src/test/resources/json/basic-flags-recording-bool-linked-enabled.json").readText()
+        return httpServers.create().apply {
+            dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse =
+                        if (request.path?.startsWith("/flags") == true) {
+                            MockResponse().setBody(flagsBody)
+                        } else {
+                            MockResponse().setBody("")
+                        }
+                }
+            start()
+        }
+    }
+
+    private fun linkedFlagCalledEvents(events: List<PostHogEvent>) =
+        events.filter {
+            it.event == "\$feature_flag_called" && it.properties?.get("\$feature_flag") == "session-replay-flag"
+        }
+
+    private fun loadFlagsWithCachedReplayConfig(
+        sessionReplay: Map<String, Any>,
+        resetFirst: Boolean,
+    ): Triple<PostHogInterface, PostHogMemoryPreferences, List<PostHogEvent>> {
+        val http = linkedFlagFlagsServer()
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(SESSION_REPLAY, sessionReplay)
+        cachePreferences.setValue(FEATURE_FLAGS, mapOf("previous-user-flag" to true))
+        val events = CopyOnWriteArrayList<PostHogEvent>()
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                integration = PostHogSessionReplayHandlerFake(true),
+                cachePreferences = cachePreferences,
+                beforeSend = { event ->
+                    events.add(event)
+                    event
+                },
+            )
+        if (resetFirst) {
+            sut.reset()
+        } else {
+            cachePreferences.remove(FEATURE_FLAGS)
+        }
+
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.awaitExecution()
+
+        return Triple(sut, cachePreferences, linkedFlagCalledEvents(events.toList()))
+    }
+
+    private fun assertResponseFlagsServedAndPersisted(
+        sut: PostHogInterface,
+        cachePreferences: PostHogMemoryPreferences,
+    ) {
+        assertEquals(
+            mapOf("4535-funnel-bar-viz" to true, "session-replay-flag" to true),
+            cachePreferences.getValue(FEATURE_FLAGS),
+        )
+        assertEquals(true, sut.getFeatureFlag("4535-funnel-bar-viz"))
+        assertEquals(true, sut.getFeatureFlag("session-replay-flag"))
+        assertNull(sut.getFeatureFlag("previous-user-flag"))
+    }
+
+    @Test
+    fun `a first flags load with a linked flag keeps the response flags in memory and on disk`() {
+        val (sut, cachePreferences, linkedFlagCalled) =
+            loadFlagsWithCachedReplayConfig(
+                mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"),
+                resetFirst = false,
+            )
+
+        assertResponseFlagsServedAndPersisted(sut, cachePreferences)
+        assertEquals(1, linkedFlagCalled.size)
+        assertEquals(true, linkedFlagCalled.single().properties?.get("\$feature_flag_response"))
+    }
+
+    @Test
+    fun `a flags load after reset with a linked flag serves the new flags`() {
+        val (sut, cachePreferences, linkedFlagCalled) =
+            loadFlagsWithCachedReplayConfig(
+                mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"),
+                resetFirst = true,
+            )
+
+        assertResponseFlagsServedAndPersisted(sut, cachePreferences)
+        assertEquals(1, linkedFlagCalled.size)
+    }
+
+    @Test
+    fun `a flags load after reset without a linked flag serves the new flags`() {
+        val (sut, cachePreferences, linkedFlagCalled) =
+            loadFlagsWithCachedReplayConfig(mapOf("endpoint" to "/b/"), resetFirst = true)
+
+        assertResponseFlagsServedAndPersisted(sut, cachePreferences)
+        assertTrue(linkedFlagCalled.isEmpty())
     }
 
     @Test
