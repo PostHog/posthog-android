@@ -35,13 +35,13 @@ public abstract class PostHogJvmPluginExtension {
      */
     public abstract val requireUpload: Property<Boolean>
 
-    /** The release the upload belongs to. Defaults to the project name. */
+    /** The release the build belongs to. Exceptions from the build report it. Defaults to the project name. */
     public abstract val releaseName: Property<String>
 
     /**
      * The version of that release. When unset, posthog-cli uses the current git commit, from the
      * repository or from the CI environment, so every deployed commit is its own release. A build
-     * with no git commit and no version uploads its sources without a release.
+     * with no git commit and no version has no release, so its exceptions report none.
      * Gradle property: `posthog.releaseVersion`.
      */
     public abstract val releaseVersion: Property<String>

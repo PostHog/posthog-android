@@ -16,10 +16,11 @@ import java.nio.charset.Charset
 
 /**
  * Uploads the application's sources with `posthog-cli jvm upload`, and writes the id they were
- * uploaded under into `posthog-meta.properties` in [outputDirectory]. The plugin adds that
- * directory to the `main` resources, so every archive of the application carries the id of the
- * sources it was built from. The PostHog server SDK reads the file at startup and sends the id on
- * every exception frame.
+ * uploaded under, and the id of the build's release, into `posthog-meta.properties` in
+ * [outputDirectory]. The plugin adds that directory to the `main` resources, so every archive of
+ * the application carries the ids of the sources it was built from and of its release. The PostHog
+ * server SDK reads the file at startup, sends the first id on every exception frame, and sends the
+ * release id with every exception.
  */
 @DisableCachingByDefault(because = "Uploads should not be cached")
 public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
@@ -67,7 +68,7 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         description = "Uploads the application's sources to PostHog, so exceptions show source code"
         requireUpload.convention(false)
         skip.convention(false)
-        // The id depends on the release, and the default release version is the git commit,
+        // The file holds the release id, and the default release version is the git commit,
         // which is no input of this task. Without credentials the task uploads nothing, and a
         // later build with credentials must still upload. posthog-cli checks with the server and
         // sends no source files when they are already there, so a run of unchanged code is cheap.

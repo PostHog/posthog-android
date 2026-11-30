@@ -9,9 +9,9 @@ This build publishes two Gradle plugins in one artifact, `com.posthog:posthog-an
 
 Uploads your application's Java and Kotlin sources to PostHog, so error tracking shows the source code around each frame of the exceptions your app captures.
 
-The `uploadPostHogJvmSources` task runs [`posthog-cli`](https://github.com/PostHog/posthog/tree/master/cli) `jvm upload`. The CLI bundles the sources, uploads them under an id derived from their content and the release, and writes that id into `posthog-meta.properties`. The plugin adds the file to the `main` resources, so every archive and image of the application carries it: `jar`, `bootJar`, `shadowJar`, `war`, Jib, and the application distribution. At startup, [`posthog-server`](../posthog-server) reads the file and sends the id on every exception frame, and PostHog looks up the uploaded sources by that id.
+The `uploadPostHogJvmSources` task runs [`posthog-cli`](https://github.com/PostHog/posthog/tree/master/cli) `jvm upload`. The CLI bundles the sources, uploads them under an id derived from their content, and writes that id and the id of the build's release into `posthog-meta.properties`. The plugin adds the file to the `main` resources, so every archive and image of the application carries it: `jar`, `bootJar`, `shadowJar`, `war`, Jib, and the application distribution. At startup, [`posthog-server`](../posthog-server) reads the file. It sends the first id on every exception frame, and PostHog looks up the uploaded sources by it. It sends the release id with every exception, and PostHog reports that release.
 
-A build of unchanged code in the same release reuses the existing upload and sends no source files. Changed code, or a new release, gets a new id and a new upload. Because the file is written on every build, it always matches the code that was compiled.
+A build of unchanged code reuses the existing upload and sends no source files, also in a new release. Changed code gets a new id and a new upload. Because the file is written on every build, it always matches the code that was compiled and the release it belongs to.
 
 ### Requirements
 
@@ -53,7 +53,7 @@ On Windows, the plugin runs `posthog-cli.exe`, also when `npm` installed only a 
 
 ### Releases
 
-Each upload belongs to a release, and exceptions are attributed to it. The release name defaults to the project name, and the version defaults to the current git commit: `posthog-cli` reads it from the repository, or from the CI environment on GitHub Actions. So every deployed commit is its own release. A build with no git commit, such as a Docker build that copies only the sources, uploads without a release unless you set `releaseVersion`. Its exceptions still show source code.
+Each build belongs to a release, and its exceptions are attributed to it. The release name defaults to the project name, and the version defaults to the current git commit: `posthog-cli` reads it from the repository, or from the CI environment on GitHub Actions. So every deployed commit is its own release. A build with no git commit, such as a Docker build that copies only the sources, has no release unless you set `releaseVersion`. Its exceptions still show source code.
 
 ### Credentials
 
@@ -85,7 +85,7 @@ posthog {
 |---|---|---|---|
 | `skip` | `posthog.skip` | `false` | Skip the upload. |
 | `requireUpload` | `posthog.requireUpload` | `false` | Fail the build when `posthog-cli` is missing or too old, or the credentials are missing, instead of skipping the upload. |
-| `releaseName` | none | the project name | The release the upload belongs to. |
+| `releaseName` | none | the project name | The release the build belongs to. |
 | `releaseVersion` | `posthog.releaseVersion` | the git commit | The version of that release. Set it to `project.version.toString()` if you bump the project version on every release. |
 | `cliExecutable` | `posthog.cliExecutable` | found automatically | Path to `posthog-cli`, relative to the project. Without it, the plugin checks `PATH`, then the common install locations. |
 | `additionalSourceDirs` | none | none | More source directories to upload with the `main` source set. |
