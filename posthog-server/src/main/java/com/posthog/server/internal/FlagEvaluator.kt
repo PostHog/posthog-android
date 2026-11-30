@@ -1924,49 +1924,46 @@ internal class FlagEvaluator(
                 PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY
             }
 
-        // Evaluate all dependencies in the chain order
-        for (depFlagKey in dependencyChain) {
-            if (!evaluationCache.containsKey(depFlagKey)) {
-                // Need to evaluate this dependency first
-                val depFlag = flagsByKey[depFlagKey]
-                if (depFlag == null) {
-                    // Missing flag dependency - cannot evaluate locally
-                    evaluationCache[depFlagKey] = null
-                    throw InconclusiveMatchException(
+        dependencyChain.firstOrNull { it !in flagsByKey }?.let { missing ->
+            // Missing flag dependency - cannot evaluate locally
+            throw InconclusiveMatchException(
+                "Cannot evaluate flag dependency '$missing' - flag not found in local flags",
+                // No entry can exist for an unloaded dependency, so the definition itself is the cause.
+                PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            )
+        }
+
+        // Like the flags service, only the referenced flag is evaluated, with full flag evaluation. Its own
+        // conditions evaluate the flags they depend on, so a flag it skips, such as the release conditions of
+        // an enrollment flag, never decides the comparison.
+        val depFlagKey = property.key
+        if (!evaluationCache.containsKey(depFlagKey)) {
+            val depFlag =
+                flagsByKey[depFlagKey]
+                    ?: throw InconclusiveMatchException(
                         "Cannot evaluate flag dependency '$depFlagKey' - flag not found in local flags",
-                        // No entry can exist for an unloaded dependency, so the definition itself is the cause.
                         PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION,
                     )
-                } else {
-                    // Recursively evaluate the dependency as if it were evaluated directly
-                    try {
-                        evaluationCache[depFlagKey] =
-                            computeFlag(depFlag, dependencyContext, cohortProperties, flagsByKey, evaluationCache)
-                    } catch (e: InconclusiveMatchException) {
-                        // If we can't evaluate a dependency, store null and propagate the error
-                        evaluationCache[depFlagKey] = null
-                        throw InconclusiveMatchException(
-                            "Cannot evaluate flag dependency '$depFlagKey': ${e.message}",
-                            unresolvedChainReason(),
-                            e,
-                        )
-                    }
-                }
-            }
-
-            // Check the cached result
-            val cachedResult = evaluationCache[depFlagKey]
-            if (cachedResult == null) {
-                // Previously inconclusive - raise error again
+            // Marked inconclusive while it is evaluated, so a malformed chain that leads back to it can't recurse.
+            evaluationCache[depFlagKey] = null
+            try {
+                evaluationCache[depFlagKey] =
+                    computeFlag(depFlag, dependencyContext, cohortProperties, flagsByKey, evaluationCache)
+            } catch (e: InconclusiveMatchException) {
                 throw InconclusiveMatchException(
-                    "Flag dependency '$depFlagKey' was previously inconclusive",
+                    "Cannot evaluate flag dependency '$depFlagKey': ${e.message}",
                     unresolvedChainReason(),
+                    e,
                 )
-            } else if (cachedResult == false && depFlagKey != property.key) {
-                // Definitive false result for intermediate dependency - chain failed
-                // Only return false early if this is NOT the final flag we're checking
-                return false
             }
+        }
+
+        if (evaluationCache[depFlagKey] == null) {
+            // Previously inconclusive - raise error again
+            throw InconclusiveMatchException(
+                "Flag dependency '$depFlagKey' was previously inconclusive",
+                unresolvedChainReason(),
+            )
         }
 
         // All dependencies in the chain have been evaluated successfully

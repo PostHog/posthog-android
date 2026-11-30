@@ -2273,12 +2273,13 @@ internal class FlagEvaluatorTest {
             )
 
         assertTrue(result)
-        assertEquals(true, evaluationCache["flag-1"])
+        // Only the referenced flag is evaluated; flag-2 doesn't depend on flag-1 itself.
+        assertFalse(evaluationCache.containsKey("flag-1"))
         assertEquals(true, evaluationCache["flag-2"])
     }
 
     @Test
-    internal fun testFlagDependencyChainFailsEarly() {
+    internal fun testFlagDependencyComparesOnlyTheReferencedFlag() {
         val flag1Json =
             """
             {
@@ -2343,8 +2344,9 @@ internal class FlagEvaluatorTest {
                 emptyMap(),
             )
 
-        assertFalse(result)
-        assertEquals(false, evaluationCache["flag-1"])
+        // Like the flags service, flag-1 being off doesn't decide a dependency on flag-2.
+        assertTrue(result)
+        assertFalse(evaluationCache.containsKey("flag-1"))
     }
 
     @Test

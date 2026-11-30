@@ -125,6 +125,90 @@ internal class FeatureEnrollmentTest {
         }
     }
 
+    private fun chained(
+        key: String,
+        vararg chain: String,
+    ): String =
+        """{"key": "$key", "type": "flag", "operator": "flag_evaluates_to", "value": true,
+           "dependency_chain": [${chain.joinToString(",") { "\"$it\"" }}]}"""
+
+    private fun dependentFlag(
+        key: String,
+        condition: String,
+        withFallback: Boolean = false,
+    ): FlagDefinition =
+        parse(
+            """
+            {"id": 3, "key": "$key", "active": true, "filters": {"groups": [
+              {"properties": [$condition], "rollout_percentage": 100}
+              ${if (withFallback) """, {"properties": [], "rollout_percentage": 100}""" else ""}
+            ]}}
+            """.trimIndent(),
+        )
+
+    private fun baseFlag(
+        properties: String = """[{"key": "region", "type": "person", "value": "USA", "operator": "exact"}]""",
+        extra: String = "",
+    ): FlagDefinition =
+        parse(
+            """
+            {"id": 4, "key": "base", "active": true, $extra
+             "filters": {"groups": [{"properties": $properties, "rollout_percentage": 100}]}}
+            """.trimIndent(),
+        )
+
+    private fun betaOnBase(): FlagDefinition =
+        parse(betaFeature(""""groups": [{"properties": [${chained("base", "base")}], "rollout_percentage": 100}]"""))
+
+    private fun evaluateWith(
+        flag: FlagDefinition,
+        flags: List<FlagDefinition>,
+        enrolled: Boolean,
+    ): Any? =
+        evaluator.matchFeatureFlagProperties(
+            flag,
+            "user-123",
+            mapOf(enrollmentKey to enrolled),
+            flagsByKey = flags.associateBy { it.key },
+            evaluationCache = mutableMapOf(),
+        )
+
+    @Test
+    fun `a skipped ancestor of an enrollment flag doesn't decide its dependents`() {
+        val dependent = dependentFlag("dependent", chained("beta-feature", "base", "beta-feature"))
+        for (base in listOf(baseFlag(), baseFlag(extra = """"ensure_experience_continuity": true,"""))) {
+            assertEquals(true, evaluateWith(dependent, listOf(base, betaOnBase(), dependent), enrolled = true))
+        }
+        val inactiveBase = parse("""{"id": 4, "key": "base", "active": false, "filters": {"groups": []}}""")
+        assertEquals(true, evaluateWith(dependent, listOf(inactiveBase, betaOnBase(), dependent), enrolled = true))
+    }
+
+    @Test
+    fun `a skipped static-cohort ancestor keeps the dependent's fallback condition`() {
+        val base = baseFlag(properties = """[{"key": "id", "type": "cohort", "value": 999}]""")
+        val dependent = dependentFlag("dependent", chained("beta-feature", "base", "beta-feature"), withFallback = true)
+        assertEquals(true, evaluateWith(dependent, listOf(base, betaOnBase(), dependent), enrolled = false))
+    }
+
+    @Test
+    fun `transitive dependents of an enrollment flag resolve`() {
+        val child = dependentFlag("child", chained("beta-feature", "base", "beta-feature"))
+        val grandchild = dependentFlag("grandchild", chained("child", "base", "beta-feature", "child"))
+        val flags = listOf(baseFlag(), betaOnBase(), child, grandchild)
+        assertEquals(true, evaluateWith(child, flags, enrolled = true))
+        assertEquals(true, evaluateWith(grandchild, flags, enrolled = true))
+    }
+
+    @Test
+    fun `a missing definition anywhere in the chain stays unsupported`() {
+        val dependent = dependentFlag("dependent", chained("beta-feature", "base", "beta-feature"))
+        val error =
+            assertFailsWith<InconclusiveMatchException> {
+                evaluateWith(dependent, listOf(betaOnBase(), dependent), enrolled = true)
+            }
+        assertEquals(PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION, error.reason)
+    }
+
     private fun groupFlagClient(
         rollout: Int,
         remoteEnabled: Boolean,
