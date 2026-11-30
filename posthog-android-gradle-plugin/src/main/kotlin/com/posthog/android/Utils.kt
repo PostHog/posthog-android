@@ -223,6 +223,12 @@ internal fun resolvePostHogCli(
     return ResolvedPostHogCli(fallback, fallback.executableName)
 }
 
+internal const val POSTHOG_CLI_DEPRECATION =
+    "[PostHog] posthog-cli is deprecated, and hog replaces it. Install hog so the upload runs with it: " +
+        "npm install --save-dev hog, brew install posthog/tap/hog, or " +
+        "curl -fsSL https://releases.posthog.com/hog/install.sh | sh. Moving from posthog-cli: " +
+        "https://github.com/PostHog/posthog/blob/master/hog/MIGRATING.md"
+
 private val WINDOWS_LAUNCHER_EXTENSIONS = listOf(".exe", ".cmd", ".bat")
 
 internal fun postHogCliForExecutable(executable: String): PostHogCli {

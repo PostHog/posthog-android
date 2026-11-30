@@ -203,6 +203,7 @@ internal class NativeSymbolsUploadFunctionalTest(
         assertTrue(cliArgs.trim().endsWith(HOG_TEXT_OUTPUT), "got: $cliArgs")
         assertFalse(cliArgs.contains("--skip-on-conflict"), "got: $cliArgs")
         assertFalse(cliArgs.contains("--force"), "got: $cliArgs")
+        assertFalse(result.output.contains("posthog-cli is deprecated"), result.output)
         val directory = cliArgs.substringAfter("$HOG_NATIVE_UPLOAD ").trim().split(" ").first()
         val mergedLibs = File(directory).walkTopDown().filter { it.extension == "so" }.toList()
         assertTrue(mergedLibs.any { it.name == "libfake.so" }, "merged dir $directory had: $mergedLibs")
@@ -469,6 +470,7 @@ internal class NativeSymbolsUploadFunctionalTest(
         assertTrue(invocations.any { it.startsWith("symbol-sets upload --directory ") }, "got: $invocations")
         assertTrue(invocations.any { it.startsWith("exp proguard upload --path ") }, "got: $invocations")
         assertFalse(invocations.any { it.contains(HOG_TEXT_OUTPUT) }, "got: $invocations")
+        assertTrue(result.output.contains("posthog-cli is deprecated, and hog replaces it"), result.output)
     }
 
     @Test

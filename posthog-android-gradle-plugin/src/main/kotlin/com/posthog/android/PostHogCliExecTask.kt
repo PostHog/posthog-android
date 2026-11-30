@@ -78,7 +78,10 @@ public abstract class PostHogCliExecTask : Exec() {
                 // runs the build. Text keeps the build log the same wherever the build runs.
                 args.addAll(listOf("-o", "text"))
             }
-            PostHogCli.POSTHOG_CLI -> getArguments(args)
+            PostHogCli.POSTHOG_CLI -> {
+                logger.warn(POSTHOG_CLI_DEPRECATION)
+                getArguments(args)
+            }
         }
         val commandLine =
             postHogCliCommandLine(resolved.executable, args).also {
