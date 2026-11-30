@@ -228,8 +228,8 @@ public class PostHogRemoteConfig(
         val exposures: List<LinkedFlagExposure>,
     )
 
-    // Pure: the caller reports the exposures once the flags are marked loaded and featureFlagsLock is
-    // released, since the report reads flags and a read before then hydrates the stale disk cache over them.
+    // Pure: callers report the exposures outside featureFlagsLock, and a /flags load only after it marks the
+    // flags loaded, since the report reads flags and a read before then hydrates the stale disk cache over them.
     private fun isRecordingActive(
         featureFlags: Map<String, Any>,
         sessionRecording: Map<String, Any?>,
