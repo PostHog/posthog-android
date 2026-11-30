@@ -580,6 +580,46 @@ internal class PostHogReplayQueueTest {
     }
 
     @Test
+    fun `migrateBufferToQueue aborts when a buffer clear is scheduled after its entry check`() {
+        val config = PostHogConfig(PROJECT_TOKEN, "http://localhost:9001")
+        val storagePrefix = tmpDir.newFolder().absolutePath
+        val executor = createReplayExecutor()
+        val innerQueue =
+            PostHogQueue(
+                config,
+                EndpointSpec.snapshot(config, PostHogApi(config), storagePrefix),
+                executor,
+            )
+        lateinit var queue: PostHogReplayQueue
+        queue = PostHogReplayQueue(config, innerQueue, storagePrefix, executor) { queue.clearBuffer() }
+        queue.bufferDelegate = MockReplayBufferDelegate().apply { isBuffering = true }
+        queue.add(createTestEvent("snapshot_1"))
+        queue.add(createTestEvent("snapshot_2"))
+        awaitReplayExecutors()
+        val release = CountDownLatch(1)
+        val busy = CountDownLatch(1)
+        executor.execute {
+            busy.countDown()
+            release.await(2, TimeUnit.SECONDS)
+        }
+        assertTrue(busy.await(2, TimeUnit.SECONDS))
+
+        try {
+            assertFalse(queue.isBufferClearPending)
+
+            queue.migrateBufferToQueue()
+
+            assertEquals(emptyList(), eventNamesInDirectory(config, File(storagePrefix, PROJECT_TOKEN)))
+            assertEquals(2, queue.bufferDepth)
+        } finally {
+            release.countDown()
+        }
+        awaitReplayExecutors()
+        assertEquals(0, queue.bufferDepth)
+        assertTrue(eventNamesInDirectory(config, File(storagePrefix, PROJECT_TOKEN)).isEmpty())
+    }
+
+    @Test
     fun `pending buffer clear count returns to zero when the clear task throws`() {
         val config =
             PostHogConfig(PROJECT_TOKEN, "http://localhost:9001").apply {

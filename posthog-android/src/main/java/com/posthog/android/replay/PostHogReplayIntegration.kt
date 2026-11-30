@@ -315,7 +315,7 @@ public class PostHogReplayIntegration(
     private val remoteMaskAllTextLogged = AtomicBoolean(false)
     private val remoteMaskAllImagesLogged = AtomicBoolean(false)
 
-    // Bumped when stricter masking drops the buffer. A frame enqueues outside the commit lock,
+    // Bumped when masking gets stricter than the armed flags. A frame enqueues outside the commit lock,
     // so the queue discards one collected under an older generation that reaches it after the drop.
     private val maskingGeneration = AtomicInteger(0)
     private val captureMasking = ThreadLocal<ReplayCaptureMasking?>()
@@ -3900,6 +3900,8 @@ public class PostHogReplayIntegration(
         }
     }
 
+    // Bumps the generation under the same lock that raises the armed flags: a reader that finds them
+    // raised must also find the new generation, or it could migrate or persist the older frames.
     private fun rearmMaskingLocked(
         maskAllText: Boolean,
         maskAllImages: Boolean,
@@ -3907,6 +3909,9 @@ public class PostHogReplayIntegration(
         val stricter = (maskAllText && !armedMaskAllText) || (maskAllImages && !armedMaskAllImages)
         armedMaskAllText = maskAllText
         armedMaskAllImages = maskAllImages
+        if (stricter) {
+            maskingGeneration.incrementAndGet()
+        }
         return stricter
     }
 
@@ -3921,7 +3926,8 @@ public class PostHogReplayIntegration(
             return
         }
         synchronized(bufferingLock) {
-            if (!bufferingSnapshot().buffering) {
+            // A frame from before a drop is discarded by the queue; it must not trigger another drop.
+            if (!bufferingSnapshot().buffering || (captured != null && captured.generation != maskingGeneration.get())) {
                 return
             }
             if (!maskAllText) {
@@ -3955,11 +3961,11 @@ public class PostHogReplayIntegration(
             return false
         }
         config.logger.log("[Session Replay] A mask flag turned on. Dropping buffered snapshots.")
-        // Bump before scheduling the clear: the queue's FIFO executor then either clears an older
-        // frame or sees its stale stamp and discards it.
-        maskingGeneration.incrementAndGet()
-        clearSnapshotStates()
+        // The generation is already bumped, so the queue's FIFO executor either clears an older frame
+        // or sees its stale stamp and discards it. Clear before forcing the keyframe, so the clear
+        // can't run after that keyframe was buffered and discard it.
         replayQueue?.clearBuffer()
+        clearSnapshotStates()
         synchronized(decorViews) {
             decorViews.keys.forEach { it.postInvalidate() }
         }

@@ -3862,6 +3862,133 @@ internal class PostHogReplayIntegrationTest {
         assertTrue(logger.messages.none { it.startsWith("[Session Replay] The project setting turns on") })
     }
 
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `a migrate racing a masking drop does not persist the dropped snapshots`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        fx.config.logger =
+            object : PostHogLogger {
+                override fun log(message: String) {
+                    if (Thread.currentThread().name == "dropper" &&
+                        message.startsWith("[Session Replay] A mask flag turned on")
+                    ) {
+                        entered.countDown()
+                        release.await(5, TimeUnit.SECONDS)
+                    }
+                }
+
+                override fun isEnabled(): Boolean = true
+            }
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        try {
+            bufferTwoSnapshots(fx)
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            val dropper = Thread({ fx.sut.resolvedMaskAllTextInputs() }, "dropper")
+            dropper.start()
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+
+            // The migrate runs while the dropping thread is still inside the drop.
+            fx.replayQueue.migrateBufferToQueue()
+            awaitReplayExecutors()
+            val persistedDuringDrop = fx.replayQueue.depth
+
+            release.countDown()
+            dropper.join(5000)
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertEquals(0, persistedDuringDrop, "unmasked buffered frames reached the replay queue mid-drop")
+        } finally {
+            release.countDown()
+            fx.sut.uninstall()
+        }
+    }
+
+    private fun addStamped(
+        fx: RealQueueFixture,
+        masking: ReplayCaptureMasking,
+        name: String,
+    ) {
+        val local = ReflectionHelpers.getField<ThreadLocal<ReplayCaptureMasking?>>(fx.sut, "captureMasking")
+        local.set(masking)
+        try {
+            fx.replayQueue.add(createTestEvent(name))
+        } finally {
+            local.remove()
+        }
+    }
+
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `a stale in-flight snapshot does not re-lower the armed masking and drop masked snapshots again`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = 60_000L)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val logger = MessagesLogger()
+        fx.config.logger = logger
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        try {
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            assertTrue(fx.sut.resolvedMaskAllTextInputs())
+            awaitReplayExecutors()
+            val gen = ReflectionHelpers.getField<AtomicInteger>(fx.sut, "maskingGeneration").get()
+            addStamped(fx, ReplayCaptureMasking(gen, maskAllText = true, maskAllImages = true), "masked_A")
+            awaitReplayExecutors()
+            assertEquals(1, fx.replayQueue.bufferDepth, "masked frame buffered")
+
+            // Collected under generation 0 with text unmasked, enqueued after the drop: the queue discards it.
+            addStamped(fx, ReplayCaptureMasking(gen - 1, maskAllText = false, maskAllImages = true), "stale_S")
+            awaitReplayExecutors()
+            assertEquals(1, fx.replayQueue.bufferDepth, "stale frame not discarded")
+
+            fx.sut.resolvedMaskAllTextInputs()
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            val drops = logger.messages.count { it.startsWith("[Session Replay] A mask flag turned on") }
+            assertEquals(1, drops, "drops")
+            assertEquals(1, fx.replayQueue.bufferDepth, "already-masked frame was discarded by a second drop")
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `a session rotation that first applies remote masking discards snapshots captured under the weaker masking`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = null)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        shadowOf(Looper.getMainLooper()).idle()
+        awaitReplayExecutors()
+        try {
+            // /config parsed with masking on; no reader has run yet.
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            PostHogSessionManager.startSession()
+            fx.sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+            val before = fx.replayQueue.depth
+
+            // A frame committed before the flip (generation 0, text unmasked) reaches the queue now.
+            addStamped(fx, ReplayCaptureMasking(0, maskAllText = false, maskAllImages = true), "stale_S")
+            awaitReplayExecutors()
+
+            assertEquals(before, fx.replayQueue.depth, "unmasked frame captured before remote masking reached the replay queue")
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
     private fun bufferTwoSnapshots(fx: RealQueueFixture) {
         fx.replayQueue.add(createTestEvent("snapshot_1"))
         Thread.sleep(5)
