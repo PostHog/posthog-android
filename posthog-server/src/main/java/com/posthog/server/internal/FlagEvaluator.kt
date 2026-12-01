@@ -2042,7 +2042,7 @@ internal class FlagEvaluator(
                 if (context.depthLimitHits == depthLimitHitsBefore) {
                     cacheDependency(depFlagKey, null, evaluationCache, context)
                 } else {
-                    // A failure for this flag wasn't reusable here, so it was from another version or deeper.
+                    // A failure stored for this flag wasn't reused here, so it's from another version or deeper.
                     context.depthLimitedFailures[depFlagKey] = DepthLimitedFailure(entryDepth, resolutionVersionBefore, failure)
                     context.depthLimitedKeys.add(depFlagKey)
                 }

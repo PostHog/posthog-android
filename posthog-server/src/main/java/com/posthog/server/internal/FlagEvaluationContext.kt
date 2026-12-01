@@ -44,8 +44,7 @@ internal class FlagEvaluationContext(
 
     /**
      * Flags the depth limit or the budget cut off, or with a result in [depthLimitedValues] or
-     * [depthLimitedFailures]. Caching one of
-     * them, a value or a failure, bumps [resolutionVersion].
+     * [depthLimitedFailures]. Caching one of them, a value or a failure, bumps [resolutionVersion].
      */
     val depthLimitedKeys: MutableSet<String> = mutableSetOf()
 
