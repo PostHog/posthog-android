@@ -372,7 +372,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
     /**
      * Returns null when nothing is listed and no device ID is given, so the call keeps the existing
      * path unchanged. Over the limit or with a null key this logs a warning and nothing is evaluated
-     * or sent; lists are never truncated or filtered. An empty device ID counts as none.
+     * or sent; lists are never truncated or filtered. A blank device ID counts as none.
      */
     private fun resolveFlagLookupInputs(
         personPropertyKeysKnownAbsent: List<String>?,

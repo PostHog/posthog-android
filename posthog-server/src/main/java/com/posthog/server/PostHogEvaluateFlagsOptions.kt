@@ -4,8 +4,8 @@ package com.posthog.server
  * Java-friendly options builder for [PostHogInterface.evaluateFlags].
  *
  * Kotlin callers may use named arguments on the method itself for the other fields, but
- * [personPropertyKeysKnownAbsent] and [groupPropertyKeysKnownAbsent] are only available through
- * these options.
+ * [personPropertyKeysKnownAbsent], [groupPropertyKeysKnownAbsent] and [deviceId] are only available
+ * through these options.
  *
  * @property groups Groups for group-based flags, keyed by group type.
  * @property personProperties Person properties to use for flag evaluation.
@@ -39,8 +39,8 @@ package com.posthog.server
  * @property deviceId Device ID for flags that bucket on the device instead of the distinct ID
  *   (`bucketing_identifier` set to `device_id`). When null or blank, a non-blank string
  *   `$device_id` person property is used instead. Without either, local evaluation of a
- *   device-bucketed person condition whose rollout or variant depends on the hash is
- *   inconclusive with `missing_context`. A non-blank value is sent to `/flags` as `$device_id`
+ *   device-bucketed flag is inconclusive with `missing_context` for each person condition whose
+ *   filters match, whatever its rollout or variants, and for a holdout above 0%. A non-blank value is sent to `/flags` as `$device_id`
  *   when the evaluation falls back to it.
  *
  * Known-absent keys are not available on [PostHogCaptureOptions]; evaluate a snapshot with these

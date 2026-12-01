@@ -25,8 +25,9 @@ public enum class PostHogUnresolvedFlagReason(public val value: String) {
     UNRESOLVED_DEPENDENCY("unresolved_dependency"),
 
     /**
-     * The call did not supply a property or group property the flag's conditions need, or supplied
-     * it in a form the evaluator cannot use. Pass it.
+     * The call did not supply a property, group property or device ID the flag's conditions need, or
+     * the group key or device ID its holdout hashes, or supplied it in a form the evaluator cannot use.
+     * Pass it.
      */
     MISSING_CONTEXT("missing_context"),
 }
