@@ -4323,6 +4323,19 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
+    fun `flags load marks flags loaded from remote even when persisting the flags throws`() {
+        val throwing = ThrowingFlagsPreferences(PostHogMemoryPreferences())
+        val http = linkedFlagServer()
+        val sut = linkedFlagReportingSut(http.url("/").toString(), CopyOnWriteArrayList(), cachePreferences = throwing)
+        throwing.armed = true
+
+        sut.loadFeatureFlags("user", null, null)
+        executor.awaitExecution()
+
+        assertTrue(sut.hasLoadedFeatureFlagsFromRemote())
+    }
+
+    @Test
     fun `config without flags reports the linked flag with the flag details it was decided on`() {
         val http =
             linkedFlagServer(

@@ -1095,8 +1095,10 @@ public class PostHogRemoteConfig(
                     reevaluateErrorTrackingFromCachedConfig(cachedErrorTracking)
 
                     // Under the same lock that wrote the flags, so a racing cache load (which
-                    // re-checks this flag under featureFlagsLock) can't overwrite them afterwards.
+                    // re-checks this flag under featureFlagsLock) can't overwrite them afterwards, and
+                    // so the linked flag report below already sees the flags as loaded from remote.
                     isFeatureFlagsLoaded = true
+                    flagsLoadedFromRemote = true
                 }
                 // Outside the lock and after isFeatureFlagsLoaded, so the report's flag reads can't hydrate
                 // the disk cache over the fresh flags; before persisting, so a failed write can't skip it.
@@ -1143,7 +1145,6 @@ public class PostHogRemoteConfig(
                         preferences.remove(MINIMAL_FLAG_CALLED_EVENTS)
                     }
                 }
-                setFlagsLoadedFromRemote()
                 errorsLoading = false
 
                 if (notifyRemoteConfigLoaded) {
@@ -1908,14 +1909,6 @@ public class PostHogRemoteConfig(
         synchronized(featureFlagsLock) {
             val response = bootstrappedFlags[key] ?: return null
             return BootstrapCalledValues(response, bootstrappedPayloads[key], !flagsLoadedFromRemote)
-        }
-    }
-
-    private fun setFlagsLoadedFromRemote() {
-        // Flip under the same lock clear() uses to reset it, so a late /flags completion can't
-        // interleave with a concurrent reset() and leave torn state. Per-session, not persisted.
-        synchronized(featureFlagsLock) {
-            flagsLoadedFromRemote = true
         }
     }
 
