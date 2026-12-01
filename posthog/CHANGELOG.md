@@ -1,5 +1,11 @@
 ## Next
 
+## 7.2.4
+
+### Patch Changes
+
+- faf1657: Fix flags from a `/flags` response being lost from memory and from the cache when session replay has a linked flag, on the first load and after `reset()`.
+
 ## 7.2.3
 
 ### Patch Changes
