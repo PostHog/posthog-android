@@ -502,4 +502,29 @@ internal class NativeSymbolsUploadFunctionalTest(
         val hogEnvironment = File(projectDir.root, FAKE_CLI_ENVIRONMENT_LOG).readLines()
         assertEquals(listOf("HOG_HOST=https://eu.posthog.com"), hogEnvironment)
     }
+
+    @Test
+    fun `hog gets posthog-cli variables under their hog names with one warning per build`() {
+        val fakeCliLog = setUpProject(uploadNativeSymbols = false, minifyEnabled = true)
+        val inheritedEnvironment =
+            System.getenv().filterKeys { name ->
+                !name.startsWith("HOG_") && !name.startsWith("POSTHOG_") && name !in setOf("DEPOT_JOB_URL", "GITLAB_CI")
+            }
+        val legacyKey = "phx_legacy_key"
+
+        val result =
+            runner(":app:uploadPostHogNativeSymbolsRelease", ":app:uploadPostHogProguardMappingsRelease")
+                .withEnvironment(inheritedEnvironment + mapOf("POSTHOG_CLI_API_KEY" to legacyKey, "GITHUB_ACTIONS" to "true"))
+                .build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogNativeSymbolsRelease")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
+        assertEquals(2, fakeCliLog.readLines().size)
+        val hogEnvironment = File(projectDir.root, FAKE_CLI_ENVIRONMENT_LOG).readLines()
+        assertEquals(listOf("HOG_PERSONAL_API_KEY=$legacyKey", "HOG_PERSONAL_API_KEY=$legacyKey"), hogEnvironment)
+
+        assertEquals(1, result.output.split("[PostHog] POSTHOG_CLI_API_KEY is a posthog-cli variable.").size - 1, result.output)
+        assertEquals(1, result.output.split("[PostHog] This build runs in GitHub Actions").size - 1, result.output)
+        assertFalse(result.output.contains(legacyKey), result.output)
+    }
 }

@@ -4,6 +4,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 
 internal class PostHogCliEnvironmentTest {
     @get:Rule
@@ -55,29 +57,120 @@ internal class PostHogCliEnvironmentTest {
     }
 
     @Test
-    fun `warns about posthog-cli variables that hog does not read`() {
-        val environment =
-            mapOf(
-                "POSTHOG_CLI_API_KEY" to apiKey,
-                "POSTHOG_CLI_HOST" to host,
-                "HOG_HOST" to host,
-            )
+    fun `maps a posthog-cli variable to its hog name with a warning`() {
+        val environment = mapOf("POSTHOG_CLI_HOST" to host, "POSTHOG_CLI_API_KEY" to apiKey)
 
-        val warnings = hogVariableRenameWarnings(environment, dotenvFile = null)
+        val legacy = mapLegacyHogVariables(environment, temporaryFolder.root)
 
-        assertEquals(listOf("[PostHog] POSTHOG_CLI_API_KEY is set, but hog reads HOG_PERSONAL_API_KEY. Rename it."), warnings)
+        assertEquals(mapOf("HOG_PERSONAL_API_KEY" to apiKey, "HOG_HOST" to host), legacy.variables)
+        assertEquals(
+            listOf(
+                "[PostHog] POSTHOG_CLI_API_KEY is a posthog-cli variable. hog reads it as HOG_PERSONAL_API_KEY for you, " +
+                    "but a future major release will stop reading it. Rename it to HOG_PERSONAL_API_KEY. " +
+                    "Migration guide: https://posthog.com/docs/cli/migrating",
+                "[PostHog] POSTHOG_CLI_HOST is a posthog-cli variable. hog reads it as HOG_HOST for you, " +
+                    "but a future major release will stop reading it. Rename it to HOG_HOST. " +
+                    "Migration guide: https://posthog.com/docs/cli/migrating",
+            ),
+            legacy.warnings,
+        )
     }
 
     @Test
-    fun `warns about posthog-cli names in the dotenv file`() {
+    fun `does not map a posthog-cli variable whose hog name is set`() {
         val file = temporaryFolder.newFile(".env")
-        file.writeText("export POSTHOG_CLI_API_KEY=$apiKey\nPOSTHOG_CLI_HOST=$host\nHOG_HOST=$host\n")
+        file.writeText("POSTHOG_CLI_PROJECT_ID=999\nHOG_PROJECT_ID=$projectId\n")
+        val explicitSettings = postHogCliEnvironment(PostHogCli.HOG, host, projectId = null, apiKey, file.path)
+        val environment =
+            mapOf(
+                "POSTHOG_CLI_HOST" to "https://us.posthog.com",
+                "POSTHOG_CLI_API_KEY" to "phx_stale_key",
+                "POSTHOG_CLI_DRY_RUN" to "true",
+                "HOG_DRY_RUN" to "false",
+            ) + explicitSettings
 
-        val warnings = hogVariableRenameWarnings(emptyMap(), file)
+        val legacy = mapLegacyHogVariables(environment, temporaryFolder.root)
 
+        assertEquals(LegacyHogVariables(emptyMap(), emptyList()), legacy)
+    }
+
+    @Test
+    fun `maps posthog-cli names in the dotenv file a posthog-cli variable points at`() {
+        val file = temporaryFolder.newFile(".env")
+        file.writeText("export POSTHOG_CLI_API_KEY=\"$apiKey\"\nPOSTHOG_CLI_HOST=$host\nHOG_HOST=$host\n")
+
+        val legacy = mapLegacyHogVariables(mapOf("POSTHOG_CLI_DOTENV_FILE" to file.name), temporaryFolder.root)
+
+        assertEquals(mapOf("HOG_DOTENV_FILE" to file.name, "HOG_PERSONAL_API_KEY" to apiKey), legacy.variables)
         assertEquals(
-            listOf("[PostHog] ${file.path} sets POSTHOG_CLI_API_KEY, but hog reads HOG_PERSONAL_API_KEY. Rename it in the file."),
-            warnings,
+            listOf("POSTHOG_CLI_DOTENV_FILE", "POSTHOG_CLI_API_KEY"),
+            legacy.warnings.map { it.removePrefix("[PostHog] ").substringBefore(" ") },
         )
+        assertFalse(legacy.warnings.any { it.contains(apiKey) }, "got: ${legacy.warnings}")
+    }
+
+    @Test
+    fun `suggests OIDC in each CI hog can log in from when a key reaches hog`() {
+        val dotenvWithKey = temporaryFolder.newFile(".env").apply { writeText("HOG_PERSONAL_API_KEY=$apiKey\n") }
+        val withKey = mapOf("HOG_PERSONAL_API_KEY" to apiKey)
+        val cases =
+            listOf(
+                withKey + mapOf("DEPOT_JOB_URL" to "https://depot.dev/orgs/x/jobs/y", "GITHUB_ACTIONS" to "true") to "Depot CI",
+                withKey + mapOf("GITHUB_ACTIONS" to "true") to "GitHub Actions",
+                mapOf("HOG_DOTENV_FILE" to dotenvWithKey.path, "GITHUB_ACTIONS" to "true") to "GitHub Actions",
+                withKey + mapOf("GITLAB_CI" to "true", "CI_SERVER_URL" to "https://gitlab.com") to "GitLab.com",
+            )
+
+        for ((environment, provider) in cases) {
+            val hint = hogOidcHint(environment, temporaryFolder.root)
+
+            assertEquals(
+                "[PostHog] This build runs in $provider, which can upload with the job's OIDC token instead of a " +
+                    "personal API key. Run `hog ci setup --scope error_tracking:write` once in the repository, " +
+                    "then remove the key. Migration guide: https://posthog.com/docs/cli/migrating",
+                hint,
+                "for $environment",
+            )
+        }
+    }
+
+    @Test
+    fun `no OIDC hint without a key or outside the CIs hog can log in from`() {
+        val withKey = mapOf("HOG_PERSONAL_API_KEY" to apiKey)
+        val environments =
+            listOf(
+                mapOf("GITHUB_ACTIONS" to "true"),
+                mapOf("GITHUB_ACTIONS" to "true", "HOG_PERSONAL_API_KEY" to " "),
+                withKey,
+                withKey + mapOf("GITHUB_ACTIONS" to "1"),
+                withKey + mapOf("DEPOT_JOB_URL" to ""),
+                withKey + mapOf("GITLAB_CI" to "true", "CI_SERVER_URL" to "https://gitlab.example.com"),
+                withKey + mapOf("CI_SERVER_URL" to "https://gitlab.com"),
+            )
+
+        for (environment in environments) {
+            assertNull(hogOidcHint(environment, temporaryFolder.root), "for $environment")
+        }
+    }
+
+    @Test
+    fun `the posthog-cli deprecation names setup-hog only in GitHub Actions`() {
+        val deprecation =
+            "[PostHog] posthog-cli is deprecated and has been replaced by hog. You can upgrade by following " +
+                "https://posthog.com/docs/cli/migrating."
+        val setupHog =
+            "In GitHub Actions, install hog with the PostHog/setup-hog action, and the job can upload with its " +
+                "OIDC token instead of a personal API key."
+
+        val inGitHubActions = postHogCliDeprecationWarning(mapOf("GITHUB_ACTIONS" to "true"))
+        val elsewhere =
+            listOf(
+                emptyMap(),
+                mapOf("DEPOT_JOB_URL" to "https://depot.dev/orgs/x/jobs/y", "GITHUB_ACTIONS" to "true"),
+                mapOf("GITLAB_CI" to "true", "CI_SERVER_URL" to "https://gitlab.com"),
+            ).map { postHogCliDeprecationWarning(it) }
+
+        assertEquals("$deprecation $setupHog", inGitHubActions)
+        assertEquals(listOf(deprecation, deprecation, deprecation), elsewhere)
     }
 }

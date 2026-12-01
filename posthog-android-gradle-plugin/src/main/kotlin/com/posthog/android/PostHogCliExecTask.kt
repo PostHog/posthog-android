@@ -6,6 +6,7 @@ package com.posthog.android
 
 import org.apache.tools.ant.taskdefs.condition.Os
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Optional
@@ -48,6 +49,18 @@ public abstract class PostHogCliExecTask : Exec() {
     @get:Optional
     public abstract val postHogDotenvFile: Property<String>
 
+    // Named per class loader: projects that apply the plugin separately load their own copy of the
+    // service class, and a registration made from another copy can't be cast to this one.
+    private val buildWarnings: Provider<PostHogBuildWarnings> =
+        project.gradle.sharedServices.registerIfAbsent(
+            "postHogBuildWarnings${System.identityHashCode(PostHogBuildWarnings::class.java)}",
+            PostHogBuildWarnings::class.java,
+        ) {}
+
+    init {
+        usesService(buildWarnings)
+    }
+
     override fun exec() {
         val configured = postHogExecutable.orNull
         // Probe against the task's environment (defaults to the process env but
@@ -79,7 +92,7 @@ public abstract class PostHogCliExecTask : Exec() {
                 args.addAll(listOf("-o", "text"))
             }
             PostHogCli.POSTHOG_CLI -> {
-                logger.warn(POSTHOG_CLI_DEPRECATION)
+                logger.warn(postHogCliDeprecationWarning(taskEnvironment))
                 getArguments(args)
             }
         }
@@ -101,9 +114,14 @@ public abstract class PostHogCliExecTask : Exec() {
         cliEnvironment.forEach { (name, value) -> environment(name, value) }
 
         if (resolved.cli == PostHogCli.HOG) {
-            val hogEnvironment = taskEnvironment + cliEnvironment
-            val dotenvFile = hogEnvironment[PostHogCli.HOG.dotenvFileVariable]?.let { workingDir.resolve(it) }
-            hogVariableRenameWarnings(hogEnvironment, dotenvFile).forEach { logger.warn(it) }
+            val configuredEnvironment = taskEnvironment + cliEnvironment
+            val legacy = mapLegacyHogVariables(configuredEnvironment, workingDir)
+            legacy.variables.forEach { (name, value) -> environment(name, value) }
+            legacy.warnings.forEach { buildWarnings.get().warnOnce(logger, it) }
+
+            hogOidcHint(configuredEnvironment + legacy.variables, workingDir)?.let {
+                buildWarnings.get().warnOnce(logger, it)
+            }
         }
 
         super.exec()

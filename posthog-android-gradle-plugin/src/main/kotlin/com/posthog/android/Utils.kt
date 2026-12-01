@@ -223,10 +223,6 @@ internal fun resolvePostHogCli(
     return ResolvedPostHogCli(fallback, fallback.executableName)
 }
 
-internal const val POSTHOG_CLI_DEPRECATION =
-    "[PostHog] posthog-cli is deprecated and has been replaced by hog. You can upgrade by following " +
-        "https://posthog.com/docs/cli/migrating."
-
 private val WINDOWS_LAUNCHER_EXTENSIONS = listOf(".exe", ".cmd", ".bat")
 
 internal fun postHogCliForExecutable(executable: String): PostHogCli {
@@ -365,49 +361,6 @@ internal fun postHogCliEnvironment(
         configured(apiKey)?.let { put(cli.apiKeyVariable, it) }
         configured(dotenvFile)?.let { put(cli.dotenvFileVariable, it) }
     }
-}
-
-private val HOG_VARIABLE_RENAMES =
-    listOf(
-        "POSTHOG_CLI_API_KEY" to "HOG_PERSONAL_API_KEY",
-        "POSTHOG_CLI_TOKEN" to "HOG_PERSONAL_API_KEY",
-        "POSTHOG_CLI_PROJECT_ID" to "HOG_PROJECT_ID",
-        "POSTHOG_CLI_ENV_ID" to "HOG_PROJECT_ID",
-        "POSTHOG_CLI_HOST" to "HOG_HOST",
-        "POSTHOG_CLI_DOTENV_FILE" to "HOG_DOTENV_FILE",
-        "POSTHOG_CLI_DRY_RUN" to "HOG_DRY_RUN",
-        "POSTHOG_CLIENT_RATE_LIMIT" to "HOG_RATE_LIMIT",
-        "POSTHOG_HOME" to "HOG_HOME",
-    )
-
-private val DOTENV_KEY = Regex("""^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=""")
-
-/**
- * hog reads only HOG_ variables, so a build that still sets posthog-cli's names
- * runs hog without them, which usually shows up as a login error. These warnings
- * name the rename, for the task's [environment] and for the [dotenvFile] hog reads.
- */
-internal fun hogVariableRenameWarnings(
-    environment: Map<String, String>,
-    dotenvFile: File?,
-): List<String> {
-    val fromEnvironment =
-        HOG_VARIABLE_RENAMES
-            .filter { (old, new) -> !environment[old].isNullOrBlank() && environment[new].isNullOrBlank() }
-            .map { (old, new) -> "[PostHog] $old is set, but hog reads $new. Rename it." }
-
-    val dotenvKeys =
-        dotenvFile?.takeIf { it.isFile }
-            ?.readLines()
-            ?.mapNotNull { DOTENV_KEY.find(it)?.groupValues?.get(1) }
-            ?.toSet()
-            .orEmpty()
-    val fromDotenvFile =
-        HOG_VARIABLE_RENAMES
-            .filter { (old, new) -> old in dotenvKeys && new !in dotenvKeys }
-            .map { (old, new) -> "[PostHog] ${dotenvFile?.path} sets $old, but hog reads $new. Rename it in the file." }
-
-    return fromEnvironment + fromDotenvFile
 }
 
 internal fun resolveNodeExecutable(
