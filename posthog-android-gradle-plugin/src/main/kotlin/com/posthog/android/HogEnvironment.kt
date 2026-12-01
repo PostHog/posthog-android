@@ -2,6 +2,8 @@ package com.posthog.android
 
 import java.io.File
 import java.io.IOException
+import java.net.URI
+import java.net.URISyntaxException
 
 internal const val HOG_MIGRATION_GUIDE = "https://posthog.com/docs/cli/migrating"
 
@@ -64,22 +66,21 @@ private val HOG_CREDENTIAL_VARIABLES =
 
 /**
  * hog reads only HOG_ variables, so each posthog-cli variable becomes its HOG_ variable when that
- * name is unset, with a warning to rename it. [environment] already carries the task's settings as
- * HOG_ variables, so they always win.
+ * name is unset, with a warning to rename it. [environment] is the task's inherited environment and
+ * [settings] are the task's settings as HOG_ variables, which always win.
  *
- * Both CLIs take the key, project ID and host from one source: the environment when it has a key,
- * otherwise the dotenv file. So credentials move as a set. A HOG_ key in the file keeps the
- * environment's posthog-cli credentials unmapped, so they can't beat it. The file's credentials
- * reach the environment together, and only when the file has a key and the environment has none.
+ * Both CLIs take the key, project ID and host from one source: the environment when it has a key
+ * and a project ID, otherwise the dotenv file. So credentials move as a set from the source the CLI
+ * would pick. When that is the file, its key, project ID and host replace inherited ones.
  */
 internal fun mapLegacyHogVariables(
     environment: Map<String, String>,
     workingDirectory: File,
+    settings: Map<String, String> = emptyMap(),
 ): LegacyHogVariables {
+    val configured = environment + settings
     val variables = linkedMapOf<String, String>()
     val warnings = mutableListOf<String>()
-
-    fun isSet(name: String) = !environment[name].isNullOrBlank() || name in variables
 
     fun put(
         current: String,
@@ -91,39 +92,49 @@ internal fun mapLegacyHogVariables(
 
     // The settings go first, because a mapped POSTHOG_CLI_DOTENV_FILE picks the file.
     for ((_, current) in HOG_VARIABLE_RENAMES.filter { (_, current) -> current !in HOG_CREDENTIAL_VARIABLES }) {
-        if (!isSet(current)) {
-            legacyValue(environment, current)?.let { put(current, it) }
+        if (configured[current].isNullOrBlank() && current !in variables) {
+            legacyValue(configured, current)?.let { put(current, it) }
         }
     }
 
-    val dotenv = readHogDotenvFile(environment + variables, workingDirectory)
+    val dotenv = readHogDotenvFile(configured + variables, workingDirectory)
+    val fromEnvironment = credentialValues(configured)
+    val fromFile = credentialValues(dotenv)
     val apiKey = PostHogCli.HOG.apiKeyVariable
+    val projectId = PostHogCli.HOG.projectIdVariable
 
-    if (isSet(apiKey) || dotenv[apiKey].isNullOrBlank()) {
-        for (current in HOG_CREDENTIAL_VARIABLES.filterNot { isSet(it) }) {
-            legacyValue(environment, current)?.let { put(current, it) }
-        }
-    }
+    val environmentIsComplete = fromEnvironment[apiKey] != null && fromEnvironment[projectId] != null
+    // hog pairs a key without a project ID with the project in posthog.json, so a file key alone
+    // still counts when the environment has no key.
+    val usesFile =
+        !environmentIsComplete && fromFile[apiKey] != null &&
+            (fromFile[projectId] != null || fromEnvironment[apiKey] == null)
 
-    if (!isSet(apiKey)) {
-        val fileCredentials =
-            HOG_CREDENTIAL_VARIABLES.associateWith { current ->
-                dotenv[current]?.takeIf { it.isNotBlank() }?.let { SourcedValue(it, legacyName = null) }
-                    ?: legacyValue(dotenv, current)
+    if (!usesFile) {
+        for ((current, value) in fromEnvironment) {
+            if (value?.legacyName != null) {
+                put(current, value)
             }
+        }
+    } else if (fromFile.values.any { it?.legacyName != null }) {
         // Without a posthog-cli name in it, hog reads the file as it is.
-        val needsMapping = fileCredentials.values.any { it?.legacyName != null }
-        if (fileCredentials[apiKey] != null && needsMapping) {
-            for ((current, value) in fileCredentials) {
-                if (value != null && !isSet(current)) {
-                    put(current, value)
-                }
+        for ((current, value) in fromFile) {
+            val keptHost = current == PostHogCli.HOG.hostVariable && !environment[current].isNullOrBlank()
+            if (value != null && settings[current].isNullOrBlank() && !keptHost) {
+                put(current, value)
             }
         }
     }
 
     return LegacyHogVariables(variables, warnings)
 }
+
+/** The key, project ID and host in [values], each from its HOG_ name or else the first posthog-cli name. */
+private fun credentialValues(values: Map<String, String>): Map<String, SourcedValue?> =
+    HOG_CREDENTIAL_VARIABLES.associateWith { current ->
+        values[current]?.takeIf { it.isNotBlank() }?.let { SourcedValue(it, legacyName = null) }
+            ?: legacyValue(values, current)
+    }
 
 /** A credential value, with the posthog-cli name it came from, or null when it came from its HOG_ name. */
 private data class SourcedValue(
@@ -157,12 +168,7 @@ internal fun hogOidcHint(
     workingDirectory: File,
 ): String? {
     val provider = oidcCiProvider(environment) ?: return null
-
-    val apiKeyVariable = PostHogCli.HOG.apiKeyVariable
-    val hasApiKey =
-        !environment[apiKeyVariable].isNullOrBlank() ||
-            !readHogDotenvFile(environment, workingDirectory)[apiKeyVariable].isNullOrBlank()
-    if (!hasApiKey) {
+    if (!hogHasPersonalApiKey(environment, workingDirectory)) {
         return null
     }
 
@@ -171,11 +177,46 @@ internal fun hogOidcHint(
         "repository, then remove the key. Migration guide: $HOG_MIGRATION_GUIDE"
 }
 
-private val DOTENV_ENTRY = Regex("""^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$""")
+private fun hogHasPersonalApiKey(
+    environment: Map<String, String>,
+    workingDirectory: File,
+): Boolean {
+    val apiKey = PostHogCli.HOG.apiKeyVariable
+    return !environment[apiKey].isNullOrBlank() || !readHogDotenvFile(environment, workingDirectory)[apiKey].isNullOrBlank()
+}
+
+private val CLOUD_APP_HOSTS =
+    mapOf(
+        "us.i.posthog.com" to "https://us.posthog.com",
+        "eu.i.posthog.com" to "https://eu.posthog.com",
+    )
+
+/**
+ * The HOG_HOST for a [host] the task configured. A keyless run logs in with OIDC or a saved
+ * `hog auth login`, which both live on the app host, so a Cloud ingestion host becomes its app host.
+ * With a key the host stays as configured, so an egress allowlist built for it still holds.
+ */
+internal fun hogHost(
+    host: String,
+    environment: Map<String, String>,
+    workingDirectory: File,
+): String {
+    if (hogHasPersonalApiKey(environment, workingDirectory)) {
+        return host
+    }
+
+    val authority =
+        try {
+            URI(host).authority
+        } catch (e: URISyntaxException) {
+            null
+        }
+    return CLOUD_APP_HOSTS[authority] ?: host
+}
 
 private val DOTENV_QUOTES = setOf('"', '\'')
 
-/** The entries of the dotenv file HOG_DOTENV_FILE names, unquoted as hog reads them. */
+/** The entries of the dotenv file HOG_DOTENV_FILE names, parsed as hog parses them. */
 private fun readHogDotenvFile(
     environment: Map<String, String>,
     workingDirectory: File,
@@ -186,16 +227,30 @@ private fun readHogDotenvFile(
         return emptyMap()
     }
 
-    // hog reads the file only when the environment has no key, and reports a read error itself.
+    // hog reads the file only when the environment lacks a key or project ID, and reports a read error itself.
     val lines =
         try {
             file.readLines()
         } catch (e: IOException) {
             return emptyMap()
         }
-    return lines
-        .mapNotNull { DOTENV_ENTRY.find(it) }
-        .associate { match -> match.groupValues[1] to unquote(match.groupValues[2].trim()) }
+
+    val values = mutableMapOf<String, String>()
+    for (raw in lines) {
+        val line = raw.trim()
+        if (line.isEmpty() || line.startsWith("#")) {
+            continue
+        }
+
+        val separator = line.indexOf('=')
+        val key = if (separator == -1) "" else line.substring(0, separator).trim()
+        if (key.isEmpty()) {
+            // hog stops on this line, so its credentials are hog's to report.
+            return emptyMap()
+        }
+        values[key] = unquote(line.substring(separator + 1).trim())
+    }
+    return values
 }
 
 private fun unquote(value: String): String {

@@ -486,7 +486,7 @@ internal class NativeSymbolsUploadFunctionalTest(
             """
 
             tasks.withType(com.posthog.android.PostHogCliExecTask).configureEach {
-                postHogHost = 'https://eu.posthog.com'
+                postHogHost = 'https://eu.i.posthog.com'
             }
             """.trimIndent(),
         )
@@ -504,7 +504,7 @@ internal class NativeSymbolsUploadFunctionalTest(
             "got: $cliArgs",
         )
         assertTrue(cliArgs.endsWith(HOG_TEXT_OUTPUT), "got: $cliArgs")
-        // Without a configured key, hog must keep its OIDC or saved login.
+        // Without a configured key, hog must keep its OIDC or saved login, which use the app host.
         val hogEnvironment = File(projectDir.root, FAKE_CLI_ENVIRONMENT_LOG).readLines()
         assertEquals(listOf("HOG_HOST=https://eu.posthog.com"), hogEnvironment)
     }
@@ -532,5 +532,32 @@ internal class NativeSymbolsUploadFunctionalTest(
         assertEquals(1, result.output.split("[PostHog] POSTHOG_CLI_API_KEY is a posthog-cli variable.").size - 1, result.output)
         assertEquals(1, result.output.split("[PostHog] This build runs in GitHub Actions").size - 1, result.output)
         assertFalse(result.output.contains(legacyKey), result.output)
+    }
+
+    @Test
+    fun `the posthog-cli deprecation prints once per build`() {
+        setUpProject(uploadNativeSymbols = false, minifyEnabled = true, cliName = POSTHOG_CLI)
+
+        val result = runner(":app:uploadPostHogNativeSymbolsRelease", ":app:uploadPostHogProguardMappingsRelease").build()
+
+        assertEquals(1, result.output.split("[PostHog] posthog-cli is deprecated").size - 1, result.output)
+    }
+
+    @Test
+    fun `a hog run that needs a login points at hog auth migrate`() {
+        setUpProject(uploadNativeSymbols = false, minifyEnabled = true)
+        File(projectDir.root, "fake-bin/$HOG").apply {
+            writeText("#!/bin/sh\necho \"hog couldn't find PostHog credentials.\" >&2\nexit 3\n")
+            setExecutable(true)
+        }
+
+        val result = runner(":app:uploadPostHogProguardMappingsRelease").buildAndFail()
+
+        assertTrue(
+            result.output.contains(
+                "To log in, run `hog auth migrate` when posthog-cli is logged in on this machine, or `hog auth login`.",
+            ),
+            result.output,
+        )
     }
 }

@@ -5,6 +5,7 @@
 package com.posthog.android
 
 import org.apache.tools.ant.taskdefs.condition.Os
+import org.gradle.api.GradleException
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.Exec
@@ -92,7 +93,7 @@ public abstract class PostHogCliExecTask : Exec() {
                 args.addAll(listOf("-o", "text"))
             }
             PostHogCli.POSTHOG_CLI -> {
-                logger.warn(postHogCliDeprecationWarning(taskEnvironment))
+                buildWarnings.get().warnOnce(logger, postHogCliDeprecationWarning(taskEnvironment))
                 getArguments(args)
             }
         }
@@ -114,17 +115,43 @@ public abstract class PostHogCliExecTask : Exec() {
         cliEnvironment.forEach { (name, value) -> environment(name, value) }
 
         if (resolved.cli == PostHogCli.HOG) {
-            val configuredEnvironment = taskEnvironment + cliEnvironment
-            val legacy = mapLegacyHogVariables(configuredEnvironment, workingDir)
+            val legacy = mapLegacyHogVariables(taskEnvironment, workingDir, cliEnvironment)
             legacy.variables.forEach { (name, value) -> environment(name, value) }
             legacy.warnings.forEach { buildWarnings.get().warnOnce(logger, it) }
 
-            hogOidcHint(configuredEnvironment + legacy.variables, workingDir)?.let {
-                buildWarnings.get().warnOnce(logger, it)
+            val hogEnvironment = taskEnvironment + cliEnvironment + legacy.variables
+            val hostVariable = PostHogCli.HOG.hostVariable
+            (legacy.variables[hostVariable] ?: cliEnvironment[hostVariable])?.let {
+                environment(hostVariable, hogHost(it, hogEnvironment, workingDir))
             }
+
+            hogOidcHint(hogEnvironment, workingDir)?.let { buildWarnings.get().warnOnce(logger, it) }
+
+            execHog()
+            return
         }
 
         super.exec()
+    }
+
+    /** Runs hog, and points a run that has no login at the command that keeps posthog-cli's login. */
+    private fun execHog() {
+        val ignoreExitValue = isIgnoreExitValue
+        isIgnoreExitValue = true
+        try {
+            super.exec()
+        } finally {
+            isIgnoreExitValue = ignoreExitValue
+        }
+
+        val result = executionResult.get()
+        if (ignoreExitValue) {
+            return
+        }
+        if (result.exitValue == HOG_EXIT_NEEDS_PERSON) {
+            throw GradleException("[PostHog] hog finished with exit value $HOG_EXIT_NEEDS_PERSON. $HOG_LOGIN_HINT")
+        }
+        result.assertNormalExitValue()
     }
 
     /** Arguments for posthog-cli. */
@@ -133,6 +160,12 @@ public abstract class PostHogCliExecTask : Exec() {
     /** Arguments for hog. */
     protected abstract fun getHogArguments(args: MutableList<String>)
 }
+
+/** hog's exit code when a person has to act first, such as logging in. */
+private const val HOG_EXIT_NEEDS_PERSON = 3
+
+internal const val HOG_LOGIN_HINT =
+    "To log in, run `hog auth migrate` when posthog-cli is logged in on this machine, or `hog auth login`."
 
 internal fun postHogCliCommandLine(
     executable: String,
