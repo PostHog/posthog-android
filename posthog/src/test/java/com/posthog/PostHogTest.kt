@@ -629,7 +629,7 @@ internal class PostHogTest {
                 context = TestPostHogContext(),
             )
 
-        // posthog-js MINIMAL_FLAG_CALLED_EVENT_CAMPAIGN_PROPERTIES plus \$referring_domain
+        // posthog-js MINIMAL_FLAG_CALLED_EVENT_CAMPAIGN_PROPERTIES plus $referring_domain
         val attributionKeys =
             listOf(
                 "\$referring_domain",
