@@ -5,8 +5,8 @@ import java.io.File
 internal const val HOG_MIGRATION_GUIDE = "https://posthog.com/docs/cli/migrating"
 
 internal const val POSTHOG_CLI_DEPRECATION =
-    "[PostHog] posthog-cli is deprecated and has been replaced by hog. You can upgrade by following " +
-        "$HOG_MIGRATION_GUIDE."
+    "[PostHog] posthog-cli is deprecated and replaced by hog, PostHog's new CLI. Install hog to keep " +
+        "uploading: $HOG_MIGRATION_GUIDE"
 
 internal const val SETUP_HOG_HINT =
     "In GitHub Actions, install hog with the PostHog/setup-hog action, and the job can upload with its " +

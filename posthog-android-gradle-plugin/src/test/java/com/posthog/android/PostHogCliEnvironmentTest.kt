@@ -156,8 +156,8 @@ internal class PostHogCliEnvironmentTest {
     @Test
     fun `the posthog-cli deprecation names setup-hog only in GitHub Actions`() {
         val deprecation =
-            "[PostHog] posthog-cli is deprecated and has been replaced by hog. You can upgrade by following " +
-                "https://posthog.com/docs/cli/migrating."
+            "[PostHog] posthog-cli is deprecated and replaced by hog, PostHog's new CLI. Install hog to keep " +
+                "uploading: https://posthog.com/docs/cli/migrating"
         val setupHog =
             "In GitHub Actions, install hog with the PostHog/setup-hog action, and the job can upload with its " +
                 "OIDC token instead of a personal API key."

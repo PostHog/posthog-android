@@ -470,7 +470,13 @@ internal class NativeSymbolsUploadFunctionalTest(
         assertTrue(invocations.any { it.startsWith("symbol-sets upload --directory ") }, "got: $invocations")
         assertTrue(invocations.any { it.startsWith("exp proguard upload --path ") }, "got: $invocations")
         assertFalse(invocations.any { it.contains(HOG_TEXT_OUTPUT) }, "got: $invocations")
-        assertTrue(result.output.contains("posthog-cli is deprecated and has been replaced by hog"), result.output)
+        assertTrue(
+            result.output.contains(
+                "[PostHog] posthog-cli is deprecated and replaced by hog, PostHog's new CLI. Install hog to keep " +
+                    "uploading: https://posthog.com/docs/cli/migrating",
+            ),
+            result.output,
+        )
     }
 
     @Test
