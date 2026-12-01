@@ -2,9 +2,9 @@
 
 Uploads your application's Java and Kotlin sources to PostHog, so error tracking shows the source code around each frame of the exceptions your app captures.
 
-On every build, the `upload-sources` goal runs [`posthog-cli`](https://github.com/PostHog/posthog/tree/master/cli) `jvm upload`. The CLI bundles the sources, uploads them under an id derived from their content, and writes that id and the id of the build's release into `posthog-meta.properties` in the classes directory, so it is packaged with your classes. At startup, [`posthog-server`](../posthog-server) reads the file. It sends the first id on every exception frame, and PostHog looks up the uploaded sources by it. It sends the release id with every exception, and PostHog reports that release.
+On each CI build, the `upload-sources` goal runs [`posthog-cli`](https://github.com/PostHog/posthog/tree/master/cli) `jvm upload`. The CLI bundles the sources, uploads them under an id derived from their content, and writes that id and the id of the build's release into `posthog-meta.properties` in the classes directory, so it is packaged with your classes. At startup, [`posthog-server`](../posthog-server) reads the file. It sends the first id on every exception frame, and PostHog looks up the uploaded sources by it. It sends the release id with every exception, and PostHog reports that release.
 
-A build of unchanged code reuses the existing upload and sends no source files, also in a new release. Changed code gets a new id and a new upload. Because the file is written on every build, it always matches the code that was compiled and the release it belongs to.
+A build of unchanged code reuses the existing upload and sends no source files, also in a new release. Changed code gets a new id and a new upload. The goal rewrites or deletes the file on every build, so it always matches the code that was compiled and the release it belongs to.
 
 ## Requirements
 
@@ -41,6 +41,8 @@ The goal binds to the `process-classes` phase. It runs after compilation, so the
 
 Each build belongs to a release, and its exceptions are attributed to it. The release name defaults to the artifact id, and the version defaults to the current git commit: `posthog-cli` reads it from the repository, or from the CI environment on GitHub Actions. So every deployed commit is its own release, even when the project version stays at `0.0.1-SNAPSHOT`. A build with no git commit, such as a Docker build that copies only the sources, has no release unless you set `releaseVersion`. Its exceptions still show source code.
 
+Every build that uploads creates its release, also a build of a pull request. To keep your releases to what you deploy, pass `-Dposthog.skip=true` in CI jobs that don't deploy.
+
 ### Credentials
 
 `posthog-cli` reads them from the environment, from a dotenv file, or from `posthog-cli login`:
@@ -51,20 +53,24 @@ Each build belongs to a release, and its exceptions are attributed to it. The re
 
 To use a dotenv file, set `<dotenvFile>.env</dotenvFile>` or pass `-Dposthog.dotenvFile=.env`.
 
-### Builds without credentials
+### When it uploads
 
-When `posthog-cli` is missing or too old to have `jvm upload`, or the credentials are missing, the plugin skips the upload with a warning and the build continues. Developers can build without setting up PostHog. A skipped build ships no id, so its exceptions show no source code. It also deletes the `posthog-meta.properties` an earlier build left behind, so the app never reports an id that belongs to other code.
+By default, only a CI build uploads. A build counts as CI when the `CI` environment variable is set, as GitHub Actions, GitLab CI, CircleCI, Bitbucket Pipelines and most other services set it, or when it runs on Jenkins, Azure Pipelines, TeamCity or AWS CodeBuild. A local build skips the upload, so it doesn't upload work in progress or need the network. An offline build (`mvn -o`) skips it too.
 
-In CI, set `<requireUpload>true</requireUpload>` or pass `-Dposthog.requireUpload=true`. Then a missing or outdated CLI, or a missing token, fails the build instead of shipping a build without source code. A failed upload fails the build either way.
+In a multi-module build, a module that another module of the build depends on is a library, and it skips the upload. The SDK reads the first `posthog-meta.properties` on the classpath, so a library's file could replace the application's. Run the goal in the application module, and add the library's source directories to its `sourceRoots`.
 
-A developer who has run `posthog-cli login` uploads from local builds too. Pass `-Dposthog.skip=true` to turn the upload off.
+When the upload can't run, the plugin warns and the build continues. That happens when `posthog-cli` is missing or too old to have `jvm upload`, the credentials are missing, or the upload fails, for example because PostHog can't be reached. That build ships no id, so its exceptions show no source code. Every build also deletes the `posthog-meta.properties` an earlier build left behind, so the app never reports an id that belongs to other code.
+
+### Requiring the upload
+
+In the build that deploys your application, set `<requireUpload>true</requireUpload>` or pass `-Dposthog.requireUpload=true`. That build uploads wherever it runs, also outside CI, for example in a Dockerfile, and each of the problems above fails it instead of shipping a build without source code.
 
 ## Parameters
 
 | Parameter | User property | Default | Description |
 |---|---|---|---|
 | `skip` | `posthog.skip` | `false` | Skip the upload. |
-| `requireUpload` | `posthog.requireUpload` | `false` | Fail the build when `posthog-cli` is missing or too old, or the credentials are missing, instead of skipping the upload. |
+| `requireUpload` | `posthog.requireUpload` | `false` | Upload from every build, also outside CI and in library modules, and fail the build when the upload can't run. |
 | `cliExecutable` | `posthog.cliExecutable` | found automatically | Path to `posthog-cli`. Without it, the plugin checks `~/.posthog/posthog-cli`, then `PATH`, then Homebrew, `~/.cargo/bin` and `~/.local/bin`. On Windows, it runs `posthog-cli.exe` from `PATH`, or the binary of the npm package behind `posthog-cli.cmd`. |
 | `dotenvFile` | `posthog.dotenvFile` | none | A dotenv file `posthog-cli` reads credentials from. |
 | `releaseName` | `posthog.releaseName` | `${project.artifactId}` | The release the build belongs to. |
@@ -73,5 +79,5 @@ A developer who has run `posthog-cli login` uploads from local builds too. Pass 
 
 ## What it doesn't cover yet
 
-- The SDK sends one id, the one in the application's `posthog-meta.properties`. Frames from other modules show source code only when their sources are in that upload, so in a multi-module build, run the goal in the application module and list the other modules' source directories in `sourceRoots`. Frames from a library built somewhere else show no source code.
+- The SDK sends one id, the one in the application's `posthog-meta.properties`. Frames from other modules show source code only when their sources are in that upload, and frames from a library built somewhere else show none.
 - GraalVM native images don't include `posthog-meta.properties` unless you register it as a resource.

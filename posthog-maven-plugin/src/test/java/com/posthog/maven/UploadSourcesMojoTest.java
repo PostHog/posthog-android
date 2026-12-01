@@ -15,6 +15,10 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.maven.execution.DefaultMavenExecutionRequest;
+import org.apache.maven.execution.DefaultMavenExecutionResult;
+import org.apache.maven.execution.MavenSession;
+import org.apache.maven.execution.ProjectDependencyGraph;
 import org.apache.maven.model.Build;
 import org.apache.maven.model.Plugin;
 import org.apache.maven.model.PluginExecution;
@@ -49,6 +53,7 @@ public class UploadSourcesMojoTest {
 
         mojo = new UploadSourcesMojo();
         mojo.project = project;
+        mojo.environment = Collections.singletonMap("CI", "true");
         mojo.releaseName = "demo-app";
         mojo.releaseVersion = "1.2.3";
         classes = new File(basedir, "target/classes");
@@ -209,10 +214,22 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
-    public void failsTheBuildWhenTheCliFails() throws Exception {
+    public void aFailedUploadThatIsNotRequiredWarnsAndShipsNoId() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.cliExecutable = fakeCli(3, true).getAbsolutePath();
+
+        mojo.execute();
+
+        assertFalse(metaProperties().exists());
+    }
+
+    @Test
+    public void aRequiredUploadFailsTheBuildWhenTheCliFails() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
         mojo.cliExecutable = fakeCli(3, false).getAbsolutePath();
+        mojo.requireUpload = true;
 
         try {
             mojo.execute();
@@ -221,6 +238,101 @@ public class UploadSourcesMojoTest {
             assertTrue(e.getMessage(), e.getMessage().contains("exited with code 3"));
         }
         assertFalse(metaProperties().exists());
+    }
+
+    @Test
+    public void skipsOutsideCiAndDeletesTheStaleFile() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.cliExecutable = fakeCli(0, true).getAbsolutePath();
+        mojo.environment = Collections.singletonMap("CI", "false");
+        File stale = staleMetaProperties(classes);
+
+        mojo.execute();
+
+        assertFalse(argsFile.exists());
+        assertFalse(stale.exists());
+    }
+
+    @Test
+    public void aRequiredUploadRunsOutsideCi() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.cliExecutable = fakeCli(0, true).getAbsolutePath();
+        mojo.environment = Collections.emptyMap();
+        mojo.requireUpload = true;
+
+        mojo.execute();
+
+        assertTrue(metaProperties().isFile());
+    }
+
+    @Test
+    public void skipsWhenMavenRunsOffline() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.cliExecutable = fakeCli(0, true).getAbsolutePath();
+        mojo.session = session(true, Collections.<MavenProject>emptyList());
+
+        mojo.execute();
+
+        assertFalse(argsFile.exists());
+        assertFalse(metaProperties().exists());
+    }
+
+    @Test
+    public void skipsALibraryThatAnotherModuleOfTheBuildDependsOn() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.cliExecutable = fakeCli(0, true).getAbsolutePath();
+        MavenProject app = new MavenProject();
+        app.setArtifactId("demo-app");
+        mojo.session = session(false, Collections.singletonList(app));
+
+        mojo.execute();
+
+        assertFalse(argsFile.exists());
+        assertFalse(metaProperties().exists());
+
+        mojo.requireUpload = true;
+        mojo.execute();
+
+        assertTrue(metaProperties().isFile());
+    }
+
+    @Test
+    public void uploadsAnApplicationThatNoModuleOfTheBuildDependsOn() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.cliExecutable = fakeCli(0, true).getAbsolutePath();
+        mojo.session = session(false, Collections.<MavenProject>emptyList());
+
+        mojo.execute();
+
+        assertTrue(metaProperties().isFile());
+    }
+
+    @Test
+    public void skipsAProjectWithPomPackaging() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.project.setPackaging("pom");
+        mojo.cliExecutable = fakeCli(0, true).getAbsolutePath();
+
+        mojo.execute();
+
+        assertFalse(argsFile.exists());
+    }
+
+    @Test
+    public void ciIsDetectedFromTheVariablesCiServicesSet() {
+        assertTrue(CiEnvironment.isCi(Collections.singletonMap("CI", "true")));
+        assertTrue(CiEnvironment.isCi(Collections.singletonMap("CI", "1")));
+        assertTrue(CiEnvironment.isCi(Collections.singletonMap("JENKINS_URL", "https://ci.example.com/")));
+        assertTrue(CiEnvironment.isCi(Collections.singletonMap("TF_BUILD", "True")));
+        assertFalse(CiEnvironment.isCi(Collections.singletonMap("CI", "false")));
+        assertFalse(CiEnvironment.isCi(Collections.singletonMap("CI", "")));
+        assertFalse(CiEnvironment.isCi(Collections.<String, String>emptyMap()));
     }
 
     @Test
@@ -511,6 +623,39 @@ public class UploadSourcesMojoTest {
         Files.write(cli.toPath(), script.getBytes(StandardCharsets.UTF_8));
         assertTrue(cli.setExecutable(true));
         return cli;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static MavenSession session(boolean offline, final List<MavenProject> dependents) {
+        DefaultMavenExecutionRequest request = new DefaultMavenExecutionRequest();
+        request.setOffline(offline);
+        MavenSession session =
+                new MavenSession(null, null, request, new DefaultMavenExecutionResult());
+        session.setProjectDependencyGraph(
+                new ProjectDependencyGraph() {
+                    @Override
+                    public List<MavenProject> getAllProjects() {
+                        return Collections.emptyList();
+                    }
+
+                    @Override
+                    public List<MavenProject> getSortedProjects() {
+                        return Collections.emptyList();
+                    }
+
+                    @Override
+                    public List<MavenProject> getDownstreamProjects(
+                            MavenProject project, boolean transitive) {
+                        return dependents;
+                    }
+
+                    @Override
+                    public List<MavenProject> getUpstreamProjects(
+                            MavenProject project, boolean transitive) {
+                        return Collections.emptyList();
+                    }
+                });
+        return session;
     }
 
     private List<String> recordedArgs() throws IOException {

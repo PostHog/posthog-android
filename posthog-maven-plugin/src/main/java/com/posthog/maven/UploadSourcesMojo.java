@@ -8,10 +8,13 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.apache.maven.execution.MavenSession;
+import org.apache.maven.execution.ProjectDependencyGraph;
 import org.apache.maven.model.Plugin;
 import org.apache.maven.model.PluginExecution;
 import org.apache.maven.plugin.AbstractMojo;
@@ -32,6 +35,9 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
  * <p>Runs {@code posthog-cli jvm upload} after compilation, so the upload includes the sources that
  * annotation processors generate. The file goes into the classes directory, never into {@code
  * src}, so every build carries the id of the sources it compiled.
+ *
+ * <p>Unless {@code requireUpload} is set, only a CI build of an application module uploads, and a
+ * problem with the upload never fails the build.
  */
 @Mojo(name = "upload-sources", defaultPhase = LifecyclePhase.PROCESS_CLASSES, threadSafe = true)
 public class UploadSourcesMojo extends AbstractMojo {
@@ -49,16 +55,23 @@ public class UploadSourcesMojo extends AbstractMojo {
     @Parameter(defaultValue = "${project}", readonly = true, required = true)
     MavenProject project;
 
+    @Parameter(defaultValue = "${session}", readonly = true)
+    MavenSession session;
+
+    /** The environment the build runs in. Tests replace it. */
+    Map<String, String> environment = System.getenv();
+
     /** Skips the upload. The build then ships no id, so its exceptions show no source code. */
     @Parameter(property = "posthog.skip", defaultValue = "false")
     boolean skip;
 
     /**
-     * Fails the build when posthog-cli is missing or has no jvm upload command, or PostHog
-     * credentials are missing. By default the upload is skipped with a warning instead, so that
-     * builds on machines without PostHog set up keep working. Set it in CI, so that a missing token
-     * fails the build instead of shipping a build whose exceptions show no source code. A failed
-     * upload fails the build either way.
+     * Makes the upload required. By default only a CI build of an application module uploads, so
+     * local builds do not upload work in progress or need the network. When posthog-cli or PostHog
+     * credentials are missing, or the upload fails, the plugin warns and the build goes on without
+     * an id. With this set, every build uploads, also outside CI, and each of those problems fails
+     * the build. Set it in the build that deploys the application, for example in a Dockerfile,
+     * so that it never ships a build whose exceptions show no source code.
      */
     @Parameter(property = "posthog.requireUpload", defaultValue = "false")
     boolean requireUpload;
@@ -107,6 +120,21 @@ public class UploadSourcesMojo extends AbstractMojo {
         if (skip) {
             getLog().info("Skipping the PostHog source upload (posthog.skip is true)");
             return;
+        }
+
+        if ("pom".equals(project.getPackaging())) {
+            getLog().info("Skipping the PostHog source upload: the project has pom packaging");
+            return;
+        }
+        if (!requireUpload) {
+            String reason = reasonToSkipOptionalUpload();
+            if (reason != null) {
+                getLog().info(
+                                "Skipping the PostHog source upload: "
+                                        + reason
+                                        + ". Set posthog.requireUpload to upload anyway.");
+                return;
+            }
         }
 
         List<File> roots = existingSourceRoots();
@@ -164,7 +192,21 @@ public class UploadSourcesMojo extends AbstractMojo {
             skipOrFail("Could not run posthog-cli (" + executable + ")" + INSTALL_HINT, e);
             return;
         }
-        waitFor(process);
+        int exitCode;
+        try {
+            exitCode = waitFor(process);
+        } catch (IOException e) {
+            deleteStaleMetaProperties();
+            skipOrFail("Could not read the posthog-cli output.", e);
+            return;
+        }
+        if (exitCode != 0) {
+            // posthog-cli writes the file only after a successful upload, but an id from a failed
+            // run must never ship.
+            deleteStaleMetaProperties();
+            skipOrFail("posthog-cli exited with code " + exitCode + ".", null);
+            return;
+        }
 
         File written = new File(classesDirectory(), META_PROPERTIES_FILE);
         if (!written.isFile()) {
@@ -177,6 +219,32 @@ public class UploadSourcesMojo extends AbstractMojo {
                     "The PostHog source upload was skipped, so exceptions from this build show no"
                             + " source code. Set posthog.requireUpload to fail the build instead.");
         }
+    }
+
+    /** Why an upload that is not required should not run in this build, or null when it should. */
+    private String reasonToSkipOptionalUpload() {
+        if (!CiEnvironment.isCi(environment)) {
+            return "this is not a CI build";
+        }
+        if (session == null) {
+            return null;
+        }
+        if (session.isOffline()) {
+            return "Maven runs offline";
+        }
+        // The SDK reads the first posthog-meta.properties on the classpath, so a library's file
+        // can replace the application's.
+        ProjectDependencyGraph graph = session.getProjectDependencyGraph();
+        List<MavenProject> dependents =
+                graph == null
+                        ? Collections.<MavenProject>emptyList()
+                        : graph.getDownstreamProjects(project, false);
+        if (!dependents.isEmpty()) {
+            return dependents.get(0).getArtifactId()
+                    + " depends on this module, so it is a library. Upload its sources from the"
+                    + " application module with sourceRoots";
+        }
+        return null;
     }
 
     List<String> cliArguments(List<File> roots) {
@@ -396,7 +464,7 @@ public class UploadSourcesMojo extends AbstractMojo {
         return builder.start();
     }
 
-    private void waitFor(Process process) throws MojoExecutionException {
+    private int waitFor(Process process) throws IOException, MojoExecutionException {
         try (BufferedReader reader =
                 new BufferedReader(
                         new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
@@ -404,13 +472,10 @@ public class UploadSourcesMojo extends AbstractMojo {
             while ((line = reader.readLine()) != null) {
                 getLog().info("[posthog-cli] " + line);
             }
-            int exitCode = process.waitFor();
-            if (exitCode != 0) {
-                throw new MojoExecutionException("posthog-cli exited with code " + exitCode);
-            }
+            return process.waitFor();
         } catch (IOException e) {
             process.destroy();
-            throw new MojoExecutionException("Could not read the posthog-cli output", e);
+            throw e;
         } catch (InterruptedException e) {
             process.destroy();
             Thread.currentThread().interrupt();
