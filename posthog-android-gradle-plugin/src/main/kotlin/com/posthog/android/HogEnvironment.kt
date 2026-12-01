@@ -1,6 +1,7 @@
 package com.posthog.android
 
 import java.io.File
+import java.io.IOException
 
 internal const val HOG_MIGRATION_GUIDE = "https://posthog.com/docs/cli/migrating"
 
@@ -58,10 +59,18 @@ internal data class LegacyHogVariables(
     val warnings: List<String>,
 )
 
+private val HOG_CREDENTIAL_VARIABLES =
+    listOf(PostHogCli.HOG.apiKeyVariable, PostHogCli.HOG.projectIdVariable, PostHogCli.HOG.hostVariable)
+
 /**
- * hog reads only HOG_ variables. Each posthog-cli variable in [environment], or in the dotenv file
- * hog reads, becomes its HOG_ variable when neither place sets that name, with a warning to rename
- * it. [environment] already carries the task's settings as HOG_ variables, so they always win.
+ * hog reads only HOG_ variables, so each posthog-cli variable becomes its HOG_ variable when that
+ * name is unset, with a warning to rename it. [environment] already carries the task's settings as
+ * HOG_ variables, so they always win.
+ *
+ * Both CLIs take the key, project ID and host from one source: the environment when it has a key,
+ * otherwise the dotenv file. So credentials move as a set. A HOG_ key in the file keeps the
+ * environment's posthog-cli credentials unmapped, so they can't beat it. The file's credentials
+ * reach the environment together, and only when the file has a key and the environment has none.
  */
 internal fun mapLegacyHogVariables(
     environment: Map<String, String>,
@@ -70,31 +79,66 @@ internal fun mapLegacyHogVariables(
     val variables = linkedMapOf<String, String>()
     val warnings = mutableListOf<String>()
 
-    fun map(
-        values: Map<String, String>,
-        renames: List<Pair<String, String>>,
-        isSet: (String) -> Boolean,
+    fun isSet(name: String) = !environment[name].isNullOrBlank() || name in variables
+
+    fun put(
+        current: String,
+        value: SourcedValue,
     ) {
-        for ((legacy, current) in renames) {
-            val value = values[legacy]
-            if (value.isNullOrBlank() || isSet(current) || current in variables) {
-                continue
-            }
-            variables[current] = value
-            warnings.add(legacyHogVariableWarning(legacy, current))
+        variables[current] = value.value
+        value.legacyName?.let { warnings.add(legacyHogVariableWarning(it, current)) }
+    }
+
+    // The settings go first, because a mapped POSTHOG_CLI_DOTENV_FILE picks the file.
+    for ((_, current) in HOG_VARIABLE_RENAMES.filter { (_, current) -> current !in HOG_CREDENTIAL_VARIABLES }) {
+        if (!isSet(current)) {
+            legacyValue(environment, current)?.let { put(current, it) }
         }
     }
 
-    map(environment, HOG_VARIABLE_RENAMES) { !environment[it].isNullOrBlank() }
-
-    // A mapped POSTHOG_CLI_DOTENV_FILE picks the file. posthog-cli never followed a dotenv file to
-    // another one, so the file's own POSTHOG_CLI_DOTENV_FILE stays unmapped.
     val dotenv = readHogDotenvFile(environment + variables, workingDirectory)
-    val dotenvRenames = HOG_VARIABLE_RENAMES.filter { (_, current) -> current != PostHogCli.HOG.dotenvFileVariable }
-    map(dotenv, dotenvRenames) { !environment[it].isNullOrBlank() || !dotenv[it].isNullOrBlank() }
+    val apiKey = PostHogCli.HOG.apiKeyVariable
+
+    if (isSet(apiKey) || dotenv[apiKey].isNullOrBlank()) {
+        for (current in HOG_CREDENTIAL_VARIABLES.filterNot { isSet(it) }) {
+            legacyValue(environment, current)?.let { put(current, it) }
+        }
+    }
+
+    if (!isSet(apiKey)) {
+        val fileCredentials =
+            HOG_CREDENTIAL_VARIABLES.associateWith { current ->
+                dotenv[current]?.takeIf { it.isNotBlank() }?.let { SourcedValue(it, legacyName = null) }
+                    ?: legacyValue(dotenv, current)
+            }
+        // Without a posthog-cli name in it, hog reads the file as it is.
+        val needsMapping = fileCredentials.values.any { it?.legacyName != null }
+        if (fileCredentials[apiKey] != null && needsMapping) {
+            for ((current, value) in fileCredentials) {
+                if (value != null && !isSet(current)) {
+                    put(current, value)
+                }
+            }
+        }
+    }
 
     return LegacyHogVariables(variables, warnings)
 }
+
+/** A credential value, with the posthog-cli name it came from, or null when it came from its HOG_ name. */
+private data class SourcedValue(
+    val value: String,
+    val legacyName: String?,
+)
+
+/** The first posthog-cli variable in [values] that maps to [current], as posthog-cli picked it. */
+private fun legacyValue(
+    values: Map<String, String>,
+    current: String,
+): SourcedValue? =
+    HOG_VARIABLE_RENAMES
+        .filter { (_, name) -> name == current }
+        .firstNotNullOfOrNull { (legacy, _) -> values[legacy]?.takeIf { it.isNotBlank() }?.let { SourcedValue(it, legacy) } }
 
 private fun legacyHogVariableWarning(
     legacy: String,
@@ -142,7 +186,14 @@ private fun readHogDotenvFile(
         return emptyMap()
     }
 
-    return file.readLines()
+    // hog reads the file only when the environment has no key, and reports a read error itself.
+    val lines =
+        try {
+            file.readLines()
+        } catch (e: IOException) {
+            return emptyMap()
+        }
+    return lines
         .mapNotNull { DOTENV_ENTRY.find(it) }
         .associate { match -> match.groupValues[1] to unquote(match.groupValues[2].trim()) }
 }

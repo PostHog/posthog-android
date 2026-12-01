@@ -1,11 +1,13 @@
 package com.posthog.android
 
+import org.junit.Assume.assumeFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 internal class PostHogCliEnvironmentTest {
     @get:Rule
@@ -95,18 +97,84 @@ internal class PostHogCliEnvironmentTest {
     }
 
     @Test
-    fun `maps posthog-cli names in the dotenv file a posthog-cli variable points at`() {
+    fun `moves the dotenv file's credentials to hog as one set`() {
+        val euHost = "https://eu.posthog.com"
         val file = temporaryFolder.newFile(".env")
-        file.writeText("export POSTHOG_CLI_API_KEY=\"$apiKey\"\nPOSTHOG_CLI_HOST=$host\nHOG_HOST=$host\n")
+        file.writeText("export POSTHOG_CLI_API_KEY=\"$apiKey\"\nPOSTHOG_CLI_PROJECT_ID=$projectId\nHOG_HOST=$euHost\n")
 
         val legacy = mapLegacyHogVariables(mapOf("POSTHOG_CLI_DOTENV_FILE" to file.name), temporaryFolder.root)
 
-        assertEquals(mapOf("HOG_DOTENV_FILE" to file.name, "HOG_PERSONAL_API_KEY" to apiKey), legacy.variables)
         assertEquals(
-            listOf("POSTHOG_CLI_DOTENV_FILE", "POSTHOG_CLI_API_KEY"),
+            mapOf(
+                "HOG_DOTENV_FILE" to file.name,
+                "HOG_PERSONAL_API_KEY" to apiKey,
+                "HOG_PROJECT_ID" to projectId,
+                "HOG_HOST" to euHost,
+            ),
+            legacy.variables,
+        )
+        assertEquals(
+            listOf("POSTHOG_CLI_DOTENV_FILE", "POSTHOG_CLI_API_KEY", "POSTHOG_CLI_PROJECT_ID"),
             legacy.warnings.map { it.removePrefix("[PostHog] ").substringBefore(" ") },
         )
         assertFalse(legacy.warnings.any { it.contains(apiKey) }, "got: ${legacy.warnings}")
+    }
+
+    @Test
+    fun `legacy credentials in the environment do not beat the dotenv file's hog names`() {
+        val file = temporaryFolder.newFile(".env")
+        file.writeText("HOG_PERSONAL_API_KEY=$apiKey\nHOG_PROJECT_ID=$projectId\n")
+        val environment =
+            mapOf(
+                "POSTHOG_CLI_API_KEY" to "phx_stale_key",
+                "POSTHOG_CLI_PROJECT_ID" to "999",
+                "POSTHOG_CLI_HOST" to "https://us.posthog.com",
+                "HOG_DOTENV_FILE" to file.path,
+            )
+
+        val legacy = mapLegacyHogVariables(environment, temporaryFolder.root)
+
+        assertEquals(LegacyHogVariables(emptyMap(), emptyList()), legacy)
+    }
+
+    @Test
+    fun `leaves the dotenv file to hog when hog would not take a key from it`() {
+        val withoutKey = temporaryFolder.newFile("no-key.env")
+        withoutKey.writeText("POSTHOG_CLI_HOST=$host\nPOSTHOG_CLI_PROJECT_ID=$projectId\nPOSTHOG_CLI_DRY_RUN=true\n")
+        val withKey = temporaryFolder.newFile("key.env")
+        withKey.writeText("POSTHOG_CLI_API_KEY=$apiKey\nPOSTHOG_CLI_PROJECT_ID=999\nPOSTHOG_CLI_HOST=$host\n")
+        val environments =
+            listOf(
+                mapOf("HOG_DOTENV_FILE" to withoutKey.path),
+                mapOf("HOG_DOTENV_FILE" to withKey.path, "HOG_PERSONAL_API_KEY" to apiKey),
+            )
+
+        for (environment in environments) {
+            val legacy = mapLegacyHogVariables(environment, temporaryFolder.root)
+
+            assertEquals(LegacyHogVariables(emptyMap(), emptyList()), legacy, "for $environment")
+        }
+    }
+
+    @Test
+    fun `an unreadable dotenv file leaves the environment's credentials to hog`() {
+        val file = temporaryFolder.newFile(".env")
+        file.writeText("HOG_PERSONAL_API_KEY=$apiKey\n")
+        file.setReadable(false)
+        assumeFalse("the file stays readable, as it does for root", file.canRead())
+        val environment =
+            mapOf(
+                "POSTHOG_CLI_API_KEY" to apiKey,
+                "POSTHOG_CLI_PROJECT_ID" to projectId,
+                "HOG_DOTENV_FILE" to file.path,
+                "GITHUB_ACTIONS" to "true",
+            )
+
+        val legacy = mapLegacyHogVariables(environment, temporaryFolder.root)
+        val hint = hogOidcHint(environment + legacy.variables, temporaryFolder.root)
+
+        assertEquals(mapOf("HOG_PERSONAL_API_KEY" to apiKey, "HOG_PROJECT_ID" to projectId), legacy.variables)
+        assertTrue(hint.orEmpty().startsWith("[PostHog] This build runs in GitHub Actions"), "got: $hint")
     }
 
     @Test
