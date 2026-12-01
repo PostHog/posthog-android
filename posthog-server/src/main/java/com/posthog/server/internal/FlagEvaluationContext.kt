@@ -30,14 +30,21 @@ internal class FlagEvaluationContext(
     var depthLimitHits: Int = 0
 
     /**
-     * Results of flags computed while the depth limit or the budget cut off a dependency below them. Such
-     * a result, a value or a failure, depends on the depth that reached it, so it's kept out of the
-     * evaluation cache.
+     * Values of flags computed while the depth limit or the budget cut off a dependency below them, by flag key
+     * and the depth that reached the flag. Such a value depends on that depth, so it's kept out of the evaluation
+     * cache and reused only at the same depth.
      */
-    val depthLimitedResults: MutableMap<String, DepthLimitedResult> = mutableMapOf()
+    val depthLimitedValues: MutableMap<Pair<String, Int>, DepthLimitedValue> = mutableMapOf()
 
     /**
-     * Flags the depth limit or the budget cut off, or with a result in [depthLimitedResults]. Caching one of
+     * Failures of flags that were inconclusive while the depth limit or the budget cut off a dependency below
+     * them, by flag key, with the shallowest depth that failed. They're kept out of the evaluation cache.
+     */
+    val depthLimitedFailures: MutableMap<String, DepthLimitedFailure> = mutableMapOf()
+
+    /**
+     * Flags the depth limit or the budget cut off, or with a result in [depthLimitedValues] or
+     * [depthLimitedFailures]. Caching one of
      * them, a value or a failure, bumps [resolutionVersion].
      */
     val depthLimitedKeys: MutableSet<String> = mutableSetOf()
@@ -50,14 +57,22 @@ internal class FlagEvaluationContext(
 }
 
 /**
- * A flag result computed while the depth limit or the budget cut off a dependency below it: [value], or
- * [failure] when the flag was inconclusive. It's reused only while [resolutionVersion], read before the flag
- * was evaluated, is current. A failure is reused from [entryDepth] or deeper, where more of the chain is cut
- * off. A value only at [entryDepth]: deeper, it can become inconclusive, and shallower, it can change.
+ * A flag value computed at one depth while the depth limit or the budget cut off a dependency below it. It's
+ * reused only at that depth and while [resolutionVersion], read before the flag was evaluated, is current:
+ * deeper, it can become inconclusive, and shallower, it can change.
  */
-internal class DepthLimitedResult(
-    val entryDepth: Int,
+internal class DepthLimitedValue(
     val resolutionVersion: Int,
     val value: Any?,
-    val failure: InconclusiveMatchException?,
+)
+
+/**
+ * A flag [failure] at [entryDepth] while the depth limit or the budget cut off a dependency below it. It's
+ * reused from [entryDepth] or deeper, where more of the chain is cut off, while [resolutionVersion], read
+ * before the flag was evaluated, is current.
+ */
+internal class DepthLimitedFailure(
+    val entryDepth: Int,
+    val resolutionVersion: Int,
+    val failure: InconclusiveMatchException,
 )

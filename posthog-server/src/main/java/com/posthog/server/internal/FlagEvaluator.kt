@@ -1965,9 +1965,11 @@ internal class FlagEvaluator(
     /**
      * Computes the dependency [depFlagKey] and caches its result, or its failure as null. A result computed
      * while a cycle cut off a dependency below it isn't kept. One computed while the depth limit or the
-     * evaluation budget cut off a dependency below it is kept apart with the depth it was reached at, and
-     * reused, a failure from that depth or deeper and a value only at that depth, until a flag cut off
-     * below it is cached.
+     * evaluation budget cut off a dependency below it is kept apart with the depth it was reached at, until a
+     * flag cut off below it is cached. A value is kept per depth and reused only at that depth, where evaluating
+     * the flag again would give the same result. A failure is kept at the shallowest depth that failed and
+     * reused there or deeper, a conservative approximation that keeps the work linear: deeper, more of the chain
+     * is cut off, so the flag stays inconclusive and defers to the server.
      */
     private fun computeDependency(
         depFlagKey: String,
@@ -2005,20 +2007,20 @@ internal class FlagEvaluator(
             context.depthLimitedKeys.add(depFlagKey)
             throw InconclusiveMatchException(depthCutOff, PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY)
         }
-        // Evaluating it again would give the same result, and reusing it keeps the work linear.
-        val depthLimited = context.depthLimitedResults[depFlagKey]
-        if (depthLimited != null && depthLimited.resolutionVersion == context.resolutionVersion) {
-            val reusable =
-                if (depthLimited.failure != null) {
-                    entryDepth >= depthLimited.entryDepth
-                } else {
-                    entryDepth == depthLimited.entryDepth
-                }
-            if (reusable) {
-                context.depthLimitHits++
-                depthLimited.failure?.let { throw it }
-                return dependencyValue(depFlagKey, depthLimited.value)
-            }
+        // Reusing a failure at the same or deeper depth stays conservatively inconclusive and keeps the work
+        // linear; a value is reused only at the exact same depth, where re-evaluation would give the same result.
+        val depthLimitedValue = context.depthLimitedValues[depFlagKey to entryDepth]
+        if (depthLimitedValue != null && depthLimitedValue.resolutionVersion == context.resolutionVersion) {
+            context.depthLimitHits++
+            return dependencyValue(depFlagKey, depthLimitedValue.value)
+        }
+        val depthLimitedFailure = context.depthLimitedFailures[depFlagKey]
+        if (depthLimitedFailure != null &&
+            depthLimitedFailure.resolutionVersion == context.resolutionVersion &&
+            entryDepth >= depthLimitedFailure.entryDepth
+        ) {
+            context.depthLimitHits++
+            throw depthLimitedFailure.failure
         }
 
         context.dependencyEvaluations++
@@ -2040,7 +2042,9 @@ internal class FlagEvaluator(
                 if (context.depthLimitHits == depthLimitHitsBefore) {
                     cacheDependency(depFlagKey, null, evaluationCache, context)
                 } else {
-                    storeDepthLimited(depFlagKey, DepthLimitedResult(entryDepth, resolutionVersionBefore, null, failure), context)
+                    // A failure for this flag wasn't reusable here, so it was from another version or deeper.
+                    context.depthLimitedFailures[depFlagKey] = DepthLimitedFailure(entryDepth, resolutionVersionBefore, failure)
+                    context.depthLimitedKeys.add(depFlagKey)
                 }
             }
             throw failure
@@ -2051,7 +2055,8 @@ internal class FlagEvaluator(
             if (context.depthLimitHits == depthLimitHitsBefore) {
                 cacheDependency(depFlagKey, value, evaluationCache, context)
             } else {
-                storeDepthLimited(depFlagKey, DepthLimitedResult(entryDepth, resolutionVersionBefore, value, null), context)
+                context.depthLimitedValues[depFlagKey to entryDepth] = DepthLimitedValue(resolutionVersionBefore, value)
+                context.depthLimitedKeys.add(depFlagKey)
             }
         }
         return dependencyValue(depFlagKey, value)
@@ -2068,15 +2073,6 @@ internal class FlagEvaluator(
         if (context.depthLimitedKeys.remove(depFlagKey)) {
             context.resolutionVersion++
         }
-    }
-
-    private fun storeDepthLimited(
-        depFlagKey: String,
-        result: DepthLimitedResult,
-        context: FlagEvaluationContext,
-    ) {
-        context.depthLimitedResults[depFlagKey] = result
-        context.depthLimitedKeys.add(depFlagKey)
     }
 
     private fun dependencyValue(

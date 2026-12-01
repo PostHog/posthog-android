@@ -537,6 +537,40 @@ internal class FeatureEnrollmentTest {
     }
 
     @Test
+    fun `a chain deeper than the limit reached alternately from two depths is walked once per depth`() {
+        // Each chain flag depends on the one below it, or else falls back to true, so the top resolves to true
+        // whichever depth it's reached from.
+        val chain =
+            (0 until 150).map { i ->
+                if (i == 0) {
+                    parse("""{"id": $i, "key": "flag-0", "active": true, "filters": {$everyone}}""")
+                } else {
+                    dependentFlag("flag-$i", flagEvaluatesTo("flag-${i - 1}", "true"), withFallback = true)
+                }
+            }
+        val alternations = 60
+        val wrappers = (0 until alternations).map { i -> dependentFlag("wrapper-$i", flagEvaluatesTo("flag-149", "true")) }
+        val leaf = parse("""{"id": 2000, "key": "leaf", "active": true, "filters": {$everyone}}""")
+        val healthy = dependentFlag("healthy", flagEvaluatesTo("leaf", "true"))
+        // The chain's top is reached directly, then through a wrapper one level deeper, and so on. Re-walking the
+        // chain whenever the depth changes would exhaust the evaluation budget before the last condition.
+        val conditions =
+            wrappers.flatMap { wrapper ->
+                listOf(
+                    """{"properties": [${flagEvaluatesTo("flag-149", "false")}], "rollout_percentage": 100}""",
+                    """{"properties": [${flagEvaluatesTo(wrapper.key, "false")}], "rollout_percentage": 100}""",
+                )
+            } + """{"properties": [${flagEvaluatesTo("healthy", "true")}], "rollout_percentage": 100}"""
+        val root =
+            parse("""{"id": 3000, "key": "root", "active": true, "filters": {"groups": [${conditions.joinToString()}]}}""")
+        val context = FlagEvaluationContext("user-123", null, emptyMap(), null, null, null)
+        val flags = (chain + wrappers + leaf + healthy + root).associateBy { it.key }
+
+        assertEquals(true, evaluator.computeFlag(root, context, emptyMap(), flags, mutableMapOf()))
+        assertTrue(context.dependencyEvaluations <= 1_000, "evaluations: ${context.dependencyEvaluations}")
+    }
+
+    @Test
     fun `a healthy dependent resolves in a bulk evaluation next to a chain deeper than the limit`() {
         // Definitions aren't ordered dependencies-first: the chain's top comes first, unrelated flags are
         // interleaved with it, and the healthy dependent comes last.
