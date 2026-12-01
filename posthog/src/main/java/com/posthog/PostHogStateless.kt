@@ -689,8 +689,8 @@ public open class PostHogStateless protected constructor(
         private const val GROUP_IDENTIFY = "\$groupidentify"
 
         // Strict allowlist for minimal $feature_flag_called events, defined by the cross-SDK
-        // contract: everything not listed is stripped, including registered super properties, the
-        // static and dynamic context envelope, and the $feature_flag_bootstrapped_* /
+        // contract: everything not listed is stripped, including other registered super properties,
+        // the rest of the context envelope, and the $feature_flag_bootstrapped_* /
         // $used_bootstrap_value fields this SDK otherwise sets. The list follows the shared
         // contract, so it may include properties this SDK does not set yet (e.g. locally_evaluated,
         // set only by posthog-server).
@@ -712,6 +712,41 @@ public open class PostHogStateless protected constructor(
                 "\$window_id",
                 "\$lib",
                 "\$lib_version",
+                // The sessions table takes a session's initial OS, device type and attribution from
+                // its first event, and a flag call can be that first event. Ingestion copies $os_name
+                // into $os. The attribution keys are present only when the app registered them as
+                // super properties.
+                "\$os_name",
+                "\$os_version",
+                "\$device_type",
+                "\$app_version",
+                "\$referring_domain",
+                "utm_source",
+                "utm_medium",
+                "utm_campaign",
+                "utm_content",
+                "utm_term",
+                "gad_source",
+                "mc_cid",
+                "gclid",
+                "gclsrc",
+                "dclid",
+                "gbraid",
+                "wbraid",
+                "fbclid",
+                "msclkid",
+                "twclid",
+                "li_fat_id",
+                "igshid",
+                "ttclid",
+                "rdt_cid",
+                "epik",
+                "qclid",
+                "sccid",
+                "oppref",
+                "bfcid",
+                "irclid",
+                "_kx",
             )
 
         private val apiKeys = mutableSetOf<String>()

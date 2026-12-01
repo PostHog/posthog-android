@@ -587,6 +587,10 @@ internal class PostHogTest {
                 "\$session_id",
                 "\$lib",
                 "\$lib_version",
+                "\$os_name",
+                "\$os_version",
+                "\$device_type",
+                "\$app_version",
             )
         assertEquals(expectedKeys, theEvent.properties!!.keys)
 
@@ -597,6 +601,86 @@ internal class PostHogTest {
         assertEquals(2, theEvent.properties!!["\$feature_flag_version"])
         assertEquals("No matching condition set", theEvent.properties!!["\$feature_flag_reason"])
         assertEquals("171d83c3-4ac2-4bff-961d-efe3a0c3539c", theEvent.properties!!["\$feature_flag_request_id"])
+
+        sut.close()
+    }
+
+    @Test
+    fun `minimal feature flag called event keeps registered session attribution properties`() {
+        val file = File("src/test/resources/json/basic-flags-minimal-flag-called-events.json")
+        val responseFlagsApi = file.readText()
+
+        val http =
+            mockHttp(
+                response =
+                    MockResponse()
+                        .setBody(responseFlagsApi),
+            )
+        http.enqueue(
+            MockResponse()
+                .setBody(""),
+        )
+        val url = http.url("/")
+
+        val sut =
+            getSut(
+                url.toString(),
+                preloadFeatureFlags = false,
+                context = TestPostHogContext(),
+            )
+
+        // posthog-js MINIMAL_FLAG_CALLED_EVENT_CAMPAIGN_PROPERTIES plus \$referring_domain
+        val attributionKeys =
+            listOf(
+                "\$referring_domain",
+                "utm_source",
+                "utm_medium",
+                "utm_campaign",
+                "utm_content",
+                "utm_term",
+                "gad_source",
+                "mc_cid",
+                "gclid",
+                "gclsrc",
+                "dclid",
+                "gbraid",
+                "wbraid",
+                "fbclid",
+                "msclkid",
+                "twclid",
+                "li_fat_id",
+                "igshid",
+                "ttclid",
+                "rdt_cid",
+                "epik",
+                "qclid",
+                "sccid",
+                "oppref",
+                "bfcid",
+                "irclid",
+                "_kx",
+            )
+        attributionKeys.forEach { sut.register(it, "value-$it") }
+        sut.register("\$referrer", "https://example.com/full/path")
+
+        sut.reloadFeatureFlags()
+
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+
+        // remove from the http queue
+        http.takeRequest()
+
+        assertFalse(sut.getFeatureFlag("IAmInactive") as Boolean)
+
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val request = http.takeRequest()
+        val content = request.body.unGzip()
+        val batch = serializer.deserialize<PostHogBatchEvent>(content.reader())
+
+        val properties = batch.batch.first().properties!!
+        attributionKeys.forEach { assertEquals("value-$it", properties[it], "missing $it") }
+        assertFalse(properties.containsKey("\$referrer"))
 
         sut.close()
     }
