@@ -14,6 +14,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * Early-access features: the person's opt-in in `$feature_enrollment/<flag key>` decides the flag
@@ -291,6 +292,32 @@ internal class FeatureEnrollmentTest {
                 """.trimIndent(),
             )
         assertEquals(true, computeTopLevel(root, chain + root))
+    }
+
+    @Test
+    fun `a deep chain reached again from shorter paths resolves with linear work`() {
+        // Each flag depends on the previous flag, or else the one before it, above a leaf that matches. The long
+        // paths run out of depth, and the same flags are reached again from shorter paths.
+        val count = 160
+        val flags =
+            (0 until count).map { i ->
+                val conditions =
+                    when (i) {
+                        0 -> """[{"properties": [], "rollout_percentage": 100}]"""
+                        1 -> """[{"properties": [${chained("flag-0", "flag-0")}], "rollout_percentage": 100}]"""
+                        else ->
+                            """[{"properties": [${chained("flag-${i - 1}", "flag-${i - 1}")}], "rollout_percentage": 100},
+                                {"properties": [${chained("flag-${i - 2}", "flag-${i - 2}")}], "rollout_percentage": 100}]"""
+                    }
+                parse("""{"id": $i, "key": "flag-$i", "active": true, "filters": {"groups": $conditions}}""")
+            }
+        val context = FlagEvaluationContext("user-123", null, emptyMap(), null, null, null)
+
+        val value = evaluator.computeFlag(flags.last(), context, emptyMap(), flags.associateBy { it.key }, mutableMapOf())
+
+        assertEquals(true, value)
+        // A flag that ran out of depth is evaluated again only from a shorter path, not once per path.
+        assertTrue(context.dependencyEvaluations <= 5_000, "evaluations: ${context.dependencyEvaluations}")
     }
 
     @Test(timeout = 30_000)

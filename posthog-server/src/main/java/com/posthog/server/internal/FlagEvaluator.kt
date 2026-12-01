@@ -1961,9 +1961,9 @@ internal class FlagEvaluator(
     }
 
     /**
-     * Computes the dependency [depFlagKey] and caches its result, or its failure as null, unless it was
-     * cut off on this path by the depth limit, a cycle or the evaluation budget: a shallower reference
-     * later in the same evaluation must still be able to resolve it.
+     * Computes the dependency [depFlagKey] and caches its result, or its failure as null. A failure caused
+     * by a cycle isn't cached. A failure caused by the depth limit or the evaluation budget is remembered
+     * with the depth the flag was reached at, so only a shallower reference evaluates it again.
      */
     private fun computeDependency(
         depFlagKey: String,
@@ -1978,28 +1978,39 @@ internal class FlagEvaluator(
                     "Cannot evaluate flag dependency '$depFlagKey' - flag not found in local flags",
                     PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION,
                 )
-        val cutOff =
+        val entryDepth = context.dependencyDepth
+        // A malformed chain that leads back to a flag being evaluated can't recurse.
+        if (depFlagKey in context.inProgressFlags) {
+            context.cycleHits++
+            throw InconclusiveMatchException(
+                "Flag dependency '$depFlagKey' leads back to itself",
+                PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
+            )
+        }
+        val depthCutOff =
             when {
-                // A malformed chain that leads back to a flag being evaluated can't recurse.
-                depFlagKey in context.inProgressFlags -> "Flag dependency '$depFlagKey' leads back to itself"
-                // Deeper chains are inconclusive, so a long chain can't exhaust the stack.
-                context.dependencyDepth >= MAX_DEPENDENCY_DEPTH ->
+                // A flag that ran out of depth runs out again when reached at the same depth or deeper.
+                context.depthFailures[depFlagKey]?.let { entryDepth >= it } == true ||
+                    // Deeper chains are inconclusive, so a long chain can't exhaust the stack.
+                    entryDepth >= MAX_DEPENDENCY_DEPTH ->
                     "Flag dependency chain for '$depFlagKey' is deeper than $MAX_DEPENDENCY_DEPTH"
                 context.dependencyEvaluations >= MAX_DEPENDENCY_EVALUATIONS ->
                     "Evaluated more than $MAX_DEPENDENCY_EVALUATIONS flag dependencies"
                 else -> null
             }
-        if (cutOff != null) {
-            context.pathDependentFailures++
-            throw InconclusiveMatchException(cutOff, PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY)
+        if (depthCutOff != null) {
+            context.depthLimitHits++
+            throw InconclusiveMatchException(depthCutOff, PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY)
         }
 
         context.dependencyEvaluations++
-        val pathDependentFailuresBefore = context.pathDependentFailures
+        val cycleHitsBefore = context.cycleHits
+        val depthLimitHitsBefore = context.depthLimitHits
         context.dependencyDepth++
         try {
             val value = computeFlag(depFlag, context, cohortProperties, flagsByKey, evaluationCache)
-            if (context.pathDependentFailures == pathDependentFailuresBefore) {
+            // A resolved flag is cached even when a deeper branch below it ran out of depth.
+            if (context.cycleHits == cycleHitsBefore) {
                 evaluationCache[depFlagKey] = value
             }
             return value
@@ -2008,8 +2019,15 @@ internal class FlagEvaluator(
                     PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
                 )
         } catch (e: InconclusiveMatchException) {
-            if (context.pathDependentFailures == pathDependentFailuresBefore) {
-                evaluationCache[depFlagKey] = null
+            if (context.cycleHits == cycleHitsBefore) {
+                if (context.depthLimitHits == depthLimitHitsBefore) {
+                    evaluationCache[depFlagKey] = null
+                } else {
+                    val known = context.depthFailures[depFlagKey]
+                    if (known == null || entryDepth < known) {
+                        context.depthFailures[depFlagKey] = entryDepth
+                    }
+                }
             }
             throw InconclusiveMatchException(
                 "Cannot evaluate flag dependency '$depFlagKey': ${e.message}",

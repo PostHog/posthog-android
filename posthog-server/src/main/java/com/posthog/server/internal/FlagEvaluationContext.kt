@@ -23,9 +23,15 @@ internal class FlagEvaluationContext(
     /** How many flag dependencies this evaluation has computed, bounded since path-dependent results aren't cached. */
     var dependencyEvaluations: Int = 0
 
+    /** How many times a cycle cut off a dependency. A result computed while this grew isn't cached. */
+    var cycleHits: Int = 0
+
+    /** How many times the depth limit or the evaluation budget cut off a dependency. */
+    var depthLimitHits: Int = 0
+
     /**
-     * How many times a dependency was cut off by the depth limit, a cycle or the evaluation budget. A
-     * result computed while this grew depends on the path that reached it, so it isn't cached.
+     * The shallowest depth at which a flag ran out of depth or budget below it. Only a shallower path
+     * evaluates it again, so the work stays linear.
      */
-    var pathDependentFailures: Int = 0
+    val depthFailures: MutableMap<String, Int> = mutableMapOf()
 }
