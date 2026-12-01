@@ -393,6 +393,175 @@ internal class FeatureEnrollmentTest {
         assertEquals(true, computeWithDepthLimit(2, root, listOf(a, b, c, root)))
     }
 
+    @Test
+    fun `a depth-limited fallback value isn't reused at a deeper depth within the limit`() {
+        val d = parse("""{"id": 1, "key": "d", "active": true, "filters": {$everyone}}""")
+        // b is "b1" when d resolves, and falls back to "b2" when d is too deep on the path that reached b.
+        val b =
+            parse(
+                """
+                {"id": 2, "key": "b", "active": true, "filters": {
+                  "groups": [
+                    {"properties": [${flagEvaluatesTo("d", "true")}], "rollout_percentage": 100, "variant": "b1"},
+                    {"properties": [], "rollout_percentage": 100, "variant": "b2"}
+                  ],
+                  "multivariate": {"variants": [{"key": "b1", "rollout_percentage": 50}, {"key": "b2", "rollout_percentage": 50}]}}}
+                """.trimIndent(),
+            )
+        val x = dependentFlag("x", flagEvaluatesTo("b", "\"b2\""))
+        val p1 = dependentFlag("p1", flagEvaluatesTo("x", "false"))
+        val p2 = dependentFlag("p2", flagEvaluatesTo("x", "true"))
+        val p3 = dependentFlag("p3", flagEvaluatesTo("p2", "true"))
+        // With a depth limit of 3, x is true at depth 1 only because d was cut off below b. Through p3 and p2, x is
+        // reached at depth 2, where b itself is cut off, so x and root are inconclusive.
+        val root =
+            parse(
+                """
+                {"id": 10, "key": "root", "active": true, "filters": {"groups": [
+                  {"properties": [${flagEvaluatesTo("p1", "true")}], "rollout_percentage": 100},
+                  {"properties": [${flagEvaluatesTo("p3", "true")}], "rollout_percentage": 100}
+                ]}}
+                """.trimIndent(),
+            )
+
+        val error =
+            assertFailsWith<InconclusiveMatchException> {
+                computeWithDepthLimit(3, root, listOf(d, b, x, p1, p2, p3, root))
+            }
+        assertEquals(PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY, error.reason)
+    }
+
+    @Test
+    fun `a depth-limited fallback value isn't reused past the depth limit`() {
+        val d = parse("""{"id": 1, "key": "d", "active": true, "filters": {$everyone}}""")
+        val x =
+            parse(
+                """
+                {"id": 2, "key": "x", "active": true, "filters": {
+                  "groups": [
+                    {"properties": [${flagEvaluatesTo("d", "true")}], "rollout_percentage": 100, "variant": "a"},
+                    {"properties": [], "rollout_percentage": 100, "variant": "b"}
+                  ],
+                  "multivariate": {"variants": [{"key": "a", "rollout_percentage": 50}, {"key": "b", "rollout_percentage": 50}]}}}
+                """.trimIndent(),
+            )
+        val p1 = dependentFlag("p1", flagEvaluatesTo("x", "\"a\""))
+        val r = dependentFlag("r", flagEvaluatesTo("x", "\"b\""))
+        val q = dependentFlag("q", flagEvaluatesTo("r", "true"))
+        // With a depth limit of 2, x falls back to "b" at depth 1, then is reached through q and r at the limit.
+        val root =
+            parse(
+                """
+                {"id": 10, "key": "root", "active": true, "filters": {"groups": [
+                  {"properties": [${flagEvaluatesTo("p1", "true")}], "rollout_percentage": 100},
+                  {"properties": [${flagEvaluatesTo("q", "true")}], "rollout_percentage": 100}
+                ]}}
+                """.trimIndent(),
+            )
+
+        val error =
+            assertFailsWith<InconclusiveMatchException> {
+                computeWithDepthLimit(2, root, listOf(d, x, p1, r, q, root))
+            }
+        assertEquals(PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY, error.reason)
+    }
+
+    @Test
+    fun `a flag whose own later condition caches a cut-off tail resolves on the next reference`() {
+        val c = parse("""{"id": 1, "key": "c", "active": true, "filters": {$everyone}}""")
+        val b = dependentFlag("b", flagEvaluatesTo("c", "true"))
+        // With a depth limit of 2, a's first condition runs out of depth at c, its second caches c without matching,
+        // and it falls back. Reached again at the same depth, a now resolves to "v1".
+        val a =
+            parse(
+                """
+                {"id": 3, "key": "a", "active": true, "filters": {
+                  "groups": [
+                    {"properties": [${flagEvaluatesTo("b", "true")}], "rollout_percentage": 100, "variant": "v1"},
+                    {"properties": [${flagEvaluatesTo("c", "false")}], "rollout_percentage": 100, "variant": "v2"},
+                    {"properties": [], "rollout_percentage": 100, "variant": "fallback"}
+                  ],
+                  "multivariate": {"variants": [
+                    {"key": "v1", "rollout_percentage": 34},
+                    {"key": "v2", "rollout_percentage": 33},
+                    {"key": "fallback", "rollout_percentage": 33}
+                  ]}}}
+                """.trimIndent(),
+            )
+        val root =
+            parse(
+                """
+                {"id": 4, "key": "root", "active": true, "filters": {"groups": [
+                  {"properties": [${flagEvaluatesTo("a", "\"other\"")}], "rollout_percentage": 100},
+                  {"properties": [${flagEvaluatesTo("a", "\"v1\"")}], "rollout_percentage": 100}
+                ]}}
+                """.trimIndent(),
+            )
+
+        assertEquals(true, computeWithDepthLimit(2, root, listOf(c, b, a, root)))
+    }
+
+    /** flag-0 matches everyone, and each flag-i above it depends on flag-(i - 1). */
+    private fun linearChain(length: Int): List<FlagDefinition> =
+        (0 until length).map { i ->
+            val conditions = if (i == 0) "[]" else "[${chained("flag-${i - 1}", "flag-${i - 1}")}]"
+            parse(
+                """{"id": $i, "key": "flag-$i", "active": true,
+                   "filters": {"groups": [{"properties": $conditions, "rollout_percentage": 100}]}}""",
+            )
+        }
+
+    @Test
+    fun `caching unrelated flags doesn't re-walk a chain that ran out of depth`() {
+        val chain = linearChain(150)
+        val unrelated =
+            (0 until 120).map { i -> parse("""{"id": ${1000 + i}, "key": "unrelated-$i", "active": true, "filters": {$noOne}}""") }
+        val leaf = parse("""{"id": 2000, "key": "leaf", "active": true, "filters": {$everyone}}""")
+        val healthy = dependentFlag("healthy", flagEvaluatesTo("leaf", "true"))
+        // Each unrelated flag is cached between two references to the chain, which ran out of depth. Re-walking the
+        // chain each time would exhaust the evaluation budget before the last condition reaches healthy.
+        val conditions =
+            unrelated.flatMap { flag ->
+                listOf(
+                    """{"properties": [${flagEvaluatesTo("flag-149", "true")}], "rollout_percentage": 100}""",
+                    """{"properties": [${flagEvaluatesTo(flag.key, "true")}], "rollout_percentage": 100}""",
+                )
+            } + """{"properties": [${flagEvaluatesTo("healthy", "true")}], "rollout_percentage": 100}"""
+        val root =
+            parse("""{"id": 3000, "key": "root", "active": true, "filters": {"groups": [${conditions.joinToString()}]}}""")
+        val context = FlagEvaluationContext("user-123", null, emptyMap(), null, null, null)
+        val flags = (chain + unrelated + leaf + healthy + root).associateBy { it.key }
+
+        assertEquals(true, evaluator.computeFlag(root, context, emptyMap(), flags, mutableMapOf()))
+        assertTrue(context.dependencyEvaluations <= 300, "evaluations: ${context.dependencyEvaluations}")
+    }
+
+    @Test
+    fun `a healthy dependent resolves in a bulk evaluation next to a chain deeper than the limit`() {
+        // Definitions aren't ordered dependencies-first: the chain's top comes first, unrelated flags are
+        // interleaved with it, and the healthy dependent comes last.
+        val chain =
+            (0 until 150).reversed().map { i ->
+                val conditions = if (i == 0) "[]" else "[${flagEvaluatesTo("flag-${i - 1}", "true")}]"
+                """{"id": $i, "key": "flag-$i", "active": true,
+                   "filters": {"groups": [{"properties": $conditions, "rollout_percentage": 100}]}}"""
+            }
+        val unrelated = (0 until 150).map { i -> """{"id": ${1000 + i}, "key": "unrelated-$i", "active": true, "filters": {$noOne}}""" }
+        val healthy =
+            """
+            {"id": 2001, "key": "healthy", "active": true, "filters": {"groups": [
+              {"properties": [${flagEvaluatesTo("leaf", "true")}], "rollout_percentage": 100}
+            ]}}
+            """.trimIndent()
+        val leaf = """{"id": 2000, "key": "leaf", "active": true, "filters": {$everyone}}"""
+        val definitions = chain.zip(unrelated).flatMap { (link, other) -> listOf(link, other) } + healthy + leaf
+
+        val (values, unresolved) = evaluateAll(*definitions.toTypedArray())
+
+        assertEquals(true, values["healthy"])
+        assertEquals(PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY, unresolved["flag-149"])
+    }
+
     @Test(timeout = 30_000)
     fun `the number of dependency evaluations is bounded`() {
         // Each flag reads the one below it twice, so without caching cut-off results the work doubles per level.
