@@ -30,8 +30,21 @@ internal class FlagEvaluationContext(
     var depthLimitHits: Int = 0
 
     /**
-     * The shallowest depth at which a flag ran out of depth or budget below it. Only a shallower path
-     * evaluates it again, so the work stays linear.
+     * Results of flags computed while the depth limit or the budget cut off a dependency below them. Such
+     * a result, a value or a failure, holds only on paths like the one that reached it, so it's kept out
+     * of the evaluation cache.
      */
-    val depthFailures: MutableMap<String, Int> = mutableMapOf()
+    val depthLimitedResults: MutableMap<String, DepthLimitedResult> = mutableMapOf()
 }
+
+/**
+ * A flag result computed while the depth limit or the budget cut off a dependency below it: [value], or
+ * [failure] when the flag was inconclusive. It's reused only from [entryDepth] or deeper, while the
+ * evaluation cache still has [cacheSize] entries: a shallower path or a newly cached flag can change it.
+ */
+internal class DepthLimitedResult(
+    val entryDepth: Int,
+    val cacheSize: Int,
+    val value: Any?,
+    val failure: InconclusiveMatchException?,
+)

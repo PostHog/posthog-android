@@ -320,6 +320,79 @@ internal class FeatureEnrollmentTest {
         assertTrue(context.dependencyEvaluations <= 5_000, "evaluations: ${context.dependencyEvaluations}")
     }
 
+    private fun computeWithDepthLimit(
+        maxDependencyDepth: Int,
+        flag: FlagDefinition,
+        flags: List<FlagDefinition>,
+    ): Any? =
+        FlagEvaluator(config, maxDependencyDepth = maxDependencyDepth).computeFlag(
+            flag,
+            FlagEvaluationContext("user-123", null, emptyMap(), null, null, null),
+            emptyMap(),
+            flags.associateBy { it.key },
+            mutableMapOf(),
+        )
+
+    private fun flagEvaluatesTo(
+        key: String,
+        value: String,
+    ): String =
+        """{"key": "$key", "type": "flag", "operator": "flag_evaluates_to", "value": $value,
+           "dependency_chain": ["$key"]}"""
+
+    @Test
+    fun `a fallback variant reached past the depth limit isn't reused by a shallower reference`() {
+        val d = parse("""{"id": 1, "key": "d", "active": true, "filters": {$everyone}}""")
+        // x is "a" when d resolves, and falls back to "b" when d is too deep on the path that reached x.
+        val x =
+            parse(
+                """
+                {"id": 2, "key": "x", "active": true, "filters": {
+                  "groups": [
+                    {"properties": [${flagEvaluatesTo("d", "true")}], "rollout_percentage": 100, "variant": "a"},
+                    {"properties": [], "rollout_percentage": 100, "variant": "b"}
+                  ],
+                  "multivariate": {"variants": [{"key": "a", "rollout_percentage": 50}, {"key": "b", "rollout_percentage": 50}]}}}
+                """.trimIndent(),
+            )
+        val p1 = dependentFlag("p1", flagEvaluatesTo("x", "\"c\""))
+        // With a depth limit of 2, t reaches x through p1 first, too deep for d, then directly, within the limit.
+        val t =
+            parse(
+                """
+                {"id": 4, "key": "t", "active": true, "filters": {"groups": [
+                  {"properties": [${flagEvaluatesTo("p1", "true")}], "rollout_percentage": 100},
+                  {"properties": [${flagEvaluatesTo("x", "\"a\"")}], "rollout_percentage": 100}
+                ]}}
+                """.trimIndent(),
+            )
+        val flags = listOf(d, x, p1, t)
+
+        assertEquals("a", computeWithDepthLimit(2, x, flags))
+        assertEquals(true, computeWithDepthLimit(2, t, flags))
+    }
+
+    @Test
+    fun `a chain that ran out of depth resolves at the same depth once its tail is cached`() {
+        val c = parse("""{"id": 1, "key": "c", "active": true, "filters": {$everyone}}""")
+        val b = dependentFlag("b", flagEvaluatesTo("c", "true"))
+        val a = dependentFlag("a", flagEvaluatesTo("b", "true"))
+        // The first condition runs out of depth at c, the second caches c without matching, and the third
+        // reaches a again at the same depth, now within the limit.
+        val root =
+            parse(
+                """
+                {"id": 4, "key": "root", "active": true, "filters": {"groups": [
+                  {"properties": [${flagEvaluatesTo("a", "true")}], "rollout_percentage": 100},
+                  {"properties": [${flagEvaluatesTo("c", "false")}], "rollout_percentage": 100},
+                  {"properties": [${flagEvaluatesTo("a", "true")}], "rollout_percentage": 100}
+                ]}}
+                """.trimIndent(),
+            )
+
+        assertEquals(true, computeWithDepthLimit(2, root, listOf(a, b, c, root)))
+    }
+
     @Test(timeout = 30_000)
     fun `the number of dependency evaluations is bounded`() {
         // Each flag reads the one below it twice, so without caching cut-off results the work doubles per level.
