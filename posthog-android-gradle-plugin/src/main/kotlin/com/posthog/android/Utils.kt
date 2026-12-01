@@ -249,7 +249,9 @@ internal fun isPostHogCliInstalled(
     if (executable.contains('/') || executable.contains('\\')) {
         return File(executable).isRunnableFile(isWindows)
     }
-    val names = if (isWindows) listOf("$executable.exe", "$executable.cmd") else listOf(executable)
+    // A name that already ends in an extension, such as posthog-cli.exe, is looked up as it is.
+    val hasExtension = listOf(".exe", ".cmd", ".bat").any { executable.endsWith(it, ignoreCase = true) }
+    val names = if (isWindows && !hasExtension) listOf("$executable.exe", "$executable.cmd") else listOf(executable)
     return pathValue(environment)
         ?.split(File.pathSeparator)
         ?.any { dir -> dir.isNotEmpty() && names.any { File(dir, it).isRunnableFile(isWindows) } }
@@ -282,6 +284,30 @@ private const val CMD_UNSAFE_CHARACTERS = "&|<>^%!\"\r\n"
 
 /** The first of [values] that cmd would not pass on unchanged, or null when all are safe. */
 internal fun firstUnsafeForCmd(values: List<String>): String? = values.firstOrNull { value -> value.any { it in CMD_UNSAFE_CHARACTERS } }
+
+/**
+ * Why cmd would not run [executable] with [args] as given, or null when it would or when they do
+ * not run through cmd. Besides the operators in [firstUnsafeForCmd], ProcessBuilder quotes a path
+ * with a space and any argument that is empty or holds one. With more than two quotes on the line,
+ * `cmd /c` removes the first and the last, which leaves the path unquoted.
+ */
+internal fun cmdProblem(
+    executable: String,
+    args: List<String>,
+    isWindows: Boolean = Os.isFamily(Os.FAMILY_WINDOWS),
+): String? {
+    if (!runsThroughCmd(executable, isWindows)) {
+        return null
+    }
+    firstUnsafeForCmd(listOf(executable) + args)?.let {
+        return "posthog-cli runs through cmd here, and cmd would not pass on \"$it\" unchanged."
+    }
+    if (executable.contains(' ') && args.any { it.isEmpty() || it.contains(' ') || it.contains('\t') }) {
+        return "posthog-cli runs through cmd here, and cmd cannot start \"$executable\", whose path has " +
+            "a space, with an argument that has a space."
+    }
+    return null
+}
 
 internal fun resolveNodeExecutable(
     environment: Map<String, String> = System.getenv(),

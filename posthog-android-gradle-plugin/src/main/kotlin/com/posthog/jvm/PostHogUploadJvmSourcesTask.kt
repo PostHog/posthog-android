@@ -2,6 +2,8 @@ package com.posthog.jvm
 
 import com.posthog.android.CMD_UNSAFE_HINT
 import com.posthog.android.PostHogCliExecTask
+import com.posthog.android.PostHogCliOutput
+import com.posthog.android.cmdProblem
 import com.posthog.android.isPostHogCliInstalled
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
@@ -12,13 +14,15 @@ import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
+import java.io.IOException
 import java.nio.charset.Charset
 
 /**
  * Uploads the application's sources with `posthog-cli jvm upload`, and writes the id they were
  * uploaded under, and the id of the build's release, into `posthog-meta.properties` in
- * [outputDirectory]. The plugin adds that directory to the `main` resources, so every archive of
- * the application carries the ids of the sources it was built from and of its release. The PostHog
+ * [outputDirectory]. The plugin adds that directory to the outputs of the `main` source set, so
+ * every archive of the application carries the ids of the sources it was built from and of its
+ * release. The PostHog
  * server SDK reads the file at startup, sends the first id on every exception frame, and sends the
  * release id with every exception.
  */
@@ -127,17 +131,29 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             skipOrFail("[PostHog] posthog-cli was not found$INSTALL_HINT")
             return
         }
+        // The help probe runs through cmd too, so an unsafe path must stop before it.
+        val helpArguments = listOf("jvm", "upload", "--help")
+        cmdProblem(executable, helpArguments)?.let {
+            skipOrFail("[PostHog] $it $CMD_UNSAFE_HINT")
+            return
+        }
         // A posthog-cli from before `jvm upload` exits with an error on the unknown subcommand,
         // which would fail the build even when the upload is optional.
-        val help = queryPostHogCli(executable, listOf("jvm", "upload", "--help"))
-        if (help == null || !help.contains("--skip-without-credentials")) {
-            skipOrFail("[PostHog] posthog-cli ($executable) is too old: it has no jvm upload command$UPDATE_HINT")
+        val help =
+            try {
+                queryPostHogCli(executable, helpArguments)
+            } catch (e: IOException) {
+                skipOrFail("[PostHog] Could not run posthog-cli ($executable): ${e.message}$INSTALL_HINT")
+                return
+            }
+        jvmUploadProblem(executable, help)?.let {
+            skipOrFail(it)
             return
         }
 
         uploadRoots = sourceRootsToUpload()
-        argumentUnsafeForCmd(executable)?.let {
-            skipOrFail("[PostHog] posthog-cli runs through cmd here, and cmd would not pass on \"$it\" unchanged. $CMD_UNSAFE_HINT")
+        cmdProblemWithArguments(executable)?.let {
+            skipOrFail("[PostHog] $it $CMD_UNSAFE_HINT")
             return
         }
 
@@ -186,6 +202,24 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             args.add("--release-version")
             args.add(it)
         }
+    }
+
+    /** Why [help], the output of `jvm upload --help`, shows that the CLI cannot run the upload. */
+    private fun jvmUploadProblem(
+        executable: String,
+        help: PostHogCliOutput,
+    ): String? {
+        logger.debug("[PostHog] posthog-cli jvm upload --help exited with ${help.exitCode}:\n${help.output}")
+        if (help.exitCode == 0 && help.output.contains("--skip-without-credentials")) {
+            return null
+        }
+        // How clap rejects a subcommand or an option it does not know.
+        if (help.exitCode == 0 || "unrecognized subcommand" in help.output || "unexpected argument" in help.output) {
+            return "[PostHog] posthog-cli ($executable) is too old: it has no jvm upload command$UPDATE_HINT"
+        }
+        val firstLine = help.output.trim().lineSequence().firstOrNull().orEmpty()
+        return "[PostHog] Could not run posthog-cli ($executable): it exited with code ${help.exitCode}" +
+            (if (firstLine.isEmpty()) "" else ": $firstLine") + INSTALL_HINT
     }
 
     private fun reasonToSkipOptionalUpload(): String? =

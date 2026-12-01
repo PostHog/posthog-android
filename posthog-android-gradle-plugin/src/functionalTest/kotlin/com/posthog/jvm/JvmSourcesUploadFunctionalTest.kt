@@ -140,14 +140,19 @@ internal class JvmSourcesUploadFunctionalTest(
         )
     }
 
-    /** Runs the build with CI set to [ci], or unset when it is null, and no other CI variable. */
+    /**
+     * Runs the build with CI set to [ci], or unset when it is null, and no other CI variable.
+     * [pathPrefix] goes before the PATH entries.
+     */
     private fun runner(
         vararg arguments: String,
         ci: String? = "true",
+        pathPrefix: File? = null,
     ): GradleRunner {
         val environment = System.getenv().toMutableMap()
         listOf("CI", "JENKINS_URL", "TF_BUILD", "TEAMCITY_VERSION", "CODEBUILD_BUILD_ID").forEach { environment.remove(it) }
         ci?.let { environment["CI"] = it }
+        pathPrefix?.let { environment["PATH"] = "${it.absolutePath}${File.pathSeparator}${environment["PATH"].orEmpty()}" }
         return GradleRunner.create()
             .withProjectDir(projectDir.root)
             .withEnvironment(environment)
@@ -350,6 +355,60 @@ internal class JvmSourcesUploadFunctionalTest(
         runner("jar").build()
 
         assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties"))
+    }
+
+    @Test
+    fun `a build whose compileJava reads processResources has no task cycle`() {
+        setUpProject()
+        // Spring Boot's setup for additional configuration metadata.
+        File(root, "build.gradle").appendText("\ntasks.named('compileJava') { inputs.files(tasks.named('processResources')) }\n")
+
+        val result = runner("jar").build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":uploadPostHogJvmSources")?.outcome)
+        assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties"))
+    }
+
+    @Test
+    fun `a blank cliExecutable looks for posthog-cli on PATH`() {
+        setUpProject()
+        val bin = File(root, "bin").apply { mkdirs() }
+        File(root, "fake-posthog-cli").copyTo(File(bin, "posthog-cli")).setExecutable(true)
+        File(root, "build.gradle").writeText(
+            File(root, "build.gradle").readText().replace(Regex("cliExecutable = '.*'"), ""),
+        )
+
+        val result = runner("jar", "-Pposthog.cliExecutable=   ", pathPrefix = bin).build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":uploadPostHogJvmSources")?.outcome)
+        assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties"))
+    }
+
+    @Test
+    fun `a CLI that cannot start skips the upload, and fails only when the upload is required`() {
+        setUpProject()
+        File(root, "fake-posthog-cli").writeText("#!/nonexistent/interpreter\n")
+
+        val skipped = runner("jar").build()
+
+        assertEquals(TaskOutcome.SUCCESS, skipped.task(":uploadPostHogJvmSources")?.outcome)
+        assertTrue(skipped.output.contains("Could not run posthog-cli"), skipped.output)
+        assertNull(jarEntry("posthog-meta.properties"))
+
+        val required = runner("jar", "-Pposthog.requireUpload=true").buildAndFail()
+
+        assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
+    }
+
+    @Test
+    fun `a CLI that exits with an error on the help probe is not called too old`() {
+        setUpProject()
+        File(root, "fake-posthog-cli").writeText("#!/bin/sh\necho 'env: node: No such file or directory' >&2\nexit 127\n")
+
+        val skipped = runner("jar").build()
+
+        assertTrue(skipped.output.contains("exited with code 127: env: node: No such file or directory"), skipped.output)
+        assertFalse(skipped.output.contains("too old"), skipped.output)
     }
 
     @Test

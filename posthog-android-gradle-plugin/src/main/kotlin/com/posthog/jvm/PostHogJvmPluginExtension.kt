@@ -12,8 +12,8 @@ import org.gradle.api.provider.Property
  * }
  * ```
  *
- * Each value also reads a Gradle property, for example `-Pposthog.requireUpload=true`, when the
- * build script does not set it.
+ * Each value except [additionalSourceDirs] also reads a Gradle property, for example
+ * `-Pposthog.requireUpload=true`, when the build script does not set it.
  */
 public abstract class PostHogJvmPluginExtension {
     /**
@@ -36,7 +36,10 @@ public abstract class PostHogJvmPluginExtension {
      */
     public abstract val requireUpload: Property<Boolean>
 
-    /** The release the build belongs to. Exceptions from the build report it. Defaults to the project name. */
+    /**
+     * The release the build belongs to. Exceptions from the build report it. Defaults to the
+     * project name. Gradle property: `posthog.releaseName`.
+     */
     public abstract val releaseName: Property<String>
 
     /**
@@ -56,7 +59,8 @@ public abstract class PostHogJvmPluginExtension {
     /**
      * More source directories to upload with the `main` source set, for example those of the
      * other modules of a multi-module build. The SDK sends one id per application, so code from
-     * another module shows source code only when its sources are part of this upload.
+     * another module shows source code only when its sources are part of this upload. Only the
+     * build script sets it.
      */
     public abstract val additionalSourceDirs: ConfigurableFileCollection
 }

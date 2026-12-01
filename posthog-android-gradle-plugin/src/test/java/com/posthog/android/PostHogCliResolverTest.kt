@@ -242,6 +242,19 @@ internal class PostHogCliResolverTest {
         return launcher
     }
 
+    @Test
+    fun `finds a bare exe or cmd name on the Windows PATH`() {
+        val pathDirectory = temporaryFolder.newFolder("windows-bin")
+        createExecutable(File(pathDirectory, "posthog-cli.exe"))
+        createExecutable(File(pathDirectory, "posthog-cli.cmd"))
+        val environment = mapOf("Path" to pathDirectory.absolutePath)
+
+        assertTrue(isPostHogCliInstalled("posthog-cli.exe", environment, isWindows = true))
+        assertTrue(isPostHogCliInstalled("posthog-cli.cmd", environment, isWindows = true))
+        assertTrue(isPostHogCliInstalled("posthog-cli", environment, isWindows = true))
+        assertFalse(isPostHogCliInstalled("posthog-cli.bat", environment, isWindows = true))
+    }
+
     private fun createExecutable(file: File): File = createLauncherFile(file, executable = true)
 
     private fun createLauncherFile(

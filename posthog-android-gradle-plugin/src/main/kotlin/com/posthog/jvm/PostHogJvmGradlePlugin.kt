@@ -25,7 +25,7 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
         val extension = project.extensions.create("posthog", PostHogJvmPluginExtension::class.java)
         extension.skip.convention(booleanGradleProperty(providers, "posthog.skip"))
         extension.requireUpload.convention(booleanGradleProperty(providers, "posthog.requireUpload"))
-        extension.releaseName.convention(project.name)
+        extension.releaseName.convention(providers.gradleProperty("posthog.releaseName").orElse(project.name))
         extension.releaseVersion.convention(providers.gradleProperty("posthog.releaseVersion"))
         extension.cliExecutable.convention(providers.gradleProperty("posthog.cliExecutable"))
 
@@ -44,6 +44,9 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
             val compileJava = project.tasks.named(main.compileJavaTaskName, JavaCompile::class.java)
             val upload =
                 project.tasks.register(UPLOAD_TASK_NAME, PostHogUploadJvmSourcesTask::class.java) {
+                    // As the Android upload tasks do, so that a posthog-cli in the root project's
+                    // node_modules is found from every module.
+                    workingDir(project.rootDir)
                     // allJava also holds the Kotlin, Groovy and Scala directories of the source
                     // set. Resources stay out: they hold this task's own output. compileJava
                     // writes the sources that annotation processors generate, such as MapStruct
@@ -72,10 +75,16 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
                     )
                     resolvePostHogDotenvFile(project)?.let { postHogDotenvFile.set(it) }
                 }
-            // Every archive and image of the application packages the main resources: jar,
-            // bootJar, shadowJar, war, Jib and the application distribution.
-            main.resources.srcDir(upload.flatMap { it.outputDirectory })
+            // An extra output of the main source set, not a resource directory: the upload runs
+            // after compileJava, and a build whose compileJava reads processResources, as Spring
+            // Boot's configuration processor setup does, would otherwise have a task cycle. jar,
+            // bootJar, shadowJar, war, the application distribution, test and run all take the
+            // main output.
+            main.output.dir(mapOf("builtBy" to upload), upload.flatMap { it.outputDirectory })
 
+            project.pluginManager.withPlugin("com.google.cloud.tools.jib") {
+                project.afterEvaluate { warnWhenJibLeavesOutTheMetaFile(project) }
+            }
             project.pluginManager.withPlugin("java-library") {
                 upload.configure { javaLibrary.set(true) }
             }
@@ -107,6 +116,22 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
         }
     }
 
+    // Jib's default exploded mode copies only the classes and resources directories of the main
+    // source set. Its packaged mode copies the jar, which holds every output.
+    private fun warnWhenJibLeavesOutTheMetaFile(project: Project) {
+        val jib = project.extensions.findByName("jib") ?: return
+        val mode =
+            runCatching { jib.javaClass.getMethod("getContainerizingMode").invoke(jib) as? String }
+                .getOrNull()
+        if (mode != "packaged") {
+            project.logger.warn(
+                "[PostHog] Jib's exploded mode leaves posthog-meta.properties out of the image in " +
+                    "${project.path}, so its exceptions show no source code. Set " +
+                    "jib { containerizingMode = \"packaged\" }.",
+            )
+        }
+    }
+
     private fun booleanGradleProperty(
         providers: ProviderFactory,
         name: String,
@@ -118,6 +143,11 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
         executable: String,
     ): String {
         val trimmed = executable.trim()
+        // A blank value, such as -Pposthog.cliExecutable="$POSTHOG_CLI" with the variable unset,
+        // means no value.
+        if (trimmed.isEmpty()) {
+            return POSTHOG_CLI_DEFAULT_EXECUTABLE
+        }
         if (!trimmed.contains('/') && !trimmed.contains('\\')) {
             return trimmed
         }

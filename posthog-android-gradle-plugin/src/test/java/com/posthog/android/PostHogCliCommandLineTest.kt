@@ -53,4 +53,28 @@ internal class PostHogCliCommandLineTest {
             postHogCliCommandLine("C:\\posthog-cli.exe", listOf("--release-version", "v1&whoami"), isWindows = true),
         )
     }
+
+    @Test
+    fun `refuses a cmd executable path that cmd would run or expand`() {
+        val unsafeExecutable = "C:\\work\\R&D\\posthog-cli.cmd"
+        val error =
+            assertFailsWith<GradleException> {
+                postHogCliCommandLine(unsafeExecutable, listOf("jvm", "upload", "--help"), isWindows = true)
+            }
+        assertTrue(error.message!!.contains(unsafeExecutable), error.message)
+        assertTrue(error.message!!.contains("posthog-cli.exe"), error.message)
+    }
+
+    @Test
+    fun `refuses a cmd executable path with a space next to an argument with a space`() {
+        val spaced = "C:\\Users\\Jane Doe\\npm\\posthog-cli.cmd"
+        assertFailsWith<GradleException> {
+            postHogCliCommandLine(spaced, listOf("--source", "C:\\Users\\Jane Doe\\src"), isWindows = true)
+        }
+        assertEquals(
+            listOf("cmd", "/c", spaced, "jvm", "upload", "--help"),
+            postHogCliCommandLine(spaced, listOf("jvm", "upload", "--help"), isWindows = true),
+        )
+        assertNull(cmdProblem(spaced, listOf("--source", "C:\\Users\\Jane Doe\\src"), isWindows = false))
+    }
 }

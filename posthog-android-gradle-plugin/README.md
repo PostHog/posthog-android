@@ -9,7 +9,7 @@ This build publishes two Gradle plugins in one artifact, `com.posthog:posthog-an
 
 Uploads your application's Java and Kotlin sources to PostHog, so error tracking shows the source code around each frame of the exceptions your app captures.
 
-The `uploadPostHogJvmSources` task runs [`posthog-cli`](https://github.com/PostHog/posthog/tree/master/cli) `jvm upload`. The CLI bundles the sources, uploads them under an id derived from their content, and writes that id and the id of the build's release into `posthog-meta.properties`. The plugin adds the file to the `main` resources, so every archive and image of the application carries it: `jar`, `bootJar`, `shadowJar`, `war`, Jib, and the application distribution. At startup, [`posthog-server`](../posthog-server) reads the file. It sends the first id on every exception frame, and PostHog looks up the uploaded sources by it. It sends the release id with every exception, and PostHog reports that release.
+The `uploadPostHogJvmSources` task runs [`posthog-cli`](https://github.com/PostHog/posthog/tree/master/cli) `jvm upload`. The CLI bundles the sources, uploads them under an id derived from their content, and writes that id and the id of the build's release into `posthog-meta.properties`. The plugin adds the file to the outputs of the `main` source set, so every archive of the application carries it: `jar`, `bootJar`, `shadowJar`, `war`, and the application distribution. For a Jib image, set `jib { containerizingMode = "packaged" }`: Jib's default exploded mode copies only the classes and resources directories, and the plugin warns when it finds that mode. At startup, [`posthog-server`](../posthog-server) reads the file. It sends the first id on every exception frame, and PostHog looks up the uploaded sources by it. It sends the release id with every exception, and PostHog reports that release.
 
 A build of unchanged code reuses the existing upload and sends no source files, also in a new release. Changed code gets a new id and a new upload. The task rewrites or deletes the file on every build, so it always matches the code that was compiled and the release it belongs to.
 
@@ -45,7 +45,7 @@ plugins {
 }
 ```
 
-The upload task runs after `compileJava` and before `processResources`, so it runs in `build`, `jar`, `bootJar`, `test` and `run`. Only a CI build uploads by default, as described in [When it uploads](#when-it-uploads).
+The upload task runs after `compileJava`, and every task that takes the `main` output runs it, such as `build`, `jar`, `bootJar`, `test` and `run`. Only a CI build uploads by default, as described in [When it uploads](#when-it-uploads).
 
 The upload includes the `main` source set and the sources that annotation processors such as MapStruct generate. When `compileJava` reads Java sources in an encoding other than UTF-8 (`options.encoding`), the plugin uploads UTF-8 copies, so non-ASCII characters show correctly. Line numbers stay the same.
 
@@ -93,10 +93,10 @@ posthog {
 |---|---|---|---|
 | `skip` | `posthog.skip` | `false` | Skip the upload. |
 | `requireUpload` | `posthog.requireUpload` | `false` | Upload from every build, also outside CI and in a `java-library` project, and fail the build when the upload can't run. |
-| `releaseName` | none | the project name | The release the build belongs to. |
+| `releaseName` | `posthog.releaseName` | the project name | The release the build belongs to. |
 | `releaseVersion` | `posthog.releaseVersion` | the git commit | The version of that release. Set it to `project.version.toString()` if you bump the project version on every release. |
-| `cliExecutable` | `posthog.cliExecutable` | found automatically | Path to `posthog-cli`, relative to the project. Without it, the plugin checks `PATH`, then the common install locations. |
-| `additionalSourceDirs` | none | none | More source directories to upload with the `main` source set. |
+| `cliExecutable` | `posthog.cliExecutable` | found automatically | Path to `posthog-cli`, relative to the project. Without it, or when it is blank, the plugin checks `PATH`, then the common install locations. |
+| `additionalSourceDirs` | none, set it in the build script | none | More source directories to upload with the `main` source set. |
 
 ### What it doesn't cover yet
 
