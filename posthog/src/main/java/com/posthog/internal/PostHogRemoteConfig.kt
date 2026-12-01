@@ -125,7 +125,8 @@ public class PostHogRemoteConfig(
     private var isFeatureFlagsLoaded = false
 
     // Bumped by clear(), so a cache hydration that read the previous identity's flags before a reset
-    // doesn't commit them after it. Guarded by featureFlagsLock.
+    // doesn't commit them after it. Written under featureFlagsLock.
+    @Volatile
     private var featureFlagsGeneration = 0
 
     // Whether a /flags response has been received this session. In-memory and reset each launch
@@ -235,7 +236,6 @@ public class PostHogRemoteConfig(
         val exposures: List<LinkedFlagExposure>,
     )
 
-    // generation is featureFlagsGeneration read with the flags the exposures came from.
     private class LinkedFlagReport(
         val exposures: List<LinkedFlagExposure>,
         val generation: Int,
@@ -250,6 +250,7 @@ public class PostHogRemoteConfig(
     private fun isRecordingActive(
         featureFlags: Map<String, Any>,
         sessionRecording: Map<String, Any?>,
+        triggerGroups: PostHogTriggerGroupsConfig?,
     ): RecordingDecision {
         var recordingActive = true
         var flagKey: String? = null
@@ -295,17 +296,17 @@ public class PostHogRemoteConfig(
         // is also a valid check but since we cannot check the value of the flag,
         // we consider session replay is active
 
-        val exposures =
+        val linkedFlagExposures =
             if (flagKey != null && flagValue != null) listOf(LinkedFlagExposure(flagKey, flagValue)) else emptyList()
+        val flagLegExposures = triggerGroups?.let { triggerGroupFlagLegExposures(it, featureFlags) }.orEmpty()
 
-        return RecordingDecision(recordingActive, exposures)
+        return RecordingDecision(recordingActive, linkedFlagExposures + flagLegExposures)
     }
 
-    // The provider runs app code (beforeSend) that can reset(): stop once the flags the report read
-    // belong to a previous identity, so no later exposure goes out under the new one.
+    // The provider runs app code (beforeSend) that can reset(): stop once the report's flags belong to a previous identity.
     private fun reportLinkedFlagExposures(report: LinkedFlagReport) {
         for (exposure in report.exposures) {
-            if (synchronized(featureFlagsLock) { featureFlagsGeneration } != report.generation) return
+            if (featureFlagsGeneration != report.generation) return
             featureFlagCalledProvider.onFeatureFlagCalled(exposure.key, exposure.value)
         }
     }
@@ -689,10 +690,8 @@ public class PostHogRemoteConfig(
                     // path already holds it (reentrant); the /config path holds only remoteConfigLock,
                     // so this is load-bearing there.
                     synchronized(featureFlagsLock) {
-                        val currentFlags = this.featureFlags ?: mapOf()
-                        val decision = isRecordingActive(currentFlags, decisionConfig)
-                        val exposures = decision.exposures + triggerGroups?.let { triggerGroupFlagLegExposures(it, currentFlags) }.orEmpty()
-                        report = LinkedFlagReport(exposures, featureFlagsGeneration)
+                        val decision = isRecordingActive(this.featureFlags ?: mapOf(), decisionConfig, triggerGroups)
+                        report = LinkedFlagReport(decision.exposures, featureFlagsGeneration)
                         sessionReplayLinkedFlagConfigured = decisionConfig["linkedFlag"] != null
                         sessionReplayFlagActive = decision.active
                     }
@@ -1309,10 +1308,9 @@ public class PostHogRemoteConfig(
                     sessionReplayLinkedFlagConfigured = decisionConfig["linkedFlag"] != null
                     val details = preferences.getValue(FLAGS) as? Map<*, *>
                     val successfulFlags = flags?.filterKeys { !isFailedFlag(details?.get(it)) }.orEmpty()
-                    val decision = isRecordingActive(successfulFlags, decisionConfig)
+                    val decision = isRecordingActive(successfulFlags, decisionConfig, triggerGroups)
                     sessionReplayFlagActive = decision.active
-                    val exposures = decision.exposures + triggerGroups?.let { triggerGroupFlagLegExposures(it, successfulFlags) }.orEmpty()
-                    linkedFlagReport = LinkedFlagReport(exposures, featureFlagsGeneration)
+                    linkedFlagReport = LinkedFlagReport(decision.exposures, featureFlagsGeneration)
 
                     config.snapshotEndpoint = sessionRecording["endpoint"] as? String
                         ?: config.snapshotEndpoint

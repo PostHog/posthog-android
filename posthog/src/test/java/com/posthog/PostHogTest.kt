@@ -5849,7 +5849,7 @@ internal class PostHogTest {
         sut.reloadFeatureFlags()
         remoteConfigExecutor.awaitExecution()
 
-        assertEquals(1, flagCalled.size)
+        assertEquals(listOf<Any?>("4535-funnel-bar-viz"), flagCalled.map { it.properties?.get("\$feature_flag") })
     }
 
     @Test
