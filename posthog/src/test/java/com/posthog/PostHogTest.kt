@@ -5825,6 +5825,34 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `a reset during a v2 flag leg report stops the other legs of that pass`() {
+        val http = linkedFlagFlagsServer()
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(SESSION_REPLAY, v2FlagLegRecording("4535-funnel-bar-viz", "session-replay-flag"))
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        lateinit var sut: PostHogInterface
+        sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                integration = PostHogSessionReplayHandlerFake(true),
+                cachePreferences = cachePreferences,
+                beforeSend = { event ->
+                    if (event.event == "\$feature_flag_called") {
+                        flagCalled.add(event)
+                        if (flagCalled.size == 1) sut.reset()
+                    }
+                    event
+                },
+            )
+
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.awaitExecution()
+
+        assertEquals(1, flagCalled.size)
+    }
+
+    @Test
     fun `v1 linkedFlag next to v2 groups sends no feature flag called event for the linkedFlag`() {
         val events =
             featureFlagCalledEventsAfterReloads(
