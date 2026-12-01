@@ -1,13 +1,18 @@
 package com.posthog.server
 
+import com.google.gson.Gson
+import com.posthog.PostHogOnFeatureFlags
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 /**
  * Experiment holdouts evaluated locally (sdk-specs local-feature-flag-evaluator, "Experiment
@@ -242,6 +247,43 @@ internal class PostHogHoldoutTest {
             assertEquals(false, all.getFlag("needs-control"))
             assertEquals(true, postHog.getFeatureFlag("user-1", "needs-holdout"))
             assertEquals(0, dispatcher.flagsRequests.get())
+        }
+    }
+
+    @Test
+    fun `a holdout survives a cache provider that stores definitions with default Gson`() {
+        val definitions =
+            """{"flags": [${holdoutFlag(holdout(100))}], "group_type_mapping": {}, "cohorts": {}}"""
+        // Default Gson reads every JSON number as a Double, so the holdout id is written back as 727.0.
+        val cached = Gson().toJson(Gson().fromJson(definitions, Map::class.java))
+
+        @Suppress("UNCHECKED_CAST")
+        val provider =
+            object : PostHogBlockingFlagDefinitionCacheProvider() {
+                override fun getFlagDefinitionsBlocking(): Map<String, Any?> = Gson().fromJson(cached, Map::class.java) as Map<String, Any?>
+
+                override fun shouldFetchFlagDefinitionsBlocking(): Boolean = false
+
+                override fun onFlagDefinitionsReceivedBlocking(data: Map<String, Any?>) {}
+            }
+        val mockServer = MockWebServer()
+        mockServer.start()
+        val loaded = CountDownLatch(1)
+        val config =
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                .host(mockServer.url("/").toString())
+                .localEvaluation(true)
+                .flagDefinitionCacheProvider(provider)
+                .sendFeatureFlagEvent(false)
+                .build()
+        config.onFeatureFlags = PostHogOnFeatureFlags { loaded.countDown() }
+        val postHog = PostHog.with(config)
+        try {
+            assertTrue(loaded.await(5, TimeUnit.SECONDS))
+            assertEquals("holdout-727", postHog.evaluateFlags("user-5", localOnly()).getFlag("checkout"))
+        } finally {
+            postHog.close()
+            mockServer.shutdown()
         }
     }
 

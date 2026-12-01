@@ -406,6 +406,24 @@ public class PostHogLocalEvaluationModelsTest {
         assertNull(holdout("""{"id": null, "exclusion_percentage": 50}"""))
         assertNull(holdout("""{"id": "7", "exclusion_percentage": 50}"""))
         assertNull(holdout("""{"id": 7.5, "exclusion_percentage": 50}"""))
+        assertNull(holdout("""{"id": 1e30, "exclusion_percentage": 50}"""))
+    }
+
+    @Test
+    public fun testFlagHoldoutAcceptsAnIntegralIdWrittenAsADecimal() {
+        val serializer = PostHogSerializer(com.posthog.PostHogConfig("test"))
+
+        fun holdout(value: String): FlagHoldout? {
+            val json =
+                """{"flags": [{"id": 1, "name": "f", "key": "f", "active": true, "version": 1,
+                  "filters": {"groups": [], "holdout": $value}}]}"""
+            return serializer.deserialize<LocalEvaluationResponse>(java.io.StringReader(json)).flags!!.single().filters.holdout
+        }
+
+        // A cache that decodes JSON numbers as doubles writes the id 727 back as 727.0.
+        assertEquals(727L, holdout("""{"id": 727.0, "exclusion_percentage": 100}""")?.id)
+        assertEquals(727L, holdout("""{"id": 7.27e2, "exclusion_percentage": 100}""")?.id)
+        assertNull(holdout("""{"id": 727.5, "exclusion_percentage": 100}"""))
     }
 
     @Test
