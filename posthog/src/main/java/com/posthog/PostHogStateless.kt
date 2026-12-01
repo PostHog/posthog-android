@@ -713,9 +713,9 @@ public open class PostHogStateless protected constructor(
                 "\$lib",
                 "\$lib_version",
                 // The sessions table takes a session's initial OS, device type and attribution from
-                // its first event, and a flag call can be that first event. Ingestion copies $os_name
-                // into $os. The attribution keys are present only when the app registered them as
-                // super properties.
+                // its first event. A flag call can be that first event. Ingestion copies $os_name into
+                // $os. The attribution keys are present only when the app registered them as super
+                // properties.
                 "\$os_name",
                 "\$os_version",
                 "\$device_type",

@@ -674,11 +674,7 @@ internal class PostHogTest {
 
         queueExecutor.shutdownAndAwaitTermination()
 
-        val request = http.takeRequest()
-        val content = request.body.unGzip()
-        val batch = serializer.deserialize<PostHogBatchEvent>(content.reader())
-
-        val properties = batch.batch.first().properties!!
+        val properties = firstBatchEvent(http).properties!!
         attributionKeys.forEach { assertEquals("value-$it", properties[it], "missing $it") }
         assertFalse(properties.containsKey("\$referrer"))
 
