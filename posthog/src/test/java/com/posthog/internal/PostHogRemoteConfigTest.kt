@@ -3930,7 +3930,7 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
-    fun `v2 flag leg is not reported at preload`() {
+    fun `v2 flag leg is reported at preload`() {
         preferences.setValue(SESSION_REPLAY, flagLegConfig("session-replay-flag"))
         preferences.setValue(FEATURE_FLAGS, mapOf("session-replay-flag" to true))
         val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
@@ -3941,7 +3941,7 @@ internal class PostHogRemoteConfigTest {
                 featureFlagCalledProvider = { key, value -> calls.add(key to value) },
             )
 
-        assertTrue(calls.isEmpty())
+        assertEquals(listOf<Pair<String, Any?>>("session-replay-flag" to true), calls.toList())
 
         sut.clear()
     }

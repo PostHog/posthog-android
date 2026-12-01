@@ -1295,7 +1295,8 @@ public class PostHogRemoteConfig(
                     val successfulFlags = flags?.filterKeys { !isFailedFlag(details?.get(it)) }.orEmpty()
                     val decision = isRecordingActive(successfulFlags, decisionConfig)
                     sessionReplayFlagActive = decision.active
-                    linkedFlagExposures = decision.exposures
+                    linkedFlagExposures =
+                        decision.exposures + triggerGroups?.let { triggerGroupFlagLegExposures(it, successfulFlags) }.orEmpty()
 
                     config.snapshotEndpoint = sessionRecording["endpoint"] as? String
                         ?: config.snapshotEndpoint
