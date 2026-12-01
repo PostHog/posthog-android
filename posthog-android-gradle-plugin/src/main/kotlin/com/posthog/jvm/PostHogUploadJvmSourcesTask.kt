@@ -64,10 +64,32 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
     @get:Input
     public abstract val skip: Property<Boolean>
 
+    /** Whether the build runs in CI. Without [requireUpload], only a CI build uploads. */
+    @get:Input
+    public abstract val ci: Property<Boolean>
+
+    @get:Input
+    public abstract val offline: Property<Boolean>
+
+    /**
+     * Whether the project applies `java-library` without a plugin that packages an application.
+     * The SDK reads the first `posthog-meta.properties` on the classpath, so a library's file can
+     * replace the application's.
+     */
+    @get:Input
+    public abstract val javaLibrary: Property<Boolean>
+
+    @get:Input
+    public abstract val packagesApplication: Property<Boolean>
+
     init {
         description = "Uploads the application's sources to PostHog, so exceptions show source code"
         requireUpload.convention(false)
         skip.convention(false)
+        ci.convention(false)
+        offline.convention(false)
+        javaLibrary.convention(false)
+        packagesApplication.convention(false)
         // The file holds the release id, and the default release version is the git commit,
         // which is no input of this task. Without credentials the task uploads nothing, and a
         // later build with credentials must still upload. posthog-cli checks with the server and
@@ -93,6 +115,12 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             logger.info("[PostHog] Skipping the source upload: none of the source directories exist")
             return
         }
+        if (!requireUpload.get()) {
+            reasonToSkipOptionalUpload()?.let {
+                logger.lifecycle("[PostHog] Skipping the source upload: $it. Set posthog.requireUpload to upload anyway.")
+                return
+            }
+        }
 
         val executable = resolvePostHogCli(warnWhenMissing = false)
         if (!isPostHogCliInstalled(executable, taskEnvironment())) {
@@ -113,7 +141,21 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             return
         }
 
-        runPostHogCli(executable)
+        isIgnoreExitValue = true
+        try {
+            runPostHogCli(executable)
+        } catch (e: Exception) {
+            skipOrFail("[PostHog] Could not run posthog-cli ($executable): ${e.message}")
+            return
+        }
+        val exitValue = executionResult.get().exitValue
+        if (exitValue != 0) {
+            // posthog-cli writes the file only after a successful upload, but an id from a failed
+            // run must never ship.
+            metaProperties.delete()
+            skipOrFail("[PostHog] posthog-cli exited with code $exitValue.")
+            return
+        }
 
         if (!metaProperties.isFile) {
             if (requireUpload.get()) {
@@ -145,6 +187,16 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             args.add(it)
         }
     }
+
+    private fun reasonToSkipOptionalUpload(): String? =
+        when {
+            !ci.get() -> "this is not a CI build"
+            offline.get() -> "Gradle runs offline"
+            javaLibrary.get() && !packagesApplication.get() ->
+                "the project applies java-library, so it is a library. Upload its sources from " +
+                    "the application module with additionalSourceDirs"
+            else -> null
+        }
 
     private fun skipOrFail(message: String) {
         if (requireUpload.get()) {

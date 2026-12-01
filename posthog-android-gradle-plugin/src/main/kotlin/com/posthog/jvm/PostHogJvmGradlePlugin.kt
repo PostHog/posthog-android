@@ -63,6 +63,8 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
                     releaseVersion.set(extension.releaseVersion)
                     requireUpload.set(extension.requireUpload)
                     skip.set(extension.skip)
+                    ci.set(isCiBuild(providers))
+                    offline.set(project.gradle.startParameter.isOffline)
                     postHogExecutable.set(
                         extension.cliExecutable
                             .map { resolveAgainst(projectDir, it) }
@@ -73,6 +75,15 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
             // Every archive and image of the application packages the main resources: jar,
             // bootJar, shadowJar, war, Jib and the application distribution.
             main.resources.srcDir(upload.flatMap { it.outputDirectory })
+
+            project.pluginManager.withPlugin("java-library") {
+                upload.configure { javaLibrary.set(true) }
+            }
+            for (id in APPLICATION_PLUGIN_IDS) {
+                project.pluginManager.withPlugin(id) {
+                    upload.configure { packagesApplication.set(true) }
+                }
+            }
         }
 
         project.afterEvaluate {
@@ -82,6 +93,17 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
                         "project applies no Java or Kotlin JVM plugin.",
                 )
             }
+        }
+    }
+
+    // Most CI services set CI. The others are recognized by a variable of their own.
+    private fun isCiBuild(providers: ProviderFactory): Provider<Boolean> {
+        val ci =
+            providers.environmentVariable("CI")
+                .map { it.isNotBlank() && !it.trim().equals("false", ignoreCase = true) && it.trim() != "0" }
+                .orElse(false)
+        return CI_SERVICE_VARIABLES.fold(ci) { isCi, name ->
+            isCi.zip(providers.environmentVariable(name).map { it.isNotBlank() }.orElse(false)) { a, b -> a || b }
         }
     }
 
@@ -105,5 +127,22 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
 
     internal companion object {
         const val UPLOAD_TASK_NAME: String = "uploadPostHogJvmSources"
+
+        private val CI_SERVICE_VARIABLES = listOf("JENKINS_URL", "TF_BUILD", "TEAMCITY_VERSION", "CODEBUILD_BUILD_ID")
+
+        // Plugins that package a deployable application, so a java-library project with one of
+        // them is an application.
+        private val APPLICATION_PLUGIN_IDS =
+            listOf(
+                "application",
+                "war",
+                "org.springframework.boot",
+                "com.gradleup.shadow",
+                "com.github.johnrengelman.shadow",
+                "io.ktor.plugin",
+                "io.quarkus",
+                "io.micronaut.application",
+                "com.google.cloud.tools.jib",
+            )
     }
 }

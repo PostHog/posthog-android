@@ -69,8 +69,8 @@ internal class JvmSourcesUploadFunctionalTest(
     /**
      * Writes the build. [cliBehavior] is "upload" (writes posthog-meta.properties into the
      * --meta-out directory, as an upload does), "nothing" (exits 0 and writes nothing, as a run
-     * without credentials does) or "old" (rejects the jvm subcommand, as a posthog-cli from before
-     * jvm upload does). Except for "old", the CLI answers the plugin's help probe without logging.
+     * without credentials does), "fail" (writes the file, then exits with an error) or "old"
+     * (rejects the jvm subcommand, as a posthog-cli from before jvm upload does). Except for "old", the CLI answers the plugin's help probe without logging.
      */
     private fun setUpProject(
         plugins: String = "id 'java'",
@@ -99,9 +99,13 @@ internal class JvmSourcesUploadFunctionalTest(
             |  fi
             |  prev="${'$'}arg"
             |done
-            |if [ '$cliBehavior' = 'upload' ]; then
+            |if [ '$cliBehavior' = 'upload' ] || [ '$cliBehavior' = 'fail' ]; then
             |  mkdir -p "${'$'}meta"
             |  printf 'io.posthog.proguard.mapid=fake-id\n' > "${'$'}meta/posthog-meta.properties"
+            |fi
+            |if [ '$cliBehavior' = 'fail' ]; then
+            |  echo 'error: PostHog returned 503' >&2
+            |  exit 3
             |fi
             """.trimMargin() + "\n",
         )
@@ -136,11 +140,20 @@ internal class JvmSourcesUploadFunctionalTest(
         )
     }
 
-    private fun runner(vararg arguments: String): GradleRunner =
-        GradleRunner.create()
+    /** Runs the build with CI set to [ci], or unset when it is null, and no other CI variable. */
+    private fun runner(
+        vararg arguments: String,
+        ci: String? = "true",
+    ): GradleRunner {
+        val environment = System.getenv().toMutableMap()
+        listOf("CI", "JENKINS_URL", "TF_BUILD", "TEAMCITY_VERSION", "CODEBUILD_BUILD_ID").forEach { environment.remove(it) }
+        ci?.let { environment["CI"] = it }
+        return GradleRunner.create()
             .withProjectDir(projectDir.root)
+            .withEnvironment(environment)
             .apply { gradleVersion?.let { withGradleVersion(it) } }
             .withArguments(*arguments, "--configuration-cache", "--stacktrace")
+    }
 
     private fun jarEntry(name: String): String? =
         ZipFile(File(root, "build/libs/demo-app.jar")).use { jar ->
@@ -276,6 +289,67 @@ internal class JvmSourcesUploadFunctionalTest(
         assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
         assertTrue(required.output.contains("did not write"), required.output)
         assertFalse(cliLog.readLines().last().contains("--skip-without-credentials"))
+    }
+
+    @Test
+    fun `a failed upload ships no id, and fails the build only when the upload is required`() {
+        setUpProject(cliBehavior = "fail")
+
+        val optional = runner("jar").build()
+
+        assertEquals(TaskOutcome.SUCCESS, optional.task(":uploadPostHogJvmSources")?.outcome)
+        assertTrue(optional.output.contains("posthog-cli exited with code 3"), optional.output)
+        assertNull(jarEntry("posthog-meta.properties"))
+
+        val required = runner("jar", "-Pposthog.requireUpload=true").buildAndFail()
+
+        assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
+        assertTrue(required.output.contains("posthog-cli exited with code 3"), required.output)
+    }
+
+    @Test
+    fun `a build outside CI skips the upload unless the upload is required`() {
+        setUpProject()
+        runner("jar").build()
+        assertTrue(jarEntry("posthog-meta.properties") != null)
+
+        val local = runner("jar", ci = null).build()
+
+        assertTrue(local.output.contains("this is not a CI build"), local.output)
+        assertNull(jarEntry("posthog-meta.properties"))
+        assertEquals(1, cliLog.readLines().size)
+
+        runner("jar", ci = "false").build()
+        assertEquals(1, cliLog.readLines().size)
+
+        runner("jar", "-Pposthog.requireUpload=true", ci = null).build()
+
+        assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties"))
+    }
+
+    @Test
+    fun `an offline build skips the upload`() {
+        setUpProject()
+
+        val offline = runner("jar", "--offline").build()
+
+        assertTrue(offline.output.contains("Gradle runs offline"), offline.output)
+        assertFalse(cliLog.exists())
+    }
+
+    @Test
+    fun `a java-library project skips the upload unless it packages an application`() {
+        setUpProject(plugins = "id 'java-library'")
+
+        val library = runner("jar").build()
+
+        assertTrue(library.output.contains("so it is a library"), library.output)
+        assertFalse(cliLog.exists())
+
+        setUpProject(plugins = "id 'java-library'\n    id 'application'")
+        runner("jar").build()
+
+        assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties"))
     }
 
     @Test

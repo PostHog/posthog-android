@@ -26,12 +26,13 @@ public abstract class PostHogJvmPluginExtension {
     public abstract val skip: Property<Boolean>
 
     /**
-     * Fails the build when posthog-cli is missing or has no jvm upload command, or PostHog
-     * credentials are missing. By default the upload is skipped with a warning instead, so that
-     * builds on machines without PostHog set up keep working. Set it in CI, so that a missing token
-     * fails the build instead of shipping a build whose exceptions show no source code. A failed
-     * upload fails the build either way.
-     * Gradle property: `posthog.requireUpload`. Off by default.
+     * Makes the upload required. By default only a CI build uploads, and not offline or in a
+     * `java-library` project, so local builds do not upload work in progress or need the network.
+     * When posthog-cli or PostHog credentials are missing, or the upload fails, the plugin warns
+     * and the build goes on without an id. With this set, every build uploads, also outside CI,
+     * and each of those problems fails the build. Set it in the build that deploys the
+     * application, for example in a Dockerfile, so that it never ships a build whose exceptions
+     * show no source code. Gradle property: `posthog.requireUpload`. Off by default.
      */
     public abstract val requireUpload: Property<Boolean>
 
