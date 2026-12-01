@@ -3,22 +3,24 @@ package com.posthog.maven;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import org.apache.maven.execution.DefaultMavenExecutionRequest;
-import org.apache.maven.execution.DefaultMavenExecutionResult;
-import org.apache.maven.execution.MavenSession;
-import org.apache.maven.execution.ProjectDependencyGraph;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import javax.xml.parsers.DocumentBuilderFactory;
 import org.apache.maven.model.Build;
 import org.apache.maven.model.Plugin;
 import org.apache.maven.model.PluginExecution;
@@ -30,6 +32,9 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.NodeList;
 
 public class UploadSourcesMojoTest {
     @Rule public TemporaryFolder temp = new TemporaryFolder();
@@ -37,7 +42,7 @@ public class UploadSourcesMojoTest {
     private File basedir;
     private File argsFile;
     private File classes;
-    private UploadSourcesMojo mojo;
+    private TestMojo mojo;
 
     @Before
     public void setUp() throws IOException {
@@ -51,7 +56,7 @@ public class UploadSourcesMojoTest {
         build.setOutputDirectory(new File(basedir, "target/classes").getAbsolutePath());
         project.getModel().setBuild(build);
 
-        mojo = new UploadSourcesMojo();
+        mojo = new TestMojo();
         mojo.project = project;
         mojo.environment = Collections.singletonMap("CI", "true");
         mojo.releaseName = "demo-app";
@@ -272,7 +277,7 @@ public class UploadSourcesMojoTest {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
         mojo.cliExecutable = fakeCli(0, true).getAbsolutePath();
-        mojo.session = session(true, Collections.<MavenProject>emptyList());
+        mojo.offline = true;
 
         mojo.execute();
 
@@ -287,7 +292,7 @@ public class UploadSourcesMojoTest {
         mojo.cliExecutable = fakeCli(0, true).getAbsolutePath();
         MavenProject app = new MavenProject();
         app.setArtifactId("demo-app");
-        mojo.session = session(false, Collections.singletonList(app));
+        mojo.dependents = Collections.singletonList(app);
 
         mojo.execute();
 
@@ -305,7 +310,6 @@ public class UploadSourcesMojoTest {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
         mojo.cliExecutable = fakeCli(0, true).getAbsolutePath();
-        mojo.session = session(false, Collections.<MavenProject>emptyList());
 
         mojo.execute();
 
@@ -625,37 +629,252 @@ public class UploadSourcesMojoTest {
         return cli;
     }
 
-    @SuppressWarnings("deprecation")
-    private static MavenSession session(boolean offline, final List<MavenProject> dependents) {
-        DefaultMavenExecutionRequest request = new DefaultMavenExecutionRequest();
-        request.setOffline(offline);
-        MavenSession session =
-                new MavenSession(null, null, request, new DefaultMavenExecutionResult());
-        session.setProjectDependencyGraph(
-                new ProjectDependencyGraph() {
-                    @Override
-                    public List<MavenProject> getAllProjects() {
-                        return Collections.emptyList();
-                    }
+    @Test
+    public void utf8CopiesSkipTheBuildDirectoryOfAnUnnormalizedRoot() throws Exception {
+        File javaDir = sourceRoot("src/main/java/com/acme");
+        Files.write(
+                new File(javaDir, "App.java").toPath(),
+                "package com.acme;\n// caf\u00e9\nclass App {}\n".getBytes(StandardCharsets.ISO_8859_1));
+        File generated = sourceRoot("target/generated-sources/annotations/com/acme");
+        Files.write(
+                new File(generated, "Gen.java").toPath(),
+                "package com.acme;\nclass Gen {}\n".getBytes(StandardCharsets.ISO_8859_1));
+        File buildDir = new File(basedir, "target");
+        File outDir = new File(buildDir, "posthog/utf8-sources");
 
-                    @Override
-                    public List<MavenProject> getSortedProjects() {
-                        return Collections.emptyList();
-                    }
+        for (File root : Arrays.asList(new File(basedir, "."), new File(basedir, "src/.."))) {
+            List<File> copies =
+                    Utf8Sources.copy(
+                            Collections.singletonList(root), StandardCharsets.ISO_8859_1, outDir, buildDir);
 
-                    @Override
-                    public List<MavenProject> getDownstreamProjects(
-                            MavenProject project, boolean transitive) {
-                        return dependents;
-                    }
+            assertFalse(root.toString(), new File(copies.get(0), "target").exists());
+            assertEquals(
+                    "package com.acme;\n// caf\u00e9\nclass App {}\n",
+                    new String(
+                            Files.readAllBytes(
+                                    new File(copies.get(0), "src/main/java/com/acme/App.java").toPath()),
+                            StandardCharsets.UTF_8));
+        }
+    }
 
-                    @Override
-                    public List<MavenProject> getUpstreamProjects(
-                            MavenProject project, boolean transitive) {
-                        return Collections.emptyList();
-                    }
-                });
-        return session;
+    @Test
+    public void additionalSourceRootsAddToTheDefaultRoots() throws Exception {
+        assumeUnix();
+        File java = sourceRoot("src/main/java");
+        File shared = sourceRoot("../shared/src/main/java");
+        mojo.project.addCompileSourceRoot(java.getAbsolutePath());
+        mojo.additionalSourceRoots = Collections.singletonList(new File(basedir, "../shared/src/main/java"));
+        mojo.cliExecutable = fakeCli(0, true).getAbsolutePath();
+
+        mojo.execute();
+
+        List<String> args = recordedArgs();
+        assertTrue(args.toString(), args.contains(java.getAbsolutePath()));
+        assertTrue(args.toString(), args.contains(shared.toPath().normalize().toString()));
+    }
+
+    @Test
+    public void aConfiguredSourceRootThatDoesNotExistFailsOnlyARequiredUpload() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        File typo = new File(basedir, "src/main/jav");
+        mojo.additionalSourceRoots = Collections.singletonList(typo);
+        mojo.cliExecutable = fakeCli(0, true).getAbsolutePath();
+
+        mojo.execute();
+
+        assertTrue(metaProperties().isFile());
+        assertFalse(recordedArgs().contains(typo.getAbsolutePath()));
+
+        mojo.requireUpload = true;
+        try {
+            mojo.execute();
+            fail("expected a MojoExecutionException");
+        } catch (MojoExecutionException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains(typo + " does not exist"));
+        }
+    }
+
+    @Test
+    public void anUnsetEncodingFallsBackToThePlatformDefault() {
+        Charset windows1252 = Charset.forName("windows-1252");
+
+        assertEquals(windows1252, mojo.sourceEncoding(windows1252));
+        assertEquals(StandardCharsets.UTF_8, mojo.sourceEncoding(StandardCharsets.UTF_8));
+
+        mojo.project.getProperties().setProperty("project.build.sourceEncoding", "UTF-8");
+        assertEquals(StandardCharsets.UTF_8, mojo.sourceEncoding(windows1252));
+    }
+
+    @Test
+    public void aCliThatCannotStartIsNotReportedAsTooOld() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        File cli = new File(temp.getRoot(), "broken-posthog-cli");
+        Files.write(
+                cli.toPath(),
+                "#!/bin/sh\necho 'env: node: No such file or directory' >&2\nexit 127\n"
+                        .getBytes(StandardCharsets.UTF_8));
+        assertTrue(cli.setExecutable(true));
+        mojo.cliExecutable = cli.getAbsolutePath();
+        mojo.requireUpload = true;
+
+        try {
+            mojo.execute();
+            fail("expected a MojoExecutionException");
+        } catch (MojoExecutionException e) {
+            assertTrue(
+                    e.getMessage(),
+                    e.getMessage().contains("exited with code 127: env: node: No such file or directory"));
+            assertFalse(e.getMessage(), e.getMessage().contains("too old"));
+        }
+    }
+
+    @Test
+    public void aRelativeCliExecutableResolvesAgainstTheProject() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        File cli = new File(basedir, "tools/posthog-cli");
+        assertTrue(cli.getParentFile().mkdirs());
+        Files.copy(fakeCli(0, true).toPath(), cli.toPath());
+        assertTrue(cli.setExecutable(true));
+        mojo.cliExecutable = "tools/posthog-cli";
+
+        mojo.execute();
+
+        assertTrue(metaProperties().isFile());
+    }
+
+    @Test
+    public void cmdSplitsAPathWithSpacesOnlyNextToAnotherQuotedArgument() {
+        String spaced = "C:\\Users\\Jane Doe\\npm\\posthog-cli.cmd";
+
+        assertTrue(
+                PostHogCli.cmdSplitsPath(
+                        spaced, Arrays.asList("--source", "C:\\Users\\Jane Doe\\src")));
+        assertTrue(PostHogCli.cmdSplitsPath(spaced, Arrays.asList("--release-version", "")));
+        assertFalse(PostHogCli.cmdSplitsPath(spaced, Arrays.asList("jvm", "upload", "--help")));
+        assertFalse(
+                PostHogCli.cmdSplitsPath(
+                        "C:\\npm\\posthog-cli.cmd",
+                        Arrays.asList("--source", "C:\\Users\\Jane Doe\\src")));
+    }
+
+    @Test
+    public void resolveFindsACliThatNvmInstalledNewestFirst() throws Exception {
+        assumeUnix();
+        File home = temp.newFolder("home");
+        executable(new File(home, ".nvm/versions/node/v18.20.0/bin/posthog-cli"));
+        File newest = executable(new File(home, ".nvm/versions/node/v20.11.1/bin/posthog-cli"));
+
+        assertEquals(newest, PostHogCli.nvmBinaries(home, "posthog-cli").get(0));
+        Assume.assumeTrue(
+                "this machine has posthog-cli in a machine-wide location",
+                !new File("/opt/homebrew/bin/posthog-cli").exists()
+                        && !new File("/usr/local/bin/posthog-cli").exists());
+        assertEquals(newest.getAbsolutePath(), PostHogCli.resolve(null, env(""), home, false));
+    }
+
+    @Test
+    public void resolveOnWindowsAcceptsAQuotedPathEntry() throws Exception {
+        assumeUnix();
+        File home = temp.newFolder("home");
+        File dir = temp.newFolder("Program Files", "posthog");
+        File exe = executable(new File(dir, "posthog-cli.exe"));
+
+        assertEquals(
+                exe.getAbsolutePath(),
+                PostHogCli.resolve(null, env("\"" + dir.getAbsolutePath() + "\""), home, true));
+    }
+
+    @Test
+    public void thePluginDescriptorDeclaresTheGoalAsMavenReadsIt() throws Exception {
+        String jarPath = System.getProperty("posthog.pluginJar");
+        Assume.assumeNotNull(jarPath);
+        Document descriptor;
+        try (JarFile jar = new JarFile(jarPath)) {
+            JarEntry entry = jar.getJarEntry("META-INF/maven/plugin.xml");
+            assertNotNull("the jar has no META-INF/maven/plugin.xml", entry);
+            descriptor =
+                    DocumentBuilderFactory.newInstance()
+                            .newDocumentBuilder()
+                            .parse(jar.getInputStream(entry));
+        }
+        Element plugin = descriptor.getDocumentElement();
+        assertEquals("com.posthog", childText(plugin, "groupId"));
+        assertEquals("posthog-maven-plugin", childText(plugin, "artifactId"));
+        assertEquals("posthog", childText(plugin, "goalPrefix"));
+        // Maven loads the plugin with nothing but its own jar.
+        NodeList dependencies = plugin.getElementsByTagName("dependency");
+        assertEquals(0, dependencies.getLength());
+
+        Element mojo = (Element) plugin.getElementsByTagName("mojo").item(0);
+        assertEquals("upload-sources", childText(mojo, "goal"));
+        assertEquals("process-classes", childText(mojo, "phase"));
+        assertEquals("true", childText(mojo, "threadSafe"));
+
+        Element configuration = (Element) mojo.getElementsByTagName("configuration").item(0);
+        Map<String, String> expressions = new HashMap<>();
+        Map<String, String> defaults = new HashMap<>();
+        NodeList values = configuration.getChildNodes();
+        for (int i = 0; i < values.getLength(); i++) {
+            if (values.item(i) instanceof Element) {
+                Element value = (Element) values.item(i);
+                expressions.put(value.getNodeName(), value.getTextContent());
+                defaults.put(value.getNodeName(), value.getAttribute("default-value"));
+            }
+        }
+        assertEquals("${posthog.skip}", expressions.get("skip"));
+        assertEquals("${posthog.requireUpload}", expressions.get("requireUpload"));
+        assertEquals("${posthog.cliExecutable}", expressions.get("cliExecutable"));
+        assertEquals("${posthog.dotenvFile}", expressions.get("dotenvFile"));
+        assertEquals("${posthog.releaseName}", expressions.get("releaseName"));
+        assertEquals("${posthog.releaseVersion}", expressions.get("releaseVersion"));
+        assertEquals("${project.artifactId}", defaults.get("releaseName"));
+        assertEquals("${project}", defaults.get("project"));
+        assertEquals("${session}", defaults.get("session"));
+
+        List<String> parameters = new ArrayList<>();
+        NodeList names =
+                ((Element) mojo.getElementsByTagName("parameters").item(0))
+                        .getElementsByTagName("name");
+        for (int i = 0; i < names.getLength(); i++) {
+            parameters.add(names.item(i).getTextContent());
+        }
+        assertTrue(
+                parameters.toString(),
+                parameters.containsAll(Arrays.asList("sourceRoots", "additionalSourceRoots")));
+        // The descriptor generator drops anything that looks like an HTML tag, such as
+        // {@code <sourceDirs>}, and keeps the empty Javadoc tag.
+        assertFalse(
+                "a parameter description lost a tag",
+                descriptor.getDocumentElement().getTextContent().contains("{@code }"));
+    }
+
+    private static String childText(Element parent, String name) {
+        NodeList children = parent.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            if (children.item(i) instanceof Element && children.item(i).getNodeName().equals(name)) {
+                return children.item(i).getTextContent().trim();
+            }
+        }
+        return null;
+    }
+
+    /** The mojo with its session checks replaced, because every MavenSession constructor is deprecated. */
+    private static final class TestMojo extends UploadSourcesMojo {
+        boolean offline;
+        List<MavenProject> dependents = Collections.emptyList();
+
+        @Override
+        boolean isOffline() {
+            return offline;
+        }
+
+        @Override
+        List<MavenProject> dependentModules() {
+            return dependents;
+        }
     }
 
     private List<String> recordedArgs() throws IOException {

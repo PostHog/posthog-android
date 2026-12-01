@@ -59,6 +59,19 @@ publishing {
     signing.postHogConfig("maven", this)
 }
 
+// The plugin runs in the JVM of the Maven build, which can be Java 8. --release also rejects a call
+// to an API newer than Java 8, which sourceCompatibility alone lets through.
+tasks.named<JavaCompile>("compileJava") {
+    options.release.set(8)
+}
+
+// The descriptor test reads META-INF/maven/plugin.xml from the jar, as Maven does.
+tasks.named<Test>("test") {
+    val pluginJar = tasks.named<Jar>("jar").flatMap { it.archiveFile }
+    inputs.file(pluginJar)
+    jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Dposthog.pluginJar=${pluginJar.get().asFile}") })
+}
+
 tasks.javadoc {
     if (JavaVersion.current().isJava9Compatible) {
         (options as StandardJavadocDocletOptions).addBooleanOption("html5", true)

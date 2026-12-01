@@ -17,10 +17,11 @@ final class PostHogCli {
 
     /**
      * Returns the posthog-cli to run, or null when none is installed. A configured path is used
-     * verbatim. On Windows, an npm shim counts only when the native binary it starts is found. Otherwise this checks {@code ~/.posthog/posthog-cli} first, the override location
-     * PostHog's Xcode build script also checks first, then PATH, then the common install
-     * locations (Homebrew, the installer script's {@code ~/.cargo/bin}) that a build launched from
-     * an IDE may not have on PATH.
+     * verbatim. On Windows, an npm shim counts only when the native binary it starts is found.
+     * Otherwise this checks {@code ~/.posthog/posthog-cli} first, the override location PostHog's
+     * Xcode build script also checks first, then PATH, then the common install locations
+     * (Homebrew, the installer script's {@code ~/.cargo/bin}, nvm) that a build launched from an
+     * IDE may not have on PATH.
      */
     static String resolve(
             String configured, Map<String, String> environment, File home, boolean isWindows) {
@@ -57,11 +58,13 @@ final class PostHogCli {
         }
 
         List<File> knownLocations =
-                Arrays.asList(
-                        new File("/opt/homebrew/bin/" + DEFAULT_EXECUTABLE),
-                        new File("/usr/local/bin/" + DEFAULT_EXECUTABLE),
-                        new File(home, ".cargo/bin/" + DEFAULT_EXECUTABLE),
-                        new File(home, ".local/bin/" + DEFAULT_EXECUTABLE));
+                new ArrayList<>(
+                        Arrays.asList(
+                                new File("/opt/homebrew/bin/" + DEFAULT_EXECUTABLE),
+                                new File("/usr/local/bin/" + DEFAULT_EXECUTABLE),
+                                new File(home, ".cargo/bin/" + DEFAULT_EXECUTABLE),
+                                new File(home, ".local/bin/" + DEFAULT_EXECUTABLE)));
+        knownLocations.addAll(nvmBinaries(home, DEFAULT_EXECUTABLE));
         for (File candidate : knownLocations) {
             if (isRunnable(candidate)) {
                 return candidate.getAbsolutePath();
@@ -88,6 +91,23 @@ final class PostHogCli {
 
     static boolean runsThroughCmd(String executable, boolean isWindows) {
         return isWindows && !executable.toLowerCase().endsWith(".exe");
+    }
+
+    /**
+     * Whether cmd would cut a path with spaces short. Java quotes the path, and any argument that
+     * is empty or holds a space. When the line then holds more than two quotes, {@code cmd /c}
+     * removes the first and the last one, which leaves the path unquoted.
+     */
+    static boolean cmdSplitsPath(String executable, List<String> args) {
+        if (!executable.contains(" ")) {
+            return false;
+        }
+        for (String arg : args) {
+            if (arg.isEmpty() || arg.contains(" ") || arg.contains("\t")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -155,13 +175,7 @@ final class PostHogCli {
         }
         List<File> candidates = knownLocations;
         if (candidates == null) {
-            candidates = new ArrayList<>(nvmNodes(new File(home, ".nvm/versions/node")));
-            File[] cellars = new File("/opt/homebrew/Cellar/nvm").listFiles();
-            if (cellars != null) {
-                for (File cellar : cellars) {
-                    candidates.addAll(nvmNodes(new File(cellar, "versions/node")));
-                }
-            }
+            candidates = new ArrayList<>(nvmBinaries(home, "node"));
             candidates.add(new File("/opt/homebrew/bin/node"));
             candidates.add(new File("/usr/local/bin/node"));
             candidates.add(new File(home, ".local/bin/node"));
@@ -220,6 +234,10 @@ final class PostHogCli {
             return null;
         }
         for (String dir : path.split(File.pathSeparator)) {
+            // Windows allows a quoted PATH entry, such as "C:\Program Files\nodejs".
+            if (isWindows && dir.length() >= 2 && dir.startsWith("\"") && dir.endsWith("\"")) {
+                dir = dir.substring(1, dir.length() - 1);
+            }
             if (dir.isEmpty()) {
                 continue;
             }
@@ -235,19 +253,34 @@ final class PostHogCli {
         return file.isFile() && file.canExecute();
     }
 
-    /** {@code <root>/vX.Y.Z/bin/node}, newest version first. */
-    private static List<File> nvmNodes(File root) {
-        List<File> nodes = new ArrayList<>();
-        File[] versions = root.listFiles();
-        if (versions == null) {
-            return nodes;
+    /**
+     * {@code bin/<name>} of each node version that nvm installed, in {@code ~/.nvm} and in
+     * Homebrew's nvm, newest version first. npm installs global packages such as posthog-cli
+     * there too.
+     */
+    static List<File> nvmBinaries(File home, String name) {
+        List<File> roots = new ArrayList<>();
+        roots.add(new File(home, ".nvm/versions/node"));
+        File[] cellars = new File("/opt/homebrew/Cellar/nvm").listFiles();
+        if (cellars != null) {
+            for (File cellar : cellars) {
+                roots.add(new File(cellar, "versions/node"));
+            }
         }
-        List<File> sorted = new ArrayList<>(Arrays.asList(versions));
-        sorted.sort((a, b) -> compareVersions(versionParts(b.getName()), versionParts(a.getName())));
-        for (File version : sorted) {
-            nodes.add(new File(version, "bin/node"));
+        List<File> binaries = new ArrayList<>();
+        for (File root : roots) {
+            File[] versions = root.listFiles();
+            if (versions == null) {
+                continue;
+            }
+            List<File> sorted = new ArrayList<>(Arrays.asList(versions));
+            sorted.sort(
+                    (a, b) -> compareVersions(versionParts(b.getName()), versionParts(a.getName())));
+            for (File version : sorted) {
+                binaries.add(new File(version, "bin/" + name));
+            }
         }
-        return nodes;
+        return binaries;
     }
 
     private static List<Long> versionParts(String name) {

@@ -106,10 +106,18 @@ public class UploadSourcesMojo extends AbstractMojo {
 
     /**
      * The source directories to upload. Defaults to the project's compile source roots and the
-     * {@code <sourceDirs>} that kotlin-maven-plugin compiles.
+     * source directories that kotlin-maven-plugin compiles. Setting it replaces those defaults.
      */
     @Parameter
     List<File> sourceRoots;
+
+    /**
+     * More source directories to upload with {@code sourceRoots}, for example those of the other
+     * modules of a multi-module build. The SDK sends one id per application, so code from another
+     * module shows source code only when its sources are part of this upload.
+     */
+    @Parameter
+    List<File> additionalSourceRoots;
 
     @Override
     public void execute() throws MojoExecutionException {
@@ -144,9 +152,14 @@ public class UploadSourcesMojo extends AbstractMojo {
         }
 
         boolean isWindows = PostHogCli.isWindows();
+        String configured = configuredExecutable();
+        if (configured != null && isPath(configured) && !isInstalledAt(configured, isWindows)) {
+            skipOrFail("posthog-cli was not found at " + configured + INSTALL_HINT, null);
+            return;
+        }
         String executable =
                 PostHogCli.resolve(
-                        cliExecutable,
+                        configured,
                         System.getenv(),
                         new File(System.getProperty("user.home")),
                         isWindows);
@@ -161,6 +174,16 @@ public class UploadSourcesMojo extends AbstractMojo {
             List<String> values = new ArrayList<>(args);
             values.add(0, executable);
             String unsafe = PostHogCli.firstUnsafeForCmd(values);
+            if (unsafe == null && PostHogCli.cmdSplitsPath(executable, args)) {
+                skipOrFail(
+                        "posthog-cli ("
+                                + executable
+                                + ") runs through cmd, which cannot start a path with spaces"
+                                + " together with an argument with spaces. Set"
+                                + " posthog.cliExecutable to posthog-cli.exe, which runs directly.",
+                        null);
+                return;
+            }
             if (unsafe != null) {
                 skipOrFail(
                         "posthog-cli ("
@@ -178,13 +201,9 @@ public class UploadSourcesMojo extends AbstractMojo {
         try {
             // A posthog-cli from before `jvm upload` exits with an error on the unknown
             // subcommand, which would fail the build even when the upload is optional.
-            if (!supportsJvmUpload(executable, isWindows)) {
-                skipOrFail(
-                        "posthog-cli ("
-                                + executable
-                                + ") is too old: it has no jvm upload command"
-                                + UPDATE_HINT,
-                        null);
+            String problem = jvmUploadProblem(executable, isWindows);
+            if (problem != null) {
+                skipOrFail(problem, null);
                 return;
             }
             process = start(executable, args, isWindows);
@@ -226,25 +245,69 @@ public class UploadSourcesMojo extends AbstractMojo {
         if (!CiEnvironment.isCi(environment)) {
             return "this is not a CI build";
         }
-        if (session == null) {
-            return null;
-        }
-        if (session.isOffline()) {
+        if (isOffline()) {
             return "Maven runs offline";
         }
         // The SDK reads the first posthog-meta.properties on the classpath, so a library's file
         // can replace the application's.
-        ProjectDependencyGraph graph = session.getProjectDependencyGraph();
-        List<MavenProject> dependents =
-                graph == null
-                        ? Collections.<MavenProject>emptyList()
-                        : graph.getDownstreamProjects(project, false);
+        List<MavenProject> dependents = dependentModules();
         if (!dependents.isEmpty()) {
             return dependents.get(0).getArtifactId()
                     + " depends on this module, so it is a library. Upload its sources from the"
-                    + " application module with sourceRoots";
+                    + " application module with additionalSourceRoots";
         }
         return null;
+    }
+
+    boolean isOffline() {
+        return session != null && session.isOffline();
+    }
+
+    /** The modules of this build that depend on this one. */
+    List<MavenProject> dependentModules() {
+        ProjectDependencyGraph graph = session == null ? null : session.getProjectDependencyGraph();
+        return graph == null
+                ? Collections.<MavenProject>emptyList()
+                : graph.getDownstreamProjects(project, false);
+    }
+
+    /**
+     * {@code cliExecutable} with a relative path resolved against the project directory, so that
+     * a reactor build started from the parent finds it. A bare name stays as it is, for a PATH
+     * lookup.
+     */
+    private String configuredExecutable() {
+        if (!isNotBlank(cliExecutable)) {
+            return null;
+        }
+        String trimmed = cliExecutable.trim();
+        if (!isPath(trimmed)) {
+            return trimmed;
+        }
+        File file = new File(trimmed);
+        if (!file.isAbsolute() && project.getBasedir() != null) {
+            file = new File(project.getBasedir(), trimmed);
+        }
+        return file.toPath().normalize().toString();
+    }
+
+    private static boolean isPath(String executable) {
+        return executable.contains("/") || executable.contains("\\");
+    }
+
+    // cmd also runs a path without its extension, as it runs a name from PATH.
+    private static boolean isInstalledAt(String path, boolean isWindows) {
+        if (new File(path).isFile()) {
+            return true;
+        }
+        if (isWindows) {
+            for (String extension : Arrays.asList(".exe", ".cmd", ".bat")) {
+                if (new File(path + extension).isFile()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     List<String> cliArguments(List<File> roots) {
@@ -278,26 +341,53 @@ public class UploadSourcesMojo extends AbstractMojo {
         return args;
     }
 
-    private List<File> existingSourceRoots() {
+    private List<File> existingSourceRoots() throws MojoExecutionException {
+        Set<File> defaults = new LinkedHashSet<>();
         Set<File> configured = new LinkedHashSet<>();
         if (sourceRoots != null && !sourceRoots.isEmpty()) {
-            configured.addAll(sourceRoots);
+            for (File root : sourceRoots) {
+                configured.add(normalized(root));
+            }
         } else {
             for (String root : project.getCompileSourceRoots()) {
-                configured.add(new File(root).getAbsoluteFile());
+                defaults.add(normalized(new File(root)));
             }
-            configured.addAll(kotlinSourceDirs());
+            for (File root : kotlinSourceDirs()) {
+                defaults.add(normalized(root));
+            }
+        }
+        if (additionalSourceRoots != null) {
+            for (File root : additionalSourceRoots) {
+                configured.add(normalized(root));
+            }
         }
 
-        List<File> existing = new ArrayList<>();
-        for (File root : configured) {
+        Set<File> existing = new LinkedHashSet<>();
+        for (File root : defaults) {
             if (root.isDirectory()) {
                 existing.add(root);
             } else {
                 getLog().debug("Skipping missing source root " + root);
             }
         }
-        return existing;
+        for (File root : configured) {
+            if (root.isDirectory()) {
+                existing.add(root);
+                continue;
+            }
+            // A configured directory that does not exist is usually a typo, which would leave
+            // its sources out of the upload unnoticed.
+            if (requireUpload) {
+                throw new MojoExecutionException("The source root " + root + " does not exist");
+            }
+            getLog().warn("Skipping the source root " + root + ": it does not exist");
+        }
+        return new ArrayList<>(existing);
+    }
+
+    // Normalized, so that ${project.basedir}/. and the project directory count as one root.
+    private static File normalized(File file) {
+        return file.getAbsoluteFile().toPath().normalize().toFile();
     }
 
     /**
@@ -325,8 +415,8 @@ public class UploadSourcesMojo extends AbstractMojo {
      * otherwise the roots themselves.
      */
     private List<File> utf8Roots(List<File> roots) throws MojoExecutionException {
-        Charset encoding = sourceEncoding();
-        if (encoding == null || Utf8Sources.isUtf8(encoding)) {
+        Charset encoding = sourceEncoding(Charset.defaultCharset());
+        if (Utf8Sources.isUtf8(encoding)) {
             return roots;
         }
         File buildDirectory = new File(project.getBuild().getDirectory());
@@ -340,10 +430,10 @@ public class UploadSourcesMojo extends AbstractMojo {
 
     /**
      * The encoding maven-compiler-plugin reads the sources in: its {@code encoding} parameter,
-     * else {@code project.build.sourceEncoding}. Null when neither is set, so the platform default
-     * applies, which is UTF-8 from Java 18 on.
+     * else {@code project.build.sourceEncoding}, else the platform default. The default is UTF-8
+     * from Java 18 on, and often windows-1252 on Windows before that.
      */
-    private Charset sourceEncoding() {
+    Charset sourceEncoding(Charset platformDefault) {
         String encoding = null;
         Plugin compiler = project.getPlugin(COMPILER_PLUGIN);
         if (compiler != null) {
@@ -360,13 +450,13 @@ public class UploadSourcesMojo extends AbstractMojo {
             encoding = project.getProperties().getProperty("project.build.sourceEncoding");
         }
         if (!isNotBlank(encoding)) {
-            return null;
+            return platformDefault;
         }
         try {
             return Charset.forName(encoding.trim());
         } catch (IllegalArgumentException e) {
             getLog().warn("Unknown source encoding " + encoding + ", uploading the sources as is");
-            return null;
+            return StandardCharsets.UTF_8;
         }
     }
 
@@ -418,10 +508,11 @@ public class UploadSourcesMojo extends AbstractMojo {
     }
 
     /**
-     * Whether this posthog-cli has {@code jvm upload} with every option the plugin passes. It asks
-     * for the command's help, which needs no credentials and sends nothing to PostHog.
+     * Why this posthog-cli cannot run {@code jvm upload} with every option the plugin passes, or
+     * null when it can. It asks for the command's help, which needs no credentials and sends
+     * nothing to PostHog.
      */
-    private boolean supportsJvmUpload(String executable, boolean isWindows)
+    private String jvmUploadProblem(String executable, boolean isWindows)
             throws IOException, MojoExecutionException {
         Process process = start(executable, Arrays.asList("jvm", "upload", "--help"), isWindows);
         StringBuilder help = new StringBuilder();
@@ -432,7 +523,26 @@ public class UploadSourcesMojo extends AbstractMojo {
             while ((line = reader.readLine()) != null) {
                 help.append(line).append('\n');
             }
-            return process.waitFor() == 0 && help.toString().contains("--skip-without-credentials");
+            int exitCode = process.waitFor();
+            String output = help.toString();
+            getLog().debug("posthog-cli jvm upload --help exited with " + exitCode + ":\n" + output);
+            if (exitCode == 0 && output.contains("--skip-without-credentials")) {
+                return null;
+            }
+            // How clap rejects a subcommand or an option it does not know.
+            if (exitCode == 0
+                    || output.contains("unrecognized subcommand")
+                    || output.contains("unexpected argument")) {
+                return "posthog-cli (" + executable + ") is too old: it has no jvm upload command"
+                        + UPDATE_HINT;
+            }
+            String firstLine = output.trim().split("\n", 2)[0];
+            return "Could not run posthog-cli ("
+                    + executable
+                    + "): it exited with code "
+                    + exitCode
+                    + (firstLine.isEmpty() ? "" : ": " + firstLine)
+                    + INSTALL_HINT;
         } catch (InterruptedException e) {
             process.destroy();
             Thread.currentThread().interrupt();
@@ -447,7 +557,8 @@ public class UploadSourcesMojo extends AbstractMojo {
 
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
         if (project.getBasedir() != null) {
-            // posthog-cli reads the release's git details from its working directory.
+            // posthog-cli reads the release's git details from the repository of the first source
+            // root, which a standard build keeps inside the same repository as this directory.
             builder.directory(project.getBasedir());
         }
         Map<String, String> environment = builder.environment();

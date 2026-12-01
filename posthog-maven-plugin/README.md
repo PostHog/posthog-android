@@ -8,7 +8,7 @@ A build of unchanged code reuses the existing upload and sends no source files, 
 
 ## Requirements
 
-- [`posthog-cli`](https://github.com/PostHog/posthog/tree/master/cli), installed with `npm install -g @posthog/cli`, `brew install posthog/tap/posthog-cli`, or the install script.
+- [`posthog-cli`](https://github.com/PostHog/posthog/tree/master/cli) with the `jvm upload` command, installed with `npm install -g @posthog/cli`, `brew install posthog/tap/posthog-cli`, or the install script.
 - `posthog-server` with `posthog-meta.properties` support, and no `releaseIdentifier` set in code (an explicit value wins over the file).
 - A personal API key with error tracking write access, for the upload.
 
@@ -57,13 +57,23 @@ To use a dotenv file, set `<dotenvFile>.env</dotenvFile>` or pass `-Dposthog.dot
 
 By default, only a CI build uploads. A build counts as CI when the `CI` environment variable is set, as GitHub Actions, GitLab CI, CircleCI, Bitbucket Pipelines and most other services set it, or when it runs on Jenkins, Azure Pipelines, TeamCity or AWS CodeBuild. A local build skips the upload, so it doesn't upload work in progress or need the network. An offline build (`mvn -o`) skips it too.
 
-In a multi-module build, a module that another module of the build depends on is a library, and it skips the upload. The SDK reads the first `posthog-meta.properties` on the classpath, so a library's file could replace the application's. Run the goal in the application module, and add the library's source directories to its `sourceRoots`.
+In a multi-module build, a module that another module of the build depends on is a library, and it skips the upload. The SDK reads the first `posthog-meta.properties` on the classpath, so a library's file could replace the application's. Run the goal in the application module, and add the library's source directories to its `additionalSourceRoots`:
+
+```xml
+<configuration>
+  <additionalSourceRoots>
+    <additionalSourceRoot>${project.basedir}/../billing/src/main/java</additionalSourceRoot>
+  </additionalSourceRoots>
+</configuration>
+```
 
 When the upload can't run, the plugin warns and the build continues. That happens when `posthog-cli` is missing or too old to have `jvm upload`, the credentials are missing, or the upload fails, for example because PostHog can't be reached. That build ships no id, so its exceptions show no source code. Every build also deletes the `posthog-meta.properties` an earlier build left behind, so the app never reports an id that belongs to other code.
 
 ### Requiring the upload
 
-In the build that deploys your application, set `<requireUpload>true</requireUpload>` or pass `-Dposthog.requireUpload=true`. That build uploads wherever it runs, also outside CI, for example in a Dockerfile, and each of the problems above fails it instead of shipping a build without source code.
+In the build that deploys your application, set `<requireUpload>true</requireUpload>` or pass `-Dposthog.requireUpload=true`. That build uploads wherever it runs, also outside CI, for example in a Dockerfile, and each of the problems above fails it instead of shipping a build without source code. A configured source root that doesn't exist fails it too.
+
+Set it in the application module, not in a parent POM that library modules share: it also makes a library module upload.
 
 ## Parameters
 
@@ -71,11 +81,14 @@ In the build that deploys your application, set `<requireUpload>true</requireUpl
 |---|---|---|---|
 | `skip` | `posthog.skip` | `false` | Skip the upload. |
 | `requireUpload` | `posthog.requireUpload` | `false` | Upload from every build, also outside CI and in library modules, and fail the build when the upload can't run. |
-| `cliExecutable` | `posthog.cliExecutable` | found automatically | Path to `posthog-cli`. Without it, the plugin checks `~/.posthog/posthog-cli`, then `PATH`, then Homebrew, `~/.cargo/bin` and `~/.local/bin`. On Windows, it runs `posthog-cli.exe` from `PATH`, or the binary of the npm package behind `posthog-cli.cmd`. |
+| `cliExecutable` | `posthog.cliExecutable` | found automatically | Path to `posthog-cli`, relative to the project directory. Without it, the plugin checks `~/.posthog/posthog-cli`, then `PATH`, then Homebrew, `~/.cargo/bin`, `~/.local/bin` and nvm. On Windows, it runs `posthog-cli.exe` from `PATH`, or the binary of the npm package behind `posthog-cli.cmd`. |
 | `dotenvFile` | `posthog.dotenvFile` | none | A dotenv file `posthog-cli` reads credentials from. |
 | `releaseName` | `posthog.releaseName` | `${project.artifactId}` | The release the build belongs to. |
 | `releaseVersion` | `posthog.releaseVersion` | the git commit | The version of that release. Set it to `${project.version}` if you bump the project version on every release. |
 | `sourceRoots` | none | the project's compile source roots, plus the `<sourceDirs>` of `kotlin-maven-plugin` | The directories to upload. Setting it replaces the default. |
+| `additionalSourceRoots` | none | none | More directories to upload with `sourceRoots`, such as those of other modules. |
+
+The plugin uploads only `.java` and `.kt` files from these directories.
 
 ## What it doesn't cover yet
 

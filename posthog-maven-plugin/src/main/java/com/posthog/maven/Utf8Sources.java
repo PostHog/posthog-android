@@ -38,11 +38,13 @@ final class Utf8Sources {
             List<File> roots, Charset encoding, File outputDirectory, File buildDirectory)
             throws IOException {
         deleteRecursively(outputDirectory.toPath());
-        Path output = outputDirectory.toPath().toAbsolutePath();
-        Path build = buildDirectory.toPath().toAbsolutePath();
+        // Normalized, because a root such as ${project.basedir}/. would otherwise never equal the
+        // build directory inside it, and the walk would copy these copies into themselves.
+        Path output = outputDirectory.toPath().toAbsolutePath().normalize();
+        Path build = buildDirectory.toPath().toAbsolutePath().normalize();
         List<File> copies = new ArrayList<>();
         for (int index = 0; index < roots.size(); index++) {
-            Path root = roots.get(index).toPath().toAbsolutePath();
+            Path root = roots.get(index).toPath().toAbsolutePath().normalize();
             Path copyRoot = output.resolve(String.valueOf(index));
             Files.createDirectories(copyRoot);
             Files.walkFileTree(
