@@ -172,8 +172,8 @@ internal class PostHogDeviceIdBucketingTest {
     }
 
     @Test
-    fun `a person condition the hash cannot change resolves without a device id`() {
-        val resolvable =
+    fun `every matching person condition is missing context without a device id`() {
+        val flags =
             listOf(
                 rolloutFlag(rollout = 100),
                 """
@@ -181,52 +181,45 @@ internal class PostHogDeviceIdBucketingTest {
                  "filters": {"groups": [{"properties": [{"key": "plan", "type": "person", "operator": "exact", "value": "pro"}]}]}}
                 """.trimIndent(),
             )
-        withPostHog(definitions(*resolvable.toTypedArray())) { postHog, dispatcher ->
+        withPostHog(definitions(*flags.toTypedArray())) { postHog, dispatcher ->
             val snapshot = postHog.evaluateFlags("distinct-1", options().personProperty("plan", "pro").build())
-            assertTrue(snapshot.isEnabled("device-rollout"))
-            assertTrue(snapshot.isEnabled("no-rollout"))
-            assertEquals(emptyMap(), snapshot.unresolvedFlags)
+            assertEquals(
+                mapOf(
+                    "device-rollout" to PostHogUnresolvedFlagReason.MISSING_CONTEXT,
+                    "no-rollout" to PostHogUnresolvedFlagReason.MISSING_CONTEXT,
+                ),
+                snapshot.unresolvedFlags,
+            )
             assertEquals(0, dispatcher.flagsBodies.size)
         }
     }
 
     @Test
-    fun `a multivariate person condition needs a device id only when the hash picks the variant`() {
+    fun `a multivariate person condition is missing context without a device id whatever its variants`() {
         val cases =
             listOf(
-                Triple("""[{"properties": [], "rollout_percentage": 100}]""", null, null),
-                Triple("""[{"properties": [], "rollout_percentage": 100, "variant": "test"}]""", null, "test"),
-                Triple("""[{"properties": [], "rollout_percentage": 100, "variant": "missing"}]""", null, null),
-                Triple(
-                    """[{"properties": [], "rollout_percentage": 100}]""",
+                """[{"properties": [], "rollout_percentage": 100}]""" to null,
+                """[{"properties": [], "rollout_percentage": 100, "variant": "test"}]""" to null,
+                """[{"properties": [], "rollout_percentage": 100, "variant": "missing"}]""" to null,
+                """[{"properties": [], "rollout_percentage": 100}]""" to
                     """[{"key": "off", "rollout_percentage": 0}, {"key": "all", "rollout_percentage": 100}]""",
-                    "all",
-                ),
-                Triple(
-                    """[{"properties": [], "rollout_percentage": 50, "variant": "test"}]""",
-                    null,
-                    null,
-                ),
+                """[{"properties": [], "rollout_percentage": 50, "variant": "test"}]""" to null,
             )
-        for ((conditions, variants, expected) in cases) {
+        for ((conditions, variants) in cases) {
             val flag = if (variants == null) variantFlag(conditions) else variantFlag(conditions, variants)
             withPostHog(definitions(flag)) { postHog, _ ->
                 val snapshot = postHog.evaluateFlags("distinct-1", options().build())
-                if (expected == null) {
-                    assertEquals(
-                        mapOf("device-variant" to PostHogUnresolvedFlagReason.MISSING_CONTEXT),
-                        snapshot.unresolvedFlags,
-                        conditions,
-                    )
-                } else {
-                    assertEquals(expected, snapshot.getFlag("device-variant"), conditions)
-                }
+                assertEquals(
+                    mapOf("device-variant" to PostHogUnresolvedFlagReason.MISSING_CONTEXT),
+                    snapshot.unresolvedFlags,
+                    conditions,
+                )
             }
         }
     }
 
     @Test
-    fun `an inconclusive device condition lets a later condition match`() {
+    fun `without a device id a later person condition is missing context too`() {
         val flag =
             """
             {"id": 4, "key": "device-mixed", "name": "device-mixed", "active": true, "version": 1, "bucketing_identifier": "device_id",
@@ -236,7 +229,11 @@ internal class PostHogDeviceIdBucketingTest {
              ]}}
             """.trimIndent()
         withPostHog(definitions(flag)) { postHog, _ ->
-            assertTrue(postHog.evaluateFlags("distinct-1", options().personProperty("plan", "pro").build()).isEnabled("device-mixed"))
+            val laterMatch = postHog.evaluateFlags("distinct-1", options().personProperty("plan", "pro").build())
+            assertEquals(mapOf("device-mixed" to PostHogUnresolvedFlagReason.MISSING_CONTEXT), laterMatch.unresolvedFlags)
+            assertTrue(
+                postHog.evaluateFlags("distinct-1", options("device-1").personProperty("plan", "pro").build()).isEnabled("device-mixed"),
+            )
             val noMatch = postHog.evaluateFlags("distinct-1", options().personProperty("plan", "free").build())
             assertEquals(mapOf("device-mixed" to PostHogUnresolvedFlagReason.MISSING_CONTEXT), noMatch.unresolvedFlags)
         }

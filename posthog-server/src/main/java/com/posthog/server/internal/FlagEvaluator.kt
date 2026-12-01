@@ -1652,12 +1652,17 @@ internal class FlagEvaluator(
         val knownAbsent = context.knownAbsent
         if (aggregationGroupIndex == null) {
             val holdoutBucketingValue = if (isDeviceBucketed(flag)) context.deviceId else context.distinctId
-            val holdoutVariant =
-                if (holdoutBucketingValue == null) {
-                    holdoutVariantWithoutDeviceId(flag)
-                } else {
-                    holdoutVariant(flag, holdoutBucketingValue)
-                }
+            if (holdoutBucketingValue == null && hasHoldout(flag)) {
+                // Even a full holdout needs the device ID, as a group flag's holdout needs its group key.
+                throwMissingHoldoutIdentity(
+                    flag,
+                    "Can't compute the holdout of device-bucketed flag '${flag.key}' without a device ID",
+                    context,
+                    cohortProperties,
+                    flagsByKey,
+                )
+            }
+            val holdoutVariant = holdoutBucketingValue?.let { holdoutVariant(flag, it) }
             return holdoutVariant ?: matchFeatureFlagProperties(
                 flag,
                 context.distinctId,
@@ -1682,9 +1687,12 @@ internal class FlagEvaluator(
         val groupKey = context.groups?.get(groupTypeName)
         if (groupKey.isNullOrEmpty() && hasHoldout(flag)) {
             // The flags service hashes the missing key for the holdout, which can't be reproduced locally.
-            throw InconclusiveMatchException(
+            throwMissingHoldoutIdentity(
+                flag,
                 "Can't compute the holdout of group flag '${flag.key}' without group '$groupTypeName'",
-                PostHogUnresolvedFlagReason.MISSING_CONTEXT,
+                context,
+                cohortProperties,
+                flagsByKey,
             )
         }
         if (groupKey.isNullOrEmpty()) {
@@ -1728,18 +1736,23 @@ internal class FlagEvaluator(
         return "holdout-${holdout.id}"
     }
 
-    // A device-bucketed person flag without a device ID: a partial holdout can't hash another identity.
-    private fun holdoutVariantWithoutDeviceId(flag: FlagDefinition): String? {
-        val holdout = flag.filters.holdout ?: return null
-        val percentage = holdoutPercentage(flag)
-        return when {
-            percentage >= 100.0 -> "holdout-${holdout.id}"
-            percentage <= 0.0 -> null
-            else -> throw InconclusiveMatchException(
-                "Can't compute the holdout of device-bucketed flag '${flag.key}' without a device ID",
-                PostHogUnresolvedFlagReason.MISSING_CONTEXT,
-            )
-        }
+    // A holdout without the identity it hashes is missing context, unless the flag's definition alone
+    // carries a reason that outranks it.
+    private fun throwMissingHoldoutIdentity(
+        flag: FlagDefinition,
+        message: String,
+        context: FlagEvaluationContext,
+        cohortProperties: Map<String, PropertyGroup>,
+        flagsByKey: Map<String, FlagDefinition>,
+    ): Nothing {
+        val definitionReason =
+            try {
+                definitionUnresolvedReason(flag, flagsByKey, context.groupTypeMapping.orEmpty(), cohortProperties)
+            } catch (e: Exception) {
+                // A malformed definition must not stop the flag from falling back.
+                null
+            }
+        throw InconclusiveMatchException(message, pickUnresolvedReason(definitionReason, PostHogUnresolvedFlagReason.MISSING_CONTEXT))
     }
 
     // Like the flags service: `holdout-<value>` without the flag key, separator or salt, so one identity
@@ -1785,13 +1798,14 @@ internal class FlagEvaluator(
         val deviceBucketed = flag.filters.aggregationGroupTypeIndex == null && isDeviceBucketed(flag)
         val bucketingValue = if (deviceBucketed) context?.deviceId else distinctId
 
+        // A device-bucketed person condition is not bucketed on another identifier: without a device ID,
+        // each one whose filters match is missing context, whatever its rollout or variants. Its filters
+        // are still read first, so a filter mismatch or a higher definition reason decides it.
+        val missingDeviceId = deviceBucketed && bucketingValue == null
+
         // Condition groups are ordered alternatives, evaluated in the order they are stored, as
         // /flags does: a group with a variant override is not moved ahead of earlier groups.
         for (condition in flagConditions) {
-            // Like the flags service, a condition that needs the missing device ID is not bucketed on
-            // another identifier. Its filters are still read first, so a filter mismatch or a higher
-            // definition reason decides it. One the hash can't change still evaluates without it.
-            val missingDeviceId = bucketingValue == null && conditionNeedsBucketingHash(flag, condition, validVariantKeys)
             val outcome =
                 try {
                     evaluateCondition(
@@ -1840,25 +1854,6 @@ internal class FlagEvaluator(
 
     private fun isDeviceBucketed(flag: FlagDefinition): Boolean =
         (flag.bucketingIdentifier ?: flag.filters.bucketingIdentifier) == "device_id"
-
-    /**
-     * Whether the bucketing hash can change the condition's outcome: a rollout below 100%, or a
-     * hash-selected variant whose first variant with a share above 0% has less than 100%.
-     * Mirrors the flags service's `condition_needs_bucketing_hash`.
-     */
-    private fun conditionNeedsBucketingHash(
-        flag: FlagDefinition,
-        condition: FlagConditionGroup,
-        validVariantKeys: Set<String>,
-    ): Boolean {
-        if ((condition.rolloutPercentage ?: 100.0) < 100.0) {
-            return true
-        }
-        val firstLiveVariant = flag.filters.multivariate?.variants?.firstOrNull { it.rolloutPercentage > 0.0 }
-        return firstLiveVariant != null &&
-            firstLiveVariant.rolloutPercentage < 100.0 &&
-            condition.variant !in validVariantKeys
-    }
 
     // A listed enrollment key means not enrolled, even over a supplied value, so the flag goes
     // through holdouts and release conditions like for any person without the enrollment.

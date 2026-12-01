@@ -207,10 +207,47 @@ internal class PostHogHoldoutTest {
             assertEquals(0, dispatcher.flagsRequests.get())
         }
         withPostHog(holdoutFlag(holdout(100), extraFlag = deviceBucketed)) { postHog, _ ->
-            assertEquals("holdout-727", postHog.evaluateFlags("user-5", localOnly()).getFlag("checkout"))
+            assertEquals("holdout-727", postHog.evaluateFlags("user-5", localOnly(deviceId = "user-5")).getFlag("checkout"))
+            // Like a group flag without its key, a full holdout still needs the device id.
+            val withoutDevice = postHog.evaluateFlags("user-5", localOnly())
+            assertFalse(withoutDevice.keys.contains("checkout"))
+            assertEquals(PostHogUnresolvedFlagReason.MISSING_CONTEXT, withoutDevice.unresolvedFlags["checkout"])
         }
-        withPostHog(holdoutFlag(holdout(0), extraFlag = deviceBucketed)) { postHog, _ ->
-            assertEquals("control", postHog.evaluateFlags("user-1", localOnly()).getFlag("checkout"))
+        // A 0% holdout needs no device id, so a condition filter that doesn't match decides the flag.
+        val proOnly =
+            """[{"properties": [{"key": "plan", "type": "person", "operator": "exact", "value": "pro"}],
+                 "rollout_percentage": 100}]"""
+        withPostHog(holdoutFlag(holdout(0), conditions = proOnly, extraFlag = deviceBucketed)) { postHog, _ ->
+            val local = postHog.evaluateFlags("user-1", localOnly(personProperties = mapOf("plan" to "free")))
+            assertEquals(false, local.getFlag("checkout"))
+            assertEquals(emptyMap(), local.unresolvedFlags)
+        }
+    }
+
+    @Test
+    fun `a holdout without its identity keeps a higher definition reason`() {
+        val futureOperator =
+            """[{"properties": [{"key": "plan", "type": "person", "operator": "operator_from_the_future", "value": "pro"}],
+                 "rollout_percentage": 100}]"""
+        val definitions =
+            listOf(
+                holdoutFlag(holdout(20), conditions = futureOperator, extraFlag = "\"bucketing_identifier\": \"device_id\","),
+                holdoutFlag(
+                    holdout(20),
+                    key = "group-checkout",
+                    conditions = futureOperator,
+                    extraFilters = "\"aggregation_group_type_index\": 0,",
+                ),
+            )
+        withPostHog(*definitions.toTypedArray()) { postHog, _ ->
+            val local = postHog.evaluateFlags("user-1", localOnly(personProperties = mapOf("plan" to "pro")))
+            assertEquals(
+                mapOf(
+                    "checkout" to PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+                    "group-checkout" to PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+                ),
+                local.unresolvedFlags,
+            )
         }
     }
 
