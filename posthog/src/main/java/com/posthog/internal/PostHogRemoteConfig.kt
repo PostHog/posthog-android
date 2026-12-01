@@ -648,13 +648,13 @@ public class PostHogRemoteConfig(
                     val triggerGroups = applyTriggerGroupsConfig(it, groupsLoaded = persist)
                     val decisionConfig = linkedFlagFreeConfig(it, triggerGroups)
 
-                    val decision = isRecordingActive(this.featureFlags ?: mapOf(), decisionConfig)
-                    exposures = decision.exposures
-
-                    // Both fields under featureFlagsLock so sessionReplayLinkedFlagSnapshot() never
-                    // observes a torn pair. The /flags re-arm path already holds it (reentrant); the
-                    // /config path holds only remoteConfigLock, so this is load-bearing there.
+                    // The decision, the flags it reads, and both fields under featureFlagsLock so
+                    // sessionReplayLinkedFlagSnapshot() never observes a torn pair. The /flags re-arm
+                    // path already holds it (reentrant); the /config path holds only remoteConfigLock,
+                    // so this is load-bearing there.
                     synchronized(featureFlagsLock) {
+                        val decision = isRecordingActive(this.featureFlags ?: mapOf(), decisionConfig)
+                        exposures = decision.exposures
                         sessionReplayLinkedFlagConfigured = decisionConfig["linkedFlag"] != null
                         sessionReplayFlagActive = decision.active
                     }
