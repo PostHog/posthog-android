@@ -14,6 +14,7 @@ package com.posthog.server
  *   evaluation. See [PostHogEvaluateFlagsOptions.personPropertyKeysKnownAbsent].
  * @property groupPropertyKeysKnownAbsent Group property keys known to be absent for this
  *   evaluation, keyed by group type. See [PostHogEvaluateFlagsOptions.groupPropertyKeysKnownAbsent].
+ * @property deviceId Device ID for device-bucketed flags. See [PostHogEvaluateFlagsOptions.deviceId].
  */
 public class PostHogFeatureFlagOptions private constructor(
     public val defaultValue: Any?,
@@ -22,6 +23,7 @@ public class PostHogFeatureFlagOptions private constructor(
     public val groupProperties: Map<String, Map<String, Any?>>?,
     public val personPropertyKeysKnownAbsent: List<String>?,
     public val groupPropertyKeysKnownAbsent: Map<String, List<String>>?,
+    public val deviceId: String?,
 ) {
     /**
      * Mutable builder for [PostHogFeatureFlagOptions].
@@ -44,6 +46,9 @@ public class PostHogFeatureFlagOptions private constructor(
 
         /** Group property keys known to be absent for this evaluation, keyed by group type. */
         public var groupPropertyKeysKnownAbsent: MutableMap<String, MutableList<String>>? = null
+
+        /** Device ID for device-bucketed flags. */
+        public var deviceId: String? = null
 
         /**
          * Sets the default value to return if the feature flag is not found or unavailable.
@@ -177,6 +182,17 @@ public class PostHogFeatureFlagOptions private constructor(
         }
 
         /**
+         * Sets the device ID for flags that bucket on the device instead of the distinct ID.
+         *
+         * @param deviceId Device ID, or null to use the `$device_id` person property.
+         * @return This builder.
+         */
+        public fun deviceId(deviceId: String?): Builder {
+            this.deviceId = deviceId
+            return this
+        }
+
+        /**
          * Builds an immutable [PostHogFeatureFlagOptions] instance.
          *
          * @return Feature-flag lookup options containing the accumulated values.
@@ -189,6 +205,7 @@ public class PostHogFeatureFlagOptions private constructor(
                 groupProperties = groupProperties.toBuilderGroupPropertiesSnapshot(),
                 personPropertyKeysKnownAbsent = personPropertyKeysKnownAbsent.toBuilderListSnapshot(),
                 groupPropertyKeysKnownAbsent = groupPropertyKeysKnownAbsent.toBuilderGroupKeysSnapshot(),
+                deviceId = deviceId,
             )
     }
 

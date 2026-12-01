@@ -382,7 +382,7 @@ public class PostHogLocalEvaluationModelsTest {
     }
 
     @Test
-    public fun testFlagHoldoutReadsTheExclusionPercentageAndTreatsAMalformedHoldoutAsNone() {
+    public fun testFlagHoldoutReadsTheIdAndExclusionPercentageAndTreatsAMalformedHoldoutAsNone() {
         val serializer = PostHogSerializer(com.posthog.PostHogConfig("test"))
 
         fun holdout(value: String): FlagHoldout? {
@@ -392,12 +392,38 @@ public class PostHogLocalEvaluationModelsTest {
             return serializer.deserialize<LocalEvaluationResponse>(java.io.StringReader(json)).flags!!.single().filters.holdout
         }
 
-        assertEquals(50.0, holdout("""{"id": 7, "exclusion_percentage": 50}""")!!.exclusionPercentage, 0.0)
+        val parsed = holdout("""{"id": 7, "exclusion_percentage": 50}""")!!
+        assertEquals(7L, parsed.id)
+        assertEquals(50.0, parsed.exclusionPercentage, 0.0)
+        assertEquals(12.5, holdout("""{"id": 7, "exclusion_percentage": 12.5}""")!!.exclusionPercentage, 0.0)
         assertNull(holdout("null"))
         assertNull(holdout("\"bad\""))
         assertNull(holdout("[]"))
         assertNull(holdout("""{"id": 7}"""))
+        assertNull(holdout("""{"id": 7, "exclusion_percentage": null}"""))
         assertNull(holdout("""{"id": 7, "exclusion_percentage": "50"}"""))
+        assertNull(holdout("""{"exclusion_percentage": 50}"""))
+        assertNull(holdout("""{"id": null, "exclusion_percentage": 50}"""))
+        assertNull(holdout("""{"id": "7", "exclusion_percentage": 50}"""))
+        assertNull(holdout("""{"id": 7.5, "exclusion_percentage": 50}"""))
+        assertNull(holdout("""{"id": 1e30, "exclusion_percentage": 50}"""))
+    }
+
+    @Test
+    public fun testFlagHoldoutAcceptsAnIntegralIdWrittenAsADecimal() {
+        val serializer = PostHogSerializer(com.posthog.PostHogConfig("test"))
+
+        fun holdout(value: String): FlagHoldout? {
+            val json =
+                """{"flags": [{"id": 1, "name": "f", "key": "f", "active": true, "version": 1,
+                  "filters": {"groups": [], "holdout": $value}}]}"""
+            return serializer.deserialize<LocalEvaluationResponse>(java.io.StringReader(json)).flags!!.single().filters.holdout
+        }
+
+        // A cache that decodes JSON numbers as doubles writes the id 727 back as 727.0.
+        assertEquals(727L, holdout("""{"id": 727.0, "exclusion_percentage": 100}""")?.id)
+        assertEquals(727L, holdout("""{"id": 7.27e2, "exclusion_percentage": 100}""")?.id)
+        assertNull(holdout("""{"id": 727.5, "exclusion_percentage": 100}"""))
     }
 
     @Test

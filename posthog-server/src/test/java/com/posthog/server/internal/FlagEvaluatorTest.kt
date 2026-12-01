@@ -2273,12 +2273,13 @@ internal class FlagEvaluatorTest {
             )
 
         assertTrue(result)
-        assertEquals(true, evaluationCache["flag-1"])
+        // Only the referenced flag is evaluated; flag-2 doesn't depend on flag-1 itself.
+        assertFalse(evaluationCache.containsKey("flag-1"))
         assertEquals(true, evaluationCache["flag-2"])
     }
 
     @Test
-    internal fun testFlagDependencyChainFailsEarly() {
+    internal fun testFlagDependencyComparesOnlyTheReferencedFlag() {
         val flag1Json =
             """
             {
@@ -2343,8 +2344,9 @@ internal class FlagEvaluatorTest {
                 emptyMap(),
             )
 
-        assertFalse(result)
-        assertEquals(false, evaluationCache["flag-1"])
+        // Like the flags service, flag-1 being off doesn't decide a dependency on flag-2.
+        assertTrue(result)
+        assertFalse(evaluationCache.containsKey("flag-1"))
     }
 
     @Test
@@ -4139,6 +4141,34 @@ internal class FlagEvaluatorTest {
         kotlin.test.assertFailsWith<InconclusiveMatchException> {
             evaluator.computeFlag(parent, context(null), emptyMap(), flagsByKey, mutableMapOf())
         }
+    }
+
+    @Test
+    internal fun testDeviceBucketedFlagHashesTheContextDeviceIdAndIsInconclusiveWithoutIt() {
+        // sha1("device-rollout.<id>"): distinct-1 0.0544, device-1 0.8543, device-3 0.1104
+        val flag =
+            config.serializer.gson.fromJson(
+                """
+                {"id":1,"name":"device-rollout","key":"device-rollout","active":true,"version":1,
+                 "bucketing_identifier":"device_id",
+                 "filters":{"groups":[{"properties":[],"rollout_percentage":50}]}}
+                """.trimIndent(),
+                FlagDefinition::class.java,
+            )
+        assertEquals("device_id", flag.bucketingIdentifier)
+
+        fun compute(deviceId: String?) =
+            evaluator.computeFlag(
+                flag,
+                FlagEvaluationContext("distinct-1", null, emptyMap(), null, null, null, deviceId),
+                emptyMap(),
+                mapOf(flag.key to flag),
+                mutableMapOf(),
+            )
+        assertEquals(false, compute("device-1"))
+        assertEquals(true, compute("device-3"))
+        val error = kotlin.test.assertFailsWith<InconclusiveMatchException> { compute(null) }
+        assertEquals(PostHogUnresolvedFlagReason.MISSING_CONTEXT, error.reason)
     }
 
     @Test

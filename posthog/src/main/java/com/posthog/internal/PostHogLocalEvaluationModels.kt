@@ -35,6 +35,12 @@ public class FlagDefinition(
     public val hasExperiment: Boolean? = null,
     @SerializedName("evaluation_runtime")
     public val evaluationRuntime: String? = null,
+    /**
+     * The identifier person-aggregated conditions hash: `device_id` buckets on the device ID, any
+     * other value or none on the distinct ID.
+     */
+    @SerializedName("bucketing_identifier")
+    public val bucketingIdentifier: String? = null,
 )
 
 /**
@@ -59,18 +65,20 @@ public class FlagFilters(
      */
     @SerializedName("feature_enrollment")
     public val featureEnrollment: Boolean = false,
-    /**
-     * The flag's holdout. Only its exclusion percentage is read: local evaluation doesn't evaluate
-     * holdouts, so a flag with one above 0% is left to the flags service.
-     */
+    /** The flag's experiment holdout, or null when it is absent or malformed. */
     public val holdout: FlagHoldout? = null,
+    /** Older definitions carry the bucketing identifier here instead of on the flag. */
+    @SerializedName("bucketing_identifier")
+    public val bucketingIdentifier: String? = null,
 )
 
 /**
- * A holdout excluding [exclusionPercentage] percent of a flag's aggregation before its conditions
+ * A holdout excluding [exclusionPercentage] percent of a flag's aggregation before its conditions.
+ * A held-out identifier resolves to the variant `holdout-<id>`.
  */
 @PostHogInternal
 public class FlagHoldout(
+    public val id: Long,
     @SerializedName("exclusion_percentage")
     public val exclusionPercentage: Double,
 )

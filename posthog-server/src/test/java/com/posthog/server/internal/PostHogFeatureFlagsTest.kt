@@ -5036,7 +5036,7 @@ internal class PostHogFeatureFlagsTest {
         val unsupported = "(reason: ${PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION.value}): "
         val warning = logger.warnings.single { it.contains(unsupported) }
         assertEquals(
-            setOf("static-cohort", "unknown-operator", "malformed-value", "missing-dependency", "circular-dependency", "holdout"),
+            setOf("static-cohort", "unknown-operator", "malformed-value", "missing-dependency", "circular-dependency"),
             warning.substringAfter(unsupported).substringBefore(". ").split(", ").toSet(),
         )
         assertEquals(1, logger.unresolvableWarnings("continuity", PostHogUnresolvedFlagReason.EXPERIENCE_CONTINUITY))

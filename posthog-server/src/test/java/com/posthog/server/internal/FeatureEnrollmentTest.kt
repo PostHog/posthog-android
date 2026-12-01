@@ -125,6 +125,193 @@ internal class FeatureEnrollmentTest {
         }
     }
 
+    private fun chained(
+        key: String,
+        vararg chain: String,
+    ): String =
+        """{"key": "$key", "type": "flag", "operator": "flag_evaluates_to", "value": true,
+           "dependency_chain": [${chain.joinToString(",") { "\"$it\"" }}]}"""
+
+    private fun dependentFlag(
+        key: String,
+        condition: String,
+        withFallback: Boolean = false,
+    ): FlagDefinition =
+        parse(
+            """
+            {"id": 3, "key": "$key", "active": true, "filters": {"groups": [
+              {"properties": [$condition], "rollout_percentage": 100}
+              ${if (withFallback) """, {"properties": [], "rollout_percentage": 100}""" else ""}
+            ]}}
+            """.trimIndent(),
+        )
+
+    private fun baseFlag(
+        properties: String = """[{"key": "region", "type": "person", "value": "USA", "operator": "exact"}]""",
+        extra: String = "",
+    ): FlagDefinition =
+        parse(
+            """
+            {"id": 4, "key": "base", "active": true, $extra
+             "filters": {"groups": [{"properties": $properties, "rollout_percentage": 100}]}}
+            """.trimIndent(),
+        )
+
+    private fun betaOnBase(): FlagDefinition =
+        parse(betaFeature(""""groups": [{"properties": [${chained("base", "base")}], "rollout_percentage": 100}]"""))
+
+    private fun evaluateWith(
+        flag: FlagDefinition,
+        flags: List<FlagDefinition>,
+        enrolled: Boolean,
+    ): Any? =
+        evaluator.matchFeatureFlagProperties(
+            flag,
+            "user-123",
+            mapOf(enrollmentKey to enrolled),
+            flagsByKey = flags.associateBy { it.key },
+            evaluationCache = mutableMapOf(),
+        )
+
+    @Test
+    fun `a skipped ancestor of an enrollment flag doesn't decide its dependents`() {
+        val dependent = dependentFlag("dependent", chained("beta-feature", "base", "beta-feature"))
+        for (base in listOf(baseFlag(), baseFlag(extra = """"ensure_experience_continuity": true,"""))) {
+            assertEquals(true, evaluateWith(dependent, listOf(base, betaOnBase(), dependent), enrolled = true))
+        }
+        val inactiveBase = parse("""{"id": 4, "key": "base", "active": false, "filters": {"groups": []}}""")
+        assertEquals(true, evaluateWith(dependent, listOf(inactiveBase, betaOnBase(), dependent), enrolled = true))
+    }
+
+    @Test
+    fun `a skipped static-cohort ancestor keeps the dependent's fallback condition`() {
+        val base = baseFlag(properties = """[{"key": "id", "type": "cohort", "value": 999}]""")
+        val dependent = dependentFlag("dependent", chained("beta-feature", "base", "beta-feature"), withFallback = true)
+        assertEquals(true, evaluateWith(dependent, listOf(base, betaOnBase(), dependent), enrolled = false))
+    }
+
+    @Test
+    fun `transitive dependents of an enrollment flag resolve`() {
+        val child = dependentFlag("child", chained("beta-feature", "base", "beta-feature"))
+        val grandchild = dependentFlag("grandchild", chained("child", "base", "beta-feature", "child"))
+        val flags = listOf(baseFlag(), betaOnBase(), child, grandchild)
+        assertEquals(true, evaluateWith(child, flags, enrolled = true))
+        assertEquals(true, evaluateWith(grandchild, flags, enrolled = true))
+    }
+
+    @Test
+    fun `a missing definition anywhere in the chain stays unsupported`() {
+        val dependent = dependentFlag("dependent", chained("beta-feature", "base", "beta-feature"))
+        val error =
+            assertFailsWith<InconclusiveMatchException> {
+                evaluateWith(dependent, listOf(betaOnBase(), dependent), enrolled = true)
+            }
+        assertEquals(PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION, error.reason)
+    }
+
+    @Test
+    fun `a dependency chain deeper than the limit is inconclusive instead of overflowing the stack`() {
+        val depth = 5000
+        val flags =
+            (0..depth).map { i ->
+                val conditions =
+                    if (i == 0) {
+                        "[]"
+                    } else {
+                        // Each flag lists only its parent, so the chain is deep without a quadratic definition.
+                        "[${chained("flag-${i - 1}", "flag-${i - 1}")}]"
+                    }
+                parse(
+                    """{"id": $i, "key": "flag-$i", "active": true,
+                       "filters": {"groups": [{"properties": $conditions, "rollout_percentage": 100}]}}""",
+                )
+            }
+        val error =
+            assertFailsWith<InconclusiveMatchException> {
+                evaluator.matchFeatureFlagProperties(
+                    flags.last(),
+                    "user-123",
+                    emptyMap(),
+                    flagsByKey = flags.associateBy { it.key },
+                    evaluationCache = mutableMapOf(),
+                )
+            }
+        assertEquals(PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY, error.reason)
+    }
+
+    private fun computeTopLevel(
+        flag: FlagDefinition,
+        flags: List<FlagDefinition>,
+    ): Any? =
+        evaluator.computeFlag(
+            flag,
+            FlagEvaluationContext("user-123", null, emptyMap(), null, null, null),
+            emptyMap(),
+            flags.associateBy { it.key },
+            mutableMapOf(),
+        )
+
+    @Test
+    fun `a malformed cycle back to the top-level flag doesn't re-enter it`() {
+        // flag-a -> flag-b -> flag-a with non-empty chains, as only a corrupted cache payload can carry.
+        val flagA =
+            parse(
+                """
+                {"id": 1, "key": "flag-a", "active": true, "filters": {
+                  "groups": [
+                    {"properties": [${chained("flag-b", "flag-a", "flag-b")}], "rollout_percentage": 100, "variant": "primary"},
+                    {"properties": [], "rollout_percentage": 100, "variant": "fallback"}
+                  ],
+                  "multivariate": {"variants": [{"key": "primary", "rollout_percentage": 50}, {"key": "fallback", "rollout_percentage": 50}]}}}
+                """.trimIndent(),
+            )
+        val flagB = dependentFlag("flag-b", chained("flag-a", "flag-b", "flag-a"))
+        // Re-entering flag-a would resolve it to "fallback", make flag-b true and flag-a "primary".
+        assertEquals("fallback", computeTopLevel(flagA, listOf(flagA, flagB)))
+    }
+
+    @Test
+    fun `a flag cut off by the depth limit still resolves from a shallower reference`() {
+        val chain =
+            (0..100).map { i ->
+                val conditions = if (i == 0) "[]" else "[${chained("flag-${i - 1}", "flag-${i - 1}")}]"
+                parse(
+                    """{"id": $i, "key": "flag-$i", "active": true,
+                       "filters": {"groups": [{"properties": $conditions, "rollout_percentage": 100}]}}""",
+                )
+            }
+        // The first condition reaches flag-1 at the depth limit, the second one directly.
+        val root =
+            parse(
+                """
+                {"id": 1000, "key": "root", "active": true, "filters": {"groups": [
+                  {"properties": [${chained("flag-100", "flag-100")}], "rollout_percentage": 100},
+                  {"properties": [${chained("flag-1", "flag-1")}], "rollout_percentage": 100}
+                ]}}
+                """.trimIndent(),
+            )
+        assertEquals(true, computeTopLevel(root, chain + root))
+    }
+
+    @Test(timeout = 30_000)
+    fun `the number of dependency evaluations is bounded`() {
+        // Each flag reads the one below it twice, so without caching cut-off results the work doubles per level.
+        val ladder =
+            (0..150).map { i ->
+                val conditions =
+                    if (i == 0) {
+                        """[{"properties": [], "rollout_percentage": 100}]"""
+                    } else {
+                        val previous = chained("flag-${i - 1}", "flag-${i - 1}")
+                        val condition = """{"properties": [$previous], "rollout_percentage": 100}"""
+                        "[$condition, $condition]"
+                    }
+                parse("""{"id": $i, "key": "flag-$i", "active": true, "filters": {"groups": $conditions}}""")
+            }
+        val error = assertFailsWith<InconclusiveMatchException> { computeTopLevel(ladder.last(), ladder) }
+        assertEquals(PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY, error.reason)
+    }
+
     private fun groupFlagClient(
         rollout: Int,
         remoteEnabled: Boolean,

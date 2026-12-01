@@ -4,8 +4,8 @@ package com.posthog.server
  * Java-friendly options builder for [PostHogInterface.evaluateFlags].
  *
  * Kotlin callers may use named arguments on the method itself for the other fields, but
- * [personPropertyKeysKnownAbsent] and [groupPropertyKeysKnownAbsent] are only available through
- * these options.
+ * [personPropertyKeysKnownAbsent], [groupPropertyKeysKnownAbsent] and [deviceId] are only available
+ * through these options.
  *
  * @property groups Groups for group-based flags, keyed by group type.
  * @property personProperties Person properties to use for flag evaluation.
@@ -36,6 +36,12 @@ package com.posthog.server
  *   evaluation, keyed by group type. A key applies only to filters of type `group` in flags
  *   aggregated on its own group type and wins over any value in [groupProperties] for that type. Otherwise this follows [personPropertyKeysKnownAbsent],
  *   with the limit of 1000 keys applying to each group type. A null group type is rejected like a null key.
+ * @property deviceId Device ID for flags that bucket on the device instead of the distinct ID
+ *   (`bucketing_identifier` set to `device_id`). When null or blank, a non-blank string
+ *   `$device_id` person property is used instead. Without either, local evaluation of a
+ *   device-bucketed flag is inconclusive with `missing_context` for each person condition whose
+ *   filters match, whatever its rollout or variants, and for a holdout above 0%. A non-blank value is sent to `/flags` as `$device_id`
+ *   when the evaluation falls back to it.
  *
  * Known-absent keys are not available on [PostHogCaptureOptions]; evaluate a snapshot with these
  * options and pass it to `capture` instead.
@@ -49,6 +55,7 @@ public class PostHogEvaluateFlagsOptions private constructor(
     public val disableGeoip: Boolean,
     public val personPropertyKeysKnownAbsent: List<String>?,
     public val groupPropertyKeysKnownAbsent: Map<String, List<String>>?,
+    public val deviceId: String?,
 ) {
     /**
      * Mutable builder for [PostHogEvaluateFlagsOptions].
@@ -77,6 +84,9 @@ public class PostHogEvaluateFlagsOptions private constructor(
 
         /** Group property keys known to be absent for this evaluation, keyed by group type. */
         public var groupPropertyKeysKnownAbsent: MutableMap<String, MutableList<String>>? = null
+
+        /** Device ID for device-bucketed flags. */
+        public var deviceId: String? = null
 
         /**
          * Adds a single group for group-based flag evaluation.
@@ -235,6 +245,17 @@ public class PostHogEvaluateFlagsOptions private constructor(
         }
 
         /**
+         * Sets the device ID for flags that bucket on the device instead of the distinct ID.
+         *
+         * @param deviceId Device ID, or null to use the `$device_id` person property.
+         * @return This builder.
+         */
+        public fun deviceId(deviceId: String?): Builder {
+            this.deviceId = deviceId
+            return this
+        }
+
+        /**
          * Builds an immutable [PostHogEvaluateFlagsOptions] instance.
          *
          * @return Evaluate-flags options containing the accumulated values.
@@ -249,6 +270,7 @@ public class PostHogEvaluateFlagsOptions private constructor(
                 disableGeoip,
                 personPropertyKeysKnownAbsent.toBuilderListSnapshot(),
                 groupPropertyKeysKnownAbsent.toBuilderGroupKeysSnapshot(),
+                deviceId,
             )
     }
 

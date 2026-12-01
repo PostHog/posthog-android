@@ -290,25 +290,21 @@ internal class PostHogUnusableGroupKeyTest {
     }
 
     @Test
-    fun `a flag with a holdout is unsupported locally and falls back to flags`() {
+    fun `a flag with a holdout and a usable bucketing value evaluates locally`() {
+        // sha1("holdout-<id>") fractions: org-1 0.8585 (kept at 50%), user-1 0.1781 (held out), user-2 0.9284 (kept).
         withPostHog(holdoutDefinitions()) { postHog, dispatcher ->
             val groups = mapOf("organization" to "org-1")
             val local = postHog.evaluateFlags("user-1", localOnly(groups))
-            for (key in listOf("org-holdout", "person-holdout")) {
-                assertFalse(local.keys.contains(key), key)
-                assertEquals(PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION, local.unresolvedFlags[key], key)
-            }
-            assertFalse(local.keys.contains("holdout-child"))
-            assertEquals(PostHogUnresolvedFlagReason.UNRESOLVED_DEPENDENCY, local.unresolvedFlags["holdout-child"])
-            assertEquals(0, dispatcher.flagsRequests.size)
+            assertEquals(emptyMap(), local.unresolvedFlags)
+            assertEquals(true, local.getFlag("org-holdout"))
+            assertEquals("holdout-9", local.getFlag("person-holdout"))
+            assertEquals(true, local.getFlag("holdout-child"))
 
             assertEquals(true, postHog.getFeatureFlag("user-1", "org-holdout", groups = groups))
-            assertEquals(1, dispatcher.flagsRequests.size)
-            assertEquals(true, postHog.getFeatureFlag("user-1", "person-holdout"))
-            assertEquals(2, dispatcher.flagsRequests.size)
-            // Another distinct ID, so the person-holdout response isn't reused from the cache.
+            assertEquals("holdout-9", postHog.getFeatureFlag("user-1", "person-holdout"))
+            assertEquals(true, postHog.getFeatureFlag("user-2", "person-holdout"))
             assertEquals(true, postHog.getFeatureFlag("user-2", "holdout-child"))
-            assertEquals(3, dispatcher.flagsRequests.size)
+            assertEquals(0, dispatcher.flagsRequests.size)
         }
     }
 
