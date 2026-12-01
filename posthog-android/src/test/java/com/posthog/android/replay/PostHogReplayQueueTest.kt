@@ -2,9 +2,12 @@ package com.posthog.android.replay
 
 import com.posthog.PostHogConfig
 import com.posthog.PostHogEvent
-import com.posthog.android.API_KEY
+import com.posthog.android.PROJECT_TOKEN
+import com.posthog.android.PostHogAndroidConfig
 import com.posthog.internal.EndpointSpec
 import com.posthog.internal.PostHogApi
+import com.posthog.internal.PostHogApiEndpoint
+import com.posthog.internal.PostHogLogger
 import com.posthog.internal.PostHogQueue
 import com.posthog.internal.PostHogQueueInterface
 import org.junit.Rule
@@ -20,6 +23,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 internal class PostHogReplayQueueTest {
@@ -30,7 +36,14 @@ internal class PostHogReplayQueueTest {
 
     @AfterTest
     fun tearDown() {
-        executors.forEach { it.shutdownNow() }
+        executors.forEach {
+            if (it is PausedExecutorService) {
+                it.shutdownNow()
+            } else {
+                it.shutdown()
+                assertTrue(it.awaitTermination(2, TimeUnit.SECONDS))
+            }
+        }
         executors.clear()
     }
 
@@ -39,6 +52,9 @@ internal class PostHogReplayQueueTest {
         var flushCallCount = 0
         var startCallCount = 0
         var stopCallCount = 0
+
+        override val size: Int
+            get() = events.size
 
         override fun add(record: PostHogEvent) {
             events.add(record)
@@ -150,12 +166,12 @@ internal class PostHogReplayQueueTest {
         storagePrefix: String = tmpDir.newFolder().absolutePath,
         executor: ExecutorService = createReplayExecutor(),
     ): PostHogReplayQueue {
-        val config = PostHogConfig(API_KEY, "http://localhost:9001")
+        val config = PostHogConfig(PROJECT_TOKEN, "http://localhost:9001")
         return PostHogReplayQueue(config, fakeInnerQueue, storagePrefix, executor)
     }
 
     private fun createRealReplayQueue(): RealReplayQueueFixture {
-        val config = PostHogConfig(API_KEY, "http://localhost:9001")
+        val config = PostHogConfig(PROJECT_TOKEN, "http://localhost:9001")
         val storagePrefix = tmpDir.newFolder().absolutePath
         val executor = createReplayExecutor()
         val innerQueue =
@@ -165,7 +181,7 @@ internal class PostHogReplayQueueTest {
                 executor,
             )
         val queue = PostHogReplayQueue(config, innerQueue, storagePrefix, executor)
-        return RealReplayQueueFixture(queue, config, File(storagePrefix, API_KEY))
+        return RealReplayQueueFixture(queue, config, File(storagePrefix, PROJECT_TOKEN))
     }
 
     private fun eventNamesInDirectory(
@@ -191,6 +207,83 @@ internal class PostHogReplayQueueTest {
     }
 
     @Test
+    fun `queue provider defers buffer cleanup even with replay disabled`() {
+        val config = PostHogAndroidConfig(PROJECT_TOKEN)
+        val storagePrefix = File(tmpDir.root, "replay").absolutePath
+        val bufferDir = File("$storagePrefix-buffer", PROJECT_TOKEN)
+        bufferDir.mkdirs()
+        val leftover = File(bufferDir, "leftover.event").apply { writeText("old data") }
+        val executor = createPausedExecutor()
+        assertFalse(config.sessionReplay)
+
+        val queue =
+            config.queueProvider(config, PostHogApi(config), PostHogApiEndpoint.SNAPSHOT, storagePrefix, executor)
+                as PostHogReplayQueue
+
+        assertTrue(leftover.exists())
+        assertEquals(0, queue.bufferDepth)
+        assertNull(queue.bufferDurationMs)
+        assertEquals(1, executor.queuedTaskCount)
+
+        executor.runNext()
+
+        assertFalse(leftover.exists())
+        assertTrue(bufferDir.isDirectory)
+        assertTrue(bufferDir.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun `construction does not create buffer directory`() {
+        val storagePrefix = File(tmpDir.root, "replay").absolutePath
+        val bufferDir = File("$storagePrefix-buffer", PROJECT_TOKEN)
+        val executor = createPausedExecutor()
+        val queue = createReplayQueue(createFakeQueue(), storagePrefix, executor)
+
+        assertEquals(0, queue.bufferDepth)
+        assertNull(queue.bufferDurationMs)
+        assertFalse(bufferDir.exists())
+        assertEquals(1, executor.queuedTaskCount)
+
+        executor.runNext()
+
+        assertTrue(bufferDir.isDirectory)
+    }
+
+    @Test
+    fun `initial cleanup precedes buffered writes and subsequent clears`() {
+        val config = PostHogConfig(PROJECT_TOKEN)
+        val storagePrefix = File(tmpDir.root, "replay").absolutePath
+        val bufferDir = File("$storagePrefix-buffer", PROJECT_TOKEN)
+        bufferDir.mkdirs()
+        val leftover = File(bufferDir, "leftover.event").apply { writeText("old data") }
+        val executor = createPausedExecutor()
+        val queue = createReplayQueue(createFakeQueue(), storagePrefix, executor)
+        queue.bufferDelegate = MockReplayBufferDelegate().apply { isBuffering = true }
+
+        queue.add(createTestEvent("before_clear"))
+        queue.clearBuffer()
+        queue.add(createTestEvent("after_clear"))
+
+        assertTrue(leftover.exists())
+        assertEquals(4, executor.queuedTaskCount)
+        executor.runNext()
+        assertFalse(leftover.exists())
+        assertEquals(0, queue.bufferDepth)
+
+        executor.runNext()
+        assertEquals(listOf("before_clear"), eventNamesInDirectory(config, bufferDir))
+        assertEquals(1, queue.bufferDepth)
+
+        executor.runNext()
+        assertTrue(bufferDir.listFiles()!!.isEmpty())
+        assertEquals(0, queue.bufferDepth)
+
+        executor.runNext()
+        assertEquals(listOf("after_clear"), eventNamesInDirectory(config, bufferDir))
+        assertEquals(1, queue.bufferDepth)
+    }
+
+    @Test
     fun `add routes to buffer when delegate isBuffering is true`() {
         val fakeInnerQueue = createFakeQueue()
         val queue = createReplayQueue(fakeInnerQueue)
@@ -211,6 +304,7 @@ internal class PostHogReplayQueueTest {
         val fakeInnerQueue = createFakeQueue()
         val executor = createPausedExecutor()
         val queue = createReplayQueue(fakeInnerQueue, executor = executor)
+        executor.runNext()
         val delegate = MockReplayBufferDelegate().apply { isBuffering = true }
         queue.bufferDelegate = delegate
 
@@ -233,6 +327,7 @@ internal class PostHogReplayQueueTest {
         val fakeInnerQueue = createFakeQueue()
         val executor = createPausedExecutor()
         val queue = createReplayQueue(fakeInnerQueue, executor = executor)
+        executor.runNext()
         val delegate = MockReplayBufferDelegate().apply { isBuffering = true }
         queue.bufferDelegate = delegate
 
@@ -283,6 +378,7 @@ internal class PostHogReplayQueueTest {
         val fakeInnerQueue = createFakeQueue()
         val executor = createPausedExecutor()
         val queue = createReplayQueue(fakeInnerQueue, executor = executor)
+        executor.runNext()
         val delegate =
             MockReplayBufferDelegate().apply {
                 isBuffering = true
@@ -444,6 +540,122 @@ internal class PostHogReplayQueueTest {
     }
 
     @Test
+    fun `migrateBufferToQueue is a no-op while a buffer clear is pending and works after it ran`() {
+        val fixture = createRealReplayQueue()
+        val queue = fixture.queue
+        queue.bufferDelegate = MockReplayBufferDelegate().apply { isBuffering = true }
+        queue.add(createTestEvent("snapshot_1"))
+        queue.add(createTestEvent("snapshot_2"))
+        awaitReplayExecutors()
+        val executor = executors.single()
+        val release = CountDownLatch(1)
+        val busy = CountDownLatch(1)
+        executor.execute {
+            busy.countDown()
+            release.await(2, TimeUnit.SECONDS)
+        }
+        assertTrue(busy.await(2, TimeUnit.SECONDS))
+
+        try {
+            queue.clearBuffer()
+            assertTrue(queue.isBufferClearPending)
+
+            queue.migrateBufferToQueue()
+
+            assertEquals(2, queue.bufferDepth)
+            assertEquals(0, queue.depth)
+        } finally {
+            release.countDown()
+        }
+        awaitReplayExecutors()
+        assertFalse(queue.isBufferClearPending)
+        assertEquals(0, queue.bufferDepth)
+
+        queue.add(createTestEvent("snapshot_3"))
+        awaitReplayExecutors()
+        queue.migrateBufferToQueue()
+
+        assertEquals(0, queue.bufferDepth)
+        assertEquals(listOf("snapshot_3"), eventNamesInDirectory(fixture.config, fixture.targetDir))
+    }
+
+    @Test
+    fun `migrateBufferToQueue aborts when a buffer clear is scheduled after its entry check`() {
+        val config = PostHogConfig(PROJECT_TOKEN, "http://localhost:9001")
+        val storagePrefix = tmpDir.newFolder().absolutePath
+        val executor = createReplayExecutor()
+        val innerQueue =
+            PostHogQueue(
+                config,
+                EndpointSpec.snapshot(config, PostHogApi(config), storagePrefix),
+                executor,
+            )
+        lateinit var queue: PostHogReplayQueue
+        queue = PostHogReplayQueue(config, innerQueue, storagePrefix, executor) { queue.clearBuffer() }
+        queue.bufferDelegate = MockReplayBufferDelegate().apply { isBuffering = true }
+        queue.add(createTestEvent("snapshot_1"))
+        queue.add(createTestEvent("snapshot_2"))
+        awaitReplayExecutors()
+        val release = CountDownLatch(1)
+        val busy = CountDownLatch(1)
+        executor.execute {
+            busy.countDown()
+            release.await(2, TimeUnit.SECONDS)
+        }
+        assertTrue(busy.await(2, TimeUnit.SECONDS))
+
+        try {
+            assertFalse(queue.isBufferClearPending)
+
+            queue.migrateBufferToQueue()
+
+            assertEquals(emptyList(), eventNamesInDirectory(config, File(storagePrefix, PROJECT_TOKEN)))
+            assertEquals(2, queue.bufferDepth)
+        } finally {
+            release.countDown()
+        }
+        awaitReplayExecutors()
+        assertEquals(0, queue.bufferDepth)
+        assertTrue(eventNamesInDirectory(config, File(storagePrefix, PROJECT_TOKEN)).isEmpty())
+    }
+
+    @Test
+    fun `pending buffer clear count returns to zero when the clear task throws`() {
+        val config =
+            PostHogConfig(PROJECT_TOKEN, "http://localhost:9001").apply {
+                logger =
+                    object : PostHogLogger {
+                        override fun log(message: String) {
+                            if (message == "Replay buffer cleared") throw IllegalStateException("boom")
+                        }
+
+                        override fun isEnabled(): Boolean = true
+                    }
+            }
+        val executor = createPausedExecutor()
+        val queue = PostHogReplayQueue(config, createFakeQueue(), tmpDir.newFolder().absolutePath, executor)
+        executor.runNext()
+
+        queue.clearBuffer()
+        assertTrue(queue.isBufferClearPending)
+
+        assertFailsWith<IllegalStateException> { executor.runNext() }
+        assertFalse(queue.isBufferClearPending)
+    }
+
+    @Test
+    fun `pending buffer clear count returns to zero when the clear cannot be scheduled`() {
+        val executor = createReplayExecutor()
+        val queue = createReplayQueue(createFakeQueue(), executor = executor)
+        awaitReplayExecutors()
+        executor.shutdown()
+
+        queue.clearBuffer()
+
+        assertFalse(queue.isBufferClearPending)
+    }
+
+    @Test
     fun `clearBuffer does not affect inner queue events`() {
         val fakeInnerQueue = createFakeQueue()
         val queue = createReplayQueue(fakeInnerQueue)
@@ -463,6 +675,61 @@ internal class PostHogReplayQueueTest {
         assertEquals(0, queue.bufferDepth)
         assertEquals(1, fakeInnerQueue.events.size)
         assertEquals("direct_1", fakeInnerQueue.events.first().event)
+    }
+
+    @Test
+    fun `recheckBuffer notifies the delegate about snapshots already buffered`() {
+        val queue = createReplayQueue(createFakeQueue())
+        val delegate = MockReplayBufferDelegate().apply { isBuffering = true }
+        queue.bufferDelegate = delegate
+        queue.add(createTestEvent("snapshot_1"))
+        queue.add(createTestEvent("snapshot_2"))
+        awaitReplayExecutors()
+        assertEquals(2, delegate.didBufferSnapshotCallCount)
+
+        // No further write reaches the buffer once the delegate stops buffering.
+        delegate.isBuffering = false
+        queue.recheckBuffer()
+        awaitReplayExecutors()
+
+        assertEquals(3, delegate.didBufferSnapshotCallCount)
+        assertEquals(queue, delegate.lastReplayQueue)
+        assertEquals(2, queue.bufferDepth)
+    }
+
+    @Test
+    fun `recheckBuffer does not notify the delegate when nothing is buffered`() {
+        val queue = createReplayQueue(createFakeQueue())
+        val delegate = MockReplayBufferDelegate()
+        queue.bufferDelegate = delegate
+
+        queue.recheckBuffer()
+        awaitReplayExecutors()
+
+        assertEquals(0, delegate.didBufferSnapshotCallCount)
+    }
+
+    @Test
+    fun `recheckBuffer runs after a pending clearBuffer`() {
+        val executor = createPausedExecutor()
+        val queue = createReplayQueue(createFakeQueue(), executor = executor)
+        val delegate = MockReplayBufferDelegate().apply { isBuffering = true }
+        queue.bufferDelegate = delegate
+        queue.add(createTestEvent("previous_session"))
+        executor.runNext()
+        executor.runNext()
+        assertEquals(1, queue.bufferDepth)
+        assertEquals(1, delegate.didBufferSnapshotCallCount)
+
+        // A session rotation clears the buffer; a recheck requested after it must not see that window.
+        queue.clearBuffer()
+        queue.recheckBuffer()
+        assertEquals(1, queue.bufferDepth)
+        executor.runNext()
+        executor.runNext()
+
+        assertEquals(0, queue.bufferDepth)
+        assertEquals(1, delegate.didBufferSnapshotCallCount)
     }
 
     @Test
@@ -547,5 +814,123 @@ internal class PostHogReplayQueueTest {
         assertEquals(2, queue.bufferDepth)
         assertEquals(1, innerQueue.events.size)
         assertEquals("direct_after_disable", innerQueue.events.first().event)
+    }
+
+    private class MaskingDelegate(override var isBuffering: Boolean) : PostHogReplayBufferDelegate {
+        override val isActive: Boolean = true
+        var captureGeneration: Int? = null
+        var generation: Int = 0
+
+        override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {}
+
+        override fun currentCaptureMaskingGeneration(): Int? = captureGeneration
+
+        override fun isMaskingGenerationStale(generation: Int): Boolean = generation != this.generation
+
+        override fun currentMaskingGeneration(): Int = generation
+    }
+
+    @Test
+    fun `migrate leaves a buffer captured under an older masking generation for the clear`() {
+        val fx = createRealReplayQueue()
+        awaitReplayExecutors()
+        val delegate = MaskingDelegate(isBuffering = true)
+        fx.queue.bufferDelegate = delegate
+
+        delegate.captureGeneration = 0
+        fx.queue.add(createTestEvent("old"))
+        awaitReplayExecutors()
+        delegate.generation = 1
+        delegate.captureGeneration = 1
+        fx.queue.add(createTestEvent("current"))
+        awaitReplayExecutors()
+
+        assertFalse(fx.queue.migrateBufferToQueue())
+        awaitReplayExecutors()
+        assertEquals(2, fx.queue.bufferDepth)
+        assertTrue(eventNamesInDirectory(fx.config, fx.targetDir).isEmpty())
+
+        fx.queue.clearBuffer()
+        fx.queue.add(createTestEvent("after_clear"))
+        awaitReplayExecutors()
+
+        assertTrue(fx.queue.migrateBufferToQueue())
+        awaitReplayExecutors()
+        assertEquals(listOf("after_clear"), eventNamesInDirectory(fx.config, fx.targetDir))
+    }
+
+    @Test
+    fun `buffered add discards a frame whose masking generation went stale before its task ran`() {
+        val executor = createPausedExecutor()
+        val queue = createReplayQueue(createFakeQueue(), executor = executor)
+        executor.runNext()
+        val delegate = MaskingDelegate(isBuffering = true)
+        queue.bufferDelegate = delegate
+
+        delegate.captureGeneration = 0
+        queue.add(createTestEvent("stale"))
+        delegate.captureGeneration = null
+        delegate.generation = 1
+        executor.runNext()
+
+        delegate.captureGeneration = 1
+        queue.add(createTestEvent("current"))
+        delegate.captureGeneration = null
+        queue.add(createTestEvent("unstamped"))
+        executor.runNext()
+        executor.runNext()
+
+        assertEquals(2, queue.bufferDepth)
+    }
+
+    @Test
+    fun `direct add discards a frame with a stale masking generation`() {
+        val innerQueue = createFakeQueue()
+        val queue = createReplayQueue(innerQueue)
+        val delegate = MaskingDelegate(isBuffering = false)
+        queue.bufferDelegate = delegate
+        delegate.generation = 1
+
+        delegate.captureGeneration = 0
+        queue.add(createTestEvent("stale"))
+        delegate.captureGeneration = 1
+        queue.add(createTestEvent("current"))
+        delegate.captureGeneration = null
+        queue.add(createTestEvent("unstamped"))
+        awaitReplayExecutors()
+
+        assertEquals(listOf("current", "unstamped"), innerQueue.events.map { it.event })
+    }
+
+    @Test
+    fun `willBufferSnapshot runs on the add caller before the snapshot reaches the buffer and only while buffering`() {
+        val executor = createPausedExecutor()
+        val innerQueue = createFakeQueue()
+        val queue = createReplayQueue(innerQueue, executor = executor)
+        executor.runNext()
+        val bufferDepthsAtNotice = mutableListOf<Int>()
+        val delegate =
+            object : PostHogReplayBufferDelegate {
+                override var isBuffering: Boolean = true
+                override val isActive: Boolean = true
+
+                override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {}
+
+                override fun willBufferSnapshot() {
+                    bufferDepthsAtNotice.add(queue.bufferDepth)
+                }
+            }
+        queue.bufferDelegate = delegate
+
+        queue.add(createTestEvent("buffered"))
+        assertEquals(listOf(0), bufferDepthsAtNotice)
+        executor.runNext()
+        assertEquals(1, queue.bufferDepth)
+
+        delegate.isBuffering = false
+        queue.add(createTestEvent("direct"))
+
+        assertEquals(listOf(0), bufferDepthsAtNotice)
+        assertEquals(listOf("direct"), innerQueue.events.map { it.event })
     }
 }

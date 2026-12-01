@@ -6,7 +6,7 @@ import java.util.TimeZone
  * The data structure for calling the flags API
  */
 internal class PostHogFlagsRequest(
-    apiKey: String,
+    projectToken: String,
     distinctId: String,
     anonymousId: String? = null,
     deviceId: String? = null,
@@ -16,9 +16,11 @@ internal class PostHogFlagsRequest(
     evaluationContexts: List<String>? = null,
     flagKeys: List<String>? = null,
     disableGeoip: Boolean = false,
+    personPropertyKeysKnownAbsent: Collection<String>? = null,
+    groupPropertyKeysKnownAbsent: Map<String, Collection<String>>? = null,
 ) : HashMap<String, Any>() {
     init {
-        this["api_key"] = apiKey
+        this["api_key"] = projectToken
         this["distinct_id"] = distinctId
         this["timezone"] = TimeZone.getDefault().id
         if (!anonymousId.isNullOrBlank()) {
@@ -39,5 +41,12 @@ internal class PostHogFlagsRequest(
             this["flag_keys_to_evaluate"] = flagKeys
         }
         this["geoip_disable"] = disableGeoip
+        if (personPropertyKeysKnownAbsent?.isNotEmpty() == true) {
+            this["person_property_keys_known_absent"] = personPropertyKeysKnownAbsent.toList()
+        }
+        val groupKeysKnownAbsent = groupPropertyKeysKnownAbsent?.filterValues { it.isNotEmpty() }
+        if (groupKeysKnownAbsent?.isNotEmpty() == true) {
+            this["group_property_keys_known_absent"] = groupKeysKnownAbsent.mapValues { it.value.toList() }
+        }
     }
 }

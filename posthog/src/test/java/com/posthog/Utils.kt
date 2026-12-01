@@ -1,6 +1,7 @@
 package com.posthog
 
 import com.posthog.internal.PostHogContext
+import com.posthog.internal.PostHogSerializer
 import com.posthog.internal.parseISO8601Date
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -13,7 +14,7 @@ import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 
-public const val API_KEY: String = "_6SG-F7I1vCuZ-HdJL3VZQqjBlaSb1_20hDPwqMNnGI"
+public const val PROJECT_TOKEN: String = "_6SG-F7I1vCuZ-HdJL3VZQqjBlaSb1_20hDPwqMNnGI"
 
 public fun ExecutorService.shutdownAndAwaitTermination() {
     shutdown() // Disable new tasks from being submitted
@@ -86,6 +87,13 @@ public fun Buffer.unGzip(): String {
     return GzipSource(this).use { source ->
         source.buffer().use { bufferedSource -> bufferedSource.readUtf8() }
     }
+}
+
+/** The events of a capture v1 request [body], as sent on the wire. */
+@Suppress("UNCHECKED_CAST")
+public fun captureV1Events(body: String): List<Map<String, Any?>> {
+    val parsed = PostHogSerializer(PostHogConfig(PROJECT_TOKEN)).deserialize<Map<String, Any?>>(body.reader())
+    return parsed["batch"] as List<Map<String, Any?>>
 }
 
 public class TestPostHogContext : PostHogContext {

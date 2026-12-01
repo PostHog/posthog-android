@@ -1,23 +1,33 @@
 package com.posthog.internal
 
-import com.posthog.API_KEY
+import com.posthog.PROJECT_TOKEN
 import com.posthog.PostHogBootstrapConfig
 import com.posthog.PostHogConfig
-import com.posthog.PostHogOnFeatureFlags
+import com.posthog.PostHogFeatureFlagsCallback
+import com.posthog.PostHogFeatureFlagsLoaded
+import com.posthog.TestHttpServers
+import com.posthog.awaitExecution
 import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
 import com.posthog.internal.PostHogPreferences.Companion.ERROR_TRACKING
 import com.posthog.internal.PostHogPreferences.Companion.FEATURE_FLAGS
 import com.posthog.internal.PostHogPreferences.Companion.FEATURE_FLAGS_PAYLOAD
+import com.posthog.internal.PostHogPreferences.Companion.FLAGS
 import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogPreferences.Companion.SURVEYS
-import com.posthog.mockHttp
 import com.posthog.shutdownAndAwaitTermination
+import com.posthog.unGzip
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.Rule
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -27,6 +37,39 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 internal class PostHogRemoteConfigTest {
+    @get:Rule
+    val servers = TestHttpServers()
+
+    private fun mockHttp(
+        total: Int = 1,
+        response: MockResponse = MockResponse().setBody(""),
+    ) = servers.mockHttp(total, response)
+
+    private val clients = mutableListOf<PostHogRemoteConfig>()
+    private val extraExecutors = mutableListOf<java.util.concurrent.ExecutorService>()
+    private val responseGates = mutableListOf<CountDownLatch>()
+
+    @AfterTest
+    fun cleanup() {
+        responseGates.forEach { it.countDown() }
+        extraExecutors.forEach { it.shutdownAndAwaitTermination() }
+        executor.shutdownAndAwaitTermination()
+        clients.forEach { it.clear() }
+    }
+
+    private fun gatedFlagsServer(release: CountDownLatch) =
+        servers.create().apply {
+            responseGates.add(release)
+            dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (!release.await(5, TimeUnit.SECONDS)) return MockResponse().setResponseCode(500)
+                        return MockResponse().setBody(responseFlagsApi)
+                    }
+                }
+            start()
+        }
+
     private val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
 
     private val file = File("src/test/resources/json/flags-v1/basic-flags-no-errors.json")
@@ -42,9 +85,10 @@ internal class PostHogRemoteConfigTest {
         bootstrap: PostHogBootstrapConfig? = null,
         onRemoteConfigLoaded: PostHogOnRemoteConfigLoaded? = null,
         cachePreferences: PostHogPreferences = preferences,
+        featureFlagCalledProvider: PostHogFeatureFlagCalledProvider = PostHogFeatureFlagCalledProvider { _, _ -> },
     ): PostHogRemoteConfig {
         config =
-            PostHogConfig(API_KEY, host).apply {
+            PostHogConfig(PROJECT_TOKEN, host).apply {
                 this.networkStatus = networkStatus
                 this.surveys = surveys
                 this.bootstrap = bootstrap
@@ -56,8 +100,9 @@ internal class PostHogRemoteConfigTest {
             api,
             executor = executor,
             defaultPersonPropertiesProvider = { emptyMap() },
+            featureFlagCalledProvider = featureFlagCalledProvider,
             onRemoteConfigLoaded = onRemoteConfigLoaded,
-        )
+        ).also { clients.add(it) }
     }
 
     @BeforeTest
@@ -159,7 +204,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { firstLatch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { firstLatch.countDown() },
         )
         assertTrue(firstLatch.await(5, TimeUnit.SECONDS), "first flags load should complete")
         assertTrue(sut.isSessionReplayFlagActive())
@@ -173,7 +218,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { secondLatch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { secondLatch.countDown() },
         )
         assertTrue(secondLatch.await(5, TimeUnit.SECONDS), "second flags load should complete")
 
@@ -197,7 +242,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -294,7 +339,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { firstLatch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { firstLatch.countDown() },
         )
         assertTrue(firstLatch.await(5, TimeUnit.SECONDS), "first flags load should complete")
         assertTrue(sut.hasRemoteConfigFetched())
@@ -308,7 +353,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { secondLatch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { secondLatch.countDown() },
         )
         assertTrue(secondLatch.await(5, TimeUnit.SECONDS), "second (offline) flags load should complete")
 
@@ -359,7 +404,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -392,7 +437,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -425,7 +470,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -450,7 +495,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -564,7 +609,7 @@ internal class PostHogRemoteConfigTest {
             "user-in-rollout",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { firstLatch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { firstLatch.countDown() },
         )
         assertTrue(firstLatch.await(5, TimeUnit.SECONDS), "first flags load should complete")
         assertTrue(sut.isSessionReplayFlagActive())
@@ -576,7 +621,7 @@ internal class PostHogRemoteConfigTest {
             "user-outside-rollout",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { secondLatch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { secondLatch.countDown() },
         )
         assertTrue(secondLatch.await(5, TimeUnit.SECONDS), "second flags load should complete")
 
@@ -584,6 +629,100 @@ internal class PostHogRemoteConfigTest {
         assertFalse(sut.isSessionReplayFlagActive())
 
         sut.clear()
+        http.shutdown()
+    }
+
+    private fun linkedFlagSnapshotAfterFlagsLoad(flagsFixture: String): PostHogRemoteConfig.SessionReplayLinkedFlagSnapshot {
+        preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
+
+        val http = mockHttp(response = MockResponse().setBody(File(flagsFixture).readText()))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        val snapshot = sut.sessionReplayLinkedFlagSnapshot()
+
+        sut.clear()
+        http.shutdown()
+        return snapshot
+    }
+
+    @Test
+    fun `linked flag snapshot is configured but not activated while the linked flag is off`() {
+        assertEquals(
+            PostHogRemoteConfig.SessionReplayLinkedFlagSnapshot(configured = true, activated = false),
+            linkedFlagSnapshotAfterFlagsLoad("src/test/resources/json/basic-flags-recording-bool-linked-disabled.json"),
+        )
+    }
+
+    @Test
+    fun `linked flag snapshot is activated once the linked flag matches`() {
+        assertEquals(
+            PostHogRemoteConfig.SessionReplayLinkedFlagSnapshot(configured = true, activated = true),
+            linkedFlagSnapshotAfterFlagsLoad("src/test/resources/json/basic-flags-recording-bool-linked-enabled.json"),
+        )
+    }
+
+    @Test
+    fun `linked flag snapshot is not configured when remote config has no linkedFlag`() {
+        val response = File("src/test/resources/json/basic-remote-config-no-flags.json").readText()
+        val http = mockHttp(response = MockResponse().setBody(response))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertFalse(sut.sessionReplayLinkedFlagSnapshot().configured)
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `linked flag snapshot is preloaded from the cache and reset by a boolean sessionRecording`() {
+        preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
+
+        val disabled = File("src/test/resources/json/basic-remote-config-features-disabled.json").readText()
+        val http = mockHttp(response = MockResponse().setBody(disabled))
+        val sut = getSut(host = http.url("/").toString())
+
+        assertEquals(
+            PostHogRemoteConfig.SessionReplayLinkedFlagSnapshot(configured = true, activated = false),
+            sut.sessionReplayLinkedFlagSnapshot(),
+        )
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertEquals(
+            PostHogRemoteConfig.SessionReplayLinkedFlagSnapshot(configured = false, activated = false),
+            sut.sessionReplayLinkedFlagSnapshot(),
+        )
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `linked flag snapshot is reset by clear`() {
+        preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
+
+        val enabled = File("src/test/resources/json/basic-flags-recording-bool-linked-enabled.json").readText()
+        val http = mockHttp(response = MockResponse().setBody(enabled))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+        assertTrue(sut.sessionReplayLinkedFlagSnapshot().activated)
+
+        sut.clear()
+
+        assertEquals(
+            PostHogRemoteConfig.SessionReplayLinkedFlagSnapshot(configured = false, activated = false),
+            sut.sessionReplayLinkedFlagSnapshot(),
+        )
+
         http.shutdown()
     }
 
@@ -615,7 +754,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -670,6 +809,39 @@ internal class PostHogRemoteConfigTest {
         assertFalse(sut.isSessionReplayFlagActive())
         // The cache must be evicted, otherwise a later reset()+reload could re-arm a disabled project.
         assertNull(preferences.getValue(SESSION_REPLAY))
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `mobile_recordings quota limit disables replay until a later remote config drops it`() {
+        val enabled = File("src/test/resources/json/basic-remote-config-no-flags.json").readText()
+        val quotaLimited =
+            enabled.replace(
+                "\"hasFeatureFlags\": false,",
+                "\"hasFeatureFlags\": false, \"quotaLimited\": [\"mobile_recordings\"],",
+            )
+        val http = mockHttp(response = MockResponse().setBody(quotaLimited))
+        http.enqueue(MockResponse().setBody(enabled))
+        val sut = getSut(host = http.url("/").toString())
+
+        val latch = CountDownLatch(1)
+        sut.loadRemoteConfig(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
+        )
+        assertTrue(latch.await(5, TimeUnit.SECONDS), "quota limited remote config load should complete")
+
+        assertFalse(sut.isSessionReplayFlagActive())
+        assertNull(preferences.getValue(SESSION_REPLAY))
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertTrue(sut.isSessionReplayFlagActive())
 
         sut.clear()
         http.shutdown()
@@ -752,15 +924,14 @@ internal class PostHogRemoteConfigTest {
         var called = false
         var calledInternal = false
 
-        val onFeatureFlags: PostHogOnFeatureFlags =
-            PostHogOnFeatureFlags {
+        val onFeatureFlags: PostHogFeatureFlagsCallback =
+            PostHogFeatureFlagsCallback {
                 called = true
             }
 
-        val internalOnFeatureFlags: PostHogOnFeatureFlags =
-            PostHogOnFeatureFlags {
-                calledInternal = true
-            }
+        val internalOnFeatureFlags = { _: Boolean ->
+            calledInternal = true
+        }
 
         val sut = getSut(host = url.toString())
 
@@ -926,7 +1097,7 @@ internal class PostHogRemoteConfigTest {
         val url = http.url("/")
 
         val localConfig =
-            PostHogConfig(API_KEY, url.toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, url.toString()).apply {
                 cachePreferences = preferences
             }
         val api = PostHogApi(localConfig)
@@ -936,12 +1107,12 @@ internal class PostHogRemoteConfigTest {
         val secondCallbackLatch = CountDownLatch(1)
 
         val firstCallback =
-            PostHogOnFeatureFlags {
+            PostHogFeatureFlagsCallback {
                 firstCallbackLatch.countDown()
             }
 
         val secondCallback =
-            PostHogOnFeatureFlags {
+            PostHogFeatureFlagsCallback {
                 secondCallbackLatch.countDown()
             }
 
@@ -985,21 +1156,13 @@ internal class PostHogRemoteConfigTest {
 
     @Test
     fun `pending reload contains correct parameters including anonymousId`() {
-        // Use a multi-threaded executor to allow concurrent execution
-        val multiThreadExecutor = Executors.newFixedThreadPool(2, PostHogThreadFactory("Test"))
-
-        val http =
-            mockHttp(
-                total = 2,
-                response =
-                    MockResponse()
-                        .setBody(responseFlagsApi)
-                        .setBodyDelay(100, TimeUnit.MILLISECONDS),
-            )
+        val multiThreadExecutor = Executors.newFixedThreadPool(2, PostHogThreadFactory("Test")).also { extraExecutors.add(it) }
+        val release = CountDownLatch(1)
+        val http = gatedFlagsServer(release)
         val url = http.url("/")
 
         val localConfig =
-            PostHogConfig(API_KEY, url.toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, url.toString()).apply {
                 cachePreferences = preferences
             }
         val api = PostHogApi(localConfig)
@@ -1014,7 +1177,7 @@ internal class PostHogRemoteConfigTest {
             groups = emptyMap(),
         )
 
-        Thread.sleep(20)
+        assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
 
         // Call loadFeatureFlags with anonymousId (simulating identify() call)
         // This is the critical case - the anonymousId should NOT be dropped
@@ -1023,10 +1186,14 @@ internal class PostHogRemoteConfigTest {
             anonymousId = "anon_id_for_hash_key",
             groups = mapOf("company" to "posthog"),
             onFeatureFlags =
-                PostHogOnFeatureFlags {
+                PostHogFeatureFlagsCallback {
                     secondCallbackLatch.countDown()
                 },
         )
+
+        // The other worker has queued the pending reload while the first response is held.
+        multiThreadExecutor.submit {}.get(5, TimeUnit.SECONDS)
+        release.countDown()
 
         // Wait for the pending reload to complete
         assertTrue(
@@ -1036,9 +1203,11 @@ internal class PostHogRemoteConfigTest {
 
         assertEquals(2, http.requestCount, "Both requests should be made")
 
-        // Take both requests (we just verify the count above)
-        http.takeRequest()
-        http.takeRequest()
+        val pending = assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
+        val body = PostHogSerializer(localConfig).deserialize<Map<String, Any>>(pending.body.unGzip().reader())
+        assertEquals("identified_user", body["distinct_id"])
+        assertEquals("anon_id_for_hash_key", body["\$anon_distinct_id"])
+        assertEquals(mapOf("company" to "posthog"), body["groups"])
 
         multiThreadExecutor.shutdownAndAwaitTermination()
         sut.clear()
@@ -1265,7 +1434,7 @@ internal class PostHogRemoteConfigTest {
         val url = http.url("/")
 
         val localConfig =
-            PostHogConfig(API_KEY, url.toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, url.toString()).apply {
                 cachePreferences = preferences
                 errorTrackingConfig.autoCapture = true
             }
@@ -1334,7 +1503,7 @@ internal class PostHogRemoteConfigTest {
         val url = http.url("/")
 
         val localConfig =
-            PostHogConfig(API_KEY, url.toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, url.toString()).apply {
                 cachePreferences = preferences
                 errorTrackingConfig.autoCapture = true
             }
@@ -1567,7 +1736,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -1601,7 +1770,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -1669,7 +1838,7 @@ internal class PostHogRemoteConfigTest {
         var callbackCount = 0
 
         val localConfig =
-            PostHogConfig(API_KEY, url.toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, url.toString()).apply {
                 cachePreferences = preferences
             }
         val api = PostHogApi(localConfig)
@@ -1701,7 +1870,7 @@ internal class PostHogRemoteConfigTest {
 
         val http =
             mockHttp(
-                total = 2,
+                total = 1,
                 response =
                     MockResponse()
                         .setBody(remoteConfigFile.readText()),
@@ -1716,7 +1885,7 @@ internal class PostHogRemoteConfigTest {
         var callbackCount = 0
 
         val localConfig =
-            PostHogConfig(API_KEY, url.toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, url.toString()).apply {
                 cachePreferences = preferences
                 preloadFeatureFlags = true
             }
@@ -1734,7 +1903,11 @@ internal class PostHogRemoteConfigTest {
 
         executor.shutdownAndAwaitTermination()
 
-        // Should fire exactly once — loadRemoteConfig fires it, executeFeatureFlags does not
+        assertEquals(2, http.requestCount)
+        assertTrue(assertNotNull(http.takeRequest(5, TimeUnit.SECONDS)).path!!.contains("/config"))
+        assertTrue(assertNotNull(http.takeRequest(5, TimeUnit.SECONDS)).path!!.startsWith("/flags"))
+        assertEquals(mapOf("4535-funnel-bar-viz" to true), sut.getFeatureFlags())
+        // Only the outer load notifies remote-config listeners.
         assertEquals(1, callbackCount)
 
         sut.clear()
@@ -1745,15 +1918,23 @@ internal class PostHogRemoteConfigTest {
     fun `loadRemoteConfig does not overwrite remote config values when executeFeatureFlags is called`() {
         // Remote config API says errorTracking enabled, capturePerformance enabled
         val remoteConfigFile = File("src/test/resources/json/basic-remote-config-features-enabled.json")
-        // but basic-remote-config-features-enabled.json has hasFeatureFlags=false,
-        // so executeFeatureFlags won't be called — this test just checks remote config path
-
         val http =
             mockHttp(
                 response =
-                    MockResponse()
-                        .setBody(remoteConfigFile.readText()),
+                    MockResponse().setBody(
+                        remoteConfigFile.readText().replace("\"hasFeatureFlags\": false", "\"hasFeatureFlags\": true"),
+                    ),
             )
+        http.enqueue(
+            MockResponse().setBody(
+                """{
+            "featureFlags":{"conflicting-flag":true},
+            "errorTracking":{"autocaptureExceptions":false},
+            "capturePerformance":false,
+            "sessionRecording":{"consoleLogRecordingEnabled":true}
+        }""",
+            ),
+        )
         val url = http.url("/")
 
         val sut = getSut(host = url.toString())
@@ -1765,6 +1946,8 @@ internal class PostHogRemoteConfigTest {
 
         assertTrue(sut.isAutocaptureExceptionsEnabled())
         assertTrue(sut.isCaptureNetworkTimingEnabled())
+        assertEquals(2, http.requestCount)
+        assertEquals(mapOf("conflicting-flag" to true), sut.getFeatureFlags())
         // sessionRecording is boolean false in features-enabled.json
         assertFalse(sut.isConsoleLogRecordingEnabled())
 
@@ -1780,6 +1963,23 @@ internal class PostHogRemoteConfigTest {
         val hash2 = simpleHash("test-session-id")
         assertEquals(hash1, hash2)
         assertTrue(hash1 >= 0)
+    }
+
+    @Test
+    fun `simpleHash matches the web helper, including negative hashes`() {
+        // java "abc".hashCode() == 96354
+        assertEquals(96354L, simpleHash("abc"))
+        // java "posthog".hashCode() == -391202912; js Math.abs of the int32 yields 391202912
+        assertEquals(391202912L, simpleHash("posthog"))
+    }
+
+    @Test
+    fun `sampling uses the hash bucket like the web helper`() {
+        // java "session-1group-1".hashCode() == 365459561; 365459561 % 100 == 61
+        assertFalse(sampleOnProperty("session-1group-1", 0.61))
+        assertTrue(sampleOnProperty("session-1group-1", 0.62))
+        assertTrue(sampleOnProperty("session-1group-1", 1.0))
+        assertFalse(sampleOnProperty("session-1group-1", 0.0))
     }
 
     @Test
@@ -1960,6 +2160,270 @@ internal class PostHogRemoteConfigTest {
 
         sut.clear()
         http.shutdown()
+    }
+
+    private val remoteConfigWithMasking = File("src/test/resources/json/basic-remote-config-with-masking.json").readText()
+
+    private fun remoteConfigWithMasking(masking: String): String =
+        File("src/test/resources/json/basic-remote-config-with-sample-rate.json").readText()
+            .replace("\"masking\": null", "\"masking\": $masking")
+
+    private fun PostHogRemoteConfig.loadRemoteConfigAndAwait() {
+        val latch = CountDownLatch(1)
+        loadRemoteConfig(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
+        )
+        assertTrue(latch.await(5, TimeUnit.SECONDS), "remote config load should complete")
+    }
+
+    @Test
+    fun `processSessionRecordingConfig parses masking mobile flags`() {
+        val http = mockHttp(response = MockResponse().setBody(remoteConfigWithMasking))
+        val sut = getSut(host = http.url("/").toString())
+
+        assertFalse(sut.isSessionRecordingMaskAllTextEnabled())
+        assertFalse(sut.isSessionRecordingMaskAllImagesEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+
+        assertTrue(sut.isSessionRecordingMaskAllTextEnabled())
+        assertTrue(sut.isSessionRecordingMaskAllImagesEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `masking mobile false, missing, null, non-boolean or non-map keeps the getters false`() {
+        val variants =
+            listOf(
+                """{"mobile": {"maskAllText": false, "maskAllImages": false}}""",
+                """{"mobile": {}}""",
+                """{"mobile": {"maskAllText": null, "maskAllImages": null}}""",
+                """{"mobile": {"maskAllText": "true", "maskAllImages": 1}}""",
+                """{"mobile": true}""",
+                """{"mobile": null}""",
+                """{}""",
+                """"mobile"""",
+                """null""",
+            )
+        val http = servers.create().apply { start() }
+        variants.forEach {
+            http.enqueue(MockResponse().setBody(remoteConfigWithMasking))
+            http.enqueue(MockResponse().setBody(remoteConfigWithMasking(it)))
+        }
+        val sut = getSut(host = http.url("/").toString())
+
+        variants.forEach { masking ->
+            sut.loadRemoteConfigAndAwait()
+            assertTrue(sut.isSessionRecordingMaskAllTextEnabled(), "masking on before $masking")
+
+            sut.loadRemoteConfigAndAwait()
+            assertFalse(sut.isSessionRecordingMaskAllTextEnabled(), "maskAllText for $masking")
+            assertFalse(sut.isSessionRecordingMaskAllImagesEnabled(), "maskAllImages for $masking")
+        }
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `web masking keys are ignored`() {
+        val web = remoteConfigWithMasking("""{"maskAllInputs": true, "maskTextSelector": "*", "blockSelector": "img"}""")
+        val http = mockHttp(response = MockResponse().setBody(web))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfigAndAwait()
+
+        assertFalse(sut.isSessionRecordingMaskAllTextEnabled())
+        assertFalse(sut.isSessionRecordingMaskAllImagesEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `preloads masking mobile from cache on start`() {
+        preferences.setValue(SESSION_REPLAY, mapOf("masking" to mapOf("mobile" to mapOf("maskAllText" to true))))
+        val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
+
+        val sut = getSut(host = http.url("/").toString())
+
+        assertTrue(sut.isSessionRecordingMaskAllTextEnabled())
+        assertFalse(sut.isSessionRecordingMaskAllImagesEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `masking from a live config is applied on the next launch`() {
+        val http = mockHttp(response = MockResponse().setBody(remoteConfigWithMasking("""{"mobile": {"maskAllText": true}}""")))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfigAndAwait()
+
+        val nextLaunch = getSut(host = http.url("/").toString())
+        assertTrue(nextLaunch.isSessionRecordingMaskAllTextEnabled())
+        assertFalse(nextLaunch.isSessionRecordingMaskAllImagesEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `sessionRecording false keeps masking getters latched and drops the cache for the next launch`() {
+        val http = mockHttp(response = MockResponse().setBody(remoteConfigWithMasking))
+        http.enqueue(MockResponse().setBody(File("src/test/resources/json/basic-remote-config-features-disabled.json").readText()))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfigAndAwait()
+        assertTrue(sut.isSessionRecordingMaskAllTextEnabled())
+        assertTrue(sut.isSessionRecordingMaskAllImagesEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+        assertTrue(sut.isSessionRecordingMaskAllTextEnabled())
+        assertTrue(sut.isSessionRecordingMaskAllImagesEnabled())
+        assertNull(preferences.getValue(SESSION_REPLAY))
+
+        val nextLaunch = getSut(host = http.url("/").toString())
+        assertFalse(nextLaunch.isSessionRecordingMaskAllTextEnabled())
+        assertFalse(nextLaunch.isSessionRecordingMaskAllImagesEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `flags reload after sessionRecording false keeps the latched masks`() {
+        val http = mockHttp(response = MockResponse().setBody(remoteConfigWithMasking))
+        http.enqueue(MockResponse().setBody(File("src/test/resources/json/basic-remote-config-features-disabled.json").readText()))
+        http.enqueue(MockResponse().setBody(responseFlagsApi))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfigAndAwait()
+        sut.loadRemoteConfigAndAwait()
+        val flagsLoaded = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { flagsLoaded.countDown() },
+        )
+        assertTrue(flagsLoaded.await(5, TimeUnit.SECONDS))
+
+        assertTrue(sut.isSessionRecordingMaskAllTextEnabled())
+        assertTrue(sut.isSessionRecordingMaskAllImagesEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `masking map after sessionRecording false replaces the latched masks`() {
+        val http = mockHttp(response = MockResponse().setBody(remoteConfigWithMasking))
+        http.enqueue(MockResponse().setBody(File("src/test/resources/json/basic-remote-config-features-disabled.json").readText()))
+        http.enqueue(MockResponse().setBody(remoteConfigWithMasking("""{"mobile": {"maskAllText": false, "maskAllImages": true}}""")))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfigAndAwait()
+        sut.loadRemoteConfigAndAwait()
+        sut.loadRemoteConfigAndAwait()
+
+        assertFalse(sut.isSessionRecordingMaskAllTextEnabled())
+        assertTrue(sut.isSessionRecordingMaskAllImagesEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `masking survives clear`() {
+        val http = mockHttp(response = MockResponse().setBody(remoteConfigWithMasking))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfigAndAwait()
+        sut.clear()
+
+        assertTrue(sut.isSessionRecordingMaskAllTextEnabled())
+        assertTrue(sut.isSessionRecordingMaskAllImagesEnabled())
+
+        http.shutdown()
+    }
+
+    @Test
+    fun `cold start sessionRecording false preserves remote masking until onRemoteConfigLoaded runs`() {
+        assertRemoteMaskingPreservedUntilOnRemoteConfigLoaded(
+            """{"hasFeatureFlags":true,"sessionRecording":false,"surveys":false}""",
+        )
+    }
+
+    @Test
+    fun `cold start mobile quota limit preserves remote masking until onRemoteConfigLoaded runs`() {
+        assertRemoteMaskingPreservedUntilOnRemoteConfigLoaded(
+            """{"hasFeatureFlags":true,"quotaLimited":["mobile_recordings"],"sessionRecording":{"endpoint":"/s/",""" +
+                """"masking":{"mobile":{"maskAllText":true,"maskAllImages":true}}},"surveys":false}""",
+        )
+    }
+
+    private fun assertRemoteMaskingPreservedUntilOnRemoteConfigLoaded(configBody: String) {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf(
+                "endpoint" to "/s/",
+                "masking" to mapOf("mobile" to mapOf("maskAllText" to true, "maskAllImages" to true)),
+            ),
+        )
+        val flagsStarted = CountDownLatch(1)
+        val releaseFlags = CountDownLatch(1)
+        val onRemoteConfigCalled = CountDownLatch(1)
+        val http =
+            servers.create().apply {
+                dispatcher =
+                    object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse {
+                            return when {
+                                request.path?.contains("/config") == true -> MockResponse().setBody(configBody)
+                                request.path?.contains("/flags") == true -> {
+                                    flagsStarted.countDown()
+                                    releaseFlags.await(5, TimeUnit.SECONDS)
+                                    MockResponse().setBody(responseFlagsApi)
+                                }
+                                else -> MockResponse().setResponseCode(404)
+                            }
+                        }
+                    }
+                start()
+            }
+        val sut =
+            getSut(
+                host = http.url("/").toString(),
+                onRemoteConfigLoaded = PostHogOnRemoteConfigLoaded { onRemoteConfigCalled.countDown() },
+            )
+        try {
+            assertTrue(sut.isSessionRecordingMaskAllTextEnabled())
+            assertTrue(sut.isSessionRecordingMaskAllImagesEnabled())
+
+            sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+            assertTrue(flagsStarted.await(5, TimeUnit.SECONDS))
+            assertEquals(1L, onRemoteConfigCalled.count)
+
+            val textMaskDuringFlags = sut.isSessionRecordingMaskAllTextEnabled()
+            val imageMaskDuringFlags = sut.isSessionRecordingMaskAllImagesEnabled()
+
+            releaseFlags.countDown()
+            assertTrue(onRemoteConfigCalled.await(5, TimeUnit.SECONDS))
+
+            assertTrue(textMaskDuringFlags, "text masking was cleared before onRemoteConfigLoaded stopped replay")
+            assertTrue(imageMaskDuringFlags, "image masking was cleared before onRemoteConfigLoaded stopped replay")
+        } finally {
+            releaseFlags.countDown()
+            sut.clear()
+            http.shutdown()
+        }
     }
 
     @Test
@@ -2181,7 +2645,7 @@ internal class PostHogRemoteConfigTest {
         var callbackCount = 0
 
         val localConfig =
-            PostHogConfig(API_KEY, url.toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, url.toString()).apply {
                 cachePreferences = preferences
             }
         val api = PostHogApi(localConfig)
@@ -2377,7 +2841,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -2406,7 +2870,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -2443,7 +2907,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -2497,7 +2961,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -2528,7 +2992,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "remote config load should complete")
 
@@ -2565,6 +3029,183 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
+    fun `failed detailed records never supply values or payloads regardless of global errors`() {
+        for (errorBit in listOf("true", "false", null)) {
+            for (variant in listOf("null", "\"failed-variant\"")) {
+                val global = errorBit?.let { "\"errorsWhileComputingFlags\":$it," } ?: ""
+                val body =
+                    """{$global"flags":{
+                        "checkout":{"key":"checkout","enabled":false,"variant":$variant,"failed":true,
+                            "metadata":{"id":1,"version":1,"payload":"\"remote\""}},
+                        "disabled":{"key":"disabled","enabled":false,"failed":false,"metadata":{"id":2,"version":1}},
+                        "healthy":{"key":"healthy","enabled":true,"metadata":{"id":3,"version":1}}
+                    },"featureFlags":{"checkout":true},"featureFlagPayloads":{"checkout":"\"mirror\""}}"""
+                val http = mockHttp(response = MockResponse().setBody(body))
+                val sut = getSut(http.url("/").toString(), cachePreferences = PostHogMemoryPreferences())
+                val loaded = CountDownLatch(1)
+                sut.loadFeatureFlags("user", null, null, onFeatureFlags = { loaded.countDown() })
+                assertTrue(loaded.await(5, TimeUnit.SECONDS))
+                assertNull(sut.getFeatureFlagResult("checkout"), "global=$errorBit variant=$variant")
+                assertEquals(true, sut.getFeatureFlag("checkout", defaultValue = true))
+                assertNull(sut.getFeatureFlagPayload("checkout"))
+                assertEquals(false, sut.getFeatureFlagResult("disabled")?.enabled)
+                assertEquals(setOf("disabled", "healthy"), sut.getFeatureFlags()?.keys)
+                sut.clear()
+                http.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun `cached failed details suppress old derived placeholders while bootstrap and legacy remain valid`() {
+        for (typedDetails in listOf(false, true)) {
+            val cache = PostHogMemoryPreferences()
+            val failed = FeatureFlag("checkout", false, "placeholder", FeatureFlagMetadata(1, "\"remote\"", 2), null, true)
+            val details: Any =
+                if (typedDetails) {
+                    failed
+                } else {
+                    PostHogSerializer(PostHogConfig(PROJECT_TOKEN)).deserializeString(
+                        """{"key":"checkout","enabled":false,"variant":"placeholder","failed":true,"metadata":{"id":1,"version":2}}""",
+                    )!!
+                }
+            cache.setValue(PostHogPreferences.FLAGS, mapOf("checkout" to details))
+            cache.setValue(FEATURE_FLAGS, mapOf("checkout" to "placeholder", "disabled" to false, "legacy" to true))
+            cache.setValue(FEATURE_FLAGS_PAYLOAD, mapOf("checkout" to "remote", "legacy" to "valid"))
+            cache.setValue(PostHogPreferences.ERRORS_WHILE_COMPUTING_FLAGS, true)
+            val sut = getSut("https://example.invalid", cachePreferences = cache)
+            assertNull(sut.getFeatureFlagResult("checkout"))
+            assertEquals(setOf("disabled", "legacy"), sut.getFeatureFlags()?.keys)
+            assertEquals(false, sut.getFeatureFlagResult("disabled")?.enabled)
+            assertEquals("valid", sut.getFeatureFlagResult("legacy")?.payload)
+            assertEquals("errors_while_computing_flags,evaluation_failed", sut.getFlagError("checkout"))
+            assertEquals(1, sut.getFlagDetails("checkout")?.metadata?.id)
+
+            val bootstrapped =
+                getSut(
+                    "https://example.invalid",
+                    bootstrap = PostHogBootstrapConfig(featureFlags = mapOf("checkout" to "bootstrap")),
+                    cachePreferences = cache,
+                )
+            assertEquals("bootstrap", bootstrapped.getFeatureFlagResult("checkout")?.variant)
+            assertNull(bootstrapped.getFlagError("checkout"))
+            sut.clear()
+            assertNull(cache.getValue(PostHogPreferences.ERRORS_WHILE_COMPUTING_FLAGS))
+            bootstrapped.clear()
+        }
+    }
+
+    @Test
+    fun `all failed detailed flags replace prior client state with no decisions`() {
+        val http =
+            mockHttp(
+                response =
+                    MockResponse().setBody(
+                        """{"flags":{"checkout":{"key":"checkout","enabled":true,"variant":"placeholder","failed":true,
+                "metadata":{"id":1,"version":1,"payload":"\"placeholder\""}}}}""",
+                    ),
+            )
+        val sut = getSut(http.url("/").toString(), bootstrap = PostHogBootstrapConfig(featureFlags = mapOf("checkout" to true)))
+        val loaded = CountDownLatch(1)
+        sut.loadFeatureFlags("user", null, null, onFeatureFlags = { loaded.countDown() })
+        assertTrue(loaded.await(5, TimeUnit.SECONDS))
+        assertEquals(emptySet(), sut.getFeatureFlags()?.keys)
+        assertNull(sut.getFeatureFlagResult("checkout"))
+        assertNull(sut.getFeatureFlagPayload("checkout"))
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `errored refresh preserves successful cached values payloads and diagnostic source`() {
+        for (value in listOf("true", "false", "\"blue\"")) {
+            val variant = if (value == "\"blue\"") "\"blue\"" else "null"
+            val enabled = value != "false"
+            val http =
+                mockHttp(
+                    response =
+                        MockResponse().setBody(
+                            """{"flags":{"checkout":{"key":"checkout","enabled":$enabled,"variant":$variant,
+                    "metadata":{"id":1,"version":1,"payload":"\"local\""}}}}""",
+                        ),
+                )
+            http.enqueue(
+                MockResponse().setBody(
+                    """{"errorsWhileComputingFlags":true,"flags":{
+                    "checkout":{"key":"checkout","enabled":false,"failed":true,
+                        "metadata":{"id":9,"version":9,"payload":"\"remote\""}}
+                }}""",
+                ),
+            )
+            val sut = getSut(http.url("/").toString(), cachePreferences = PostHogMemoryPreferences())
+            repeat(2) {
+                val loaded = CountDownLatch(1)
+                sut.loadFeatureFlags("user", null, null, onFeatureFlags = { loaded.countDown() })
+                assertTrue(loaded.await(5, TimeUnit.SECONDS))
+            }
+            val expected: Any =
+                when (value) {
+                    "true" -> true
+                    "false" -> false
+                    else -> "blue"
+                }
+            assertEquals<Any?>(expected, sut.getFeatureFlagResult("checkout")?.value)
+            assertEquals("local", sut.getFeatureFlagResult("checkout")?.payload)
+            assertEquals(1, sut.getFlagDetails("checkout")?.metadata?.id)
+            assertEquals("errors_while_computing_flags", sut.getFlagError("checkout"))
+            val restored = getSut(http.url("/").toString(), cachePreferences = config!!.cachePreferences!!)
+            assertEquals<Any?>(expected, restored.getFeatureFlagResult("checkout")?.value)
+            assertEquals("local", restored.getFeatureFlagResult("checkout")?.payload)
+            assertEquals("errors_while_computing_flags", restored.getFlagError("checkout"))
+            sut.clear()
+            restored.clear()
+            http.shutdown()
+        }
+    }
+
+    @Test
+    fun `failed refresh retains prior pairs only with response wide errors`() {
+        for (errorBit in listOf("true", "false", null)) {
+            val cache =
+                PostHogMemoryPreferences().apply {
+                    setValue(PostHogPreferences.ERRORS_WHILE_COMPUTING_FLAGS, true)
+                }
+            val global = errorBit?.let { "\"errorsWhileComputingFlags\":$it," } ?: ""
+            val http =
+                mockHttp(
+                    response =
+                        MockResponse().setBody(
+                            """{$global"flags":{"checkout":{"key":"checkout","enabled":false,"failed":true,
+                    "metadata":{"id":1,"version":1,"payload":"\"remote\""}}}}""",
+                        ),
+                )
+            val sut =
+                getSut(
+                    http.url("/").toString(),
+                    bootstrap =
+                        PostHogBootstrapConfig(
+                            featureFlags = mapOf("checkout" to "blue"),
+                            featureFlagPayloads = mapOf("checkout" to "local"),
+                        ),
+                    cachePreferences = cache,
+                )
+            val loaded = CountDownLatch(1)
+            sut.loadFeatureFlags("user", null, null, onFeatureFlags = { loaded.countDown() })
+            assertTrue(loaded.await(5, TimeUnit.SECONDS))
+            if (errorBit == "true") {
+                assertEquals("blue", sut.getFeatureFlagResult("checkout")?.variant)
+                assertEquals("local", sut.getFeatureFlagResult("checkout")?.payload)
+            } else {
+                assertNull(sut.getFeatureFlagResult("checkout"))
+                assertNull(cache.getValue(PostHogPreferences.ERRORS_WHILE_COMPUTING_FLAGS))
+                assertEquals("evaluation_failed", sut.getFlagError("checkout"))
+            }
+            sut.clear()
+            http.shutdown()
+        }
+    }
+
+    @Test
     fun `errorsWhileComputingFlags load keeps bootstrapped-only keys`() {
         // V1 partial-failure response returns {"foo": true} with errorsWhileComputingFlags=true.
         val withErrors = File("src/test/resources/json/flags-v1/basic-flags-with-errors.json").readText()
@@ -2580,7 +3221,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -2609,7 +3250,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -2652,7 +3293,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { latch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
@@ -2690,7 +3331,7 @@ internal class PostHogRemoteConfigTest {
             "user-1",
             anonymousId = "anon-1",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { firstLatch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { firstLatch.countDown() },
         )
         assertTrue(firstLatch.await(5, TimeUnit.SECONDS), "first flags load should complete")
         // a complete /flags response replaces the served flags, so the bootstrapped-only key is dropped
@@ -2707,7 +3348,7 @@ internal class PostHogRemoteConfigTest {
             "user-2",
             anonymousId = "anon-2",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { secondLatch.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { secondLatch.countDown() },
         )
         assertTrue(secondLatch.await(5, TimeUnit.SECONDS), "second flags load should complete")
 
@@ -2754,7 +3395,7 @@ internal class PostHogRemoteConfigTest {
             http.enqueue(MockResponse().setBody(responseFlagsApi).setBodyDelay(300, TimeUnit.MILLISECONDS))
         }
         val overlapping = Executors.newFixedThreadPool(4, PostHogThreadFactory("TestOverlap"))
-        val config = PostHogConfig(API_KEY, http.url("/").toString()).apply { cachePreferences = preferences }
+        val config = PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply { cachePreferences = preferences }
         val sut =
             PostHogRemoteConfig(
                 config,
@@ -2773,7 +3414,7 @@ internal class PostHogRemoteConfigTest {
                 anonymousId = "anonId",
                 emptyMap(),
                 onFeatureFlags =
-                    PostHogOnFeatureFlags {
+                    PostHogFeatureFlagsCallback {
                         counts[index].incrementAndGet()
                         fired.countDown()
                     },
@@ -2791,12 +3432,10 @@ internal class PostHogRemoteConfigTest {
 
     @Test
     fun `a listener reused across queued reloads is notified once per response`() {
-        val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
-        repeat(9) {
-            http.enqueue(MockResponse().setBody(responseFlagsApi).setBodyDelay(300, TimeUnit.MILLISECONDS))
-        }
-        val overlapping = Executors.newFixedThreadPool(4, PostHogThreadFactory("TestShared"))
-        val config = PostHogConfig(API_KEY, http.url("/").toString()).apply { cachePreferences = preferences }
+        val release = CountDownLatch(1)
+        val http = gatedFlagsServer(release)
+        val overlapping = Executors.newFixedThreadPool(2, PostHogThreadFactory("TestShared"))
+        val config = PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply { cachePreferences = preferences }
         val sut =
             PostHogRemoteConfig(
                 config,
@@ -2808,16 +3447,30 @@ internal class PostHogRemoteConfigTest {
 
         // the SDK passes the same listener instance on every automatic reload
         val invocations = AtomicInteger(0)
-        val shared = PostHogOnFeatureFlags { invocations.incrementAndGet() }
-        repeat(10) {
+        val completed = CountDownLatch(2)
+        val shared =
+            PostHogFeatureFlagsCallback {
+                invocations.incrementAndGet()
+                completed.countDown()
+            }
+        try {
             sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap(), onFeatureFlags = shared)
+            assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
+            repeat(9) {
+                sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap(), onFeatureFlags = shared)
+            }
+            // One worker is blocked in HTTP; this barrier runs after all nine pending reloads.
+            overlapping.submit {}.get(5, TimeUnit.SECONDS)
+            release.countDown()
+            assertTrue(completed.await(5, TimeUnit.SECONDS), "both response callbacks must run")
+            overlapping.shutdownAndAwaitTermination()
+            assertEquals(2, http.requestCount)
+            assertEquals(2, invocations.get())
+        } finally {
+            release.countDown()
+            overlapping.shutdownAndAwaitTermination()
+            sut.clear()
         }
-
-        Thread.sleep(3000)
-        assertTrue(
-            invocations.get() <= http.requestCount,
-            "shared listener fired ${invocations.get()} times for ${http.requestCount} responses",
-        )
 
         sut.clear()
         overlapping.shutdownAndAwaitTermination()
@@ -2829,7 +3482,7 @@ internal class PostHogRemoteConfigTest {
         val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
         repeat(3) { http.enqueue(MockResponse().setBody(responseFlagsApi)) }
         val config =
-            PostHogConfig(API_KEY, http.url("/").toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
                 cachePreferences = preferences
                 logger =
                     object : PostHogLogger {
@@ -2853,12 +3506,12 @@ internal class PostHogRemoteConfigTest {
             anonymousId = "anonId",
             emptyMap(),
             onFeatureFlags =
-                PostHogOnFeatureFlags {
+                PostHogFeatureFlagsCallback {
                     first.countDown()
                     throw IllegalStateException("callback blew up")
                 },
         )
-        first.await(5, TimeUnit.SECONDS)
+        assertTrue(first.await(5, TimeUnit.SECONDS), "the throwing callback never ran")
         val afterFirst = http.requestCount
 
         val second = CountDownLatch(1)
@@ -2866,7 +3519,7 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            onFeatureFlags = PostHogOnFeatureFlags { second.countDown() },
+            onFeatureFlags = PostHogFeatureFlagsCallback { second.countDown() },
         )
 
         assertTrue(second.await(5, TimeUnit.SECONDS), "a later reload never ran - the in-flight claim was stranded")
@@ -2874,6 +3527,176 @@ internal class PostHogRemoteConfigTest {
 
         sut.clear()
         http.shutdown()
+    }
+
+    @Test
+    fun `the feature flags callback receives the enabled flags and their values`() {
+        val flags = File("src/test/resources/json/flags-v1/basic-flags-with-non-active-flags.json").readText()
+        val http = mockHttp(response = MockResponse().setBody(flags))
+        val sut = getSut(host = http.url("/").toString())
+
+        val results = LinkedBlockingQueue<PostHogFeatureFlagsLoaded>()
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap(), onFeatureFlags = { results.add(it) })
+
+        val loaded = results.poll(5, TimeUnit.SECONDS)!!
+        assertEquals(mapOf("4535-funnel-bar-viz" to true, "splashScreenName" to "SplashV2"), loaded.variants)
+        assertEquals(setOf("4535-funnel-bar-viz", "splashScreenName"), loaded.flags.toSet())
+        assertFalse(loaded.errorsLoading)
+    }
+
+    @Test
+    fun `a failed flags load reports errorsLoading with the last known flags`() {
+        val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
+        http.enqueue(MockResponse().setResponseCode(500))
+        val sut = getSut(host = http.url("/").toString())
+
+        val results = LinkedBlockingQueue<PostHogFeatureFlagsLoaded>()
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap(), onFeatureFlags = { results.add(it) })
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap(), onFeatureFlags = { results.add(it) })
+
+        assertFalse(results.poll(5, TimeUnit.SECONDS)!!.errorsLoading)
+        val failed = results.poll(5, TimeUnit.SECONDS)!!
+        assertTrue(failed.errorsLoading)
+        assertEquals(mapOf<String, Any>("4535-funnel-bar-viz" to true), failed.variants)
+    }
+
+    @Test
+    fun `a failed remote config load reports errorsLoading`() {
+        val http = mockHttp(response = MockResponse().setResponseCode(500))
+        val sut = getSut(host = http.url("/").toString())
+
+        val results = LinkedBlockingQueue<PostHogFeatureFlagsLoaded>()
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap(), onFeatureFlags = { results.add(it) })
+
+        val loaded = results.poll(5, TimeUnit.SECONDS)!!
+        assertTrue(loaded.errorsLoading)
+        assertTrue(loaded.flags.isEmpty())
+    }
+
+    @Test
+    fun `a failed first load reports the persisted flags`() {
+        preferences.setValue(FEATURE_FLAGS, mapOf("cached-flag" to true))
+        val http = mockHttp(response = MockResponse().setResponseCode(500))
+        val sut = getSut(host = http.url("/").toString())
+
+        val results = LinkedBlockingQueue<PostHogFeatureFlagsLoaded>()
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap(), onFeatureFlags = { results.add(it) })
+
+        val loaded = results.poll(5, TimeUnit.SECONDS)!!
+        assertTrue(loaded.errorsLoading)
+        assertEquals(mapOf<String, Any>("cached-flag" to true), loaded.variants)
+    }
+
+    // Unreadable until [available] is set, like Android preferences before first unlock (Direct Boot).
+    private class LockedPreferences(private val delegate: PostHogPreferences) : PostHogPreferences {
+        @Volatile
+        var available = false
+        val lockedReads = AtomicInteger()
+
+        override fun getValue(
+            key: String,
+            defaultValue: Any?,
+        ): Any? {
+            if (!available) {
+                lockedReads.incrementAndGet()
+                return defaultValue
+            }
+            return delegate.getValue(key, defaultValue)
+        }
+
+        override fun setValue(
+            key: String,
+            value: Any,
+        ) = delegate.setValue(key, value)
+
+        override fun clear(except: List<String>) = delegate.clear(except)
+
+        override fun remove(key: String) = delegate.remove(key)
+
+        override fun getAll(): Map<String, Any> = if (available) delegate.getAll() else emptyMap()
+
+        override fun isAvailable(): Boolean = available
+    }
+
+    @Test
+    fun `a failed load while storage is unreadable still serves the persisted flags once readable`() {
+        val locked = LockedPreferences(PostHogMemoryPreferences().apply { setValue(FEATURE_FLAGS, mapOf("cached-flag" to true)) })
+        val offline =
+            object : PostHogNetworkStatus {
+                override fun isConnected(): Boolean = false
+            }
+        val sut = getSut(host = "http://localhost", networkStatus = offline, cachePreferences = locked)
+
+        val results = LinkedBlockingQueue<PostHogFeatureFlagsLoaded>()
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap(), onFeatureFlags = { results.add(it) })
+        val loaded = results.poll(5, TimeUnit.SECONDS)!!
+        assertTrue(loaded.errorsLoading)
+        assertTrue(loaded.variants.isEmpty())
+
+        locked.available = true
+
+        assertEquals(true, sut.getFeatureFlag("cached-flag"))
+    }
+
+    @Test
+    fun `a reset during cache hydration doesn't restore the previous identity's flags`() {
+        val stored = PostHogMemoryPreferences().apply { setValue(FEATURE_FLAGS, mapOf("old-user-flag" to true)) }
+        lateinit var sut: PostHogRemoteConfig
+        var resetMidRead = false
+        // stands in for reset() landing between hydration's cache read and its commit
+        val resetting =
+            object : PostHogPreferences by stored {
+                override fun getValue(
+                    key: String,
+                    defaultValue: Any?,
+                ): Any? {
+                    val value = stored.getValue(key, defaultValue)
+                    if (key == FEATURE_FLAGS && resetMidRead) {
+                        resetMidRead = false
+                        stored.clear()
+                        sut.clear()
+                    }
+                    return value
+                }
+            }
+        sut = getSut(host = "http://localhost", cachePreferences = resetting)
+        resetMidRead = true
+
+        assertNull(sut.getFeatureFlag("old-user-flag"))
+    }
+
+    @Test
+    fun `flag reads while storage is unreadable don't read the flag cache`() {
+        val locked = LockedPreferences(PostHogMemoryPreferences().apply { setValue(FEATURE_FLAGS, mapOf("cached-flag" to true)) })
+        val sut = getSut(host = "http://localhost", cachePreferences = locked)
+        val readsAtStartup = locked.lockedReads.get()
+
+        repeat(3) { assertNull(sut.getFeatureFlag("cached-flag")) }
+
+        assertEquals(readsAtStartup, locked.lockedReads.get())
+    }
+
+    @Test
+    fun `a failed reload after a successful load reports the loaded flags, not bootstrap`() {
+        // fixture returns featureFlags {"4535-funnel-bar-viz": true}
+        val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
+        http.enqueue(MockResponse().setBody(""))
+        val sut =
+            getSut(
+                host = http.url("/").toString(),
+                bootstrap = PostHogBootstrapConfig(featureFlags = mapOf("4535-funnel-bar-viz" to "variant-old")),
+            )
+
+        val results = LinkedBlockingQueue<PostHogFeatureFlagsLoaded>()
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap(), onFeatureFlags = { results.add(it) })
+        assertEquals(true, results.poll(5, TimeUnit.SECONDS)!!.variants["4535-funnel-bar-viz"])
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap(), onFeatureFlags = { results.add(it) })
+
+        val reloaded = results.poll(5, TimeUnit.SECONDS)!!
+        assertTrue(reloaded.errorsLoading)
+        assertEquals(true, reloaded.variants["4535-funnel-bar-viz"])
+        assertEquals(true, sut.getFeatureFlag("4535-funnel-bar-viz"))
     }
 
     @Test
@@ -2886,13 +3709,910 @@ internal class PostHogRemoteConfigTest {
             "my_identify",
             anonymousId = "anonId",
             emptyMap(),
-            internalOnFeatureFlags = PostHogOnFeatureFlags { throw IllegalStateException("internal blew up") },
-            onFeatureFlags = PostHogOnFeatureFlags { userCallbackRan.countDown() },
+            internalOnFeatureFlags = { throw IllegalStateException("internal blew up") },
+            onFeatureFlags = PostHogFeatureFlagsCallback { userCallbackRan.countDown() },
         )
 
         assertTrue(userCallbackRan.await(5, TimeUnit.SECONDS), "the caller's callback was suppressed by the internal one")
 
         sut.clear()
         http.shutdown()
+    }
+
+    @Test
+    fun `v2 trigger groups replace the v1 gates once loaded from remote config`() {
+        val response = File("src/test/resources/json/remote-config-v2-trigger-groups.json").readText()
+        val http = mockHttp(response = MockResponse().setBody(response))
+        val sut = getSut(host = http.url("/").toString())
+
+        assertFalse(sut.hasSessionRecordingTriggerGroups())
+        assertNull(sut.getEventTriggers())
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertTrue(sut.hasSessionRecordingTriggerGroups())
+
+        // the v1 event-trigger gate stands down even though the config also carries eventTriggers
+        assertNull(sut.getEventTriggers())
+        // per-group sampling replaces the global gate: group-a records every session
+        assertTrue(sut.makeSamplingDecision("any-session"))
+
+        // group-a has empty conditions and is fully sampled, group-b waits for a purchase
+        // group-a already records, so recording does not wait on the pending group-b
+        assertTrue(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+        assertFalse(sut.hasPendingSessionRecordingTriggerGroups("session-1"))
+        assertEquals(30000L, sut.getSessionRecordingTriggerGroupsMinimumDurationMs("session-1"))
+
+        assertFalse(sut.onSessionRecordingTriggerEvent("session-1", "purchase", mapOf("amount" to 50)))
+
+        assertTrue(sut.onSessionRecordingTriggerEvent("session-1", "purchase", mapOf("amount" to 150)))
+        assertFalse(sut.hasPendingSessionRecordingTriggerGroups("session-1"))
+        assertTrue(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+        assertEquals(5000L, sut.getSessionRecordingTriggerGroupsMinimumDurationMs("session-1"))
+
+        val debugProps = sut.sessionRecordingTriggerGroupsDebugProperties("session-1")
+        assertEquals("v2_trigger_groups", debugProps["\$sdk_debug_replay_remote_trigger_matching_config"])
+        assertEquals(2, debugProps["\$sdk_debug_replay_trigger_groups_count"])
+        assertEquals(
+            listOf(
+                mapOf("id" to "group-a", "name" to "Always on", "matched" to true, "sampled" to true),
+                mapOf("id" to "group-b", "name" to "Big purchases", "matched" to true, "sampled" to true),
+            ),
+            debugProps["\$sdk_debug_replay_matched_recording_trigger_groups"],
+        )
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `v2 trigger groups wait while no group records and some group is pending`() {
+        val response =
+            File("src/test/resources/json/remote-config-v2-trigger-groups.json").readText()
+                .replaceFirst("\"sampleRate\": 1.0", "\"sampleRate\": 0.0")
+        val http = mockHttp(response = MockResponse().setBody(response))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertFalse(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+        assertTrue(sut.hasPendingSessionRecordingTriggerGroups("session-1"))
+        // a pending group defers the start in the integration instead of refusing it
+        assertTrue(sut.makeSamplingDecision("session-1"))
+
+        assertTrue(sut.onSessionRecordingTriggerEvent("session-1", "purchase", mapOf("amount" to 150)))
+        assertTrue(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+        assertFalse(sut.hasPendingSessionRecordingTriggerGroups("session-1"))
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `v2 trigger groups are preloaded from the cache`() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf(
+                "version" to 2,
+                "triggerGroups" to
+                    listOf(
+                        mapOf(
+                            "id" to "group-a",
+                            "name" to "Always on",
+                            "sampleRate" to 0.0,
+                            "conditions" to emptyMap<String, Any?>(),
+                        ),
+                    ),
+            ),
+        )
+        val sut = getSut(host = "http://localhost:1/")
+
+        assertTrue(sut.hasSessionRecordingTriggerGroups())
+        // activated immediately, but sampled out by its rate
+        assertFalse(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+        assertFalse(sut.hasPendingSessionRecordingTriggerGroups("session-1"))
+        // an explicit start goes through the sampling decision, so it must honour the group rate
+        assertFalse(sut.makeSamplingDecision("session-1"))
+
+        sut.clear()
+    }
+
+    @Test
+    fun `v2 with no usable trigger group records nothing and ignores the v1 fields`() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf(
+                "version" to 2,
+                "triggerGroups" to listOf(mapOf("id" to "", "sampleRate" to 0)),
+                "sampleRate" to "1.0",
+                "eventTriggers" to listOf("purchase"),
+                "minimumDurationMilliseconds" to 0,
+            ),
+        )
+        val sut = getSut(host = "http://localhost:1/")
+
+        assertTrue(sut.hasSessionRecordingTriggerGroups())
+        assertNull(sut.getEventTriggers())
+        assertFalse(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+        assertFalse(sut.hasPendingSessionRecordingTriggerGroups("session-1"))
+        assertFalse(sut.makeSamplingDecision("session-1"))
+        assertNull(sut.getSessionRecordingTriggerGroupsMinimumDurationMs("session-1"))
+        assertFalse(sut.onSessionRecordingTriggerEvent("session-1", "purchase", null))
+        assertEquals(0, sut.sessionRecordingTriggerGroupsDebugProperties("session-1")["\$sdk_debug_replay_trigger_groups_count"])
+
+        sut.clear()
+    }
+
+    @Test
+    fun `v2 with an empty trigger group list uses the v1 fields`() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf("version" to 2, "triggerGroups" to emptyList<Any>(), "eventTriggers" to listOf("purchase")),
+        )
+        val sut = getSut(host = "http://localhost:1/")
+
+        assertFalse(sut.hasSessionRecordingTriggerGroups())
+        assertEquals(setOf("purchase"), sut.getEventTriggers())
+        assertTrue(sut.makeSamplingDecision("session-1"))
+
+        sut.clear()
+    }
+
+    private fun cachedScreenGroupForProPlan() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf(
+                "version" to 2,
+                "triggerGroups" to
+                    listOf(
+                        mapOf(
+                            "id" to "g1",
+                            "sampleRate" to 1.0,
+                            "conditions" to
+                                mapOf(
+                                    "urls" to listOf(mapOf("url" to "checkout", "matching" to "regex")),
+                                    "properties" to listOf(mapOf("key" to "plan", "type" to "person", "value" to "pro")),
+                                ),
+                        ),
+                    ),
+            ),
+        )
+    }
+
+    @Test
+    fun `a flags reload does not make the trigger groups check the screen again`() {
+        cachedScreenGroupForProPlan()
+        val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
+        val sut = getSut(host = http.url("/").toString())
+        assertFalse(sut.onSessionRecordingTriggerEvent("session-1", "\$screen", mapOf("\$screen_name" to "/checkout")))
+        sut.setPersonPropertiesForFlags(mapOf("plan" to "pro"))
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertFalse(sut.checkSessionRecordingScreenOnNewSession("session-1", includeUnevaluatedScreen = true))
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `v2 trigger groups ignore a leftover linkedFlag`() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf(
+                "version" to 2,
+                "linkedFlag" to "replay-flag",
+                "triggerGroups" to
+                    listOf(
+                        mapOf(
+                            "id" to "group-a",
+                            "name" to "Always on",
+                            "sampleRate" to 1.0,
+                            "conditions" to emptyMap<String, Any?>(),
+                        ),
+                    ),
+            ),
+        )
+        val sut = getSut(host = "http://localhost:1/")
+
+        assertTrue(sut.hasSessionRecordingTriggerGroups())
+        // per-group flag conditions replace the v1 linkedFlag gate, so an unmatched linkedFlag
+        // must not disable recording for a v2 config
+        assertTrue(sut.isSessionReplayFlagActive())
+        assertFalse(sut.sessionReplayLinkedFlagSnapshot().configured)
+        assertTrue(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+
+        sut.clear()
+    }
+
+    private fun cacheFlagGroupConfig(flag: Any = "replay-flag") {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf(
+                "version" to 2,
+                "triggerGroups" to
+                    listOf(
+                        mapOf(
+                            "id" to "flag-group",
+                            "name" to "Flagged",
+                            "sampleRate" to 1.0,
+                            "conditions" to mapOf("matchType" to "all", "flag" to flag),
+                        ),
+                    ),
+            ),
+        )
+    }
+
+    @Test
+    fun `a cached flag group reads the cached flags before any flag getter runs`() {
+        cacheFlagGroupConfig()
+        preferences.setValue(FEATURE_FLAGS, mapOf("replay-flag" to true))
+        // offline: the first request fails, so only the cache can decide
+        val sut = getSut(host = "http://localhost:1/")
+
+        assertTrue(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+
+        sut.clear()
+    }
+
+    @Test
+    fun `a cached flag group stays pending when the cached flag is off`() {
+        cacheFlagGroupConfig()
+        preferences.setValue(FEATURE_FLAGS, mapOf("replay-flag" to false))
+        val sut = getSut(host = "http://localhost:1/")
+
+        assertFalse(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+
+        sut.clear()
+    }
+
+    @Test
+    fun `bootstrapped flags still win over cached flags for a flag group`() {
+        // bootstrap only keeps enabled flags, so a differing variant is what can show precedence
+        cacheFlagGroupConfig(flag = mapOf("flag" to "replay-flag", "variant" to "test"))
+        preferences.setValue(FEATURE_FLAGS, mapOf("replay-flag" to "test"))
+        val sut =
+            getSut(
+                host = "http://localhost:1/",
+                bootstrap = PostHogBootstrapConfig(featureFlags = mapOf("replay-flag" to "control")),
+            )
+
+        assertFalse(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+
+        sut.clear()
+    }
+
+    // Stands in for the disk during the race: the cached FEATURE_FLAGS read (which
+    // loadFeatureFlagsFromCache does before taking featureFlagsLock) parks, then serves a stale
+    // snapshot — as if the flags block was read before a /flags response landed — while every
+    // other key and all writes go to the live store.
+    private class ParkingFlagsPreferences(
+        private val live: PostHogPreferences,
+        private val staleFlags: Map<String, Any>,
+    ) : PostHogPreferences {
+        // Armed only after construction, so the init-block preloads completed without parking.
+        @Volatile
+        var armed = false
+        val enteredRead = CountDownLatch(1)
+        val release = CountDownLatch(1)
+
+        override fun getValue(
+            key: String,
+            defaultValue: Any?,
+        ): Any? {
+            if (armed && key == FEATURE_FLAGS) {
+                enteredRead.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                return staleFlags
+            }
+            return live.getValue(key, defaultValue)
+        }
+
+        override fun setValue(
+            key: String,
+            value: Any,
+        ) = live.setValue(key, value)
+
+        override fun clear(except: List<String>) = live.clear(except)
+
+        override fun remove(key: String) = live.remove(key)
+
+        override fun getAll(): Map<String, Any> = live.getAll()
+    }
+
+    @Test
+    fun `a flags response that lands during a cache load keeps its values`() {
+        cacheFlagGroupConfig(flag = "4535-funnel-bar-viz")
+        // the disk (staleFlags below) still has the flag off; the /flags response says it is on
+
+        val response = File("src/test/resources/json/flags-v1/basic-flags-no-errors.json").readText()
+        val http = mockHttp(response = MockResponse().setBody(response))
+        val parking = ParkingFlagsPreferences(preferences, mapOf("4535-funnel-bar-viz" to false))
+        val sut = getSut(host = http.url("/").toString(), cachePreferences = parking)
+        parking.armed = true
+
+        // Park the cache load between the unlocked isFeatureFlagsLoaded check and the lock,
+        // with the stale cached flags already read.
+        val cacheLoader =
+            Thread {
+                sut.isSessionRecordingPermittedByTriggerGroups("session-1")
+            }.apply { isDaemon = true }
+        cacheLoader.start()
+        assertTrue(parking.enteredRead.await(5, TimeUnit.SECONDS), "cache load should reach the cached flags read")
+
+        // The /flags response lands inside that window and writes fresh flags.
+        val latch = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
+        )
+        assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
+
+        // The parked cache load resumes: it must bail instead of overwriting the fresh flags.
+        parking.release.countDown()
+        cacheLoader.join(5_000)
+
+        assertEquals(true, sut.getFeatureFlagResult("4535-funnel-bar-viz")?.enabled)
+        assertTrue(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    // Parks the /flags response's FEATURE_FLAGS write: it runs after featureFlagsLock is released, so a cache
+    // load that starts meanwhile must already see the flags as loaded. Reads serve a stale disk snapshot.
+    private class ParkingFlagsWritePreferences(
+        private val live: PostHogPreferences,
+        private val staleFlags: Map<String, Any>,
+    ) : PostHogPreferences {
+        @Volatile
+        var armed = false
+        val enteredWrite = CountDownLatch(1)
+        val release = CountDownLatch(1)
+
+        override fun getValue(
+            key: String,
+            defaultValue: Any?,
+        ): Any? = if (armed && key == FEATURE_FLAGS) staleFlags else live.getValue(key, defaultValue)
+
+        override fun setValue(
+            key: String,
+            value: Any,
+        ) {
+            if (armed && key == FEATURE_FLAGS) {
+                enteredWrite.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+            live.setValue(key, value)
+        }
+
+        override fun clear(except: List<String>) = live.clear(except)
+
+        override fun remove(key: String) = live.remove(key)
+
+        override fun getAll(): Map<String, Any> = live.getAll()
+    }
+
+    @Test
+    fun `a cache load while a flags response is still persisting keeps the fresh values`() {
+        cacheFlagGroupConfig(flag = "4535-funnel-bar-viz")
+
+        val response = File("src/test/resources/json/flags-v1/basic-flags-no-errors.json").readText()
+        val http = mockHttp(response = MockResponse().setBody(response))
+        val parking = ParkingFlagsWritePreferences(preferences, mapOf("4535-funnel-bar-viz" to false))
+        val sut = getSut(host = http.url("/").toString(), cachePreferences = parking)
+        parking.armed = true
+
+        // The /flags response has written the fresh flags in memory and is now persisting them to disk.
+        val latch = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
+        )
+        assertTrue(parking.enteredWrite.await(5, TimeUnit.SECONDS), "flags load should reach the disk write")
+
+        // A cache load in that window must not replace the fresh in-memory flags with the stale disk copy.
+        assertTrue(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+
+        parking.release.countDown()
+        assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
+        assertEquals(true, sut.getFeatureFlagResult("4535-funnel-bar-viz")?.enabled)
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `a cached flag group is eligible from the cache before flags answers`() {
+        cacheFlagGroupConfig()
+        preferences.setValue(FEATURE_FLAGS, mapOf("replay-flag" to true))
+        val sut = getSut(host = "http://localhost:1/")
+
+        assertTrue(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+        assertTrue(sut.makeSamplingDecision("session-1"))
+
+        sut.clear()
+    }
+
+    @Test
+    fun `an event-leg group does not care whether the flags are loaded`() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf(
+                "version" to 2,
+                "triggerGroups" to
+                    listOf(
+                        mapOf(
+                            "id" to "event-group",
+                            "name" to "Event",
+                            "sampleRate" to 1.0,
+                            "conditions" to mapOf("matchType" to "any", "events" to listOf(mapOf("name" to "purchase"))),
+                        ),
+                    ),
+            ),
+        )
+        val sut = getSut(host = "http://localhost:1/")
+
+        // pending until the event fires, whatever the flags state
+        assertFalse(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+        assertTrue(sut.hasPendingSessionRecordingTriggerGroups("session-1"))
+
+        assertTrue(sut.onSessionRecordingTriggerEvent("session-1", "purchase", mapOf("amount" to 150)))
+        assertTrue(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+
+        sut.clear()
+    }
+
+    @Test
+    fun `the local sample rate still caps recording under v2 trigger groups`() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf(
+                "version" to 2,
+                "triggerGroups" to
+                    listOf(
+                        mapOf(
+                            "id" to "group-a",
+                            "name" to "Always on",
+                            "sampleRate" to 1.0,
+                            "conditions" to emptyMap<String, Any?>(),
+                        ),
+                    ),
+            ),
+        )
+        val sut = getSut(host = "http://localhost:1/")
+
+        assertTrue(sut.hasSessionRecordingTriggerGroups())
+        assertTrue(sut.makeSamplingDecision("session-1"))
+        // an app that turns recording off locally stays off, whatever the groups allow
+        config!!.sampleRateProvider = { 0.0 }
+        assertFalse(sut.makeSamplingDecision("session-1"))
+        config!!.sampleRateProvider = { 1.0 }
+        assertTrue(sut.makeSamplingDecision("session-1"))
+        config!!.sampleRateProvider = null
+
+        sut.clear()
+    }
+
+    @Test
+    fun `v2 trigger groups are left to the JS layer under react native`() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf(
+                "version" to 2,
+                // the v1 rate is still sent next to the groups for older SDKs
+                "sampleRate" to 0.0,
+                "triggerGroups" to
+                    listOf(
+                        mapOf(
+                            "id" to "group-a",
+                            "name" to "Purchase",
+                            "sampleRate" to 1.0,
+                            "conditions" to mapOf("matchType" to "any", "events" to listOf(mapOf("name" to "purchase"))),
+                        ),
+                    ),
+            ),
+        )
+        val sut = getSut(host = "http://localhost:1/")
+
+        // JS captures the events and decides when to start, so native must not wait or refuse.
+        PostHogSessionManager.isReactNative = true
+        assertFalse(sut.hasSessionRecordingTriggerGroups())
+        // JS samples the groups, so the leftover v1 rate must not gate the start either
+        assertTrue(sut.makeSamplingDecision("session-1"))
+        // an app's own local rate still applies, like on iOS
+        config!!.sampleRateProvider = { 0.0 }
+        assertFalse(sut.makeSamplingDecision("session-1"))
+        config!!.sampleRateProvider = null
+
+        PostHogSessionManager.isReactNative = false
+        assertTrue(sut.hasSessionRecordingTriggerGroups())
+        assertTrue(sut.hasPendingSessionRecordingTriggerGroups("session-1"))
+
+        sut.clear()
+    }
+
+    @Test
+    fun `trigger group debug properties list the pending group conditions`() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf(
+                "version" to 2,
+                "triggerGroups" to
+                    listOf(
+                        mapOf(
+                            "id" to "group-a",
+                            "name" to "Purchases",
+                            "sampleRate" to 1.0,
+                            "conditions" to mapOf("events" to listOf(mapOf("name" to "purchase"))),
+                        ),
+                    ),
+            ),
+        )
+        val sut = getSut(host = "http://localhost:1/")
+
+        assertEquals(
+            listOf("trigger group \"Purchases\": event condition not matched"),
+            sut.sessionRecordingTriggerGroupsDebugProperties("session-1")["\$sdk_debug_replay_pending_trigger_conditions"],
+        )
+
+        assertTrue(sut.onSessionRecordingTriggerEvent("session-1", "purchase", null))
+        assertFalse(
+            sut.sessionRecordingTriggerGroupsDebugProperties("session-1").containsKey("\$sdk_debug_replay_pending_trigger_conditions"),
+        )
+
+        sut.clear()
+    }
+
+    @Test
+    fun `trigger group debug properties omit pending conditions while another group records`() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf(
+                "version" to 2,
+                "triggerGroups" to
+                    listOf(
+                        mapOf("id" to "group-a", "name" to "Always on", "sampleRate" to 1.0, "conditions" to emptyMap<String, Any?>()),
+                        mapOf(
+                            "id" to "group-b",
+                            "name" to "Purchases",
+                            "sampleRate" to 1.0,
+                            "conditions" to mapOf("events" to listOf(mapOf("name" to "purchase"))),
+                        ),
+                    ),
+            ),
+        )
+        val sut = getSut(host = "http://localhost:1/")
+
+        assertTrue(sut.isSessionRecordingPermittedByTriggerGroups("session-1"))
+        assertFalse(
+            sut.sessionRecordingTriggerGroupsDebugProperties("session-1").containsKey("\$sdk_debug_replay_pending_trigger_conditions"),
+        )
+
+        sut.clear()
+    }
+
+    // Stores values the way the on-device cache does: through the SDK's Gson serializer, which drops null
+    // map entries. PostHogMemoryPreferences keeps them, so it can't show a difference between the two paths.
+    private class SerializingPreferences(
+        private val serializer: PostHogSerializer,
+        private val delegate: PostHogPreferences = PostHogMemoryPreferences(),
+    ) : PostHogPreferences by delegate {
+        override fun setValue(
+            key: String,
+            value: Any,
+        ) {
+            val json = serializer.serializeObject(value) ?: return
+            delegate.setValue(key, serializer.deserializeString(json) ?: return)
+        }
+    }
+
+    @Test
+    fun `a null rate trigger group samples the same from config and from the cache`() {
+        val response =
+            """
+            {
+              "hasFeatureFlags": false,
+              "sessionRecording": {
+                "endpoint": "/s/",
+                "version": 2,
+                "triggerGroups": [{"id": "group-a", "name": "Null rate", "sampleRate": null, "conditions": {}}]
+              }
+            }
+            """.trimIndent()
+        val http = mockHttp(response = MockResponse().setBody(response))
+        val cache = SerializingPreferences(PostHogSerializer(PostHogConfig(PROJECT_TOKEN)))
+
+        val fromConfig = getSut(host = http.url("/").toString(), cachePreferences = cache)
+        fromConfig.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertTrue(fromConfig.hasSessionRecordingTriggerGroups())
+        assertFalse(fromConfig.isSessionRecordingPermittedByTriggerGroups("session-1"))
+        assertFalse(fromConfig.makeSamplingDecision("session-1"))
+
+        val fromCache = getSut(host = "http://localhost:1/", cachePreferences = cache)
+        assertTrue(fromCache.hasSessionRecordingTriggerGroups())
+        assertFalse(fromCache.isSessionRecordingPermittedByTriggerGroups("session-1"))
+        assertFalse(fromCache.makeSamplingDecision("session-1"))
+
+        fromConfig.clear()
+        fromCache.clear()
+        http.shutdown()
+    }
+
+    private fun loadFlagsWithPayloads(
+        payloads: Map<String, String>,
+        logs: MutableList<String> = mutableListOf(),
+    ): PostHogRemoteConfig {
+        val serializedPayloads = payloads.entries.joinToString(",") { (key, value) -> "\"$key\":${jsonString(value)}" }
+        val flags = payloads.keys.joinToString(",") { "\"$it\":\"blue\"" }
+        val http =
+            mockHttp(
+                response =
+                    MockResponse().setBody(
+                        """{"errorsWhileComputingFlags":false,"featureFlags":{$flags,"beta-ui":true},""" +
+                            """"featureFlagPayloads":{$serializedPayloads,"beta-ui":"{\"color\":\"green\"}"}}""",
+                    ),
+            )
+        val sut = getSut(host = http.url("/").toString())
+        config!!.logger =
+            object : PostHogLogger {
+                override fun log(message: String) {
+                    logs.add(message)
+                }
+
+                override fun isEnabled(): Boolean = true
+            }
+
+        val latch = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
+        )
+        assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
+        http.shutdown()
+        return sut
+    }
+
+    private fun jsonString(value: String): String = PostHogSerializer(PostHogConfig(PROJECT_TOKEN)).gson.toJson(value)
+
+    @Test
+    fun `malformed, empty or whitespace payloads are null and keep the flag and sibling payloads`() {
+        for (input in listOf("{broken", "", "   ", "hello", "{\"a\":1} trailing")) {
+            preferences.clear()
+            val logs = mutableListOf<String>()
+            val sut = loadFlagsWithPayloads(mapOf("checkout" to input), logs)
+
+            assertNull(sut.getFeatureFlagPayload("checkout"), "payload for input '$input'")
+            val result = sut.getFeatureFlagResult("checkout")
+            assertNotNull(result)
+            assertTrue(result.enabled)
+            assertEquals("blue", result.variant)
+            assertNull(result.payload)
+            assertEquals(mapOf<String, Any>("checkout" to "blue", "beta-ui" to true), sut.getFeatureFlags())
+            assertEquals(mapOf("color" to "green"), sut.getFeatureFlagPayload("beta-ui"))
+            assertTrue(logs.any { "checkout" in it && "malformed" in it }, "logs for input '$input': $logs")
+
+            // the cache holds no raw string either, so a later launch reads no payload
+            assertNull(getSut(host = "http://127.0.0.1:1/").getFeatureFlagPayload("checkout"))
+        }
+    }
+
+    @Test
+    fun `a malformed payload cached by 3x reads as null after the upgrade`() {
+        fun metadata(payload: String?) = FeatureFlagMetadata(id = 1, payload = payload, version = 1)
+        val asObjects =
+            mapOf<String, Any>(
+                "checkout" to FeatureFlag("checkout", true, "blue", metadata("hello"), null),
+                "beta-ui" to FeatureFlag("beta-ui", true, null, metadata("{\"color\":\"green\"}"), null),
+            )
+        val asStoredJson =
+            mapOf<String, Any>(
+                "checkout" to mapOf("key" to "checkout", "metadata" to mapOf("payload" to "hello")),
+                "beta-ui" to mapOf("key" to "beta-ui", "metadata" to mapOf("payload" to "{\"color\":\"green\"}")),
+            )
+        for (cachedFlags in listOf(asObjects, asStoredJson)) {
+            preferences.clear()
+            preferences.setValue(FLAGS, cachedFlags)
+            preferences.setValue(FEATURE_FLAGS, mapOf("checkout" to "blue", "beta-ui" to true))
+            preferences.setValue(FEATURE_FLAGS_PAYLOAD, mapOf("checkout" to "hello", "beta-ui" to mapOf("color" to "green")))
+
+            val sut = getSut(host = "http://127.0.0.1:1/")
+
+            assertNull(sut.getFeatureFlagResult("checkout")?.payload)
+            assertEquals("blue", sut.getFeatureFlagResult("checkout")?.variant)
+            assertEquals(mapOf("color" to "green"), sut.getFeatureFlagResult("beta-ui")?.payload)
+        }
+    }
+
+    @Test
+    fun `a cache without flag details keeps its payloads`() {
+        preferences.setValue(FEATURE_FLAGS, mapOf("beta-ui" to true))
+        preferences.setValue(FEATURE_FLAGS_PAYLOAD, mapOf("beta-ui" to mapOf("color" to "green")))
+
+        val sut = getSut(host = "http://127.0.0.1:1/")
+
+        assertEquals(mapOf("color" to "green"), sut.getFeatureFlagResult("beta-ui")?.payload)
+    }
+
+    @Test
+    fun `valid JSON payloads keep their decoded value`() {
+        val sut =
+            loadFlagsWithPayloads(
+                mapOf(
+                    "string" to "\"hello\"",
+                    "empty" to "\"\"",
+                    "false" to "false",
+                    "zero" to "0",
+                    "null" to "null",
+                    "object" to "{\"color\":\"green\"}",
+                    "array" to "[1,false]",
+                ),
+            )
+
+        assertEquals("hello", sut.getFeatureFlagPayload("string"))
+        assertEquals("", sut.getFeatureFlagPayload("empty"))
+        assertEquals(false, sut.getFeatureFlagPayload("false"))
+        assertEquals(0, sut.getFeatureFlagPayload("zero"))
+        assertNull(sut.getFeatureFlagPayload("null"))
+        assertEquals(mapOf("color" to "green"), sut.getFeatureFlagPayload("object"))
+        assertEquals(listOf(1, false), sut.getFeatureFlagPayload("array"))
+    }
+
+    @Test
+    fun `bootstrapped string payloads are not JSON-decoded again`() {
+        for (payload in listOf("hello", "123", "true")) {
+            val sut =
+                getSut(
+                    host = "http://127.0.0.1:1/",
+                    bootstrap =
+                        PostHogBootstrapConfig(
+                            featureFlags = mapOf("beta-ui" to "variant-a"),
+                            featureFlagPayloads = mapOf("beta-ui" to payload),
+                        ),
+                )
+
+            assertEquals(payload, sut.getFeatureFlagResult("beta-ui")?.payload)
+        }
+    }
+
+    private data class LinkedFlagReport(
+        val key: String,
+        val value: Any?,
+        val flagId: Int?,
+    )
+
+    private val linkedFlagFlagsBody = File("src/test/resources/json/basic-flags-v2-no-errors.json").readText()
+
+    private fun linkedFlagServer(
+        configBody: String = "",
+        flagsResponse: () -> MockResponse = {
+            MockResponse().setBody(
+                linkedFlagFlagsBody,
+            )
+        },
+    ) = servers.create().apply {
+        dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    when {
+                        request.path?.startsWith("/flags") == true -> flagsResponse()
+                        request.path?.endsWith("/config") == true -> MockResponse().setBody(configBody)
+                        else -> MockResponse().setBody("")
+                    }
+            }
+        start()
+    }
+
+    private fun linkedFlagReportingSut(
+        host: String,
+        reports: MutableList<LinkedFlagReport>,
+        cachePreferences: PostHogPreferences = preferences,
+    ): PostHogRemoteConfig {
+        var sut: PostHogRemoteConfig? = null
+        sut =
+            getSut(host, cachePreferences = cachePreferences, featureFlagCalledProvider = { key, value ->
+                reports.add(LinkedFlagReport(key, value, sut?.getFlagDetails(key)?.metadata?.id))
+            })
+        return sut
+    }
+
+    @Test
+    fun `quota limited flags response still reports the linked flag from the cached flags`() {
+        preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/s/", "linkedFlag" to "4535-funnel-bar-viz"))
+        preferences.setValue(FEATURE_FLAGS, mapOf("4535-funnel-bar-viz" to true))
+        val quotaLimited = File("src/test/resources/json/basic-flags-quota-limited.json").readText()
+        val http = linkedFlagServer(flagsResponse = { MockResponse().setBody(quotaLimited) })
+        val reports = CopyOnWriteArrayList<LinkedFlagReport>()
+        val sut = linkedFlagReportingSut(http.url("/").toString(), reports)
+        sut.getFeatureFlag("4535-funnel-bar-viz")
+        reports.clear()
+
+        sut.loadFeatureFlags("user", null, null)
+        executor.awaitExecution()
+
+        assertEquals(listOf("4535-funnel-bar-viz" to true), reports.map { it.key to it.value })
+        assertEquals(true, sut.getFeatureFlag("4535-funnel-bar-viz", defaultValue = false))
+    }
+
+    @Test
+    fun `preload reports the linked flag from the cached flags`() {
+        preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/s/", "linkedFlag" to "4535-funnel-bar-viz"))
+        preferences.setValue(FEATURE_FLAGS, mapOf("4535-funnel-bar-viz" to true))
+        val reports = CopyOnWriteArrayList<Pair<String, Any?>>()
+
+        getSut("http://localhost/", featureFlagCalledProvider = { key, value -> reports.add(key to value) })
+
+        assertEquals(listOf<Pair<String, Any?>>("4535-funnel-bar-viz" to true), reports.toList())
+    }
+
+    private class ThrowingFlagsPreferences(
+        private val delegate: PostHogPreferences,
+    ) : PostHogPreferences by delegate {
+        @Volatile
+        var armed = false
+
+        override fun setValue(
+            key: String,
+            value: Any,
+        ) {
+            if (armed && key == FEATURE_FLAGS) throw IllegalStateException("disk full")
+            delegate.setValue(key, value)
+        }
+    }
+
+    @Test
+    fun `flags load reports the linked flag even when persisting the flags throws`() {
+        val throwing = ThrowingFlagsPreferences(PostHogMemoryPreferences())
+        throwing.setValue(SESSION_REPLAY, mapOf("endpoint" to "/s/", "linkedFlag" to "4535-funnel-bar-viz"))
+        val http = linkedFlagServer()
+        val reports = CopyOnWriteArrayList<LinkedFlagReport>()
+        val sut = linkedFlagReportingSut(http.url("/").toString(), reports, cachePreferences = throwing)
+        throwing.armed = true
+
+        sut.loadFeatureFlags("user", null, null)
+        executor.awaitExecution()
+
+        assertEquals(listOf(LinkedFlagReport("4535-funnel-bar-viz", true, 4535)), reports.toList())
+    }
+
+    @Test
+    fun `flags load marks flags loaded from remote even when persisting the flags throws`() {
+        val throwing = ThrowingFlagsPreferences(PostHogMemoryPreferences())
+        val http = linkedFlagServer()
+        val sut = linkedFlagReportingSut(http.url("/").toString(), CopyOnWriteArrayList(), cachePreferences = throwing)
+        throwing.armed = true
+
+        sut.loadFeatureFlags("user", null, null)
+        executor.awaitExecution()
+
+        assertTrue(sut.hasLoadedFeatureFlagsFromRemote())
+    }
+
+    @Test
+    fun `config without flags reports the linked flag with the flag details it was decided on`() {
+        val http =
+            linkedFlagServer(
+                configBody = """{"sessionRecording":{"endpoint":"/s/","linkedFlag":"4535-funnel-bar-viz"},"hasFeatureFlags":false}""",
+            )
+        val reports = CopyOnWriteArrayList<LinkedFlagReport>()
+        val sut = linkedFlagReportingSut(http.url("/").toString(), reports)
+
+        sut.loadFeatureFlags("user", null, null)
+        executor.awaitExecution()
+        sut.loadRemoteConfig("user", null, null)
+        executor.awaitExecution()
+
+        assertEquals(listOf(LinkedFlagReport("4535-funnel-bar-viz", true, 4535)), reports.toList())
     }
 }

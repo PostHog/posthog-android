@@ -29,6 +29,10 @@ android {
         }
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+
     buildFeatures {
         compose = true
     }
@@ -52,7 +56,9 @@ android {
     }
 
     androidComponents.beforeVariants {
-        it.enable = !PosthogBuildConfig.shouldSkipDebugVariant(it.name)
+        it.enable =
+            !PosthogBuildConfig.shouldSkipDebugVariant(it.name) ||
+            providers.gradleProperty("enableDebugTests").orNull.toBoolean()
     }
 }
 
@@ -75,12 +81,8 @@ dependencies {
     // ComponentDialog — hosts the survey sheet in its own window above the host activity.
     implementation("androidx.activity:activity:${PosthogBuildConfig.Dependencies.ANDROIDX_ACTIVITY}")
 
-    // Compose — pin to the base of the current stable Material 3 line (1.3.0). Gradle resolves
-    // Compose to the highest version across the app, so this only "forces up" hosts on an older
-    // Compose and never downgrades a host on a newer one. We deliberately don't go older (e.g. 1.2.x):
-    // Material 3 has had binary-breaking API changes (e.g. ModalBottomSheetProperties), so compiling
-    // against an older line risks a runtime crash on the 1.3.x hosts that are common today.
-    implementation(platform("androidx.compose:compose-bom:2024.09.00"))
+    // Material 3 1.4.0 is the minimum with bottom-sheet APIs retained in 1.5.0.
+    implementation(platform("androidx.compose:compose-bom:2025.09.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
@@ -88,7 +90,12 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+
     // tests
+    testImplementation("androidx.test.ext:junit:${PosthogBuildConfig.Dependencies.ANDROIDX_JUNIT}")
+    testImplementation("org.robolectric:robolectric:${PosthogBuildConfig.Dependencies.ROBOLECTRIC}")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
     testImplementation("junit:junit:${PosthogBuildConfig.Dependencies.ANDROIDX_JUNIT}")
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit:${PosthogBuildConfig.Kotlin.KOTLIN}")
 }

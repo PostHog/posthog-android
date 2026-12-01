@@ -2,6 +2,7 @@ package com.posthog.internal
 
 import com.google.gson.annotations.SerializedName
 import com.posthog.PostHogConfig
+import com.posthog.internal.PostHogPreferences.Companion.PUSH_SUBSCRIPTION_REJECTED
 import java.io.File
 import java.util.Timer
 import java.util.concurrent.ExecutorService
@@ -14,11 +15,18 @@ private const val PENDING_FILE_NAME = "push_subscription.pending"
 private const val PENDING_UNREGISTER_FILE_NAME = "push_subscription.unregister.pending"
 private const val INITIAL_RETRY_DELAY_SECONDS = 5
 private const val MAX_RETRY_DELAY_SECONDS = 30
+private const val INVALID_API_KEY_CODE = "invalid_api_key"
+
+// A project token that resolves to nothing never starts working, so the device stops asking. The
+// probe exists for the case the server was wrong: a key that works again is picked up within a week
+// instead of never.
+private const val REJECTED_REPROBE_MILLIS = 7L * 24 * 60 * 60 * 1000
+private const val MAX_REJECTED_KEYS = 8
 
 /**
  * Persists the latest push subscription registration and retries it on transient failures.
  *
- * A single latest-wins record `{deviceToken, appId, platform}` is stored before the first
+ * A single latest-wins record `{deviceToken, appId}` is stored before the first
  * attempt; every new [register] overwrites it and resets the retry counter. The distinct id
  * is read at send time, never persisted with the record — only the id a successful send was
  * delivered for is remembered ([PendingRecord.deliveredForDistinctId]) so [resendIfDistinctIdChanged]
@@ -94,14 +102,14 @@ internal class PostHogPushSubscriptionManager(
 
     private val pendingFile: File? by lazy {
         val prefix = config.storagePrefix ?: return@lazy null
-        // Must stay out of <storagePrefix>/<apiKey>: PostHogQueue scans that whole directory as
+        // Must stay out of <storagePrefix>/<projectToken>: PostHogQueue scans that whole directory as
         // cached event files and would send the record as an empty event, then delete it.
-        File(File(File(prefix, "push"), config.apiKey), PENDING_FILE_NAME)
+        File(File(File(prefix, "push"), config.projectToken), PENDING_FILE_NAME)
     }
 
     private val pendingUnregisterFile: File? by lazy {
         val prefix = config.storagePrefix ?: return@lazy null
-        File(File(File(prefix, "push"), config.apiKey), PENDING_UNREGISTER_FILE_NAME)
+        File(File(File(prefix, "push"), config.projectToken), PENDING_UNREGISTER_FILE_NAME)
     }
 
     // Test seam: computed backoff seconds are multiplied by this to get the scheduled delay in
@@ -117,10 +125,10 @@ internal class PostHogPushSubscriptionManager(
     fun register(
         deviceToken: String,
         appId: String,
-        platform: String,
+        refresh: Boolean = false,
     ) {
         executor.executeSafely {
-            performRegister(deviceToken, appId, platform)
+            performRegister(deviceToken, appId, refresh)
         }
     }
 
@@ -128,13 +136,13 @@ internal class PostHogPushSubscriptionManager(
     private fun performRegister(
         deviceToken: String,
         appId: String,
-        platform: String,
+        refresh: Boolean = false,
+        identityChanged: Boolean = false,
     ) {
         val existing = currentRecord()
-        if (existing != null &&
+        if (!refresh && existing != null &&
             existing.deviceToken == deviceToken &&
             existing.appId == appId &&
-            existing.platform == platform &&
             existing.deliveredForDistinctId != null &&
             existing.deliveredForDistinctId == distinctIdProvider()
         ) {
@@ -145,11 +153,14 @@ internal class PostHogPushSubscriptionManager(
         // redelivering onNewToken), not a genuinely new registration. Keep the existing retry state
         // so it can't be used to defeat backoff by re-registering on a loop.
         val isIdenticalUndelivered =
-            existing != null &&
+            !identityChanged && existing != null &&
                 existing.deviceToken == deviceToken &&
                 existing.appId == appId &&
-                existing.platform == platform
-        val record = PendingRecord(deviceToken, appId, platform)
+                existing.deliveredForDistinctId == null
+        if (isIdenticalUndelivered && isWithinBackoffWindow()) {
+            return
+        }
+        val record = PendingRecord(deviceToken, appId)
         pendingRecord = record
         hydratedFromDisk = true
         pendingFile?.let { writePending(it, record, "Failed to persist push subscription") }
@@ -217,6 +228,10 @@ internal class PostHogPushSubscriptionManager(
             // Drain any pending unregister first (independent of the send record, usually absent after
             // a logout). If a same-identity registration is queued (logged out of A offline, then back
             // into A), drop the DELETE — completing after the POST it would kill the subscription just delivered.
+            //
+            // Runs before the rejected-key check on purpose. An unregister is the safety direction: if
+            // the marker is ever wrong, suppressing it would leave a logged-out user subscribed until
+            // the marker expires.
             currentPendingUnregister()?.let { pending ->
                 val record = currentRecord()
                 if (record != null && pending.distinctId == distinctIdProvider() && pending.appId == record.appId) {
@@ -235,7 +250,7 @@ internal class PostHogPushSubscriptionManager(
                 return@executeSafely
             }
             // retryCount deliberately not reset: the exponential ladder persists across triggers, so
-            // repeated failures still exhaust maxRetries and halt for the session.
+            // repeated failures still exhaust pushNotificationSubscriptionMaxRetries and halt for the session.
             attempt(resetStateOnFold = false)
         }
     }
@@ -269,14 +284,13 @@ internal class PostHogPushSubscriptionManager(
         distinctId: String,
         deviceToken: String,
         appId: String,
-        platform: String,
     ) {
         executor.executeSafely {
             if (distinctId.isBlank() || deviceToken.isBlank() || appId.isBlank()) {
                 config.logger.log("Push unregister skipped: missing distinctId, token, or appId.")
                 return@executeSafely
             }
-            val pending = PendingUnregister(distinctId, deviceToken, appId, platform)
+            val pending = PendingUnregister(distinctId, deviceToken, appId)
             writePendingUnregister(pending)
             performUnregister(pending)
         }
@@ -322,7 +336,6 @@ internal class PostHogPushSubscriptionManager(
                 api.pushUnsubscription(
                     distinctId = pending.distinctId,
                     deviceToken = pending.deviceToken,
-                    platform = pending.platform,
                     appId = pending.appId,
                     identityToken = identityToken,
                 )
@@ -380,11 +393,11 @@ internal class PostHogPushSubscriptionManager(
             // DELETE would unset the very id we re-register under — and performRegister's dedup guard
             // would then skip the re-POST, leaving the device unregistered.
             if (oldDistinctId != distinctIdProvider()) {
-                val pending = PendingUnregister(oldDistinctId, record.deviceToken, record.appId, record.platform)
+                val pending = PendingUnregister(oldDistinctId, record.deviceToken, record.appId)
                 writePendingUnregister(pending)
                 performUnregister(pending)
             }
-            performRegister(record.deviceToken, record.appId, record.platform)
+            performRegister(record.deviceToken, record.appId, identityChanged = oldDistinctId != distinctIdProvider())
         }
     }
 
@@ -399,7 +412,7 @@ internal class PostHogPushSubscriptionManager(
                 config.logger.log("Push unregister skipped: no registered token.")
                 return@executeSafely
             }
-            val pending = PendingUnregister(distinctIdProvider(), record.deviceToken, record.appId, record.platform)
+            val pending = PendingUnregister(distinctIdProvider(), record.deviceToken, record.appId)
             writePendingUnregister(pending)
             clearRecord()
             performUnregister(pending)
@@ -431,7 +444,7 @@ internal class PostHogPushSubscriptionManager(
         }
     }
 
-    private fun isWithinBackoffWindow(): Boolean = System.currentTimeMillis() < nextAttemptAtMs
+    private fun isWithinBackoffWindow(): Boolean = config.dateProvider.currentTimeMillis() < nextAttemptAtMs
 
     private fun attempt(resetStateOnFold: Boolean) {
         if (closed || config.optOut) {
@@ -441,6 +454,15 @@ internal class PostHogPushSubscriptionManager(
         }
         if (halted) {
             // Session halt set in handleFailure; this choke point makes flush()-driven retryPending() a no-op.
+            return
+        }
+        if (isTokenRejected()) {
+            // The project API key resolves to no project, so every send gets the same 401. Guarding
+            // here and not at each entry point covers identify resends and app_id changes too.
+            config.logger.log(
+                "Push subscription skipped: this project token was rejected. " +
+                    "Check the projectToken passed to PostHog.setup().",
+            )
             return
         }
         // Read the record here, not from the caller: an already-queued executor task can run after
@@ -507,6 +529,8 @@ internal class PostHogPushSubscriptionManager(
             // a stale identity's token must not be sent under a new user's distinctId.
             if (distinctIdProvider() != distinctId) {
                 config.logger.log("Push subscription send skipped: distinctId changed during identity token mint.")
+                // Retain the registration intent while discarding the old identity's credential.
+                pendingResend = true
                 return
             }
             // Eligibility can also flip during the async mint: remote config may resolve and drop this
@@ -521,7 +545,6 @@ internal class PostHogPushSubscriptionManager(
             api.pushSubscription(
                 distinctId = distinctId,
                 deviceToken = record.deviceToken,
-                platform = record.platform,
                 appId = record.appId,
                 identityToken = identityToken,
             )
@@ -536,7 +559,7 @@ internal class PostHogPushSubscriptionManager(
             // A fresh registration delivered to this identity supersedes any queued logout-DELETE for
             // it (log out of A, then back into A): otherwise the next retryPending() drain would
             // unregister the subscription we just re-registered.
-            clearPendingUnregister(PendingUnregister(distinctId, record.deviceToken, record.appId, record.platform))
+            clearPendingUnregister(PendingUnregister(distinctId, record.deviceToken, record.appId))
         } catch (e: Throwable) {
             handleFailure(e)
         } finally {
@@ -555,7 +578,13 @@ internal class PostHogPushSubscriptionManager(
         pendingResend = false
         val resetState = pendingResendResetsState
         pendingResendResetsState = false
-        if (closed || config.optOut || currentRecord() == null) {
+        val record = currentRecord() ?: return
+        if (closed || config.optOut) {
+            return
+        }
+        // Identical callers share a successful send, but an identity change during the mint
+        // still needs a replay when the stale send was skipped.
+        if (record.deliveredForDistinctId == distinctIdProvider()) {
             return
         }
         // Only reset retry state if a folded-in caller actually wanted a reset (a new token, or an
@@ -572,7 +601,19 @@ internal class PostHogPushSubscriptionManager(
     }
 
     private fun handleFailure(e: Throwable) {
-        if ((e as? PostHogApiError)?.statusCode == 401) {
+        val apiError = e as? PostHogApiError
+        if (apiError?.statusCode == 401 && apiError.errorCode == INVALID_API_KEY_CODE) {
+            // The key resolves to no project, so every later attempt gets the same answer. Without
+            // this the device re-posts on every app open for the life of the install.
+            config.logger.log(
+                "Push subscription rejected: the project token is not valid. " +
+                    "No further push registrations will be sent for this token.",
+            )
+            markTokenRejected()
+            haltForSession()
+            return
+        }
+        if (apiError?.statusCode == 401) {
             val provider = config.pushIdentityProvider
             if (provider != null && !didAuthRetry) {
                 // One fresh-token retry, then terminal. Re-queued (not inline) so the failing
@@ -603,7 +644,7 @@ internal class PostHogPushSubscriptionManager(
         }
 
         retryCount++
-        if (retryCount > config.maxRetries) {
+        if (retryCount > config.pushNotificationSubscriptionMaxRetries) {
             config.logger.log(
                 "Push subscription retries exhausted after $retryCount attempts; " +
                     "will retry on next SDK startup.",
@@ -616,7 +657,7 @@ internal class PostHogPushSubscriptionManager(
         // Server-driven backoff: gate resume paths so flush() doesn't immediately re-hit the
         // endpoint, ignoring the server's Retry-After. No timer — the next attempt is driven by
         // flush()/identify()/relaunch once the window elapses.
-        nextAttemptAtMs = System.currentTimeMillis() + delay * retryDelayMillisPerSecond
+        nextAttemptAtMs = config.dateProvider.currentTimeMillis() + delay * retryDelayMillisPerSecond
         config.logger.log(
             "Push subscription failed: $e. Will retry on flush/identify/next launch after ${delay}s (attempt $retryCount).",
         )
@@ -729,6 +770,54 @@ internal class PostHogPushSubscriptionManager(
         return pendingRecord
     }
 
+    private fun isTokenRejected(): Boolean {
+        val rejectedAt = readRejections()[config.projectToken]?.toLongOrNull() ?: return false
+        if (config.dateProvider.currentTimeMillis() - rejectedAt < REJECTED_REPROBE_MILLIS) {
+            return true
+        }
+        writeRejections(readRejections() - config.projectToken)
+        return false
+    }
+
+    private fun markTokenRejected() {
+        writeRejections(readRejections() + (config.projectToken to config.dateProvider.currentTimeMillis().toString()))
+    }
+
+    /** Verdicts per api key, not one slot.
+     *
+     * A host can hand the same [PostHogPreferences] to two instances that hold different keys. One
+     * slot would let the second rejection erase the first, and the first instance would then resume
+     * sending to a key the server already refused.
+     *
+     * Millis are held as text: a Long map value round-trips through the serializer as a double.
+     */
+    private fun readRejections(): Map<String, String> {
+        val stored = config.cachePreferences?.getValue(PUSH_SUBSCRIPTION_REJECTED) as? String ?: return emptyMap()
+        return try {
+            val parsed = config.serializer.deserializeString(stored) as? Map<*, *> ?: return emptyMap()
+            parsed.entries.mapNotNull { (key, value) ->
+                if (key is String && value is String) key to value else null
+            }.toMap()
+        } catch (e: Throwable) {
+            config.logger.log("Failed to read push subscription rejections: $e.")
+            emptyMap()
+        }
+    }
+
+    private fun writeRejections(rejections: Map<String, String>) {
+        val preferences = config.cachePreferences ?: return
+        if (rejections.isEmpty()) {
+            preferences.remove(PUSH_SUBSCRIPTION_REJECTED)
+            return
+        }
+        // Bounded: one entry per api key the process has seen, and the oldest go first. An app runs a
+        // handful of keys, so this only stops a pathological caller growing the value without limit.
+        val bounded = rejections.entries.sortedByDescending { it.value.toLongOrNull() ?: 0L }.take(MAX_REJECTED_KEYS)
+        config.serializer.serializeObject(bounded.associate { it.key to it.value })?.let {
+            preferences.setValue(PUSH_SUBSCRIPTION_REJECTED, it)
+        }
+    }
+
     private fun currentPendingUnregister(): PendingUnregister? {
         if (pendingUnregister == null && !hydratedUnregisterFromDisk) {
             hydratedUnregisterFromDisk = true
@@ -796,7 +885,6 @@ internal class PostHogPushSubscriptionManager(
         val deviceToken: String,
         @SerializedName("app_id")
         val appId: String,
-        val platform: String,
         @SerializedName("delivered_for_distinct_id")
         val deliveredForDistinctId: String? = null,
     )
@@ -819,7 +907,6 @@ internal class PostHogPushSubscriptionManager(
         val deviceToken: String,
         @SerializedName("app_id")
         val appId: String,
-        val platform: String,
     )
 
     private data class CachedIdentityToken(

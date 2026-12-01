@@ -2,7 +2,6 @@ package com.posthog.android.sample
 
 import android.app.Application
 import android.os.StrictMode
-import com.posthog.PostHogOnFeatureFlags
 import com.posthog.android.PostHogAndroid
 import com.posthog.android.PostHogAndroidConfig
 
@@ -13,23 +12,32 @@ class MyApp : Application() {
         enableStrictMode()
 
         // Demo:
-//        val apiKey = "_6SG-F7I1vCuZ-HdJL3VZQqjBlaSb1_20hDPwqMNnGI"
+//        val projectToken = "_6SG-F7I1vCuZ-HdJL3VZQqjBlaSb1_20hDPwqMNnGI"
         // ManoelTesting:
-        val apiKey = "phc_WKfvDfedaJEDCoUmt9pVa3OWtbbUP1W2ctxwXkt3A3n"
+        val projectToken = "phc_WKfvDfedaJEDCoUmt9pVa3OWtbbUP1W2ctxwXkt3A3n"
         // PaulKey
-//        val apiKey = "phc_GavhjwMwc75N4HsaLjMTEvH8Kpsz70rZ3N0E9ho89YJ"
-//        val config = PostHogAndroidConfig(apiKey, host = "https://3727-86-27-112-156.ngrok-free.app").apply {
+//        val projectToken = "phc_GavhjwMwc75N4HsaLjMTEvH8Kpsz70rZ3N0E9ho89YJ"
+//        val config = PostHogAndroidConfig(projectToken, host = "https://3727-86-27-112-156.ngrok-free.app").apply {
+        val mockHost = BuildConfig.POSTHOG_HOST
         val config =
-            PostHogAndroidConfig(apiKey).apply {
+            (
+                if (mockHost.isNotEmpty()) {
+                    PostHogAndroidConfig("phc_MOCK", host = mockHost)
+                } else {
+                    PostHogAndroidConfig(projectToken)
+                }
+            ).apply {
                 debug = true
                 flushAt = 1
+                captureElementInteractions = true
+                captureRageClicks = true
+                captureDeadClicks = true
                 captureDeepLinks = false
                 captureApplicationLifecycleEvents = false
                 captureScreenViews = false
                 sessionReplay = true
                 preloadFeatureFlags = true
                 sendFeatureFlagEvent = false
-                onFeatureFlags = PostHogOnFeatureFlags { print("feature flags loaded") }
                 addBeforeSend { event ->
                     if (event.event == "test_event") {
                         null
@@ -40,10 +48,6 @@ class MyApp : Application() {
                 sessionReplayConfig.maskAllTextInputs = false
                 sessionReplayConfig.maskAllImages = false
                 sessionReplayConfig.captureLogcat = true
-                sessionReplayConfig.screenshot = true
-                // Surveys are opt-in. With :posthog-android-surveys-compose on the classpath the
-                // core SDK auto-discovers the Compose UI delegate — no surveysConfig wiring needed.
-                surveys = true
                 // Enabled so the ErrorTrackingActivity "Crash app (fatal)" button is captured
                 // as an $exception with $exception_steps. Requires exception autocapture
                 // enabled for the project in PostHog too.

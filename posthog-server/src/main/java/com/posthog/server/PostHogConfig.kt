@@ -10,6 +10,7 @@ import com.posthog.server.internal.PostHogFeatureFlags
 import com.posthog.server.internal.PostHogMemoryQueue
 import com.posthog.server.internal.PostHogServerContext
 import java.net.Proxy
+import java.util.Collections
 
 /**
  * Server-side SDK configuration.
@@ -18,9 +19,17 @@ import java.net.Proxy
  */
 public open class PostHogConfig constructor(
     /**
-     * The PostHog project API key.
+     * Your PostHog project token, which starts with `phc_`. Required, no default.
+     *
+     * Find it in your PostHog project settings:
+     * https://us.posthog.com/settings/project-details#variables. Leading and trailing whitespace
+     * is trimmed. Formerly named `apiKey`.
+     *
+     * ```kotlin
+     * val config = PostHogConfig(projectToken = "phc_your_project_token")
+     * ```
      */
-    apiKey: String,
+    projectToken: String,
     /**
      * The PostHog Host
      * Defaults to https://us.i.posthog.com
@@ -117,13 +126,13 @@ public open class PostHogConfig constructor(
      * Enable local evaluation of feature flags
      * When enabled, the SDK periodically fetches flag definitions and evaluates flags locally
      * without making API calls for each flag check. Falls back to API if evaluation is inconclusive.
-     * Requires personalApiKey to be set.
+     * Requires personalApiKey or flagDefinitionCacheProvider to be set.
      * Defaults to false
      */
     public var localEvaluation: Boolean = false,
     /**
-     * Personal API key for local evaluation
-     * Required when localEvaluation is true.
+     * Personal API key for fetching local-evaluation definitions from PostHog.
+     * Not required to read definitions from flagDefinitionCacheProvider.
      * Defaults to null
      */
     personalApiKey: String? = null,
@@ -141,9 +150,31 @@ public open class PostHogConfig constructor(
     public var evaluationContexts: List<String>? = null,
 ) {
     /**
-     * The PostHog project API key, trimmed of leading and trailing whitespace.
+     * Your PostHog project token, trimmed of leading and trailing whitespace.
+     *
+     * Find it in your PostHog project settings:
+     * https://us.posthog.com/settings/project-details#variables. Set it through the constructor or
+     * [builder]; there is no default.
+     *
+     * ```kotlin
+     * val token = PostHogConfig(projectToken = "phc_your_project_token").projectToken
+     * ```
      */
-    public val apiKey: String = apiKey.trim()
+    public val projectToken: String = projectToken.trim()
+
+    /**
+     * Deprecated alias for [projectToken]; returns the same trimmed value.
+     *
+     * ```kotlin
+     * val token = config.projectToken // instead of config.apiKey
+     * ```
+     */
+    @Deprecated(
+        "Deprecated in favor of projectToken. This will be removed in the next major version.",
+        ReplaceWith("projectToken"),
+    )
+    public val apiKey: String
+        get() = projectToken
 
     /**
      * The PostHog Host
@@ -153,8 +184,8 @@ public open class PostHogConfig constructor(
     public val host: String = host.trim().ifBlank { DEFAULT_HOST }
 
     /**
-     * Personal API key for local evaluation
-     * Required when localEvaluation is true.
+     * Personal API key for fetching local-evaluation definitions from PostHog.
+     * Not required to read definitions from [flagDefinitionCacheProvider].
      * Defaults to null
      */
     public var personalApiKey: String? = personalApiKey?.trim()?.ifBlank { null }
@@ -163,7 +194,9 @@ public open class PostHogConfig constructor(
      * Shared cache provider for local-evaluation feature flag definitions.
      *
      * This can reduce duplicate definition fetches when multiple SDK instances run in
-     * the same service. Defaults to null.
+     * the same service. With [localEvaluation] enabled, instances without [personalApiKey]
+     * only read cached definitions, without consulting fetch leadership or publishing.
+     * Direct definition fetches still require [personalApiKey]. Defaults to null.
      */
     public var flagDefinitionCacheProvider: PostHogFlagDefinitionCacheProvider? = null
 
@@ -171,10 +204,67 @@ public open class PostHogConfig constructor(
      * Identifier attached as `map_id` to exception stack frames so PostHog can symbolicate
      * them against an uploaded ProGuard/R8 mapping. It must match the map-id used when
      * uploading the mapping, e.g. via
-     * `posthog-cli exp proguard upload --path "mapping.txt" --map-id "<releaseIdentifier>"`.
+     * `posthog-cli proguard upload --path "mapping.txt" --map-id "<releaseIdentifier>"`.
      * Defaults to null (no `map_id` attached).
      */
     public var releaseIdentifier: String? = null
+
+    /**
+     * Package prefixes whose stack trace frames are marked in-app (`in_app: true`) on captured
+     * exceptions, e.g. `listOf("com.yourcompany")`.
+     * Docs https://posthog.com/docs/error-tracking
+     *
+     * When empty, every frame not matched by [inAppExcludes] is considered in-app.
+     * [inAppExcludes] always wins over this list.
+     * Defaults to an empty list.
+     */
+    public var inAppIncludes: List<String> = emptyList()
+
+    /**
+     * Package prefixes whose stack trace frames are never marked in-app on captured exceptions.
+     * Excludes always win over [inAppIncludes].
+     * Docs https://posthog.com/docs/error-tracking
+     *
+     * Defaults to [DEFAULT_IN_APP_EXCLUDES], which covers common JVM and framework packages
+     * (JDK, Kotlin, Spring, Netty, servlet containers, HTTP clients, the PostHog SDK, ...).
+     * Assigning your own list replaces these defaults; start from [DEFAULT_IN_APP_EXCLUDES]
+     * if you only want to add entries.
+     */
+    public var inAppExcludes: List<String> = DEFAULT_IN_APP_EXCLUDES
+
+    /**
+     * Opt in to capturing uncaught exceptions for the whole JVM as `$exception` events.
+     *
+     * When true, [PostHog] installs a [Thread.defaultUncaughtExceptionHandler] on setup that
+     * captures the crashing exception (`handled=false`, mechanism `onuncaughtexception`,
+     * `$exception_source: jvm.uncaught_exception_handler`), flushes, and then delegates to the
+     * previously registered handler. The handler is removed again on [PostHog.close].
+     *
+     * A main-thread crash is captured with `$exception_level` `fatal` (the process is expected to
+     * terminate); an uncaught exception on any other thread kills only that thread, so it is
+     * captured with level `error` and delivered like a regular event.
+     *
+     * Unlike the Android SDK, this is gated purely on this local flag — the server SDK never
+     * fetches remote config, so no remote toggle is involved.
+     *
+     * The JVM has a single process-wide default handler, so capture is single-owner: the first
+     * client that opts in installs the handler, later opted-in clients do not. Closing the owner
+     * restores the previous handler — other still-open clients do not take over; capture resumes
+     * with the next client that is set up with this flag enabled. Server apps normally run one
+     * client per process, where none of this matters.
+     *
+     * Delivery for a fatal (main-thread) crash: the event takes a dedicated queue path that
+     * enqueues and sends in one ordered task, draining the queue batch by batch and ignoring
+     * [flushAt], while the crashing thread waits on it for a bounded timeout — so the crash gets a
+     * network attempt before the JVM exits without ever blocking the crashing thread indefinitely.
+     * Delivery stays best-effort, the same guarantee class the Android SDK provides: the drain can
+     * hit its timeout, the HTTP attempt can fail, and an immediate hard exit can cut it short. See
+     * [PostHog] for details.
+     *
+     * Docs https://posthog.com/docs/error-tracking
+     * Defaults to false
+     */
+    public var captureUncaughtExceptions: Boolean = false
 
     private val beforeSendCallbacks = mutableListOf<PostHogBeforeSend>()
     private val integrations = mutableListOf<PostHogIntegration>()
@@ -211,18 +301,16 @@ public open class PostHogConfig constructor(
     internal fun asCoreConfig(): com.posthog.PostHogConfig {
         val coreConfig =
             com.posthog.PostHogConfig(
-                apiKey = apiKey,
+                projectToken = projectToken,
                 host = host,
                 debug = debug,
                 sendFeatureFlagEvent = sendFeatureFlagEvent,
                 preloadFeatureFlags = preloadFeatureFlags,
-                remoteConfig = remoteConfig,
                 flushAt = flushAt,
                 maxQueueSize = maxQueueSize,
                 maxBatchSize = maxBatchSize,
                 flushIntervalSeconds = flushIntervalSeconds,
                 encryption = encryption,
-                onFeatureFlags = onFeatureFlags,
                 proxy = proxy,
                 remoteConfigProvider = { config, api, _, _, _, _ ->
                     PostHogFeatureFlags(
@@ -257,6 +345,10 @@ public open class PostHogConfig constructor(
         // Propagate releaseIdentifier so exception frames carry map_id for symbolication
         coreConfig.releaseIdentifier = releaseIdentifier
 
+        // Error tracking: in-app frame classification
+        coreConfig.errorTrackingConfig.inAppIncludes.addAll(inAppIncludes)
+        coreConfig.errorTrackingConfig.inAppExcludes.addAll(inAppExcludes)
+
         return coreConfig
     }
 
@@ -280,19 +372,115 @@ public open class PostHogConfig constructor(
         public const val DEFAULT_POLL_INTERVAL_SECONDS: Int = 30
 
         /**
+         * Default [inAppExcludes] prefixes: common JVM, Kotlin, and server-framework packages
+         * whose frames are noise in application stack traces. Assigning your own list to
+         * [inAppExcludes] replaces these defaults.
+         *
+         * Unmodifiable: `List<String>` is only read-only in Kotlin, and this single instance is
+         * shared by every config and builder that does not override it, so a Java caller reaching
+         * the `@JvmField` could otherwise `set()` an element and change the default for the whole
+         * process.
+         */
+        @JvmField
+        public val DEFAULT_IN_APP_EXCLUDES: List<String> =
+            Collections.unmodifiableList(
+                listOf(
+                    "java.",
+                    "javax.",
+                    "jakarta.",
+                    "kotlin.",
+                    "kotlinx.",
+                    "scala.",
+                    "sun.",
+                    "com.sun.",
+                    "jdk.",
+                    "org.springframework.",
+                    "io.netty.",
+                    "org.apache.",
+                    "org.eclipse.jetty.",
+                    "io.undertow.",
+                    "okhttp3.",
+                    "okio.",
+                    "com.posthog.",
+                ),
+            )
+
+        /**
          * Creates a Java-friendly builder.
          *
-         * @param apiKey PostHog project API key.
+         * @param apiKey Your PostHog project token, which starts with `phc_`. Find it in your
+         *   PostHog project settings: https://us.posthog.com/settings/project-details#variables.
+         *   Example: `PostHogConfig.builder("phc_your_project_token").build()`.
          * @return A new [Builder].
          */
         @JvmStatic
         public fun builder(apiKey: String): Builder = Builder(apiKey)
+
+        /**
+         * Deprecated form of the [PostHogConfig] constructor that takes `apiKey` instead of
+         * `projectToken`, kept so Kotlin calls such as `PostHogConfig(apiKey = "phc_...")` still
+         * compile. Every other parameter and default matches the constructor.
+         *
+         * ```kotlin
+         * val config = PostHogConfig(projectToken = "phc_your_project_token") // instead of apiKey =
+         * ```
+         */
+        @Deprecated(
+            "Deprecated in favor of projectToken. This will be removed in the next major version.",
+        )
+        @Suppress("DEPRECATION")
+        @JvmSynthetic
+        public operator fun invoke(
+            apiKey: String,
+            host: String = DEFAULT_HOST,
+            debug: Boolean = false,
+            sendFeatureFlagEvent: Boolean = true,
+            preloadFeatureFlags: Boolean = true,
+            remoteConfig: Boolean = true,
+            flushAt: Int = DEFAULT_FLUSH_AT,
+            maxQueueSize: Int = DEFAULT_MAX_QUEUE_SIZE,
+            maxBatchSize: Int = DEFAULT_MAX_BATCH_SIZE,
+            flushIntervalSeconds: Int = DEFAULT_FLUSH_INTERVAL_SECONDS,
+            encryption: PostHogEncryption? = null,
+            onFeatureFlags: PostHogOnFeatureFlags? = null,
+            proxy: Proxy? = null,
+            featureFlagCacheSize: Int = DEFAULT_FEATURE_FLAG_CACHE_SIZE,
+            featureFlagCacheMaxAgeMs: Int = DEFAULT_FEATURE_FLAG_CACHE_MAX_AGE_MS,
+            featureFlagCalledCacheSize: Int = DEFAULT_FEATURE_FLAG_CALLED_CACHE_SIZE,
+            localEvaluation: Boolean = false,
+            personalApiKey: String? = null,
+            pollIntervalSeconds: Int = DEFAULT_POLL_INTERVAL_SECONDS,
+            evaluationContexts: List<String>? = null,
+        ): PostHogConfig =
+            PostHogConfig(
+                projectToken = apiKey,
+                host = host,
+                debug = debug,
+                sendFeatureFlagEvent = sendFeatureFlagEvent,
+                preloadFeatureFlags = preloadFeatureFlags,
+                remoteConfig = remoteConfig,
+                flushAt = flushAt,
+                maxQueueSize = maxQueueSize,
+                maxBatchSize = maxBatchSize,
+                flushIntervalSeconds = flushIntervalSeconds,
+                encryption = encryption,
+                onFeatureFlags = onFeatureFlags,
+                proxy = proxy,
+                featureFlagCacheSize = featureFlagCacheSize,
+                featureFlagCacheMaxAgeMs = featureFlagCacheMaxAgeMs,
+                featureFlagCalledCacheSize = featureFlagCalledCacheSize,
+                localEvaluation = localEvaluation,
+                personalApiKey = personalApiKey,
+                pollIntervalSeconds = pollIntervalSeconds,
+                evaluationContexts = evaluationContexts,
+            )
     }
 
     /**
      * Java-friendly builder for [PostHogConfig].
      *
-     * @param apiKey PostHog project API key.
+     * @param apiKey Your PostHog project token, which starts with `phc_`. Find it in your PostHog
+     *   project settings: https://us.posthog.com/settings/project-details#variables.
      */
     public class Builder(private val apiKey: String) {
         private var host: String = DEFAULT_HOST
@@ -318,6 +506,9 @@ public open class PostHogConfig constructor(
         private var evaluationContexts: List<String>? = null
         private var flagDefinitionCacheProvider: PostHogFlagDefinitionCacheProvider? = null
         private var releaseIdentifier: String? = null
+        private var inAppIncludes: List<String> = emptyList()
+        private var inAppExcludes: List<String> = DEFAULT_IN_APP_EXCLUDES
+        private var captureUncaughtExceptions: Boolean = false
 
         /**
          * Sets the PostHog ingestion host.
@@ -457,7 +648,7 @@ public open class PostHogConfig constructor(
         public fun localEvaluation(localEvaluation: Boolean): Builder = apply { this.localEvaluation = localEvaluation }
 
         /**
-         * Sets the personal API key used for local feature flag evaluation.
+         * Sets the personal API key used to fetch local feature flag definitions from PostHog.
          *
          * Setting a non-blank personal API key automatically enables [localEvaluation] unless it has
          * already been set explicitly.
@@ -491,6 +682,7 @@ public open class PostHogConfig constructor(
 
         /**
          * Sets the provider for caching feature flag definitions.
+         * Enable [localEvaluation] to read cached definitions without a personal API key.
          *
          * @param flagDefinitionCacheProvider The cache provider, or null to use the default.
          * @return This builder.
@@ -507,6 +699,39 @@ public open class PostHogConfig constructor(
         public fun releaseIdentifier(releaseIdentifier: String?): Builder = apply { this.releaseIdentifier = releaseIdentifier }
 
         /**
+         * Sets the package prefixes whose stack trace frames are marked in-app on captured
+         * exceptions. [inAppExcludes] always wins over this list.
+         *
+         * The list is copied: the caller keeps a reference to what it passed, and a `List<String>`
+         * parameter is only read-only from Kotlin, so without a copy a later mutation would reach
+         * the built config.
+         *
+         * @param inAppIncludes Package prefixes, e.g. `listOf("com.yourcompany")`.
+         * @return This builder.
+         */
+        public fun inAppIncludes(inAppIncludes: List<String>): Builder = apply { this.inAppIncludes = inAppIncludes.toList() }
+
+        /**
+         * Sets the package prefixes whose stack trace frames are never marked in-app on captured
+         * exceptions, replacing [DEFAULT_IN_APP_EXCLUDES]. Excludes win over [inAppIncludes].
+         *
+         * Copied for the same reason as [inAppIncludes].
+         *
+         * @param inAppExcludes Package prefixes to exclude from in-app classification.
+         * @return This builder.
+         */
+        public fun inAppExcludes(inAppExcludes: List<String>): Builder = apply { this.inAppExcludes = inAppExcludes.toList() }
+
+        /**
+         * Opts in to capturing uncaught JVM exceptions as `$exception` events.
+         *
+         * @param captureUncaughtExceptions true to install a global uncaught-exception handler on setup.
+         * @return This builder.
+         */
+        public fun captureUncaughtExceptions(captureUncaughtExceptions: Boolean): Builder =
+            apply { this.captureUncaughtExceptions = captureUncaughtExceptions }
+
+        /**
          * Builds a [PostHogConfig] from the accumulated values.
          *
          * @return The configured server SDK config.
@@ -515,7 +740,7 @@ public open class PostHogConfig constructor(
         public fun build(): PostHogConfig {
             val config =
                 PostHogConfig(
-                    apiKey = apiKey,
+                    projectToken = apiKey,
                     host = host,
                     debug = debug,
                     sendFeatureFlagEvent = sendFeatureFlagEvent,
@@ -538,6 +763,9 @@ public open class PostHogConfig constructor(
                 )
             config.flagDefinitionCacheProvider = flagDefinitionCacheProvider
             config.releaseIdentifier = releaseIdentifier
+            config.inAppIncludes = inAppIncludes
+            config.inAppExcludes = inAppExcludes
+            config.captureUncaughtExceptions = captureUncaughtExceptions
             return config
         }
     }

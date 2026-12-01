@@ -23,6 +23,8 @@ public object PostHogSessionManager {
         this.dateProvider = dateProvider
     }
 
+    internal fun currentTimeMillis(): Long = dateProvider?.currentTimeMillis() ?: System.currentTimeMillis()
+
     /**
      * Timestamp (in milliseconds) when the current session was started.
      * Reset to 0 when the session ends.
@@ -59,6 +61,24 @@ public object PostHogSessionManager {
     /** Read-only snapshot of the app foreground/background state. */
     internal fun isAppInBackgroundSnapshot(): Boolean = isAppInBackground
 
+    private val screenCaptureInFlight = ThreadLocal<Boolean>()
+
+    /**
+     * Runs [block], the part of a `$screen` capture that can change the session. The listener runs on
+     * this thread before the replay handler sees the event, and reads [isScreenCaptureInFlight].
+     */
+    public fun <T> withScreenCaptureInFlight(block: () -> T): T {
+        screenCaptureInFlight.set(true)
+        try {
+            return block()
+        } finally {
+            screenCaptureInFlight.remove()
+        }
+    }
+
+    /** True on a thread that captures a `$screen` event, so that event follows a session change. */
+    public fun isScreenCaptureInFlight(): Boolean = screenCaptureInFlight.get() == true
+
     /**
      * Registered by PostHog.setup; invoked after getActiveSessionId rotates the session
      * silently, so the session replay handler can react to the change.
@@ -71,7 +91,7 @@ public object PostHogSessionManager {
         var sessionChanged = false
         synchronized(sessionLock) {
             if (isReactNative || sessionId != sessionIdNone) return@synchronized
-            val now = dateProvider?.currentTimeMillis() ?: System.currentTimeMillis()
+            val now = currentTimeMillis()
             sessionId = TimeBasedEpochGenerator.generate()
             sessionStartedAt = now
             sessionActivityTimestamp = now
@@ -96,7 +116,7 @@ public object PostHogSessionManager {
 
     /**
      * Returns the timestamp (in milliseconds) when the current session was started,
-     * or 0 if no session is active. Test-only.
+     * or 0 if no session is active.
      */
     internal fun getSessionStartedAt(): Long {
         synchronized(sessionLock) {
@@ -148,7 +168,7 @@ public object PostHogSessionManager {
             if (sessionId == sessionIdNone || isReactNative) {
                 tempSessionId = if (sessionId != sessionIdNone) sessionId else null
             } else {
-                val now = dateProvider?.currentTimeMillis() ?: System.currentTimeMillis()
+                val now = currentTimeMillis()
                 if (isIdle(now) || isMaxExpired(now)) {
                     sessionChanged = true
                     tempSessionId =
@@ -178,7 +198,7 @@ public object PostHogSessionManager {
         var sessionChanged = false
         synchronized(sessionLock) {
             if (isReactNative || isAppInBackground || sessionId == sessionIdNone) return@synchronized
-            val now = dateProvider?.currentTimeMillis() ?: System.currentTimeMillis()
+            val now = currentTimeMillis()
             if (isIdle(now)) {
                 rotateLocked(now)
                 sessionChanged = true
@@ -197,7 +217,7 @@ public object PostHogSessionManager {
             // Re-asserting the same id (e.g. RN syncing the active id on every event) must not
             // reset the 24h max-duration or 30-min inactivity clocks — sessions would never expire.
             if (this.sessionId == sessionId) return@synchronized
-            val now = dateProvider?.currentTimeMillis() ?: System.currentTimeMillis()
+            val now = currentTimeMillis()
             this.sessionId = sessionId
             sessionStartedAt = now
             sessionActivityTimestamp = now

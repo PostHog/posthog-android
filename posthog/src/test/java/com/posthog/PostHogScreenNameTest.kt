@@ -27,7 +27,7 @@ internal class PostHogScreenNameTest {
     private fun getSut(): PostHogInterface {
         val storage = tmpDir.newFolder().absolutePath
         config =
-            PostHogConfig(API_KEY, "http://localhost").apply {
+            PostHogConfig(PROJECT_TOKEN, "http://localhost").apply {
                 flushAt = 1
                 storagePrefix = File(storage, "events").absolutePath
                 replayStoragePrefix = File(storage, "snapshots").absolutePath
@@ -110,6 +110,20 @@ internal class PostHogScreenNameTest {
 
         val theEvent = captured.first { it.event == EVENT }
         assertEquals("FlutterHome", theEvent.properties!!["\$screen_name"])
+
+        sut.close()
+    }
+
+    @Test
+    fun `screen title wins over a screen_name property`() {
+        val sut = getSut()
+
+        sut.screen("Home", mapOf("\$screen_name" to "Override", "tab" to "feed"))
+        queueExecutor.awaitExecution()
+
+        val screenEvent = captured.first { it.event == PostHogEventName.SCREEN.event }
+        assertEquals("Home", screenEvent.properties!!["\$screen_name"])
+        assertEquals("feed", screenEvent.properties!!["tab"])
 
         sut.close()
     }

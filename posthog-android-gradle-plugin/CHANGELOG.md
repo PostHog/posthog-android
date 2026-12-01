@@ -1,5 +1,43 @@
 ## Next
 
+## 1.8.1
+
+### Patch Changes
+
+- 2733de8: Fix ProGuard mapping and native symbol uploads failing on Windows with `unrecognized subcommand 'cmd'`.
+
+## 1.8.0
+
+### Minor Changes
+
+- 5440f25: Add shared skipOnConflict and force defaults for native symbol and ProGuard mapping uploads.
+
+## 1.7.0
+
+### Minor Changes
+
+- f7e585a: Add `skipOnConflict` and `force` properties on `PostHogUploadProguardMappingsTask`. When set, the proguard mapping upload passes `--skip-on-conflict` or `--force` to `posthog-cli` (>= 0.7.12). The two properties cannot be set together.
+
+## 1.6.0
+
+### Minor Changes
+
+- 79c9201: Deprecate the `posthog.releaseMode` gradle property and the upload task's `releaseMode` input. Both are ignored now, with a build-log warning: the plugin uploads the proguard mapping bound to the release it creates, which is what it did before the property existed. Remove the property to silence the warning. The `POSTHOG_RELEASE_MODE` environment variable no longer affects this upload either: the task warns when an inherited value used to select event mode, and pins `symbol-set` into the posthog-cli environment so the value cannot leave the mapping release-independent on an older CLI.
+  
+  Event mode only helps when two releases ship a byte-identical mapping. The map id is already a content hash, so an ordinary release that changes code gets its own symbol set and never collides with an earlier one.
+
+## 1.5.2
+
+### Patch Changes
+
+- e5ffc0b: Stop publishing `org.jetbrains.kotlin:kotlin-gradle-plugin`, so your build compiles with the Kotlin version it declares — a build that relied on this plugin to supply it must now declare it itself.
+
+## 1.5.1
+
+### Patch Changes
+
+- faf72aa: Resolve project-local `@posthog/cli` installations on macOS and Linux for symbol and ProGuard mapping uploads.
+
 ## 1.5.0
 
 ### Minor Changes

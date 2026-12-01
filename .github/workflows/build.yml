@@ -32,7 +32,7 @@ jobs:
 
       - name: 'Set up Java 17'
         if: needs.detect-markdown-only.outputs.markdown_only != 'true'
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: '17'
           distribution: 'temurin'
@@ -53,9 +53,21 @@ jobs:
         if: needs.detect-markdown-only.outputs.markdown_only != 'true'
         run: make compile
 
+      - name: Test survey interactions
+        if: needs.detect-markdown-only.outputs.markdown_only != 'true'
+        run: make testSurveyUI
+
       - name: Check release tasks and dependency locks
         if: needs.detect-markdown-only.outputs.markdown_only != 'true'
         run: make checkRelease
+
+      - name: Upload replay masking snapshot differences
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: replay-masking-snapshot-diffs
+          path: posthog-android/build/reports/replay-masking-snapshots/
+          if-no-files-found: ignore
 
       - name: Make stop
         if: needs.detect-markdown-only.outputs.markdown_only != 'true'

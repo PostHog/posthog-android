@@ -1,11 +1,17 @@
 package com.posthog.android.internal
 
 import android.content.Context
+import android.content.pm.PackageInfo
 import android.os.Build
 import com.posthog.android.PostHogAndroidConfig
 import com.posthog.internal.PostHogContext
-import java.util.Locale
+import com.posthog.internal.PostHogThreadFactory
 import java.util.TimeZone
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Reads the static and dynamic context
@@ -16,8 +22,28 @@ import java.util.TimeZone
 internal class PostHogAndroidContext(
     private val context: Context,
     private val config: PostHogAndroidConfig,
+    private val packageInfoProvider: () -> PackageInfo? = { getPackageInfo(context, config) },
     private val networkPropertiesProvider: () -> Map<String, Any>,
+    // the worker exits when idle, so it needs no shutdown when the SDK closes
+    private val networkCarrierExecutor: Executor =
+        ThreadPoolExecutor(
+            1,
+            1,
+            30,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(),
+            PostHogThreadFactory("PostHogNetworkCarrierThread"),
+        ).apply { allowCoreThreadTimeOut(true) },
 ) : PostHogContext {
+    @Volatile
+    private var networkCarrier: String? = null
+    private val networkCarrierRefreshing = AtomicBoolean(false)
+    private val locales = PostHogLocales(context, config)
+
+    init {
+        refreshCachedContext()
+    }
+
     private val cacheSdkInfo by lazy {
         val sdkInfo = mutableMapOf<String, Any>()
 
@@ -37,7 +63,7 @@ internal class PostHogAndroidContext(
         staticContext["\$screen_height"] = displayMetrics.heightPixels.densityValue(displayMetrics.density)
         staticContext["\$screen_width"] = displayMetrics.widthPixels.densityValue(displayMetrics.density)
 
-        getPackageInfo(context, config)?.let {
+        packageInfoProvider()?.let {
             it.versionName?.let { name ->
                 staticContext["\$app_version"] = name
             }
@@ -55,6 +81,7 @@ internal class PostHogAndroidContext(
         staticContext["\$os_version"] = Build.VERSION.RELEASE
 
         staticContext["\$is_emulator"] = isEmulator
+        staticContext["\$is_sideloaded"] = isSideloaded
 
         staticContext
     }
@@ -65,7 +92,14 @@ internal class PostHogAndroidContext(
 
     override fun getDynamicContext(): Map<String, Any> {
         val dynamicContext = mutableMapOf<String, Any>()
-        dynamicContext["\$locale"] = "${Locale.getDefault().language}-${Locale.getDefault().country}"
+        locales.deviceLocaleTag()?.let {
+            dynamicContext["\$locale"] = it
+        }
+        if (config.detectAppLanguage) {
+            locales.appLanguage()?.let {
+                dynamicContext["\$app_language"] = it
+            }
+        }
         System.getProperty("http.agent")?.let {
             dynamicContext["\$user_agent"] = it
             // Mirrored into $raw_user_agent, the standardized property PostHog's
@@ -76,16 +110,41 @@ internal class PostHogAndroidContext(
 
         dynamicContext.putAll(networkPropertiesProvider())
 
-        context.telephonyManager()?.let {
-            // TelephonyCallback requires location permission to expose the operator name. Keep this
-            // property read, which primarily uses telephony system properties and cached mapping.
-            val networkOperatorName = it.networkOperatorName
-            if (!networkOperatorName.isNullOrEmpty()) {
-                dynamicContext["\$network_carrier"] = networkOperatorName
-            }
+        networkCarrier?.let {
+            dynamicContext["\$network_carrier"] = it
         }
+        refreshCachedContext()
 
         return dynamicContext
+    }
+
+    // Locale lookups share this worker because they make Binder calls too.
+    // TelephonyManager.networkOperatorName can make a Binder call to the phone process when the
+    // default subscription cache misses, so it's read on a worker thread and events use the last
+    // value. TelephonyCallback isn't an option because it requires location permission.
+    private fun refreshCachedContext() {
+        if (!networkCarrierRefreshing.compareAndSet(false, true)) {
+            return
+        }
+        try {
+            networkCarrierExecutor.execute {
+                try {
+                    networkCarrier = context.telephonyManager()?.networkOperatorName?.ifEmpty { null }
+                } catch (ignored: Throwable) {
+                    // keep the last known value
+                }
+                try {
+                    locales.refresh()
+                } catch (ignored: Throwable) {
+                    // keep the last known value
+                } finally {
+                    networkCarrierRefreshing.set(false)
+                }
+            }
+        } catch (ignored: Throwable) {
+            // RejectedExecutionException
+            networkCarrierRefreshing.set(false)
+        }
     }
 
     override fun getSdkInfo(): Map<String, Any> {
@@ -109,4 +168,44 @@ internal class PostHogAndroidContext(
                 Build.PRODUCT.contains("emulator") ||
                 Build.PRODUCT.contains("simulator")
         )
+
+    // Emulators report false so dev builds don't count as sideloaded
+    private val isSideloaded: Boolean
+        get() {
+            if (isEmulator) {
+                return false
+            }
+            return try {
+                installerPackageName() !in STORE_INSTALLERS
+            } catch (e: Throwable) {
+                config.logger.log("Error getting installer package: $e.")
+                false
+            }
+        }
+
+    @Suppress("DEPRECATION")
+    private fun installerPackageName(): String? {
+        val packageManager = context.packageManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            packageManager.getInstallSourceInfo(context.packageName).installingPackageName
+        } else {
+            packageManager.getInstallerPackageName(context.packageName)
+        }
+    }
 }
+
+private val STORE_INSTALLERS =
+    setOf(
+        // Google Play
+        "com.android.vending",
+        // Google Play legacy installer name
+        "com.google.android.feedback",
+        // Amazon Appstore
+        "com.amazon.venezia",
+        // Samsung Galaxy Store
+        "com.sec.android.app.samsungapps",
+        // Huawei AppGallery
+        "com.huawei.appmarket",
+        // Xiaomi GetApps
+        "com.xiaomi.mipicks",
+    )

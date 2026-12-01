@@ -31,6 +31,11 @@ public abstract class PostHogUploadProguardMappingsTask : PostHogCliExecTask() {
         // and
         // https://docs.gradle.org/current/userguide/incremental_build.html#sec:custom_up_to_date_logic
         outputs.upToDateWhen { true }
+
+        // Off unless a build opts in. posthog-cli then fails a content mismatch,
+        // which is the CLI default.
+        skipOnConflict.convention(false)
+        force.convention(false)
     }
 
     @get:InputFile
@@ -53,21 +58,67 @@ public abstract class PostHogUploadProguardMappingsTask : PostHogCliExecTask() {
     @get:Optional
     public abstract val build: Property<Int>
 
-    /** [PostHogReleaseMode.cliValue], as the enum itself is internal to the plugin. */
+    @Deprecated("The value is ignored. The mapping always binds to the release the build creates.")
     @get:Input
     @get:Optional
     public abstract val releaseMode: Property<String>
+
+    /**
+     * Passes `--skip-on-conflict` to `posthog-cli exp proguard upload` when
+     * set. An existing symbol set with the same map id but different content
+     * is left unchanged and the upload succeeds. Off by default, which fails
+     * that upload.
+     *
+     * Mutually exclusive with [force]. Requires posthog-cli >= 0.7.12.
+     */
+    @get:Input
+    public abstract val skipOnConflict: Property<Boolean>
+
+    /**
+     * Passes `--force` to `posthog-cli exp proguard upload` when set, so an
+     * existing symbol set whose content has changed is overwritten. Off by
+     * default, which fails that upload.
+     *
+     * Mutually exclusive with [skipOnConflict]. Requires posthog-cli >= 0.7.12.
+     */
+    @get:Input
+    public abstract val force: Property<Boolean>
 
     override fun exec() {
         if (!mappingsFiles.isPresent || mappingsFiles.get().isEmpty) {
             error("[PostHog] Mapping files are missing!")
         }
-        // posthog-cli reads POSTHOG_RELEASE_MODE itself when --release-mode is absent, and the
-        // Gradle daemon's environment may carry one that contradicts the mode resolved here —
-        // where the gradle property is supposed to win. Pin the resolved mode in the child's
-        // environment so it cannot be overridden by inheritance. A posthog-cli predating the flag
-        // has no such argument and ignores the variable, so this stays safe for old CLIs.
-        releaseMode.orNull?.let { environment(POSTHOG_RELEASE_MODE_ENV, it) }
+
+        // Warns at execution time on purpose: a configuration-time warning goes silent on a reused
+        // configuration cache entry, and the plugin wires the posthog.releaseMode gradle property
+        // into this input so it lands here on every executed upload.
+        @Suppress("DEPRECATION")
+        val deprecatedReleaseMode = releaseMode
+        if (deprecatedReleaseMode.isPresent) {
+            logger.warn(
+                "[PostHog] releaseMode is deprecated and ignored. The mapping uploads bound to " +
+                    "the release this build creates. Remove posthog.releaseMode, or the " +
+                    "releaseMode assignment on this task.",
+            )
+        }
+
+        // POSTHOG_RELEASE_MODE=event used to select event mode here too, so a build that still
+        // carries it gets told that the mapping binds again. The variable keeps steering the
+        // PostHog sourcemap and hermes uploads, so the message does not ask to remove it.
+        val inheritedReleaseMode = System.getenv("POSTHOG_RELEASE_MODE")?.trim()
+        if (!inheritedReleaseMode.isNullOrEmpty() && inheritedReleaseMode != "symbol-set") {
+            logger.warn(
+                "[PostHog] POSTHOG_RELEASE_MODE no longer affects the proguard mapping upload. " +
+                    "The mapping uploads bound to the release this build creates.",
+            )
+        }
+
+        // The mapping always binds to the release this build creates. posthog-cli 0.13.0 up to
+        // the release that carries PostHog/posthog#92401 reads POSTHOG_RELEASE_MODE on `proguard
+        // upload`, and an Exec task inherits the daemon environment, so a value set for another
+        // tool would leave the mapping release-independent on those versions. Pin it. Older and
+        // newer CLIs ignore the variable, so the pin can go once that range has aged out.
+        environment("POSTHOG_RELEASE_MODE", "symbol-set")
         super.exec()
     }
 
@@ -105,11 +156,19 @@ public abstract class PostHogUploadProguardMappingsTask : PostHogCliExecTask() {
             args.add("--build")
             args.add(it.toString())
         }
-        // Passed only outside the default mode, so a symbol-set build keeps working against a
-        // posthog-cli predating the flag.
-        releaseMode.orNull?.takeIf { it != PostHogReleaseMode.SYMBOL_SET.cliValue }?.let {
-            args.add("--release-mode")
-            args.add(it)
+        // The CLI rejects both flags together (clap conflicts_with). Fail here so the
+        // build error names the task properties instead of a parse error from the CLI.
+        if (skipOnConflict.get() && force.get()) {
+            error(
+                "[PostHog] skipOnConflict and force cannot both be set. " +
+                    "posthog-cli accepts only one of --skip-on-conflict and --force.",
+            )
+        }
+        if (skipOnConflict.get()) {
+            args.add("--skip-on-conflict")
+        }
+        if (force.get()) {
+            args.add("--force")
         }
     }
 
@@ -118,11 +177,12 @@ public abstract class PostHogUploadProguardMappingsTask : PostHogCliExecTask() {
             project: Project,
             generateMapIdTask: Provider<PostHogGenerateMapIdTask>,
             mappingFiles: Provider<FileCollection>,
+            skipOnConflict: Provider<Boolean>,
+            force: Provider<Boolean>,
             taskSuffix: String = "",
             releaseName: Provider<String>? = null,
             releaseVersion: Provider<String>? = null,
             build: Provider<Int>? = null,
-            releaseMode: PostHogReleaseMode = PostHogReleaseMode.SYMBOL_SET,
         ): TaskProvider<PostHogUploadProguardMappingsTask> {
             val uploadPostHogProguardMappingsTask =
                 project.tasks.register(
@@ -133,10 +193,15 @@ public abstract class PostHogUploadProguardMappingsTask : PostHogCliExecTask() {
                     workingDir(project.rootDir)
                     this.mapIdFile.set(generateMapIdTask.flatMap { it.outputFile })
                     this.mappingsFiles = mappingFiles
+                    this.skipOnConflict.convention(skipOnConflict)
+                    this.force.convention(force)
                     releaseName?.let { this.releaseName.set(it) }
                     releaseVersion?.let { this.releaseVersion.set(it) }
                     build?.let { this.build.set(it) }
-                    this.releaseMode.set(releaseMode.cliValue)
+                    // Feeds the deprecated property into the execution-time warning above.
+                    // gradleProperty is the configuration-cache-safe read.
+                    @Suppress("DEPRECATION")
+                    this.releaseMode.set(project.providers.gradleProperty(POSTHOG_RELEASE_MODE_PROPERTY))
                     resolvePostHogDotenvFile(project)?.let { this.postHogDotenvFile.set(it) }
                 }
             return uploadPostHogProguardMappingsTask

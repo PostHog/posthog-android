@@ -1,0 +1,81 @@
+# Getting started
+
+The Android SDK runs in Android apps.
+
+To send your first event, add the dependency, then call `PostHogAndroid.setup` once in `Application.onCreate` with your project token and host from your [project settings](https://app.posthog.com/project/settings).
+
+After `setup`, PostHog captures app lifecycle events, such as `Application Opened`, by itself. Use `capture` for your own events.
+
+The SDK supports Android 6.0 (API level 23) and newer. Add it to your app's `build.gradle.kts`:
+
+```kotlin
+dependencies {
+    implementation("com.posthog:posthog-android:4.+")
+}
+```
+
+Initialize it once, in `Application.onCreate`:
+
+```kotlin
+val config = PostHogAndroidConfig("<ph_project_token>", host = "<ph_client_api_host>")
+PostHogAndroid.setup(this, config)
+```
+
+Versions before 3.72.0 take `apiKey` instead of `projectToken`.
+
+Capture an event and identify the user:
+
+```kotlin
+PostHog.capture("button_clicked", properties = mapOf("plan" to "pro"))
+PostHog.identify("user-123", userProperties = mapOf("email" to "max@example.com"))
+```
+
+Flush queued events before the app process ends:
+
+```kotlin
+PostHog.flush()
+PostHog.close()
+```
+
+Every `PostHog.*` method below is also available on the instance that `PostHogAndroid.with(context, config)` returns.
+
+## Offline behavior
+
+The SDK keeps capturing events while the device is offline. It stores them in a queue in the device's file storage and sends them when the device is online again.
+
+- `maxQueueSize` sets the maximum queue size. When the queue is full, the SDK deletes the oldest event first.
+- The SDK sends queued events when the app restarts and the device is online.
+- If you call `flush()` while the device is offline, it returns early and sends nothing.
+- `pushNotificationSubscriptionMaxRetries` limits only push-notification subscription retries, not event delivery.
+
+## Connect requests to backend events
+
+Set `tracingHeaders` and install `PostHogOkHttpInterceptor` on each `OkHttpClient` whose requests should carry PostHog context. This links requests to backend events, errors and LLM traces captured by a server-side PostHog SDK.
+
+```kotlin
+import com.posthog.PostHogOkHttpInterceptor
+import com.posthog.android.PostHogAndroid
+import com.posthog.android.PostHogAndroidConfig
+import okhttp3.OkHttpClient
+
+val config = PostHogAndroidConfig("<ph_project_token>", host = "<ph_client_api_host>").apply {
+    tracingHeaders = listOf("api.example.com")
+}
+PostHogAndroid.setup(this, config)
+
+val httpClient = OkHttpClient.Builder()
+    .addInterceptor(PostHogOkHttpInterceptor())
+    .build()
+```
+
+Use exact hostnames, with no protocol, path, port or wildcard subdomain. Matching requests include `X-POSTHOG-DISTINCT-ID` and `X-POSTHOG-SESSION-ID` only when their values are available.
+
+## Permissions
+
+The SDK declares `android.permission.INTERNET` and `android.permission.ACCESS_NETWORK_STATE`, and Android's manifest merger adds them to your app. It doesn't declare or need an Android `Service`.
+
+## Older versions
+
+These docs cover version 4.x.x. To check your version, look at the `com.posthog:posthog-android` line in your Gradle files, or run `./gradlew dependencies` and search for `posthog-android`.
+
+If you use version 3.x.x, see the [3.x.x reference](https://posthog.com/docs/libraries/android/3.x.x). To upgrade, follow the [migration guide](https://posthog.com/docs/libraries/android/migration).

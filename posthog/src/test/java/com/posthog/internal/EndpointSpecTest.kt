@@ -1,11 +1,11 @@
 package com.posthog.internal
 
-import com.posthog.API_KEY
+import com.posthog.PROJECT_TOKEN
 import com.posthog.PostHogConfig
+import com.posthog.TestHttpServers
 import com.posthog.TestPostHogContext
 import com.posthog.awaitExecution
 import com.posthog.generateEvent
-import com.posthog.mockHttp
 import com.posthog.shutdownAndAwaitTermination
 import com.posthog.unGzip
 import okhttp3.mockwebserver.MockResponse
@@ -13,8 +13,11 @@ import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -28,6 +31,21 @@ import kotlin.test.assertTrue
 internal class EndpointSpecTest {
     @get:Rule
     val tmpDir = TemporaryFolder()
+
+    @get:Rule
+    val servers = TestHttpServers()
+
+    private fun mockHttp(
+        total: Int = 1,
+        response: MockResponse = MockResponse().setBody(""),
+    ) = servers.mockHttp(total, response)
+
+    private val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
+
+    @AfterTest
+    fun cleanup() {
+        executor.shutdownAndAwaitTermination()
+    }
 
     private data class SyntheticRecord(val value: String)
 
@@ -63,15 +81,17 @@ internal class EndpointSpecTest {
                 stream.reader().buffered().use { SyntheticRecord(it.readText()) }
             },
             describe = { "synthetic '${it.value}'" },
-            send = { records -> sender.send(records) },
+            send = { records ->
+                sender.send(records)
+                SendResult()
+            },
             isRetriableStatusCode = isRetriableStatusCode,
         )
 
     @Test
     fun `add persists the record encoded by spec encode`() {
-        val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
         val storagePrefix = tmpDir.newFolder().absolutePath
-        val config = PostHogConfig(API_KEY)
+        val config = PostHogConfig(PROJECT_TOKEN)
         val spec = syntheticSpec(storagePrefix)
         val queue = PostHogQueue(config, spec, executor)
 
@@ -79,7 +99,7 @@ internal class EndpointSpecTest {
 
         executor.awaitExecution()
 
-        val files = File(storagePrefix, API_KEY).listFiles()!!
+        val files = File(storagePrefix, PROJECT_TOKEN).listFiles()!!
         assertEquals(1, files.size)
         assertEquals("hello", files[0].readText())
 
@@ -88,9 +108,8 @@ internal class EndpointSpecTest {
 
     @Test
     fun `flush invokes spec send with decoded records and pops files`() {
-        val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
         val storagePrefix = tmpDir.newFolder().absolutePath
-        val config = PostHogConfig(API_KEY)
+        val config = PostHogConfig(PROJECT_TOKEN)
         val sender = CapturingSender()
         val spec = syntheticSpec(storagePrefix, sender = sender)
         val queue = PostHogQueue(config, spec, executor)
@@ -106,14 +125,13 @@ internal class EndpointSpecTest {
         assertTrue(sender.batches.isNotEmpty())
         val flat = sender.batches.flatten().map { it.value }
         assertEquals(listOf("a", "b"), flat)
-        assertEquals(0, File(storagePrefix, API_KEY).listFiles()!!.size)
+        assertEquals(0, File(storagePrefix, PROJECT_TOKEN).listFiles()!!.size)
     }
 
     @Test
     fun `spec isRetriableStatusCode retains files on retriable error`() {
-        val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
         val storagePrefix = tmpDir.newFolder().absolutePath
-        val config = PostHogConfig(API_KEY)
+        val config = PostHogConfig(PROJECT_TOKEN)
         val sender = CapturingSender()
         // 999 is non-default, only retriable per this spec
         val spec =
@@ -130,17 +148,17 @@ internal class EndpointSpecTest {
 
         executor.awaitExecution()
 
+        assertEquals(listOf(listOf(SyntheticRecord("a"))), sender.batches)
         // file retained because 999 is retriable per spec
-        assertEquals(1, File(storagePrefix, API_KEY).listFiles()!!.size)
+        assertEquals(1, File(storagePrefix, PROJECT_TOKEN).listFiles()!!.size)
 
         executor.shutdownAndAwaitTermination()
     }
 
     @Test
     fun `spec isRetriableStatusCode deletes files on non-retriable error`() {
-        val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
         val storagePrefix = tmpDir.newFolder().absolutePath
-        val config = PostHogConfig(API_KEY)
+        val config = PostHogConfig(PROJECT_TOKEN)
         val sender = CapturingSender()
         // 999 is non-retriable per this spec (default returns false)
         val spec = syntheticSpec(storagePrefix, sender = sender)
@@ -152,17 +170,17 @@ internal class EndpointSpecTest {
 
         executor.awaitExecution()
 
+        assertEquals(listOf(listOf(SyntheticRecord("a"))), sender.batches)
         // file dropped because 999 is not retriable per spec
-        assertEquals(0, File(storagePrefix, API_KEY).listFiles()!!.size)
+        assertEquals(0, File(storagePrefix, PROJECT_TOKEN).listFiles()!!.size)
 
         executor.shutdownAndAwaitTermination()
     }
 
     @Test
     fun `encode failure deletes the file and does not crash`() {
-        val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
         val storagePrefix = tmpDir.newFolder().absolutePath
-        val config = PostHogConfig(API_KEY)
+        val config = PostHogConfig(PROJECT_TOKEN)
         val spec = syntheticSpec(storagePrefix, encodeFails = true)
         val queue = PostHogQueue(config, spec, executor)
 
@@ -170,7 +188,7 @@ internal class EndpointSpecTest {
 
         executor.shutdownAndAwaitTermination()
 
-        assertEquals(0, File(storagePrefix, API_KEY).listFiles()!!.size)
+        assertEquals(0, File(storagePrefix, PROJECT_TOKEN).listFiles()!!.size)
     }
 
     @Test
@@ -180,10 +198,9 @@ internal class EndpointSpecTest {
         // are honored. If maxQueueSize were snapshotted at construction,
         // raising config.maxQueueSize after setup would have no effect
         // and the deque would still cap at the original value.
-        val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
         val storagePrefix = tmpDir.newFolder().absolutePath
         val config =
-            PostHogConfig(API_KEY, "http://localhost:9999").apply {
+            PostHogConfig(PROJECT_TOKEN, "http://localhost:9999").apply {
                 this.storagePrefix = storagePrefix
                 this.maxQueueSize = 2
                 this.flushAt = 1000 // never auto-flush
@@ -211,11 +228,10 @@ internal class EndpointSpecTest {
 
     @Test
     fun `EndpointSpec logs factory writes to slash i v1 logs`() {
-        val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
         val storagePrefix = tmpDir.newFolder().absolutePath
         val http = mockHttp(response = MockResponse().setBody(""))
         val config =
-            PostHogConfig(API_KEY, http.url("/").toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
                 this.storagePrefix = storagePrefix
                 // EndpointSpec.logs reads its flushAt from logs.flushAt, not the
                 // top-level events flushAt — set the logs config field, not the
@@ -244,14 +260,13 @@ internal class EndpointSpecTest {
     }
 
     @Test
-    fun `logs spec retry policy retries 408 429 and 5xx`() {
+    fun `logs spec retry policy retries 408 429 3xx and 5xx`() {
         assertTrue(isLogsRetriableStatusCode(408))
         assertTrue(isLogsRetriableStatusCode(429))
         assertTrue(isLogsRetriableStatusCode(500))
         assertTrue(isLogsRetriableStatusCode(599))
-        // 3xx redirects are not retriable — a redirect from /i/v1/logs means
-        // misconfigured host, retrying would loop.
-        assertEquals(false, isLogsRetriableStatusCode(301))
+        // A 3xx that OkHttp did not follow keeps the records, as it always did for logs.
+        assertTrue(isLogsRetriableStatusCode(301))
         assertEquals(false, isLogsRetriableStatusCode(400))
         assertEquals(false, isLogsRetriableStatusCode(404))
         assertEquals(false, isLogsRetriableStatusCode(600))
@@ -259,14 +274,12 @@ internal class EndpointSpecTest {
 
     @Test
     fun `events spec does not retry non-retriable status codes`() {
-        // Events keeps a curated retry set (408, 429, 500, 502, 503, 504); it
-        // must not retry arbitrary 4xx, nor the extra 5xx codes the broad logs
-        // policy (500..599) covers. Guards against widening the set by mistake.
-        assertEquals(false, isEventsRetriableStatusCode(400))
-        assertEquals(false, isEventsRetriableStatusCode(413))
-        assertEquals(false, isEventsRetriableStatusCode(501))
-        assertEquals(false, isEventsRetriableStatusCode(505))
-        assertEquals(false, isEventsRetriableStatusCode(599))
+        assertEquals(false, isCaptureV1RetriableStatusCode(307))
+        assertEquals(false, isCaptureV1RetriableStatusCode(400))
+        assertEquals(false, isCaptureV1RetriableStatusCode(413))
+        assertEquals(false, isCaptureV1RetriableStatusCode(501))
+        assertEquals(false, isCaptureV1RetriableStatusCode(505))
+        assertEquals(false, isCaptureV1RetriableStatusCode(599))
     }
 
     @Test
@@ -275,11 +288,10 @@ internal class EndpointSpecTest {
         // The logs factory should translate those into OTLP os.name / os.version
         // on the wire so log payloads carry device context without needing
         // PostHogLogsConfig (lands in the public-capture PR).
-        val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
         val storagePrefix = tmpDir.newFolder().absolutePath
         val http = mockHttp(response = MockResponse().setBody(""))
         val config =
-            PostHogConfig(API_KEY, http.url("/").toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
                 this.storagePrefix = storagePrefix
                 this.logs.flushAt = 1
                 this.context = TestPostHogContext()
@@ -305,11 +317,10 @@ internal class EndpointSpecTest {
     fun `logs factory omits os attributes when PostHogContext is null`() {
         // Pure-JVM consumers without the Android overlay have config.context == null.
         // The factory must not crash and must not emit os.* keys.
-        val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
         val storagePrefix = tmpDir.newFolder().absolutePath
         val http = mockHttp(response = MockResponse().setBody(""))
         val config =
-            PostHogConfig(API_KEY, http.url("/").toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
                 this.storagePrefix = storagePrefix
                 this.logs.flushAt = 1
                 // context intentionally not set (null)
@@ -331,11 +342,10 @@ internal class EndpointSpecTest {
 
     @Test
     fun `EndpointSpec batch factory preserves events on-wire behavior`() {
-        val executor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("Test"))
         val storagePrefix = tmpDir.newFolder().absolutePath
         val http = mockHttp(response = MockResponse().setBody(""))
         val config =
-            PostHogConfig(API_KEY, http.url("/").toString()).apply {
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
                 this.storagePrefix = storagePrefix
                 this.flushAt = 1
             }
@@ -348,8 +358,12 @@ internal class EndpointSpecTest {
         executor.shutdownAndAwaitTermination()
 
         assertEquals(1, http.requestCount)
-        val request = http.takeRequest()
-        assertTrue(request.path!!.startsWith("/batch"))
+        val request = assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
+        assertEquals("/i/v1/analytics/events", request.path)
+        val sent = com.posthog.captureV1Events(request.body.unGzip()).single()
+        assertEquals("event-via-spec", sent["event"])
+        assertEquals(com.posthog.DISTINCT_ID, sent["distinct_id"])
+        assertEquals(com.posthog.props, sent["properties"])
 
         http.shutdown()
     }

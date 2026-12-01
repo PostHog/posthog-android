@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * Test utilities for posthog-server tests
  */
 
-public const val TEST_API_KEY: String = "test-api-key"
+public const val TEST_PROJECT_TOKEN: String = "test-api-key"
 
 // Executor utilities
 public fun ExecutorService.awaitExecution() {
@@ -177,9 +177,17 @@ public fun RecordedRequest.parseBatch(): BatchRequest {
  * Mock logger that captures log messages for test verification
  */
 public class TestLogger : PostHogLogger {
-    public val logs: MutableList<String> = mutableListOf()
+    public val logs: MutableList<String> = java.util.concurrent.CopyOnWriteArrayList()
+
+    /** Messages logged through [logWarning], which shows even when debug is off. Also in [logs]. */
+    public val warnings: MutableList<String> = java.util.concurrent.CopyOnWriteArrayList()
 
     override fun log(message: String) {
+        logs.add(message)
+    }
+
+    override fun logWarning(message: String) {
+        warnings.add(message)
         logs.add(message)
     }
 
@@ -187,6 +195,7 @@ public class TestLogger : PostHogLogger {
 
     public fun clear() {
         logs.clear()
+        warnings.clear()
     }
 
     public fun containsLog(substring: String): Boolean = logs.any { it.contains(substring) }
@@ -220,11 +229,11 @@ public fun createMockHttp(vararg responses: MockResponse): MockWebServer {
 public fun createTestConfig(
     logger: PostHogLogger = TestLogger(),
     host: String = "https://example.com",
-    apiKey: String = TEST_API_KEY,
+    projectToken: String = TEST_PROJECT_TOKEN,
 ): PostHogConfig {
     val config =
         PostHogConfig(
-            apiKey = apiKey,
+            projectToken = projectToken,
             host = host,
         )
     config.logger = logger
@@ -269,7 +278,10 @@ public fun createFlagsResponse(
 /**
  * Creates a JSON response with multiple feature flags
  */
-public fun createMultipleFlagsResponse(vararg flags: Pair<String, Boolean>): String {
+public fun createMultipleFlagsResponse(
+    vararg flags: Pair<String, Boolean>,
+    evaluationRuntime: String? = null,
+): String {
     val flagsJson =
         flags.joinToString(",\n") { (key, enabled) ->
             """
@@ -280,6 +292,7 @@ public fun createMultipleFlagsResponse(vararg flags: Pair<String, Boolean>): Str
                 "metadata": {
                     "version": 1,
                     "payload": null,
+                    ${evaluationRuntimeJson(evaluationRuntime)}
                     "id": 1
                 },
                 "reason": {
@@ -489,17 +502,31 @@ public fun createMockIntegration(): com.posthog.PostHogIntegration {
     }
 }
 
+private fun evaluationRuntimeJson(evaluationRuntime: String?): String {
+    return if (evaluationRuntime != null) {
+        "\"evaluation_runtime\": \"$evaluationRuntime\","
+    } else {
+        ""
+    }
+}
+
 /**
  * Flag definition JSON for a flag local evaluation can always resolve: active, 100% rollout, no
  * property conditions.
  */
-public fun conclusiveFlagDefinition(key: String): String {
+public fun conclusiveFlagDefinition(
+    key: String,
+    evaluationRuntime: String? = null,
+    ensureExperienceContinuity: Boolean = false,
+): String {
     return """
         {
             "id": 1,
             "name": "$key",
             "key": "$key",
             "active": true,
+            "ensure_experience_continuity": $ensureExperienceContinuity,
+            ${evaluationRuntimeJson(evaluationRuntime)}
             "filters": {
                 "groups": [
                     { "properties": [], "rollout_percentage": 100 }
@@ -514,13 +541,17 @@ public fun conclusiveFlagDefinition(key: String): String {
  * Flag definition JSON gated on `email icontains @acme.com`. Local evaluation is inconclusive for
  * this flag unless the caller supplies an `email` person property.
  */
-public fun emailGatedFlagDefinition(key: String): String {
+public fun emailGatedFlagDefinition(
+    key: String,
+    evaluationRuntime: String? = null,
+): String {
     return """
         {
             "id": 2,
             "name": "$key",
             "key": "$key",
             "active": true,
+            ${evaluationRuntimeJson(evaluationRuntime)}
             "filters": {
                 "groups": [
                     {

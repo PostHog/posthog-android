@@ -6,6 +6,7 @@ import com.posthog.internal.PostHogQueueInterface
 import com.posthog.internal.executeSafely
 import java.io.File
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * A replay queue that wraps an inner queue (for actual API sends) and a
@@ -21,20 +22,38 @@ internal class PostHogReplayQueue internal constructor(
     private val innerQueue: PostHogQueueInterface<PostHogEvent>,
     replayStoragePrefix: String?,
     private val executor: ExecutorService,
+    beforeBufferMigrateForTesting: (() -> Unit)? = null,
 ) : PostHogQueueInterface<PostHogEvent> {
-    private val replayDir = replayStoragePrefix?.let { File(it, config.apiKey) }
+    private val replayDir = replayStoragePrefix?.let { File(it, config.projectToken) }
 
     private val bufferQueue: PostHogReplayBufferQueue =
         PostHogReplayBufferQueue(
             config,
             if (replayStoragePrefix != null) {
-                File("$replayStoragePrefix-buffer", config.apiKey)
+                File("$replayStoragePrefix-buffer", config.projectToken)
             } else {
-                File(System.getProperty("java.io.tmpdir"), "posthog-replay-buffer/${config.apiKey}")
+                File(System.getProperty("java.io.tmpdir"), "posthog-replay-buffer/${config.projectToken}")
             },
+            beforeBufferMigrateForTesting,
         )
 
+    // The masking generation of the oldest buffered snapshot. Guarded by [bufferedMaskingLock].
+    private var bufferedMaskingGeneration: Int? = null
+    private val bufferedMaskingLock = Any()
+
+    init {
+        // Queue cleanup before any writes, without doing disk IO on the setup caller's thread.
+        executor.executeSafely {
+            bufferQueue.clear()
+        }
+    }
+
     internal var bufferDelegate: PostHogReplayBufferDelegate? = null
+        set(value) {
+            field = value
+            // A generation only means something to the delegate that issued it.
+            synchronized(bufferedMaskingLock) { bufferedMaskingGeneration = null }
+        }
 
     /**
      * The time span (in millis) of buffered snapshots (oldest to newest).
@@ -48,29 +67,59 @@ internal class PostHogReplayQueue internal constructor(
     internal val bufferDepth: Int
         get() = bufferQueue.depth
 
+    private val pendingBufferClears = AtomicInteger(0)
+
+    internal val isBufferClearPending: Boolean
+        get() = pendingBufferClears.get() > 0
+
     /**
      * Approximate number of events currently in the inner replay queue directory.
      */
     internal val depth: Int
         get() = replayDir?.listFiles()?.size ?: 0
 
+    override val size: Int
+        get() = innerQueue.size
+
     override fun add(record: PostHogEvent) {
-        if (bufferDelegate?.isBuffering != true) {
-            if (shouldPersist()) {
+        val maskingGeneration = bufferDelegate?.currentCaptureMaskingGeneration()
+        if (bufferDelegate?.shouldBufferSnapshot() != true) {
+            if (shouldPersist() && !isMaskingStale(record, maskingGeneration)) {
                 innerQueue.add(record)
             }
             return
         }
 
+        bufferDelegate?.willBufferSnapshot()
         executor.executeSafely {
-            if (bufferDelegate?.isBuffering == true) {
+            if (bufferDelegate?.shouldBufferSnapshot() == true) {
+                // Checked on the executor: a masking drop bumps the generation before scheduling
+                // its clear here, so a stale frame lands before the clear or is discarded now.
+                if (isMaskingStale(record, maskingGeneration)) return@executeSafely
+                val label = maskingGeneration ?: bufferDelegate?.currentMaskingGeneration()
                 bufferQueue.add(record)
+                // The frame's own stamp, not the live value: a flag turning on after the stale check
+                // must still keep this window from migrating.
+                synchronized(bufferedMaskingLock) {
+                    bufferedMaskingGeneration = bufferedMaskingGeneration ?: label
+                }
                 config.logger.log("Buffered replay event '${record.event}'. Buffer depth: ${bufferQueue.depth}")
                 bufferDelegate?.onReplayBufferSnapshot(this)
-            } else if (shouldPersist()) {
+            } else if (shouldPersist() && !isMaskingStale(record, maskingGeneration)) {
                 innerQueue.add(record)
             }
         }
+    }
+
+    private fun isMaskingStale(
+        record: PostHogEvent,
+        maskingGeneration: Int?,
+    ): Boolean {
+        if (maskingGeneration == null || bufferDelegate?.isMaskingGenerationStale(maskingGeneration) != true) {
+            return false
+        }
+        config.logger.log("Dropped replay event '${record.event}' captured before stricter masking applied.")
+        return true
     }
 
     // A delegate that reports recording inactive means a snapshot slipped through after recording
@@ -104,18 +153,49 @@ internal class PostHogReplayQueue internal constructor(
      *
      * This is called by the buffer delegate after a buffered write completes.
      * It should be scheduled off the caller/UI thread because migration does disk IO.
+     *
+     * Returns false when skipped because a mask flag turned on after the buffered snapshots were
+     * captured; the buffer is left for the clear that turn-on scheduled.
      */
-    internal fun migrateBufferToQueue() {
+    internal fun migrateBufferToQueue(): Boolean {
+        if (isBufferClearPending) {
+            config.logger.log("Replay buffer migration skipped: a buffer clear is pending")
+            return true
+        }
         val bufferedCount = bufferQueue.depth
         if (bufferedCount == 0) {
             config.logger.log("No buffered replay events to migrate")
-            return
+            return true
         }
 
-        val migrated = bufferQueue.migrateAllTo(innerQueue)
+        var maskingStale = false
+        val migrated =
+            bufferQueue.migrateAllTo(innerQueue) {
+                maskingStale = !claimBufferedMaskingGeneration()
+                maskingStale || isBufferClearPending
+            }
+        if (maskingStale) {
+            config.logger.log("Replay buffer migration skipped: a mask flag turned on and the buffer is about to be cleared")
+            return false
+        }
         config.logger.log(
             "Migrated $migrated/$bufferedCount buffered replay events to replay queue.",
         )
+        return true
+    }
+
+    // Runs under the buffer IO lock right before the items are taken. Reading the delegate's
+    // generation also applies a mask flag that turned on since the last read.
+    private fun claimBufferedMaskingGeneration(): Boolean {
+        val current = bufferDelegate?.currentMaskingGeneration()
+        synchronized(bufferedMaskingLock) {
+            val buffered = bufferedMaskingGeneration
+            if (buffered != null && current != null && buffered != current) {
+                return false
+            }
+            bufferedMaskingGeneration = null
+            return true
+        }
     }
 
     /**
@@ -128,9 +208,38 @@ internal class PostHogReplayQueue internal constructor(
      * still runs before any subsequently-scheduled add()/migrate; only the caller's wait is dropped.
      */
     internal fun clearBuffer() {
+        // Counted before scheduling: a migrate running on another executor must not persist
+        // frames this clear is about to discard.
+        pendingBufferClears.incrementAndGet()
+        try {
+            executor.execute {
+                try {
+                    bufferQueue.clear()
+                    synchronized(bufferedMaskingLock) { bufferedMaskingGeneration = null }
+                    config.logger.log("Replay buffer cleared")
+                } finally {
+                    pendingBufferClears.decrementAndGet()
+                }
+            }
+        } catch (e: Throwable) {
+            pendingBufferClears.decrementAndGet()
+            config.logger.log("Replay buffer clear could not be scheduled: $e.")
+        }
+    }
+
+    /**
+     * Notifies the buffer delegate about snapshots that are already buffered, as a buffered write would.
+     *
+     * A buffered write is otherwise the only thing that makes the delegate reconsider the buffer, and
+     * none arrives once [PostHogReplayBufferDelegate.isBuffering] turns false. Scheduled on the same
+     * FIFO executor as [clearBuffer], so a session rotation's pending clear runs first and the
+     * delegate is never offered the previous session's window.
+     */
+    internal fun recheckBuffer() {
         executor.executeSafely {
-            bufferQueue.clear()
-            config.logger.log("Replay buffer cleared")
+            if (bufferQueue.depth > 0) {
+                bufferDelegate?.onReplayBufferSnapshot(this)
+            }
         }
     }
 }

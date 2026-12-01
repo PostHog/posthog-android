@@ -2,7 +2,7 @@ package com.posthog.android.replay
 
 import com.posthog.PostHogConfig
 import com.posthog.PostHogEvent
-import com.posthog.android.API_KEY
+import com.posthog.android.PROJECT_TOKEN
 import com.posthog.internal.EndpointSpec
 import com.posthog.internal.PostHogApi
 import com.posthog.internal.PostHogQueue
@@ -35,6 +35,9 @@ internal class PostHogReplayBufferQueueTest {
 
     private class FakeQueue : PostHogQueueInterface<PostHogEvent> {
         val events = mutableListOf<PostHogEvent>()
+
+        override val size: Int
+            get() = events.size
 
         override fun add(record: PostHogEvent) {
             events.add(record)
@@ -110,10 +113,10 @@ internal class PostHogReplayBufferQueueTest {
 
     private fun createQueue(
         bufferDir: File? = null,
-        config: PostHogConfig = PostHogConfig(API_KEY),
+        config: PostHogConfig = PostHogConfig(PROJECT_TOKEN),
     ): PostHogReplayBufferQueue {
         val dir = bufferDir ?: File(tmpDir.newFolder(), "buffer")
-        return PostHogReplayBufferQueue(config, dir)
+        return PostHogReplayBufferQueue(config, dir).apply { clear() }
     }
 
     private fun createExecutor(): ExecutorService {
@@ -199,7 +202,7 @@ internal class PostHogReplayBufferQueueTest {
     }
 
     @Test
-    fun `init clears leftover buffer from previous session`() {
+    fun `clear initializes directory and removes leftover buffer from previous session`() {
         val bufferDir = File(tmpDir.newFolder(), "buffer")
         bufferDir.mkdirs()
 
@@ -266,7 +269,7 @@ internal class PostHogReplayBufferQueueTest {
 
     @Test
     fun `migrateAllTo moves files into PostHogQueue target in order`() {
-        val config = PostHogConfig(API_KEY)
+        val config = PostHogConfig(PROJECT_TOKEN)
         val bufferDir = File(tmpDir.newFolder(), "buffer")
         val targetStoragePrefix = tmpDir.newFolder().absolutePath
         val targetQueue = createTargetQueue(config, targetStoragePrefix)
@@ -281,7 +284,7 @@ internal class PostHogReplayBufferQueueTest {
 
         val migrated = queue.migrateAllTo(targetQueue)
 
-        val targetDir = File(targetStoragePrefix, API_KEY)
+        val targetDir = File(targetStoragePrefix, PROJECT_TOKEN)
         assertEquals(3, migrated)
         assertEquals(0, queue.depth)
         assertTrue(bufferDir.listFiles()!!.isEmpty())
@@ -298,7 +301,7 @@ internal class PostHogReplayBufferQueueTest {
 
     @Test
     fun `migrateAllTo leaves writes added while reload is pending in buffer`() {
-        val config = PostHogConfig(API_KEY)
+        val config = PostHogConfig(PROJECT_TOKEN)
         val bufferDir = File(tmpDir.newFolder(), "buffer")
         val targetStoragePrefix = tmpDir.newFolder().absolutePath
         val targetExecutor = createPausedExecutor()
@@ -318,33 +321,119 @@ internal class PostHogReplayBufferQueueTest {
                 } catch (e: Throwable) {
                     migrationError.set(e)
                 }
-            }.apply { start() }
-        targetExecutor.awaitQueuedTask()
+            }.apply {
+                isDaemon = true
+                start()
+            }
+        try {
+            targetExecutor.awaitQueuedTask()
 
-        queue.add(createEvent("snapshot_during_migration"))
+            queue.add(createEvent("snapshot_during_migration"))
+            assertEquals(1, queue.depth)
+
+            targetExecutor.runNext()
+            migrationThread.join(2_000)
+
+            assertFalse(migrationThread.isAlive)
+            migrationError.get()?.let { throw AssertionError("Migration failed", it) }
+            val targetDir = File(targetStoragePrefix, PROJECT_TOKEN)
+            assertEquals(2, migratedCount.get())
+            assertEquals(
+                listOf("snapshot_before_1", "snapshot_before_2"),
+                eventNamesInDirectory(config, targetDir),
+            )
+            assertEquals(
+                listOf("snapshot_during_migration"),
+                eventNamesInDirectory(config, bufferDir),
+            )
+            assertEquals(1, queue.depth)
+        } finally {
+            migrationThread.interrupt()
+            migrationThread.join(2_000)
+            assertFalse(migrationThread.isAlive, "Migration worker did not terminate")
+        }
+    }
+
+    @Test
+    fun `clear on the shared executor does not deadlock with a migrate whose reload is pending`() {
+        val config = PostHogConfig(PROJECT_TOKEN)
+        val bufferDir = File(tmpDir.newFolder(), "buffer")
+        val targetStoragePrefix = tmpDir.newFolder().absolutePath
+        val sharedExecutor = createPausedExecutor()
+        val targetQueue = createTargetQueue(config, targetStoragePrefix, sharedExecutor)
+        val queue = createQueue(bufferDir = bufferDir, config = config)
+        queue.add(createEvent("snapshot_1"))
+        Thread.sleep(10)
+        queue.add(createEvent("snapshot_2"))
+
+        val migrated = AtomicInteger(-1)
+        val migrator =
+            Thread { migrated.set(queue.migrateAllTo(targetQueue)) }.apply {
+                isDaemon = true
+                start()
+            }
+        sharedExecutor.awaitQueuedTask()
+        // Stands in for the shared single-threaded executor running a clear queued ahead of the reload.
+        val executorThread =
+            Thread {
+                queue.clear()
+                sharedExecutor.runNext()
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
+        executorThread.join(2_000)
+        migrator.join(2_000)
+
+        assertFalse(executorThread.isAlive, "clear blocked behind the migrate")
+        assertFalse(migrator.isAlive, "migrate blocked on the reload")
+        assertEquals(2, migrated.get())
+        assertEquals(0, queue.depth)
+    }
+
+    @Test
+    fun `concurrent migrate and clear on a shared executor both finish`() {
+        val config = PostHogConfig(PROJECT_TOKEN)
+        val sharedExecutor = createExecutor()
+        val targetQueue = createTargetQueue(config, tmpDir.newFolder().absolutePath, sharedExecutor)
+        val queue = createQueue(config = config)
+
+        repeat(50) { iteration ->
+            queue.add(createEvent("snapshot_$iteration"))
+            val migrator =
+                Thread { queue.migrateAllTo(targetQueue) }.apply {
+                    isDaemon = true
+                    start()
+                }
+            val cleared = sharedExecutor.submit { queue.clear() }
+
+            cleared.get(2, TimeUnit.SECONDS)
+            migrator.join(2_000)
+            assertFalse(migrator.isAlive, "migrate did not finish on iteration $iteration")
+        }
+    }
+
+    @Test
+    fun `migrateAllTo moves nothing when the abort check holds`() {
+        val config = PostHogConfig(PROJECT_TOKEN)
+        val bufferDir = File(tmpDir.newFolder(), "buffer")
+        val targetStoragePrefix = tmpDir.newFolder().absolutePath
+        val targetQueue = createTargetQueue(config, targetStoragePrefix)
+        val queue = createQueue(bufferDir = bufferDir, config = config)
+        queue.add(createEvent("snapshot_1"))
+
+        val migrated = queue.migrateAllTo(targetQueue) { true }
+
+        assertEquals(0, migrated)
         assertEquals(1, queue.depth)
-
-        targetExecutor.runNext()
-        migrationThread.join(2_000)
-
-        assertFalse(migrationThread.isAlive)
-        migrationError.get()?.let { throw AssertionError("Migration failed", it) }
-        val targetDir = File(targetStoragePrefix, API_KEY)
-        assertEquals(2, migratedCount.get())
-        assertEquals(
-            listOf("snapshot_before_1", "snapshot_before_2"),
-            eventNamesInDirectory(config, targetDir),
-        )
-        assertEquals(
-            listOf("snapshot_during_migration"),
-            eventNamesInDirectory(config, bufferDir),
-        )
-        assertEquals(1, queue.depth)
+        assertEquals(listOf("snapshot_1"), eventNamesInDirectory(config, bufferDir))
+        assertTrue(File(targetStoragePrefix, PROJECT_TOKEN).listFiles().isNullOrEmpty())
     }
 
     @Test
     fun `migrateAllTo preserves existing target items in order`() {
-        val config = PostHogConfig(API_KEY)
+        val config = PostHogConfig(PROJECT_TOKEN)
         val bufferDir = File(tmpDir.newFolder(), "buffer")
         val targetStoragePrefix = tmpDir.newFolder().absolutePath
         val targetQueue = createTargetQueue(config, targetStoragePrefix)
@@ -361,7 +450,7 @@ internal class PostHogReplayBufferQueueTest {
 
         val migrated = queue.migrateAllTo(targetQueue)
 
-        val targetDir = File(targetStoragePrefix, API_KEY)
+        val targetDir = File(targetStoragePrefix, PROJECT_TOKEN)
         assertEquals(3, migrated)
         assertEquals(0, queue.depth)
         assertEquals(4, targetDir.listFiles()!!.size)
@@ -373,7 +462,7 @@ internal class PostHogReplayBufferQueueTest {
 
     @Test
     fun `migrateAllTo discards duplicate filename without overwriting target`() {
-        val config = PostHogConfig(API_KEY)
+        val config = PostHogConfig(PROJECT_TOKEN)
         val bufferDir = File(tmpDir.newFolder(), "buffer")
         val targetStoragePrefix = tmpDir.newFolder().absolutePath
         val targetQueue = createTargetQueue(config, targetStoragePrefix)
@@ -381,7 +470,7 @@ internal class PostHogReplayBufferQueueTest {
 
         queue.add(createEvent("buffer_duplicate"))
         val bufferFile = bufferDir.listFiles()!!.single()
-        val targetDir = File(targetStoragePrefix, API_KEY).apply { mkdirs() }
+        val targetDir = File(targetStoragePrefix, PROJECT_TOKEN).apply { mkdirs() }
         File(targetDir, bufferFile.name).outputStream().use { output ->
             config.serializer.serialize(createEvent("target_existing"), output.writer().buffered())
         }

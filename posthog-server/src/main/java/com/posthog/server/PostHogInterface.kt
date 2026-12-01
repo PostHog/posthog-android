@@ -29,6 +29,28 @@ public sealed interface PostHogInterface {
         distinctId: String,
         userProperties: Map<String, Any>?,
         userPropertiesSetOnce: Map<String, Any>?,
+    ) {
+        identify(
+            distinctId,
+            userProperties,
+            userPropertiesSetOnce,
+            null,
+        )
+    }
+
+    /**
+     * Identifies the user
+     * Docs https://posthog.com/docs/product-analytics/identify
+     * @param distinctId the distinctId
+     * @param userProperties the user properties, set as a "$set" property, Docs https://posthog.com/docs/product-analytics/user-properties
+     * @param userPropertiesSetOnce the user properties to set only once, set as a "$set_once" property, Docs https://posthog.com/docs/product-analytics/user-properties
+     * @param timestamp the `$identify` event timestamp override. UTC is preferred; the equivalent instant is serialized in UTC. If null, the current time is used. Docs https://posthog.com/docs/data/timestamps
+     */
+    public fun identify(
+        distinctId: String,
+        userProperties: Map<String, Any>?,
+        userPropertiesSetOnce: Map<String, Any>?,
+        timestamp: Date?,
     )
 
     /**
@@ -299,7 +321,7 @@ public sealed interface PostHogInterface {
      * Docs https://posthog.com/docs/feature-flags and https://posthog.com/docs/experiments
      * @param distinctId the distinctId
      * @param key the Key
-     * @param options the feature flag options containing defaultValue, groups, personProperties, and groupProperties
+     * @param options the lookup options; see [PostHogFeatureFlagOptions] for every field, including known-absent property keys and the device ID
      * @return Whether the feature flag is enabled.
      */
     @Deprecated(
@@ -374,7 +396,7 @@ public sealed interface PostHogInterface {
      * Docs https://posthog.com/docs/feature-flags and https://posthog.com/docs/experiments
      * @param distinctId the distinctId
      * @param key the Key
-     * @param options the feature flag options containing defaultValue, groups, personProperties, and groupProperties
+     * @param options the lookup options; see [PostHogFeatureFlagOptions] for every field, including known-absent property keys and the device ID
      * @return The feature flag value, or the options default value if not found.
      */
     @Deprecated(
@@ -426,6 +448,8 @@ public sealed interface PostHogInterface {
     /**
      * Returns the feature flag payload
      * Docs https://posthog.com/docs/feature-flags and https://posthog.com/docs/experiments
+     *
+     * A remote config flag with an encrypted payload is not available here. Use [getRemoteConfigPayload].
      * @param distinctId the distinctId
      * @param key the Key
      * @param defaultValue the default value if not found
@@ -476,7 +500,7 @@ public sealed interface PostHogInterface {
      * Docs https://posthog.com/docs/feature-flags and https://posthog.com/docs/experiments
      * @param distinctId the distinctId
      * @param key the Key
-     * @param options the feature flag options containing defaultValue, groups, personProperties, and groupProperties
+     * @param options the lookup options; see [PostHogFeatureFlagOptions] for every field, including known-absent property keys and the device ID
      * @return The feature flag payload, or the options default value if not found.
      */
     @Deprecated(
@@ -581,7 +605,7 @@ public sealed interface PostHogInterface {
      * Docs https://posthog.com/docs/feature-flags and https://posthog.com/docs/experiments
      * @param distinctId the distinctId
      * @param key the Key
-     * @param options the feature flag result options containing groups, personProperties, groupProperties, and sendFeatureFlagEvent
+     * @param options the lookup options; see [PostHogFeatureFlagResultOptions] for every field, including known-absent property keys and the device ID
      * @return FeatureFlagResult if the flag exists, null otherwise
      */
     @Deprecated(
@@ -658,18 +682,22 @@ public sealed interface PostHogInterface {
      * @param groups groups for group-based flags
      * @param personProperties person properties for flag evaluation
      * @param groupProperties group properties for flag evaluation
-     * @param flagKeys when non-empty, restricts both local evaluation and the underlying request to
-     *   the given keys, so a flag you did not ask for cannot force a request. Requested keys with no
-     *   local definition never force a request on their own: they are warn-logged and absent from
-     *   the snapshot, unless an unresolved flag already requires the `/flags` call, which then also
-     *   fills them. A flag created since the last definitions poll may therefore not be visible
-     *   until the next one. This is distinct from [PostHogFeatureFlagEvaluations.only] which
-     *   filters in memory after the call
+     * @param flagKeys when null, evaluates all flags. An empty list returns an empty snapshot
+     *   without consulting caches, local definitions, or `/flags`. Otherwise, restricts both local
+     *   evaluation and the underlying request to the given keys, so a flag you did not ask for
+     *   cannot force a request. Requested keys with no local definition are logged and included in
+     *   the `/flags` fallback, so a flag created since
+     *   the last definitions poll still resolves. After a clean response also omits a key, later
+     *   calls suppress that key's fallback until the next successful definitions refresh. A deleted
+     *   flag or typo therefore costs at most one clean probe per refresh interval. This is distinct
+     *   from [PostHogFeatureFlagEvaluations.only] which filters in memory after the call
      * @param onlyEvaluateLocally when true, the snapshot holds exactly what local evaluation
      *   resolved: no `/flags` request is made, no cached remote values are served, and flags that
      *   could not be resolved locally are absent
      * @param disableGeoip when true, send `geoip_disable=true` to the server
      * @return A feature flag evaluation snapshot for the resolved distinct ID.
+     *
+     * To pass known-absent property keys or a device ID, use the overload that takes [PostHogEvaluateFlagsOptions].
      */
     @JvmSynthetic
     public fun evaluateFlags(
@@ -688,7 +716,7 @@ public sealed interface PostHogInterface {
      *
      * @param distinctId the distinctId. When null or blank, the current [PostHogRequestContext]
      *   distinct ID is used; if none exists, an empty snapshot is returned.
-     * @param options Evaluation options.
+     * @param options Evaluation options; see [PostHogEvaluateFlagsOptions] for every field, including known-absent property keys and the device ID.
      * @return A feature flag evaluation snapshot for the resolved distinct ID.
      */
     public fun evaluateFlags(
@@ -710,7 +738,7 @@ public sealed interface PostHogInterface {
      * Evaluate every feature flag using the current [PostHogRequestContext] distinct ID and the
      * supplied options object. Returns an empty snapshot when no request context identity is active.
      *
-     * @param options Evaluation options.
+     * @param options Evaluation options; see [PostHogEvaluateFlagsOptions] for every field, including known-absent property keys and the device ID.
      * @return A feature flag evaluation snapshot, or an empty snapshot when no identity is active.
      */
     public fun evaluateFlags(options: PostHogEvaluateFlagsOptions): PostHogFeatureFlagEvaluations {
@@ -748,6 +776,29 @@ public sealed interface PostHogInterface {
     public fun evaluateFlags(): PostHogFeatureFlagEvaluations {
         return evaluateFlags(distinctId = null)
     }
+
+    /**
+     * Returns the payload of a remote config feature flag by key, parsed from JSON, with no
+     * distinct ID. Use it for a remote config flag, and always when the payload is encrypted:
+     * flag evaluation does not return such a flag, so `evaluateFlags(distinctId).getFlagPayload(key)`
+     * and `getFeatureFlagPayload` cannot read it. Needs [PostHogConfig.personalApiKey]. A personal
+     * API key returns an encrypted payload decrypted. A project secret API key returns it redacted.
+     * Docs https://posthog.com/docs/feature-flags/remote-config
+     *
+     * Nothing is evaluated, no `$feature_flag_called` event is sent, and the result is not cached.
+     * The call blocks the calling thread for the HTTP request.
+     *
+     * The server stores the payload as a JSON-encoded string. This method parses it, and parses
+     * again when the result is still a string. If the second parse fails, the string is returned.
+     * The result is a Map, List, String, Number, Boolean, or null.
+     *
+     * @param key the feature flag key
+     * @return the parsed payload, or null when the client is disabled, no personal API key is set,
+     * the flag key is invalid, the request fails, the response body is not valid JSON, or the
+     * flag has no payload. An empty response means the flag has no payload, and is not a failure.
+     * A failure is logged as a warning.
+     */
+    public fun getRemoteConfigPayload(key: String): Any?
 
     /**
      * Reloads feature flag definitions from the server for use with local evaluation.
@@ -815,6 +866,58 @@ public sealed interface PostHogInterface {
             exception,
             null,
             null,
+        )
+    }
+
+    /**
+     * Captures an exception
+     * Docs https://posthog.com/docs/error-tracking
+     * @param exception the exception to capture
+     * @param distinctId the distinctId. When null or blank, the current [PostHogRequestContext]
+     *   distinct ID is used; if none exists, a personless UUID is generated.
+     * @param options capture options containing properties, groups, timestamp, and feature flag
+     *   snapshot settings. Reserved exception properties such as `$exception_level` can be
+     *   overridden via the options properties.
+     *
+     * `$exception` events do not perform person updates: they are ingested by a separate
+     * error-tracking pipeline with no ordering guarantee against the person pipeline, so
+     * `$set`/`$set_once` are dropped server-side. The SDK therefore does not send them for an
+     * exception: `options.userProperties` is honoured only as person-property input for
+     * `appendFeatureFlags` flag evaluation, and `options.userPropertiesSetOnce` is ignored here.
+     * Set person properties with `capture` or `identify` instead.
+     *
+     * Java callers passing an explicit untyped `null` third argument must cast it
+     * (`captureException(e, id, (Map<String, Object>) null)`) since it now matches both this
+     * overload and the properties one.
+     */
+    public fun captureException(
+        exception: Throwable,
+        distinctId: String?,
+        options: PostHogCaptureOptions,
+    )
+
+    /**
+     * Captures an exception using the current [PostHogRequestContext] distinct ID, or as a
+     * personless event when no request context identity is active.
+     * Docs https://posthog.com/docs/error-tracking
+     * @param exception the exception to capture
+     * @param options capture options containing properties, groups, timestamp, and feature flag
+     *   snapshot settings
+     *
+     * `$exception` events do not perform person updates: they are ingested by a separate
+     * error-tracking pipeline with no ordering guarantee against the person pipeline, so
+     * `$set`/`$set_once` are dropped server-side. The SDK therefore does not send them for an
+     * exception: `options.userProperties` is honoured only as person-property input for
+     * `appendFeatureFlags` flag evaluation.
+     */
+    public fun captureException(
+        exception: Throwable,
+        options: PostHogCaptureOptions,
+    ) {
+        captureException(
+            exception,
+            null,
+            options,
         )
     }
 }

@@ -1,18 +1,24 @@
 {
   "method": "POST",
-  "path": "/batch",
+  "path": "/i/v1/analytics/events",
   "headers": {
+    "Authorization": "Bearer _6SG-F7I1vCuZ-HdJL3VZQqjBlaSb1_20hDPwqMNnGI",
     "Content-Encoding": "gzip",
-    "Content-Type": "application/json; charset=utf-8",
+    "Content-Type": "application/json",
+    "PostHog-Attempt": "1",
+    "PostHog-Sdk-Info": "posthog-android/<sdk-version>",
     "User-Agent": "posthog-android/<sdk-version>",
     "X-PostHog-Snapshot": "android-events-v1"
   },
   "body": {
-    "api_key": "_6SG-F7I1vCuZ-HdJL3VZQqjBlaSb1_20hDPwqMNnGI",
+    "created_at": "2023-11-14T22:13:20.123Z",
     "batch": [
       {
         "event": "checkout completed",
+        "uuid": "<uuid>",
         "distinct_id": "anonymous-user",
+        "timestamp": "2023-11-14T22:13:20.123Z",
+        "session_id": "018bcfe5-687b-7abc-8def-0123456789ab",
         "properties": {
           "$app_name": "Snapshot App",
           "$app_namespace": "com.example.snapshot",
@@ -32,6 +38,10 @@
           "$timezone": "UTC",
           "$network_type": "wifi",
           "$network_carrier": "Snapshot Telecom",
+          "$is_identified": false,
+          "$lib": "posthog-android",
+          "$lib_version": "<sdk-version>",
+          "$recording_status": "disabled",
           "$set": {
             "plan": "pro"
           },
@@ -41,11 +51,6 @@
           "$groups": {
             "company": "posthog"
           },
-          "$lib": "posthog-android",
-          "$lib_version": "<sdk-version>",
-          "$is_identified": false,
-          "$process_person_profile": true,
-          "$session_id": "018bcfe5-687b-7abc-8def-0123456789ab",
           "amount": 42.5,
           "currency": "USD",
           "items": [
@@ -54,13 +59,14 @@
               "quantity": 2
             }
           ]
-        },
-        "timestamp": "2023-11-14T22:13:20.123Z",
-        "uuid": "<uuid>"
+        }
       },
       {
         "event": "$identify",
+        "uuid": "<uuid>",
         "distinct_id": "identified-user",
+        "timestamp": "2023-11-14T22:13:20.123Z",
+        "session_id": "018bcfe5-687b-7abc-8def-0123456789ab",
         "properties": {
           "$app_name": "Snapshot App",
           "$app_namespace": "com.example.snapshot",
@@ -80,6 +86,10 @@
           "$timezone": "UTC",
           "$network_type": "wifi",
           "$network_carrier": "Snapshot Telecom",
+          "$is_identified": true,
+          "$lib": "posthog-android",
+          "$lib_version": "<sdk-version>",
+          "$recording_status": "disabled",
           "$set": {
             "email": "person@example.com"
           },
@@ -89,19 +99,15 @@
           "$groups": {
             "company": "posthog"
           },
-          "$lib": "posthog-android",
-          "$lib_version": "<sdk-version>",
-          "$is_identified": true,
-          "$process_person_profile": true,
-          "$session_id": "018bcfe5-687b-7abc-8def-0123456789ab",
           "$anon_distinct_id": "anonymous-user"
-        },
-        "timestamp": "2023-11-14T22:13:20.123Z",
-        "uuid": "<uuid>"
+        }
       },
       {
         "event": "$groupidentify",
+        "uuid": "<uuid>",
         "distinct_id": "identified-user",
+        "timestamp": "2023-11-14T22:13:20.123Z",
+        "session_id": "018bcfe5-687b-7abc-8def-0123456789ab",
         "properties": {
           "$app_name": "Snapshot App",
           "$app_namespace": "com.example.snapshot",
@@ -121,21 +127,24 @@
           "$timezone": "UTC",
           "$network_type": "wifi",
           "$network_carrier": "Snapshot Telecom",
+          "$is_identified": true,
           "$lib": "posthog-android",
           "$lib_version": "<sdk-version>",
+          "$recording_status": "disabled",
           "$group_type": "company",
           "$group_key": "posthog",
           "$group_set": {
             "industry": "analytics",
             "employees": 100
           }
-        },
-        "timestamp": "2023-11-14T22:13:20.123Z",
-        "uuid": "<uuid>"
+        }
       },
       {
         "event": "$feature_flag_called",
+        "uuid": "<uuid>",
         "distinct_id": "identified-user",
+        "timestamp": "2023-11-14T22:13:20.123Z",
+        "session_id": "018bcfe5-687b-7abc-8def-0123456789ab",
         "properties": {
           "$app_name": "Snapshot App",
           "$app_namespace": "com.example.snapshot",
@@ -155,28 +164,31 @@
           "$timezone": "UTC",
           "$network_type": "wifi",
           "$network_carrier": "Snapshot Telecom",
-          "$groups": {
-            "company": "posthog"
-          },
-          "$lib": "posthog-android",
-          "$lib_version": "<sdk-version>",
           "$feature/snapshot-flag": "snapshot-variant",
           "$active_feature_flags": [
             "snapshot-flag"
           ],
           "$is_identified": true,
-          "$process_person_profile": true,
-          "$session_id": "018bcfe5-687b-7abc-8def-0123456789ab",
+          "$lib": "posthog-android",
+          "$lib_version": "<sdk-version>",
+          "$recording_status": "disabled",
+          "$groups": {
+            "company": "posthog"
+          },
           "$feature_flag": "snapshot-flag",
           "$feature_flag_response": "snapshot-variant",
-          "$feature_flag_request_id": "flag-request-123"
-        },
-        "timestamp": "2023-11-14T22:13:20.123Z",
-        "uuid": "<uuid>"
+          "$feature_flag_request_id": "flag-request-123",
+          "$feature_flag_id": 123,
+          "$feature_flag_version": 7,
+          "$feature_flag_reason": ""
+        }
       },
       {
         "event": "$exception",
+        "uuid": "<uuid>",
         "distinct_id": "identified-user",
+        "timestamp": "2023-11-14T22:13:20.123Z",
+        "session_id": "018bcfe5-687b-7abc-8def-0123456789ab",
         "properties": {
           "$app_name": "Snapshot App",
           "$app_namespace": "com.example.snapshot",
@@ -196,18 +208,17 @@
           "$timezone": "UTC",
           "$network_type": "wifi",
           "$network_carrier": "Snapshot Telecom",
-          "$groups": {
-            "company": "posthog"
-          },
-          "$lib": "posthog-android",
-          "$lib_version": "<sdk-version>",
           "$feature/snapshot-flag": "snapshot-variant",
           "$active_feature_flags": [
             "snapshot-flag"
           ],
           "$is_identified": true,
-          "$process_person_profile": true,
-          "$session_id": "018bcfe5-687b-7abc-8def-0123456789ab",
+          "$lib": "posthog-android",
+          "$lib_version": "<sdk-version>",
+          "$recording_status": "disabled",
+          "$groups": {
+            "company": "posthog"
+          },
           "$exception_level": "error",
           "$exception_list": [
             {
@@ -266,11 +277,8 @@
           ],
           "handled": true,
           "component": "checkout"
-        },
-        "timestamp": "2023-11-14T22:13:20.123Z",
-        "uuid": "<uuid>"
+        }
       }
-    ],
-    "sent_at": "2023-11-14T22:13:20.123Z"
+    ]
   }
 }

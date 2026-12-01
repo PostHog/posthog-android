@@ -18,6 +18,7 @@
 
 package com.posthog.internal
 
+import com.posthog.PostHogCompression
 import com.posthog.PostHogConfig
 import com.posthog.PostHogInternal
 import okhttp3.Interceptor
@@ -27,8 +28,6 @@ import okhttp3.RequestBody
 import okhttp3.Response
 import okio.Buffer
 import okio.BufferedSink
-import okio.GzipSink
-import okio.buffer
 import java.io.IOException
 
 // https://square.github.io/okhttp/features/interceptors/
@@ -36,73 +35,79 @@ import java.io.IOException
 /**
  * This interceptor compresses the HTTP request body. Many webservers can't handle this!
  * @property config The Config
+ * @property compression The setting that decides whether to compress, [PostHogConfig.compression]
+ * by default; the AI capture client reads [PostHogConfig.captureAiCompression] instead
  */
 @PostHogInternal
-public class GzipRequestInterceptor(private val config: PostHogConfig) : Interceptor {
-    @Throws(IOException::class)
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val originalRequest = chain.request()
-        val body = originalRequest.body
+public class GzipRequestInterceptor
+    @JvmOverloads
+    constructor(
+        private val config: PostHogConfig,
+        private val compression: () -> PostHogCompression = { config.compression },
+    ) : Interceptor {
+        @Throws(IOException::class)
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val originalRequest = chain.request()
+            val body = originalRequest.body
 
-        return if (body == null ||
-            originalRequest.header("Content-Encoding") != null ||
-            body is MultipartBody
-        ) {
-            chain.proceed(originalRequest)
-        } else {
-            val compressedRequest =
-                try {
-                    originalRequest.newBuilder()
-                        .header("Content-Encoding", "gzip")
-                        .method(originalRequest.method, forceContentLength(gzip(body)))
-                        .build()
-                } catch (e: Throwable) {
-                    config.logger.log("Failed to gzip the request body: $e.")
+            return if (compression() != PostHogCompression.GZIP ||
+                body == null ||
+                originalRequest.header("Content-Encoding") != null ||
+                body is MultipartBody
+            ) {
+                chain.proceed(originalRequest)
+            } else {
+                val compressedRequest =
+                    try {
+                        originalRequest.newBuilder()
+                            .header("Content-Encoding", "gzip")
+                            .method(originalRequest.method, forceContentLength(gzipped(body)))
+                            .build()
+                    } catch (e: Throwable) {
+                        config.logger.log("Failed to gzip the request body: $e.")
 
-                    originalRequest
+                        originalRequest
+                    }
+                chain.proceed(compressedRequest)
+            }
+        }
+
+        private fun gzipped(body: RequestBody): RequestBody {
+            return object : RequestBody() {
+                override fun contentType(): MediaType? {
+                    return body.contentType()
                 }
-            chain.proceed(compressedRequest)
-        }
-    }
 
-    private fun gzip(body: RequestBody): RequestBody {
-        return object : RequestBody() {
-            override fun contentType(): MediaType? {
-                return body.contentType()
-            }
+                override fun contentLength(): Long {
+                    return -1 // We don't know the compressed length in advance!
+                }
 
-            override fun contentLength(): Long {
-                return -1 // We don't know the compressed length in advance!
-            }
-
-            @Throws(IOException::class)
-            override fun writeTo(sink: BufferedSink) {
-                val gzipSink = GzipSink(sink).buffer()
-                body.writeTo(gzipSink)
-                gzipSink.close()
+                @Throws(IOException::class)
+                override fun writeTo(sink: BufferedSink) {
+                    gzip(sink) { body.writeTo(it) }
+                }
             }
         }
-    }
 
-    // https://github.com/square/okhttp/issues/350
-    @Throws(IOException::class)
-    private fun forceContentLength(body: RequestBody): RequestBody {
-        val buffer = Buffer()
-        body.writeTo(buffer)
+        // https://github.com/square/okhttp/issues/350
+        @Throws(IOException::class)
+        private fun forceContentLength(body: RequestBody): RequestBody {
+            val buffer = Buffer()
+            body.writeTo(buffer)
 
-        return object : RequestBody() {
-            override fun contentType(): MediaType? {
-                return body.contentType()
-            }
+            return object : RequestBody() {
+                override fun contentType(): MediaType? {
+                    return body.contentType()
+                }
 
-            override fun contentLength(): Long {
-                return buffer.size
-            }
+                override fun contentLength(): Long {
+                    return buffer.size
+                }
 
-            @Throws(IOException::class)
-            override fun writeTo(sink: BufferedSink) {
-                sink.write(buffer.snapshot())
+                @Throws(IOException::class)
+                override fun writeTo(sink: BufferedSink) {
+                    sink.write(buffer.snapshot())
+                }
             }
         }
     }
-}

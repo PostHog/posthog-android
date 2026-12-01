@@ -1,5 +1,526 @@
 ## Next
 
+## 4.2.3
+
+### Patch Changes
+
+- faf1657: Fix flags from a `/flags` response being lost from memory and from the cache when session replay has a linked flag, on the first load and after `reset()`.
+
+## 4.2.2
+
+### Patch Changes
+
+- da56822: Compress request bodies and the React Native plugin's capture requests with the same internal gzip code. Requests are unchanged.
+
+## 4.2.1
+
+### Patch Changes
+
+- be8762d: Expose the SDK's gzip helper to the PostHog React Native plugin as `@PostHogInternal`, so React Native capture requests are compressed with the same code.
+
+## 4.2.0
+
+### Minor Changes
+
+- 7b59d91: Session replay now also masks all text and all images when the project setting in remote config turns them on (sessionRecording.masking.mobile.maskAllText and maskAllImages). The app config can still mask more; the project setting never turns masking off. Flutter apps get this once posthog-flutter reads the resolved masking flags.
+
+## 4.1.0
+
+### Minor Changes
+
+- ae859cb: Support session replay v2 trigger groups from remote config
+  
+  Session replay sampling now handles negative hashes like posthog-js, so a session gets the same sampling decision on mobile and web
+  
+  Session replay event triggers now match the event after the `beforeSend` hooks, like posthog-ios and posthog-js: an event a hook drops no longer starts recording, and a renamed event matches under its new name
+
+## 4.0.3
+
+### Patch Changes
+
+- beace75: Wait for a survey's activation event before evaluating its feature flags.
+
+## 4.0.2
+
+### Patch Changes
+
+- 9884270: Stop sending `$sdk_debug_replay_*` and `$sdk_debug_session_start` on events while session replay is intentionally off (disabled in config, stopped by the app, or turned off remotely). `$recording_status` is still sent as `disabled`. Sampled-out and trigger-pending sessions are unchanged.
+
+## 4.0.1
+
+### Patch Changes
+
+- b41e72d: Only attach `$sdk_debug_pending_queue_size` once the event queue reaches `flushAt`, so healthy queues no longer add it to every event
+
+## 4.0.0
+
+### Major Changes
+
+- e291b29: - See the [posthog-android 3.x.x to 4.0.0 migration guide](https://github.com/PostHog/posthog-android/blob/main/MIGRATION.md) for upgrade steps
+  - Make Gradle upgrade `posthog-server` to 2.26.0 or later when core `posthog` 7.x.x is in the same build, since older `posthog-server` versions crash at runtime on it
+  - **Breaking:** stop supporting core `posthog` on its own through `PostHogStateless.with`, which is now deprecated. Use it through `posthog-android` or `posthog-server`
+  - **Breaking:** send analytics events to capture v1 (`/i/v1/analytics/events`) with the project token in an `Authorization: Bearer` header, replacing any `Authorization` header in `requestHeaders`. Reverse proxies must serve the path. A 404 keeps events queued, retries them and prints one warning even when `debug` is off. A 401 drops the batch and prints one warning about proxies that strip `Authorization`
+  - **Breaking:** drop events when a capture request gets a non-retryable status (including 3xx), a 2xx without per-event results, or a redirect other than a 307 or 308 to the same origin as `host` (followed at most 5 times). Retry 404, 408, 429, 500, 502, 503 and 504
+  - **Breaking:** cap a `Retry-After` wait at 30 seconds, read it as a minimum wait and accept an HTTP date, and add up to 25% random jitter to the backoff, which still doubles from 1 to 30 seconds, for events, session replay and logs
+  - **Breaking:** drop events with an empty name before sending them, including one `beforeSend` renames to `""`. PostHog also drops events with an empty distinct ID or a name or distinct ID over 200 bytes
+  - **Breaking:** send `$session_id` and `$window_id` as top-level `session_id` and `window_id` fields, dropping non-string values
+  - **Breaking:** send `$process_person_profile`, `$cookieless_mode`, `$ignore_sent_at` and `$product_tour_id` as capture options instead of properties. PostHog drops an event whose option value it can't read
+  - **Breaking:** set the `process_person_profile` option to `false` only when person processing is off, instead of adding a `$process_person_profile` property to every event
+  - **Breaking:** let a `process_person_profile` option or `$process_person_profile` property set to `true` turn person processing on for an event even with `PersonProfiles.NEVER`
+  - **Breaking:** let registered super properties override properties the SDK sets, such as `$os_name`, and let super and event properties override `$is_identified`, `$process_person_profile` and the session replay debug properties
+  - Ignore a registered `$process_person_profile` or `process_person_profile` option on `$identify`, `$create_alias`, `$merge_dangerously`, `$groupidentify`, `$set` and `$set_once`, so a registered `false` doesn't stop identifying users
+  - **Breaking:** fill `$lib` and `$lib_version` last and as a pair, only when the event doesn't name its library. A `$lib` you register or pass is sent as it is, without the SDK's version
+  - **Breaking:** let `userProperties`, `userPropertiesSetOnce` and `groups` win key by key over `$set`, `$set_once` and `$groups` maps in the same call's properties, and merge a `$groups` map in properties into the groups set with `group()`
+  - **Breaking:** keep the event's own uuid when `beforeSend` returns an event with another uuid
+  - **Breaking:** disable the SDK at setup when `projectToken` is a personal API key (`phx_...`), as for an empty token, and print a warning for both even when `debug` is off
+  - **Breaking:** add an `options` parameter to `capture`, `screen`, `identify`, `setPersonProperties`, `alias`, `group` and `captureException`. Java callers pass `null` for it
+  - **Breaking:** add `onFeatureFlags()`, `setAppLanguage()`, `captureAi()` and the `options` parameters to `PostHogInterface`, and move `identify(distinctId, userProperties, userPropertiesSetOnce)` from `PostHogCoreInterface` to `PostHogStatelessInterface`. Classes that implement these interfaces must add them
+  - **Breaking:** rename `PostHogConfig.maxRetries` to `pushNotificationSubscriptionMaxRetries`
+  - **Breaking:** remove the deprecated `apiKey` property and the `PostHogConfig(apiKey = …)` and `PostHogAndroidConfig(apiKey = …)` factories. Use `projectToken`
+  - **Breaking:** remove the deprecated `propertiesSanitizer` option and `PostHogPropertiesSanitizer`. Use `addBeforeSend`
+  - **Breaking:** remove the deprecated `evaluationEnvironments` option. Use `evaluationContexts`
+  - **Breaking:** remove the deprecated `remoteConfig` option. The SDK always loads remote config at setup
+  - **Breaking:** enable `surveys` by default. Surveys display when the app depends on `posthog-android-surveys-compose` or sets `surveysConfig.surveysDelegate`; set `surveys = false` to keep them off
+  - **Breaking:** remove the deprecated `getFeatureFlagPayload()`. Use `getFeatureFlagResult(key, sendFeatureFlagEvent = false)?.payload`
+  - **Breaking:** remove the `defaultValue` parameter from `getFeatureFlag()`, which returns `null` for a missing flag or a disabled SDK. A positional `Boolean` second argument now sets `sendFeatureFlagEvent`, and `$feature_flag_called` no longer reports a fallback as the flag's value
+  - **Breaking:** leave `$feature_flag_response` out of `$feature_flag_called` for a missing flag instead of sending an empty string
+  - **Breaking:** remove `PostHogConfig.onFeatureFlags`. Call `PostHog.onFeatureFlags(callback)` before `setup()` instead
+  - **Breaking:** replace `PostHogOnFeatureFlags` with `PostHogFeatureFlagsCallback` in `reloadFeatureFlags()`, which receives a `PostHogFeatureFlagsLoaded` with the enabled flags, their values and `errorsLoading`
+  - **Breaking:** return `null` from `getFeatureFlagResult(key)?.payload` for a payload that isn't valid JSON, such as plain text, a malformed or empty string, or a JSON `null`
+  - **Breaking:** return `enabled = false` from `getFeatureFlagResult()` and leave the flag out of `PostHogFeatureFlagsLoaded` and `$active_feature_flags` for a feature flag whose variant is an empty string, as `isFeatureEnabled()` already does
+  - **Breaking:** make SDK-internal helpers in `com.posthog.internal` non-public
+  - Add `captureAi()` to send AI events such as `$ai_generation` to `/i/v1/ai/events` on their own disk queue, returning the event uuid or `null` when the event isn't queued, with the `captureAiCompression`, `captureAiMaxQueueSize`, `captureAiTimeout` and `captureAiMaxEventBytes` options
+  - Add `onFeatureFlags()` to listen for every feature flags load (on the main thread on Android), returning a `PostHogFeatureFlagsSubscription` you can `unsubscribe()`
+  - Add the `$app_language` property with the language the app displays on Android 13+, and `setAppLanguage()` to set it on every version
+  - Add internal APIs so wrapper SDKs can run their own `beforeSend` on the fully built event
+  - Add internal APIs so wrapper SDKs can register capture options sent with every event
+  - Send events queued on disk by 3.x.x through capture v1 after the update
+  - Upgrade `posthog-android` to 4.0.0 when an app pins core `posthog` 7.x.x next to `posthog-android` 3.x.x, which would otherwise crash with `NoSuchMethodError` (Gradle builds only)
+  - Send a `PostHog-Request-Id` header with each capture request, which reverse proxies must pass through
+  - Cap a capture request at about 5 MiB of events and send as soon as that much is queued
+  - Use the current distinct ID when the `distinctId` argument to `capture` is empty or whitespace-only, instead of dropping the event
+  - Stop storing or matching the person-properties deduplication hash for a `$set` sent with `process_person_profile: false`
+  - Stop printing analytics and AI event request and response bodies, property values and `beforeSend` exception messages in debug logs, and log per-batch drop and retry counts instead
+  - Fix losing an event whose properties hold a nested map with non-string keys. Number, boolean and `null` keys are converted to strings
+  - Fix removing `null` elements from lists and arrays in event properties, which moved later elements to lower indexes. They're sent as JSON `null` at their position, as is an element that can't be serialized
+  - Fix `beforeSend` edits reaching the caller's nested maps and lists, by giving each hook its own copy
+- e291b29: - **Breaking:** remove wireframe session replay and the `screenshot`, `drawableConverter` and `debouncerDelayMs` options of `PostHogSessionReplayConfig`. Use `throttleDelayMs` instead of `debouncerDelayMs`. Replay always records masked screenshots, so apps that relied on the default now upload screenshots and should mask custom-drawn views, maps and video, or turn replay off
+  - **Breaking:** apply `Modifier.postHogMask()` and `Modifier.postHogUnmask()` only to the element and its children, mask Compose text that draws past its layout box in full, and mask nodes using `Modifier.clearAndSetSemantics` while text or image masking is on
+  - **Breaking:** send a dialog's dim and a dialog masked whole as screenshot images instead of styled wireframe shapes
+  - **Breaking:** change `$locale` to the first language in the device settings as a full language tag, such as `zh-Hant-TW`, instead of `Locale.getDefault()`
+  - **Breaking:** skip deep link query parameters whose name starts with `$` in the `Deep Link Opened` event
+  - **Breaking:** make SDK-internal helpers in `com.posthog.android.internal` and `com.posthog.android.replay.internal` non-public
+  - Keep the text of a padded `EditText` or `Button` masked up to the edge where a scrolling parent clips it
+  - Always set `$sdk_debug_replay_capture_mode` to `screenshot`
+
+## 3.77.1
+
+### Patch Changes
+
+- b3afe48: Treat failed detailed feature flag records as unavailable values and payloads, independently of response-wide errors. Preserve successful cached values on errored client refreshes and same-context local decisions during server fallback. Report failed direct reads as evaluation failures without tracking caller defaults as evaluated responses.
+
+## 3.77.0
+
+### Minor Changes
+
+- cad8645: Add disableGeoIp configuration to skip GeoIP enrichment for analytics events and feature flag requests.
+
+## 3.76.2
+
+### Patch Changes
+
+- d81b06d: Drop native crashes recorded while the SDK was opted out instead of sending them after `optIn()`. `PostHogNativeCrashIntegration` is now always registered so consent changes are recorded; it still scans only when `captureNativeCrashes` is enabled.
+
+## 3.76.1
+
+### Patch Changes
+
+- 85142d6: Fix Compose modal scrims masking the whole window as an image, which recorded a `ModalBottomSheet` as a solid black frame
+
+## 3.76.0
+
+### Minor Changes
+
+- e9a8f5d: Compose activity and dialog windows into one scene in screenshot-mode session replay.
+
+## 3.75.3
+
+### Patch Changes
+
+- b17ca78: Stop recording session replay touches that land inside a `ph-no-capture` view or a `postHogMask()` Compose node
+
+## 3.75.2
+
+### Patch Changes
+
+- 784571b: Survey eligibility checks no longer send `$feature_flag_called` events for keys starting with `survey-targeting-`, matching posthog-js. Other flag keys retain their configured tracking behavior, and linked-variant lookups remain silent.
+
+## 3.75.1
+
+### Patch Changes
+
+- f459156: Session replay now masks Jetpack Compose images that have no content description, such as `Image` or Coil `AsyncImage` with `contentDescription = null`, when `maskAllImages` is enabled.
+
+## 3.75.0
+
+### Minor Changes
+
+- 3366547: Support Firebase Installation ID (FID) push registration. When the app enables `firebase_messaging_installation_id_enabled`, the SDK registers the FID instead of calling the deprecated `getToken()`. Forward `onRegistered` to `registerPushNotificationToken(installationId, appId)` to refresh the subscription even when the FID is unchanged. Automatic startup registration still skips previously delivered subscriptions, and pending registrations retain their retry backoff.
+
+## 3.74.2
+
+### Patch Changes
+
+- c09b501: Discard a session replay screenshot in screenshot mode when a view with content to mask is animating or in a transient state, instead of recording that view unmasked
+- c09b501: Record windows that set `FLAG_SECURE` as a fully masked session replay screenshot in screenshot mode, without their pixels or touches
+- c09b501: Record windows that set `FLAG_SECURE` as a solid black session replay frame in wireframe mode, without their views, text or touches
+
+## 3.74.1
+
+### Patch Changes
+
+- 3280f6c: Session replay now masks the children of a `ph-no-capture` view, so content that draws outside an unclipped container is no longer recorded. While one of those children is animating, the snapshot may be skipped.
+- 0310daf: Fix session replay recording into the opted-out session when a linked feature flag or pending remote config delayed its restart after `optIn()`.
+
+## 3.74.0
+
+### Minor Changes
+
+- 5f5cee2: Session replay screenshots now default to one pixel per dp (about 1/9 of the pixels on a 3x screen, so smaller uploads), using a filtered downscale that keeps small text readable. Set `screenshotScale = 1f` to keep native resolution.
+  
+  **Breaking change to the experimental `screenshotScale`:** its type changes from `Float` to `Float?`, and `null` (the new default) means one pixel per dp. Explicit values keep their meaning, and assigning one (`screenshotScale = 0.5f`) still compiles. Code compiled against 3.63.x must be rebuilt. Kotlin code that reads it into a `Float` no longer compiles, and Java code that reads it into a `float` throws `NullPointerException` while it is unset.
+
+## 3.73.1
+
+### Patch Changes
+
+- 6a80525: Avoid unnecessary Calendar allocations when reading device-clock timestamps.
+
+## 3.73.0
+
+### Minor Changes
+
+- 5809b4f: Add `$is_sideloaded` to the static context, reporting whether the app was installed outside a known app store
+
+## 3.72.10
+
+### Patch Changes
+
+- cb6fe68: Fix `beforeSend` running twice for each captured event, which discarded the hook's changes to `distinctId`, `timestamp` and `uuid` and compounded random sampling
+
+## 3.72.9
+
+### Patch Changes
+
+- fb584fd: Upgrade OkHttp to 4.12.1 to block compromised eMudhra intermediate certificates.
+
+## 3.72.8
+
+### Patch Changes
+
+- 42cc183: Stop reading the network carrier synchronously while capturing events, which could cause ANRs at app start. Events captured before the first background read finishes, such as `Application Installed` and the first `Application Opened`, are sent without `$network_carrier`.
+
+## 3.72.7
+
+### Patch Changes
+
+- 98315b9: Stop session replay, autocapture and other integrations while opted out, and restart them on `optIn()`. Replay restarts in a new session if the app wanted it on at opt-out: `sessionReplay` is enabled or the app called `startSessionReplay()`, and the app hasn't called `stopSessionReplay()` since.
+
+## 3.72.6
+
+### Patch Changes
+
+- ee5e1e3: `alias()` now also sends the current `distinct_id` in the `$create_alias` event properties, alongside `alias`, matching posthog-js
+- 9192756: Keep `$recording_status`, the replay trigger statuses and the replay buffer length on every captured event. Add the remaining `$sdk_debug_*` session replay properties and `$sdk_debug_session_start` only to SDK events (names starting with `$`, excluding `$feature_flag_called` and `$snapshot`), at most once every 30 seconds. Remove `$sdk_debug_current_session_duration` and `$sdk_debug_replay_throttle_delay_ms`.
+
+## 3.72.5
+
+### Patch Changes
+
+- 815d270: Fix screenshot-mode session replay masks staying at stale positions while the soft keyboard pans the window, which exposed masked input values.
+
+## 3.72.4
+
+### Patch Changes
+
+- c5e788b: Report a missing runtime dependency instead of disabling an integration in silence. When an integration cannot be built or installed because a class is absent, the SDK now logs a warning that names the Maven artifact the build excludes, even when debug is off, and keeps the other integrations. A build that excludes `com.squareup.curtains:curtains` turns off session replay, interaction autocapture and touch tracking, and said nothing useful about it before.
+
+## 3.72.3
+
+### Patch Changes
+
+- 683a4e0: Fix screenshot-mode session replay geometry reads corrupting app layout and screenshot masks.
+
+## 3.72.2
+
+### Patch Changes
+
+- 0859ca7: Fix repeat trigger events restarting a survey's `surveyPopupDelaySeconds` delay; a custom `PostHogSurveysDelegate` that can't show a survey must now call `onSurveyClosed`. Flutter apps should use posthog_flutter 5.50.13 or later, since earlier versions can stop showing surveys until the app restarts.
+
+## 3.72.1
+
+### Patch Changes
+
+- fb21f39: Retry feature flag requests that fail with a DNS or TLS transport error, instead of only timeouts, EOF, and connection resets
+
+## 3.72.0
+
+### Minor Changes
+
+- 8c11301: Add `projectToken` to `PostHogConfig` and `PostHogAndroidConfig` and deprecate `apiKey` (Kotlin subclasses calling `super(apiKey = ...)` must switch to `projectToken =`)
+
+### Patch Changes
+
+- 5ffdcae: Start the survey wait period when a survey shows, so a restart before close does not skip it
+
+## 3.71.7
+
+### Patch Changes
+
+- d3bb5db: `screen(screenTitle, properties)` now always records `screenTitle` as `$screen_name` on the `$screen` event, ignoring a `$screen_name` key in `properties`. Pass the name you want recorded as `screenTitle`.
+
+## 3.71.6
+
+### Patch Changes
+
+- 4c562de: Require Okio 3.11.0 or later to prevent corrupt gzip request bodies when Android's JNI layer copies compression buffers. This includes the upstream DeflaterSink fix and retains the Kotlin 2.0 compatibility target. Applications overriding transitive dependencies should allow the updated Okio version.
+
+## 3.71.5
+
+### Patch Changes
+
+- d811091: Split session replay uploads at session or distinct ID changes so queued snapshots retain their original attribution. Send boundary-separated groups sequentially within the existing batch limit, preserving failed and unsent snapshots for retry.
+
+## 3.71.4
+
+### Patch Changes
+
+- 3d0717c: Fix session replay staying active after an explicit stop when it raced an automatic restart with `sessionReplay = false`
+
+## 3.71.3
+
+### Patch Changes
+
+- 572b972: Stop session replay when the remote config reports the mobile recordings quota as exceeded (`quotaLimited` contains `mobile_recordings`). Replay resumes once a later remote config no longer reports it.
+
+## 3.71.2
+
+### Patch Changes
+
+- 32d2898: Stop event properties from overriding `$process_person_profile` and `$is_identified`, so a caller-supplied `true` can no longer create person profiles when `personProfiles` is `NEVER` or the user is anonymous under `IDENTIFIED_ONLY`, matching posthog-ios and posthog-js. Per-event values for these two properties are now ignored; use `beforeSend` if you need to rewrite them
+
+## 3.71.1
+
+### Patch Changes
+
+- 11c1121: Fix native (NDK) crash events being stamped at the wrong time when the device clock disagrees with network time
+
+## 3.71.0
+
+### Minor Changes
+
+- 51ec9cb: Add the `compression` config (`PostHogCompression.GZIP` / `NONE`) so an app can send request bodies uncompressed, e.g. when a managed Android work profile alters the compressed body in transit.
+
+## 3.70.0
+
+### Minor Changes
+
+- c80eabf: Support survey partial response collection. When enabled, submit cumulative answers after each question with a stable submission ID and completion status, matching posthog-js.
+  
+  Persist unfinished survey progress across app restarts and restore the submission ID, collected answers, and next question. Clear progress on completion, dismissal, SDK reset, and incompatible survey updates. The Compose renderer starts at the restored question. Custom delegates opt in through `PostHogSurveysResumeAwareDelegate`; other delegates start fresh.
+  
+  Keep unfinished surveys across Activity teardown, preserve unreadable progress during Direct Boot, and invalidate delayed responses on reset without mixing user identities.
+  
+  Use the existing delegate cleanup callback on reset, including custom renderers. Discard visible, delayed, and retained Compose survey input while preserving fresh presentations when a delegate is reused. Reset generations remain internal to the SDK.
+  
+  Preserve unfinished progress when startup has no cached survey configuration; confirmed empty survey lists still clear removed surveys.
+
+## 3.69.0
+
+### Minor Changes
+
+- 1a34c72: Attach `$recording_status` and `$sdk_debug_*` replay properties to captured events.
+  
+  `PostHogQueueInterface` gains `size` and `PostHogSessionReplayHandler` gains `debugProperties()`; custom implementations of these internal interfaces must add them.
+
+## 3.68.0
+
+### Minor Changes
+
+- a4468e0: Add opt-in rage and dead tap detection for Android Views and Jetpack Compose, independent of session replay.
+- 05bf361: Add opt-in `captureElementInteractions` for actionable View and Compose taps, independent of session replay. Emits privacy-safe `$autocapture` events with browser-compatible element properties (types, resource IDs/test tags and hierarchy positions), the mobile `touch` event type and window-local touch coordinates in dp, never text or input values. Add keyed View and Compose subtree exclusions and respect explicit replay masking.
+
+### Patch Changes
+
+- 8aedddd: Remember each project's app version and build even when lifecycle events are disabled or suppressed, including version-name changes with an unchanged build, so later launches report the correct previous version without false Application Installed events.
+
+## 3.67.0
+
+### Minor Changes
+
+- d0a59ab: Support survey targeting by a specific linked feature flag variant.
+
+## 3.66.4
+
+### Patch Changes
+
+- 9c83392: Support skipSubmitButton for survey rating and single-choice questions. The Compose renderer submits eligible selections immediately and hides the submit button; multiple-choice questions and single-choice questions with an open option retain explicit submission.
+
+## 3.66.3
+
+### Patch Changes
+
+- 26b78ae: Fix automatic deep-link capture for warm `singleTop` and `singleTask` activity launches. Call `setIntent(intent)` in `onNewIntent` so the SDK can capture the new intent on resume. Repeated resumes do not duplicate the event, while distinct intents with the same URL are captured separately.
+
+## 3.66.2
+
+### Patch Changes
+
+- 1293056: Stop sending the unused `platform` field when registering a device for push notifications. The API resolves the provider from `app_id` alone and ignores `platform`, so the field was dead weight. It was also the only field in the request without `@SerializedName`, which meant R8 renamed it in minified release builds. Removing it drops that failure mode instead of working around it.
+
+## 3.66.1
+
+### Patch Changes
+
+- 57ae6ed: fix: stop retrying push registration when the project API key is not valid
+  
+  A device that gets `401 invalid_api_key` from the registration endpoint stops sending push
+  registrations for that key instead of re-posting on every app open. Adds the internal
+  `PostHogPreferences.PUSH_SUBSCRIPTION_REJECTED` key, which holds that verdict and survives `reset()`.
+
+## 3.66.0
+
+### Minor Changes
+
+- 853ec7d: Add the internal `persistOptOut` config so a wrapper SDK that owns consent can stop a persisted opt-out from overriding the value it passes to setup.
+
+## 3.65.2
+
+### Patch Changes
+
+- e1523b5: Send `$groupidentify` through `capture()` so it carries the session id, identity flags and shared properties like every other event, matching posthog-js
+
+## 3.65.1
+
+### Patch Changes
+
+- 6e57336: Cut the heap a session replay screenshot needs. The Base64 encoder buffer was sized from the bitmap's `allocationByteCount`, so every capture reserved a second full uncompressed frame, about 10 MB on a 1080x2400 screen, for a payload that lands in the tens of kilobytes. The buffer is now sized from a compressed estimate, and the compressed bytes stream straight into the encoder instead of being held in an intermediate array. Devices with a small heap were running out of memory on this allocation at the default 1 second capture cadence.
+
+## 3.65.0
+
+### Minor Changes
+
+- 61c1a0e: Change `capturePushNotificationOpened` to skip a PostHog-sent notification open already captured in the last 5 minutes (same `invocation_id` and `action_id`), unless the payload's `google.message_id` differs.
+
+## 3.64.1
+
+### Patch Changes
+
+- 20c72a2: Move replay buffer initialization and leftover-file cleanup off the SDK setup thread onto the replay executor to reduce main-thread startup stalls, including when session replay is disabled.
+- 1ae7aed: Resolve the cache directory and package information at most once per SDK setup, only when needed, and reuse the results across startup consumers.
+
+## 3.64.0
+
+### Minor Changes
+
+- 58294dc: Add `PostHogSessionReplayConfig.captureTouches` (default `true`) to disable touch coordinate recording during SDK initialization independently of screenshots and view capture. Runtime changes are not supported.
+
+## 3.63.1
+
+### Patch Changes
+
+- 231caaf: Discard replay snapshots that cross a recording stop or session change, preserving the next session's initial keyframe and the captured frame's session identity.
+
+## 3.63.0
+
+### Minor Changes
+
+- 80a5370: Add experimental `sessionReplayConfig.screenshotScale`, `screenshotCompressionQuality`, and `screenshotColorMode` options. Scale is clamped to 0.1–1.0 and WebP quality to 0–100; defaults remain full resolution, quality 30, and ARGB_8888. RGB_565 can reduce bitmap memory at the cost of color precision and alpha. Screenshot destinations are reused when available, and idle destinations are released when recording stops; pending PixelCopy destinations are never reused before completion.
+
+## 3.62.0
+
+### Minor Changes
+
+- 5e3267b: Add `PostHogAndroid.capturePushNotificationOpened(intent)` to capture `$push_notification_opened` for a launch intent the SDK was installed too late to read. In the published test fixtures, `PostHogFake.optOut()` and `optIn()` now change what `isOptOut()` returns, where they were previously no-ops.
+
+## 3.61.3
+
+### Patch Changes
+
+- 0e6d7a4: Fix: a session recording started by an event trigger now checks the same gates as every other start path. A matching event used to start recording even when `PostHogConfig.sessionReplay` was false, the project flag was off, or sampling excluded the session, so an app that gates replay behind its own feature flag recorded the users the flag excluded. A manual start can still wait for a matching event, and `PostHog.stopSessionReplay` cancels that pending request.
+
+## 3.61.2
+
+### Patch Changes
+
+- 456f790: Skip redundant session replay captures while a window has a queued capture or unfinished PixelCopy callback.
+
+## 3.61.1
+
+### Patch Changes
+
+- da718a6: Fix: session replay no longer discards every screenshot on Jetpack Compose apps. A Compose window recomposes on almost every frame, and the default redraw guard can never classify a Compose redraw as animation-only, so it dropped each frame and the recording showed a blank gray screen (and, with no first snapshot, "this recording can't be played"). Compose-rooted windows now use the mask-alignment verification path, which keeps frames through pixel-only redraws. Session replay also logs a warning after several screenshots are discarded in a row, so a blank recording is no longer silent.
+
+## 3.61.0
+
+### Minor Changes
+
+- 0f6b31a: Re-publish `posthog-android` so it resolves `posthog` 6.34.0, which carries the survey intro screen appearance fields (`displayIntroScreen`, `introScreenHeader`, `introScreenDescription`, `introScreenDescriptionContentType`, `introScreenButtonText`). `posthog-android` exposes the core SDK via `api`, so custom survey delegates consuming `PostHogDisplaySurveyAppearance` through this artifact could not see the new fields while its published dependency stayed pinned to 6.33.7.
+
+## 3.60.8
+
+### Patch Changes
+
+- 58aa3e7: Fix surveys scoped to web via a CSS selector or URL display condition leaking onto native Android. Surveys with `conditions.url` and/or `conditions.selector` are now excluded from active matching surveys, since those conditions can only be evaluated in a browser DOM. This mirrors the exclusion already shipped in posthog-ios and posthog-react-native.
+
+## 3.60.7
+
+### Patch Changes
+
+- e0827f0: Fix session replay started with `sessionReplay = false` staying stopped for the rest of the process after an internal stop, such as the session being cleared while the app is backgrounded.
+
+## 3.60.6
+
+### Patch Changes
+
+- 31b805f: Prevent malformed survey JSON from throwing while logging deserialization errors.
+
+## 3.60.5
+
+### Patch Changes
+
+- 42dcb3d: Prevent date arithmetic from overflowing for large second offsets.
+- 130ecd1: Fix manually started session replay being stopped by a queued session-rotation callback when automatic replay is disabled with `sessionReplay = false`.
+
+## 3.60.4
+
+### Patch Changes
+
+- 8773f4d: Fix: `close()` now flushes pending events before tearing down the queue, so events captured shortly before shutdown are no longer left stranded until the SDK is re-initialized. Also fixes `PostHogMemoryQueue.flush()` (used by `posthog-server`) to dispatch on the queue's executor instead of running synchronously on the caller's thread, so it can no longer race ahead of an in-flight `add()` and see an empty queue.
+
+## 3.60.3
+
+### Patch Changes
+
+- 34e90b5: Fix `beforeSend` hook chaining so each hook receives the previous hook's output.
+
+## 3.60.2
+
+### Patch Changes
+
+- 4fd466a: `PostHogStateless` now builds every `$exception` event through a single internal route
+  (`captureExceptionEvent`), which `captureExceptionStateless` delegates to. The route owns the
+  `errorTrackingConfig.ignoredExceptionTypes` prefilter, the coerce-then-merge property order and the
+  personless distinct-id fallback, and it can carry the event fields `captureExceptionStateless`
+  cannot express (groups, an explicit timestamp), so SDK layers that need those no longer have to
+  re-implement the pre-capture steps and drift from the guarded path. Caller properties are supplied
+  as a provider that runs only after the enabled/opt-out and ignore-list gates pass, so expensive
+  enrichment is never computed for an event that is about to be dropped. `$exception` events carry no
+  person properties: they are ingested by a separate error-tracking pipeline with no ordering
+  guarantee against the person pipeline, so `$set`/`$set_once` are dropped server-side. Capture
+  behavior is unchanged; the addition is internal (`@PostHogInternal`) and visible only because of
+  the multi-module architecture.
+
 ## 3.60.1
 
 ### Patch Changes

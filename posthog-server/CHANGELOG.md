@@ -1,5 +1,316 @@
 ## Next
 
+## 2.29.0
+
+### Minor Changes
+
+- 38833ba: Support device ID bucketing in local feature flag evaluation. Add `deviceId` to `PostHogEvaluateFlagsOptions`, `PostHogFeatureFlagOptions` and `PostHogFeatureFlagResultOptions`. A flag with `bucketing_identifier` set to `device_id` hashes the device ID instead of the distinct ID for the rollout and variant of its person conditions. Without an explicit device ID, a non-blank `$device_id` person property is used. Without either, every person condition whose filters match is inconclusive with `missing_context`, whatever its rollout or variants, so the flag falls back to `/flags` (or stays unresolved with `onlyEvaluateLocally`). A filter mismatch still resolves the condition locally, and a higher-precedence reason such as `unsupported_definition` is kept. Group-aggregated flags keep bucketing on the group key. An explicit device ID is sent to `/flags` as `$device_id` on fallback.
+
+### Patch Changes
+
+- 38833ba: A flag dependency now evaluates only the flag it references, as the flags service does. An earlier flag in its `dependency_chain` no longer decides the comparison, so dependents of an early-access flag resolve locally even when a flag its skipped release conditions depend on is off or can't be evaluated locally. A missing definition anywhere in the chain is still `unsupported_definition`. A dependency cut off by the depth limit or a malformed cycle no longer stays unresolved for a shallower reference in the same evaluation, a cycle back to the flag being evaluated can't re-enter it, and one evaluation computes at most 10,000 dependencies before the rest are `unresolved_dependency`.
+- 38833ba: Evaluate experiment holdouts locally. A flag with a holdout now resolves to `holdout-<id>` for a held-out identifier, with the payload stored under that key, and otherwise continues with its release conditions, instead of falling back to `/flags` with `unsupported_definition`. Membership hashes `holdout-<bucketing value>` like `/flags`: the group key for a group flag, the device ID for a device-bucketed flag, otherwise the distinct ID. A device-bucketed person flag without a device ID and a holdout above 0%, 100% included, is inconclusive with `missing_context`, as is a group flag without its group key, unless the flag's definition carries a higher-precedence reason such as `unsupported_definition`. A holdout `id` written as an integral decimal such as `727.0`, as a cache provider decoding numbers as doubles stores it, is read as that id. Feature enrollment still wins over the holdout, and a holdout without an integral numeric `id` or a numeric `exclusion_percentage` counts as no holdout.
+
+## 2.28.0
+
+### Minor Changes
+
+- bb13408: Add `personPropertyKeysKnownAbsent` and `groupPropertyKeysKnownAbsent` to `PostHogEvaluateFlagsOptions`, `PostHogFeatureFlagOptions` and `PostHogFeatureFlagResultOptions`. Local evaluation treats a listed key as absent, even when a value is supplied: `is_not_set` and the negated operators match, and other operators do not, with no `/flags` fallback. When evaluation falls back to `/flags`, the keys are sent as `person_property_keys_known_absent` and `group_property_keys_known_absent`. A list longer than 1000 keys logs a warning and returns the unavailable result without evaluating or sending a request.
+
+### Patch Changes
+
+- bb13408: Local evaluation now treats an empty group key like a missing group, as `/flags` does: a condition aggregated on that group type does not match, and a flag whose conditions all depend on it is `false` with no `/flags` fallback, whether evaluated directly or as a dependency. Previously an empty key was used as the bucketing identifier.
+- bb13408: Local evaluation now evaluates a flag dependency like a standalone flag, with its own aggregation, properties, known-absent keys and bucketing identifier. A group-aggregated dependency reads its group's key and properties and is `false` when that group isn't passed, matching `/flags`. This also fixes local results for flag dependencies across aggregations without known-absent keys.
+- bb13408: Local evaluation of a group flag with a holdout above 0% and no usable group key is now inconclusive with `missing_context`, so it falls back to `/flags` (or stays unresolved with `onlyEvaluateLocally`). Previously it resolved to `false`, but `/flags` buckets the holdout on the missing key and can return the holdout variant. A group flag without a holdout and without a usable key stays `false`.
+- bb13408: Local evaluation now treats a flag with a holdout above 0% as inconclusive with `unsupported_definition`, for person and group flags alike, so it falls back to `/flags` (or stays unresolved with `onlyEvaluateLocally`) and a flag that depends on it is inconclusive too. The SDK doesn't evaluate holdouts, so it could resolve such a flag locally while `/flags` returned the holdout variant. These flags are also listed in the load-time `unsupported_definition` warning. A group flag with a holdout and no usable group key keeps `missing_context`, and a 0% or malformed holdout counts as no holdout.
+- a1edb2b: Local flag evaluation in `posthog-server` matches a filter with an empty `type` as a person filter, like an omitted or `null` type, instead of treating it as unsupported
+
+## 2.27.1
+
+### Patch Changes
+
+- 2a17048: Local flag evaluation in `posthog-server` treats a filter type it cannot evaluate, such as a cohort's `person_metadata` filter on first seen, as unsupported and falls back to `/flags`, instead of matching it as a person property with the same key
+
+## 2.27.0
+
+### Minor Changes
+
+- 2df862f: Local flag evaluation in `posthog-server` supports early-access feature enrollment. For a flag with `feature_enrollment`, the person property `$feature_enrollment/<flag key>` decides the flag before its release conditions: `true` or `"true"` is enrolled, any other value is opted out, and without it the flag falls back to `/flags`. Group-aggregated flags read the person's enrollment too
+
+## 2.26.1
+
+### Patch Changes
+
+- 70737ad: Local flag evaluation in `posthog-server` checks condition groups in the order they are stored, like `/flags` and the other server SDKs, instead of moving groups with a variant override to the front, and applies `early_exit`: a group whose filters all match but whose rollout excludes the user returns `false` without evaluating later groups. For a flag with a variant override on a group other than the first, or with `early_exit` on, some users can now get a different (matching `/flags`) value
+
+## 2.26.0
+
+### Minor Changes
+
+- e291b29: - **Breaking:** require `posthog-android` 4.0.0 or later in the same project, since core `posthog` 7.0.0 makes Gradle upgrade `posthog-android` 3.x.x to 4.0.0. Stay on `posthog-server` 2.25.x or older until you upgrade (see the [migration guide](https://github.com/PostHog/posthog-android/blob/main/MIGRATION.md#upgrade-posthog-server))
+  - Bump the `posthog` core dependency to 7.0.0. `posthog-server` keeps its API, `/batch` endpoint and retry behavior
+  - Move `PostHogOnFeatureFlags` into `posthog-server` with the same name and API
+  - Add an `options` property to `PostHogEvent`, which `beforeSend` can read. `posthog-server` still sends to `/batch`, which doesn't use it, so setting it in `beforeSend` has no effect
+  - Disable the client at setup when `projectToken` is a personal API key (`phx_...`), as for an empty token, and print why for both even when `debug` is off
+  - Drop events with an empty name before sending them
+  - Merge `userProperties`, `userPropertiesSetOnce` and `groups` key by key over a `$set`, `$set_once` or `$groups` map in `properties`
+  - Stop printing unserializable property values and `beforeSend` exception messages in debug logs
+  - Fix losing an event whose properties hold a nested map with non-string keys. Number, boolean and `null` keys are converted to strings
+  - Fix removing `null` elements from lists and arrays in event properties, which moved later elements to lower indexes. They're sent as JSON `null` at their position, as is an element that can't be serialized
+  - Fix `beforeSend` edits reaching the caller's nested maps and lists, by giving each hook its own copy
+
+## 2.25.0
+
+### Minor Changes
+
+- ebf5abb: Add `getRemoteConfigPayload(key)` to the server SDK. It returns the parsed payload of a remote config feature flag, with no distinct id. It needs `personalApiKey`, and returns `null` and logs a warning on a failure.
+
+## 2.24.2
+
+### Patch Changes
+
+- b3afe48: Treat failed detailed feature flag records as unavailable values and payloads, independently of response-wide errors. Preserve successful cached values on errored client refreshes and same-context local decisions during server fallback. Report failed direct reads as evaluation failures without tracking caller defaults as evaluated responses.
+
+## 2.24.1
+
+### Patch Changes
+
+- 58777de: Suppress local-evaluation definition warnings for client-only flags and reset their warning history when the runtime changes.
+
+## 2.24.0
+
+### Minor Changes
+
+- 9ebc329: Add `unresolvedFlags` to the `evaluateFlags()` snapshot. It lists the requested flags that have a local definition but no value, because local evaluation could not resolve them and no `/flags` fallback filled them, for example with `onlyEvaluateLocally` or when the fallback fails. Each entry has a `PostHogUnresolvedFlagReason`: `EXPERIENCE_CONTINUITY`, `UNSUPPORTED_DEFINITION`, `UNRESOLVED_DEPENDENCY` or `MISSING_CONTEXT`. When several causes apply, the first reason in that order is reported. Snapshots from `only()` and `onlyAccessed()` have no unresolved flags.
+  
+  Behavior changes:
+  
+  - A condition with a filter that local evaluation cannot check and a filter that does not match now resolves locally as no match. Before, the flag fell back to a `/flags` request, or stayed absent with `onlyEvaluateLocally`.
+  - `$feature_flag_called` events from snapshot reads of an unresolved flag report `$feature_flag_error: local_evaluation_inconclusive` instead of `flag_missing`, so insights that filter on `flag_missing` count fewer events.
+  - When definitions load, the SDK logs a warning, also with `debug` off, that names the flags local evaluation can never resolve: flags with experience continuity, and flags that use a static cohort, an unknown operator, a malformed value, or a missing or circular dependency. Each flag is warned about once until its definition changes.
+
+## 2.23.1
+
+### Patch Changes
+
+- 6a80525: Avoid unnecessary Calendar allocations when reading device-clock timestamps.
+
+## 2.23.0
+
+### Minor Changes
+
+- e344e58: Add an optional OpenTelemetry span processor and request-scope bridge for session and person context on application spans. The processor is bound to one PostHog client. Only scopes owned by that client add IDs, and a disabled or opted-out client adds none. A nested scope without a client keeps the outer scope's owner. If the application replaces its client, build a new processor.
+
+## 2.22.1
+
+### Patch Changes
+
+- fb584fd: Upgrade OkHttp to 4.12.1 to block compromised eMudhra intermediate certificates.
+
+## 2.22.0
+
+### Minor Changes
+
+- 990c60c: Add the active OpenTelemetry trace and span IDs to captured server exceptions when the application provides OpenTelemetry.
+
+## 2.21.5
+
+### Patch Changes
+
+- ed475dd: Fall back to server evaluation for incompatible feature flag regex criteria and keep invalid negative criteria from matching.
+
+## 2.21.4
+
+### Patch Changes
+
+- 25e65fe: Fix numeric-string ordering in server-side local feature flag evaluation. `gt`, `gte`, `lt`, and `lte` now compare finite numbers rather than strings, which can change flag membership for numeric-string properties. Invalid property values no longer match through lexicographic comparison, and invalid numeric conditions remain eligible for remote fallback.
+
+## 2.21.3
+
+### Patch Changes
+
+- d09a92a: Log a message when `evaluateFlags(onlyEvaluateLocally = true)` omits flags because experience continuity is on. Local evaluation cannot resolve these flags, so a local-only snapshot does not contain them. The message names the flags. Like all SDK logs, it shows only when `debug` is on.
+
+## 2.21.2
+
+### Patch Changes
+
+- 11470c7: Allow local feature flag evaluation from a shared definition cache without a personal API key when local evaluation is enabled.
+
+## 2.21.1
+
+### Patch Changes
+
+- fb21f39: Retry feature flag requests that fail with a DNS or TLS transport error, instead of only timeouts, EOF, and connection resets
+
+## 2.21.0
+
+### Minor Changes
+
+- 8c11301: Add `projectToken` to `PostHogConfig` and `PostHogAndroidConfig` and deprecate `apiKey` (Kotlin subclasses calling `super(apiKey = ...)` must switch to `projectToken =`)
+
+## 2.20.2
+
+### Patch Changes
+
+- 4c562de: Require Okio 3.11.0 or later to prevent corrupt gzip request bodies when Android's JNI layer copies compression buffers. This includes the upstream DeflaterSink fix and retains the Kotlin 2.0 compatibility target. Applications overriding transitive dependencies should allow the updated Okio version.
+
+## 2.20.1
+
+### Patch Changes
+
+- 84ef634: fix(flags): interpret date-only and naive date conditions, and relative date lookbacks, in UTC during local evaluation instead of the JVM default timezone
+
+## 2.20.0
+
+### Minor Changes
+
+- 7d65bb3: feat(server): allow overriding the `$identify` event timestamp with `identify(distinctId, userProperties, userPropertiesSetOnce, timestamp)`
+
+## 2.19.0
+
+### Minor Changes
+
+- 39c2485: Add `only(PostHogFeatureFlagFilter)` to the `evaluateFlags()` snapshot in `posthog-server`. The filter combines flag keys and evaluation runtimes (`"all"`, `"client"` or `"server"`, as reported by `/local_evaluation`), so `snapshot.only(PostHogFeatureFlagFilter(evaluationRuntimes = setOf("client", "all")))` is the set of flags to forward to a browser. A flag that falls back to `/flags` keeps the runtime of its local definition. A flag with an unknown runtime (no local definition, or a definition that does not report the field) never matches a runtime criterion, because `/flags` does not report the runtime. Note that `/flags` treats this SDK as a server runtime and leaves `"client"` flags out of its response, so a `"client"` flag that does not resolve locally, for example because a person property is missing, is absent from the snapshot.
+
+## 2.18.1
+
+### Patch Changes
+
+- 584fa32: fix: keep the local-evaluation ETag in step with the shared flag definition cache
+  
+  A `PostHogFlagDefinitionCacheProvider` that could not store definitions left the SDK instance on an
+  advanced ETag, so every later poll returned 304 with nothing to publish and each follower instance
+  kept the old definitions until a flag changed. The ETag now moves forward only when the definitions
+  reached the cache, an instance that fell back to the API on an empty cache no longer keeps the ETag,
+  and an instance that fetches definitions rewrites them when the cache reports the key is gone.
+
+## 2.18.0
+
+### Minor Changes
+
+- 1a34c72: Attach `$recording_status` and `$sdk_debug_*` replay properties to captured events.
+  
+  `PostHogQueueInterface` gains `size` and `PostHogSessionReplayHandler` gains `debugProperties()`; custom implementations of these internal interfaces must add them.
+
+## 2.17.1
+
+### Patch Changes
+
+- 0bd9042: Retain `property_matching_version` in local-evaluation definitions and shared caches. Server-side local evaluation now uses explicit boolean matching for version 2, preserves legacy matching for missing/1, and keeps one definition snapshot through group, cohort, and dependency evaluation and version-only refreshes. In-flight remote evaluations retain their response errors and request metadata when definitions refresh, without repopulating the new result cache. Unchanged provider polls and HTTP 200 definition responses retain cached remote results; changes to definitions or matching version still invalidate them.
+
+## 2.17.0
+
+### Minor Changes
+
+- 853ec7d: Add the internal `persistOptOut` config so a wrapper SDK that owns consent can stop a persisted opt-out from overriding the value it passes to setup.
+
+## 2.16.1
+
+### Patch Changes
+
+- 5e3267b: Add `PostHogAndroid.capturePushNotificationOpened(intent)` to capture `$push_notification_opened` for a launch intent the SDK was installed too late to read. In the published test fixtures, `PostHogFake.optOut()` and `optIn()` now change what `isOptOut()` returns, where they were previously no-ops.
+
+## 2.16.0
+
+### Minor Changes
+
+- 7e6bbc5: Add `captureUncaughtExceptions`: opt in to capturing uncaught JVM exceptions as error tracking events, with a best-effort flush before the process exits. The SDK's flush timer is now a daemon thread and no longer keeps a finished JVM alive until `close()`.
+
+## 2.15.7
+
+### Patch Changes
+
+- 02172d5: Match local feature flag string operators using the flags service's boolean coercion, JSON stringification, and case rules.
+
+## 2.15.6
+
+### Patch Changes
+
+- 8ef048b: Align local `is_set` and `is_not_set` evaluation with partial property context.
+
+## 2.15.5
+
+### Patch Changes
+
+- cd99553: Bound repeated remote probes for missing flag keys until local definitions refresh.
+
+## 2.15.4
+
+### Patch Changes
+
+- 954bff7: Return an empty server flag snapshot when evaluation receives an explicit empty key scope.
+
+## 2.15.3
+
+### Patch Changes
+
+- 35969a5: Keep built server options unchanged when their builders are reused.
+
+## 2.15.2
+
+### Patch Changes
+
+- 7c203ff: Preserve existing group properties when adding bulk evaluate-flags options.
+
+## 2.15.1
+
+### Patch Changes
+
+- ad23727: Respect network availability and retry pauses during explicit queue flushes while allowing shutdown to retry pending events immediately.
+
+## 2.15.0
+
+### Minor Changes
+
+- f995305: fix(server): remotely evaluate requested flags missing from local definitions
+
+  Scoped `evaluateFlags` calls now fall back to `/flags` when a requested key is absent from the
+  currently loaded local definitions, allowing newly created or stale keys to resolve remotely. The
+  fallback forwards the caller's original `flagKeys` scope while locally resolved values remain
+  authoritative when the response is merged. When a clean remote response also omits the key, later
+  calls suppress that key's fallback until the next successful definitions refresh, bounding deleted
+  keys and typos to one clean probe per refresh interval. Failed, quota-limited, or computation-error
+  responses do not establish suppression. This reverses the 2.12.0 behavior where such a key was absent
+  from the snapshot and forced no request.
+
+## 2.14.2
+
+### Patch Changes
+
+- 8773f4d: Fix: `close()` now flushes pending events before tearing down the queue, so events captured shortly before shutdown are no longer left stranded until the SDK is re-initialized. Also fixes `PostHogMemoryQueue.flush()` (used by `posthog-server`) to dispatch on the queue's executor instead of running synchronously on the caller's thread, so it can no longer race ahead of an in-flight `add()` and see an empty queue.
+
+## 2.14.1
+
+### Patch Changes
+
+- 34e90b5: Fix `beforeSend` hook chaining so each hook receives the previous hook's output.
+
+## 2.14.0
+
+### Minor Changes
+
+- 4fd466a: Expose the error-tracking configuration surface on the server SDK:
+
+  - `PostHogConfig.inAppIncludes` / `inAppExcludes` control the `in_app` classification of captured stack-trace frames (prefix match on the class name; excludes always win). `inAppExcludes` defaults to the new `PostHogConfig.DEFAULT_IN_APP_EXCLUDES` — a list of common JVM/framework prefixes (JDK, Kotlin, Spring, Netty, servlet containers, HTTP clients, the PostHog SDK) — so zero-config users get a sensible your-code vs framework split. Assigning your own list replaces the defaults.
+  - Both are available on the config `Builder` (`inAppIncludes(...)`, `inAppExcludes(...)`), which copies the list you pass so a later mutation of your own list cannot reach the built config. `DEFAULT_IN_APP_EXCLUDES` is unmodifiable: it is a `@JvmField` shared by every config that does not override it, and a Kotlin `List` is only read-only by convention, so a Java caller could otherwise `set()` an element and change the default for the whole process.
+  - New `captureException(exception, distinctId, options)` / `captureException(exception, options)` overloads accept `PostHogCaptureOptions` with the same merging semantics as `capture(..., options)`: custom properties, `$groups`, timestamp, and feature-flag enrichment via a pre-evaluated `flags` snapshot or `appendFeatureFlags`. Reserved exception properties (e.g. `$exception_level`, `$exception_fingerprint`) can be overridden through options properties. `$exception` events do not perform person updates — they are ingested by a separate error-tracking pipeline with no ordering guarantee against the person pipeline, so `$set`/`$set_once` are dropped server-side and are not sent; `options.userProperties` is used only as person-property input for `appendFeatureFlags` flag evaluation. Request-context distinct-id resolution, personless fallback and the `errorTrackingConfig.ignoredExceptionTypes` prefilter behave exactly like the existing `captureException` overloads — all overloads share one pre-capture route in core, and flag enrichment now runs only after the opt-out and ignore-list gates pass, so a suppressed or opted-out capture never fires a `/flags` request. Java callers that passed an explicit untyped `null` as the third argument of `captureException` need to cast it (`(Map<String, Object>) null`), since that call now matches both the properties and the options overload.
+
+### Patch Changes
+
+- 4fd466a: `PostHogStateless` now builds every `$exception` event through a single internal route
+  (`captureExceptionEvent`), which `captureExceptionStateless` delegates to. The route owns the
+  `errorTrackingConfig.ignoredExceptionTypes` prefilter, the coerce-then-merge property order and the
+  personless distinct-id fallback, and it can carry the event fields `captureExceptionStateless`
+  cannot express (groups, an explicit timestamp), so SDK layers that need those no longer have to
+  re-implement the pre-capture steps and drift from the guarded path. Caller properties are supplied
+  as a provider that runs only after the enabled/opt-out and ignore-list gates pass, so expensive
+  enrichment is never computed for an event that is about to be dropped. `$exception` events carry no
+  person properties: they are ingested by a separate error-tracking pipeline with no ordering
+  guarantee against the person pipeline, so `$set`/`$set_once` are dropped server-side. Capture
+  behavior is unchanged; the addition is internal (`@PostHogInternal`) and visible only because of
+  the multi-module architecture.
+
 ## 2.13.0
 
 ### Minor Changes

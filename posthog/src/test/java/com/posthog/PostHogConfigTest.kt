@@ -8,7 +8,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 internal class PostHogConfigTest {
-    private val config = PostHogConfig(API_KEY)
+    private val config = PostHogConfig(PROJECT_TOKEN)
 
     @Test
     fun `host is set app posthog com by default`() {
@@ -17,15 +17,15 @@ internal class PostHogConfigTest {
 
     @Test
     fun `trims whitespace-sensitive config values`() {
-        val config = PostHogConfig(" \n$API_KEY\t ", " \nhttps://eu.i.posthog.com/\t ")
+        val config = PostHogConfig(" \n$PROJECT_TOKEN\t ", " \nhttps://eu.i.posthog.com/\t ")
 
-        assertEquals(API_KEY, config.apiKey)
+        assertEquals(PROJECT_TOKEN, config.projectToken)
         assertEquals("https://eu.i.posthog.com/", config.host)
     }
 
     @Test
     fun `defaults a blank host after trimming whitespace`() {
-        val config = PostHogConfig(API_KEY, " \n\t ")
+        val config = PostHogConfig(PROJECT_TOKEN, " \n\t ")
 
         assertEquals(PostHogConfig.DEFAULT_HOST, config.host)
     }
@@ -41,8 +41,18 @@ internal class PostHogConfigTest {
     }
 
     @Test
+    fun `disableGeoIp is disabled by default`() {
+        assertFalse(config.disableGeoIp)
+    }
+
+    @Test
     fun `beforeSendList is empty by default`() {
         assertTrue(config.beforeSendList.isEmpty())
+    }
+
+    @Test
+    fun `surveys is enabled by default`() {
+        assertTrue(config.surveys)
     }
 
     @Test
@@ -103,11 +113,6 @@ internal class PostHogConfigTest {
         tracingHeaders.add("other.example.com")
 
         assertEquals(listOf("api.example.com"), config.tracingHeaders)
-    }
-
-    @Test
-    fun `onFeatureFlags is not set by default`() {
-        assertNull(config.onFeatureFlags)
     }
 
     @Test

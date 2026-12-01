@@ -3,18 +3,48 @@ package com.posthog.server
 /**
  * Java-friendly options builder for [PostHogInterface.evaluateFlags].
  *
- * Kotlin callers should prefer named arguments on the method itself.
+ * Kotlin callers may use named arguments on the method itself for the other fields, but
+ * [personPropertyKeysKnownAbsent], [groupPropertyKeysKnownAbsent] and [deviceId] are only available
+ * through these options.
  *
  * @property groups Groups for group-based flags, keyed by group type.
  * @property personProperties Person properties to use for flag evaluation.
  * @property groupProperties Group properties to use for flag evaluation, keyed by group type.
  * @property flagKeys Optional list of flag keys to evaluate, scoping both local evaluation and the
- *   remote request. When null, all matching flags are evaluated. Keys with no local definition
- *   never force a request on their own: they are absent from the snapshot, unless an unresolved
- *   flag already requires the `/flags` call, which then also fills them.
+ *   remote request. When null, all matching flags are evaluated. An empty list returns an empty
+ *   snapshot without consulting caches, local definitions, or `/flags`. Keys with no local
+ *   definition are included in the `/flags` fallback. After a clean response also omits a key, later calls suppress
+ *   its fallback until the next successful definitions refresh, bounding deleted keys and typos to
+ *   at most one clean probe per refresh interval.
  * @property onlyEvaluateLocally Whether the snapshot must hold exactly what local evaluation
  *   resolved: no `/flags` fallback, no cached remote values, unresolved flags absent.
  * @property disableGeoip Whether to send `geoip_disable=true` during remote evaluation.
+ * @property personPropertyKeysKnownAbsent Person property keys the caller knows are absent for
+ *   this evaluation. A listed key is absent even when [personProperties] holds a value for it, or
+ *   when the SDK would add one itself, such as `distinct_id`. A listed key applies only to filters
+ *   of type `person`, never to other filter types such as `person_metadata`. Local evaluation
+ *   resolves such a filter on a listed key without remote fallback: `is_not_set`, `is_not`, `not_icontains`,
+ *   `not_starts_with`, `not_ends_with` and `not_regex` match, and every other supported operator
+ *   does not. A filter that local evaluation does not support still falls back to `/flags`. Keys
+ *   starting with `__posthog_person_metadata__` never resolve a filter locally and are sent to
+ *   `/flags` unchanged, where they are ignored. The keys are sent to `/flags` when the
+ *   evaluation falls back to it. At most 1000 keys, counting duplicates, and no null keys. Over the
+ *   limit or with a null key the SDK logs a warning, evaluates nothing and sends no request: the
+ *   snapshot or flag lookup returns its unavailable result (empty snapshot, default value, or null).
+ *   Lists are never truncated.
+ * @property groupPropertyKeysKnownAbsent Group property keys the caller knows are absent for this
+ *   evaluation, keyed by group type. A key applies only to filters of type `group` in flags
+ *   aggregated on its own group type and wins over any value in [groupProperties] for that type. Otherwise this follows [personPropertyKeysKnownAbsent],
+ *   with the limit of 1000 keys applying to each group type. A null group type is rejected like a null key.
+ * @property deviceId Device ID for flags that bucket on the device instead of the distinct ID
+ *   (`bucketing_identifier` set to `device_id`). When null or blank, a non-blank string
+ *   `$device_id` person property is used instead. Without either, local evaluation of a
+ *   device-bucketed flag is inconclusive with `missing_context` for each person condition whose
+ *   filters match, whatever its rollout or variants, and for a holdout above 0%. A non-blank value is sent to `/flags` as `$device_id`
+ *   when the evaluation falls back to it.
+ *
+ * Known-absent keys are not available on [PostHogCaptureOptions]; evaluate a snapshot with these
+ * options and pass it to `capture` instead.
  */
 public class PostHogEvaluateFlagsOptions private constructor(
     public val groups: Map<String, String>?,
@@ -23,6 +53,9 @@ public class PostHogEvaluateFlagsOptions private constructor(
     public val flagKeys: List<String>?,
     public val onlyEvaluateLocally: Boolean,
     public val disableGeoip: Boolean,
+    public val personPropertyKeysKnownAbsent: List<String>?,
+    public val groupPropertyKeysKnownAbsent: Map<String, List<String>>?,
+    public val deviceId: String?,
 ) {
     /**
      * Mutable builder for [PostHogEvaluateFlagsOptions].
@@ -45,6 +78,15 @@ public class PostHogEvaluateFlagsOptions private constructor(
 
         /** Whether to disable GeoIP property lookup for the remote evaluation request. */
         public var disableGeoip: Boolean = false
+
+        /** Person property keys known to be absent for this evaluation. */
+        public var personPropertyKeysKnownAbsent: MutableList<String>? = null
+
+        /** Group property keys known to be absent for this evaluation, keyed by group type. */
+        public var groupPropertyKeysKnownAbsent: MutableMap<String, MutableList<String>>? = null
+
+        /** Device ID for device-bucketed flags. */
+        public var deviceId: String? = null
 
         /**
          * Adds a single group for group-based flag evaluation.
@@ -123,7 +165,7 @@ public class PostHogEvaluateFlagsOptions private constructor(
          * @return This builder.
          */
         public fun groupProperties(groupProperties: Map<String, Map<String, Any?>>): Builder {
-            this.groupProperties = this.groupProperties.putBuilderValues(groupProperties)
+            this.groupProperties = this.groupProperties.mergeBuilderGroupProperties(groupProperties)
             return this
         }
 
@@ -133,7 +175,8 @@ public class PostHogEvaluateFlagsOptions private constructor(
          * This scopes what the server computes; the snapshot's `only(...)` helper, by contrast,
          * filters in memory.
          *
-         * @param flagKeys Feature flag keys to request.
+         * @param flagKeys Feature flag keys to request. An empty list returns an empty snapshot
+         *   without performing evaluation work.
          * @return This builder.
          */
         public fun flagKeys(flagKeys: List<String>): Builder {
@@ -164,18 +207,70 @@ public class PostHogEvaluateFlagsOptions private constructor(
         }
 
         /**
+         * Appends person property keys known to be absent for this evaluation. A listed key is
+         * treated as absent even when [personProperties] holds a value for it.
+         *
+         * @param keys Person property keys. Duplicates count toward the limit of 1000.
+         * @return This builder.
+         */
+        public fun personPropertyKeysKnownAbsent(keys: Collection<String>): Builder {
+            this.personPropertyKeysKnownAbsent = this.personPropertyKeysKnownAbsent.addBuilderValues(keys)
+            return this
+        }
+
+        /**
+         * Appends group property keys known to be absent for one group type in this evaluation.
+         *
+         * @param groupType Group type, for example `company`.
+         * @param keys Group property keys. Duplicates count toward the limit of 1000 per group type.
+         * @return This builder.
+         */
+        public fun groupPropertyKeysKnownAbsent(
+            groupType: String,
+            keys: Collection<String>,
+        ): Builder {
+            this.groupPropertyKeysKnownAbsent = this.groupPropertyKeysKnownAbsent.addBuilderGroupKeys(groupType, keys)
+            return this
+        }
+
+        /**
+         * Appends group property keys known to be absent for this evaluation, keyed by group type.
+         *
+         * @param keys Group property keys to merge, keyed by group type.
+         * @return This builder.
+         */
+        public fun groupPropertyKeysKnownAbsent(keys: Map<String, Collection<String>>): Builder {
+            keys.forEach { (groupType, groupKeys) -> groupPropertyKeysKnownAbsent(groupType, groupKeys) }
+            return this
+        }
+
+        /**
+         * Sets the device ID for flags that bucket on the device instead of the distinct ID.
+         *
+         * @param deviceId Device ID, or null to use the `$device_id` person property.
+         * @return This builder.
+         */
+        public fun deviceId(deviceId: String?): Builder {
+            this.deviceId = deviceId
+            return this
+        }
+
+        /**
          * Builds an immutable [PostHogEvaluateFlagsOptions] instance.
          *
          * @return Evaluate-flags options containing the accumulated values.
          */
         public fun build(): PostHogEvaluateFlagsOptions =
             PostHogEvaluateFlagsOptions(
-                groups,
-                personProperties,
-                groupProperties,
-                flagKeys,
+                groups.toBuilderMapSnapshot(),
+                personProperties.toBuilderMapSnapshot(),
+                groupProperties.toBuilderGroupPropertiesSnapshot(),
+                flagKeys.toBuilderListSnapshot(),
                 onlyEvaluateLocally,
                 disableGeoip,
+                personPropertyKeysKnownAbsent.toBuilderListSnapshot(),
+                groupPropertyKeysKnownAbsent.toBuilderGroupKeysSnapshot(),
+                deviceId,
             )
     }
 

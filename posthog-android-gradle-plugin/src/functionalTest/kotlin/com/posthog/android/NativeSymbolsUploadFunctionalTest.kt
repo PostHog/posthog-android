@@ -60,6 +60,9 @@ internal class NativeSymbolsUploadFunctionalTest(
     private fun setUpProject(
         uploadNativeSymbols: Boolean,
         includeNativeSymbolSources: Boolean = false,
+        minifyEnabled: Boolean = false,
+        skipOnConflict: Boolean? = null,
+        force: Boolean? = null,
     ): File {
         val fakeCliLog = File(projectDir.root, "fake-cli-args.txt")
         val fakeCli = File(projectDir.root, "fake-posthog-cli")
@@ -102,6 +105,36 @@ internal class NativeSymbolsUploadFunctionalTest(
         File(app, "src/main/jniLibs/arm64-v8a").mkdirs()
         File(app, "src/main/jniLibs/arm64-v8a/libfake.so").writeBytes(byteArrayOf(0x7f, 0x45, 0x4c, 0x46))
 
+        var minifyBlock = ""
+        if (minifyEnabled) {
+            // A kept-but-obfuscated class makes R8 write a non-empty mapping, so the
+            // mapping upload task has something to run on.
+            File(app, "src/main/java/com/posthog/test").mkdirs()
+            File(app, "src/main/java/com/posthog/test/Placeholder.java").writeText(
+                """
+                package com.posthog.test;
+
+                public class Placeholder {
+                    public static String tag() {
+                        return "placeholder";
+                    }
+                }
+                """.trimIndent(),
+            )
+            File(app, "proguard-rules.pro").writeText(
+                "-keep,allowobfuscation class com.posthog.test.** { *; }\n",
+            )
+            minifyBlock =
+                """
+                |    buildTypes {
+                |        release {
+                |            minifyEnabled true
+                |            proguardFiles 'proguard-rules.pro'
+                |        }
+                |    }
+                """.trimMargin()
+        }
+
         File(app, "build.gradle").writeText(
             """
             apply plugin: 'com.android.application'
@@ -115,11 +148,14 @@ internal class NativeSymbolsUploadFunctionalTest(
                     versionCode 1
                     versionName '1.0'
                 }
+            $minifyBlock
             }
 
             posthog {
                 uploadNativeSymbols = $uploadNativeSymbols
                 includeNativeSymbolSources = $includeNativeSymbolSources
+                ${skipOnConflict?.let { "skipOnConflict = $it" }.orEmpty()}
+                ${force?.let { "force = $it" }.orEmpty()}
             }
 
             tasks.withType(com.posthog.android.PostHogCliExecTask).configureEach {
@@ -148,9 +184,133 @@ internal class NativeSymbolsUploadFunctionalTest(
         val cliArgs = fakeCliLog.readText()
         assertTrue(cliArgs.contains("symbol-sets upload --directory"), "got: $cliArgs")
         assertTrue(cliArgs.contains("--include-source"), "got: $cliArgs")
+        assertFalse(cliArgs.contains("--skip-on-conflict"), "got: $cliArgs")
+        assertFalse(cliArgs.contains("--force"), "got: $cliArgs")
         val directory = cliArgs.substringAfter("--directory ").trim().split(" ").first()
         val mergedLibs = File(directory).walkTopDown().filter { it.extension == "so" }.toList()
         assertTrue(mergedLibs.any { it.name == "libfake.so" }, "merged dir $directory had: $mergedLibs")
+    }
+
+    @Test
+    fun `symbol uploads forward skip on conflict`() {
+        val fakeCliLog =
+            setUpProject(
+                uploadNativeSymbols = false,
+                includeNativeSymbolSources = true,
+                minifyEnabled = true,
+                skipOnConflict = true,
+            )
+
+        val result =
+            runner(":app:uploadPostHogNativeSymbolsRelease", ":app:uploadPostHogProguardMappingsRelease").build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogNativeSymbolsRelease")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
+        val invocations = fakeCliLog.readLines()
+        assertEquals(2, invocations.size, "got: $invocations")
+        assertTrue(invocations.single { it.startsWith("symbol-sets upload") }.contains("--include-source"))
+        assertTrue(invocations.all { it.contains("--skip-on-conflict") }, "got: $invocations")
+        assertFalse(invocations.any { it.contains("--force") }, "got: $invocations")
+    }
+
+    @Test
+    fun `symbol uploads forward force`() {
+        val fakeCliLog = setUpProject(uploadNativeSymbols = false, minifyEnabled = true, force = true)
+
+        val result =
+            runner(":app:uploadPostHogNativeSymbolsRelease", ":app:uploadPostHogProguardMappingsRelease").build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogNativeSymbolsRelease")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
+        val invocations = fakeCliLog.readLines()
+        assertEquals(2, invocations.size, "got: $invocations")
+        assertTrue(invocations.all { it.contains("--force") }, "got: $invocations")
+        assertFalse(invocations.any { it.contains("--skip-on-conflict") }, "got: $invocations")
+    }
+
+    @Test
+    fun `native symbol upload task properties can override the extension`() {
+        val fakeCliLog = setUpProject(uploadNativeSymbols = false, skipOnConflict = true)
+        File(projectDir.root, "app/build.gradle").appendText(
+            """
+
+            tasks.withType(com.posthog.android.PostHogUploadNativeSymbolsTask).configureEach {
+                skipOnConflict = false
+                force = true
+            }
+            """.trimIndent(),
+        )
+
+        val result = runner(":app:uploadPostHogNativeSymbolsRelease").build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogNativeSymbolsRelease")?.outcome)
+        val cliArgs = fakeCliLog.readText()
+        assertTrue(cliArgs.contains("--force"), "got: $cliArgs")
+        assertFalse(cliArgs.contains("--skip-on-conflict"), "got: $cliArgs")
+    }
+
+    @Test
+    fun `native symbol uploads reject conflicting flags`() {
+        val fakeCliLog = setUpProject(uploadNativeSymbols = false, skipOnConflict = true, force = true)
+
+        val result = runner(":app:uploadPostHogNativeSymbolsRelease").buildAndFail()
+
+        assertEquals(TaskOutcome.FAILED, result.task(":app:uploadPostHogNativeSymbolsRelease")?.outcome)
+        assertTrue(result.output.contains("skipOnConflict and force cannot both be set"), result.output)
+        assertFalse(fakeCliLog.exists(), "the CLI must not run with conflicting flags")
+    }
+
+    @Test
+    fun `symbol uploads keep conflict options off by default`() {
+        val fakeCliLog = setUpProject(uploadNativeSymbols = false, minifyEnabled = true)
+
+        val result =
+            runner(":app:uploadPostHogNativeSymbolsRelease", ":app:uploadPostHogProguardMappingsRelease").build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogNativeSymbolsRelease")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
+        val invocations = fakeCliLog.readLines()
+        assertEquals(2, invocations.size, "got: $invocations")
+        assertFalse(invocations.any { it.contains("--skip-on-conflict") || it.contains("--force") }, "got: $invocations")
+    }
+
+    @Test
+    fun `proguard task overrides do not change native upload conflict options`() {
+        val fakeCliLog = setUpProject(uploadNativeSymbols = false, minifyEnabled = true, skipOnConflict = true)
+        File(projectDir.root, "app/build.gradle").appendText(
+            """
+
+            tasks.withType(com.posthog.android.PostHogUploadProguardMappingsTask).configureEach {
+                skipOnConflict = false
+                force = true
+            }
+            """.trimIndent(),
+        )
+
+        val result =
+            runner(":app:uploadPostHogNativeSymbolsRelease", ":app:uploadPostHogProguardMappingsRelease").build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogNativeSymbolsRelease")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, result.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
+        val invocations = fakeCliLog.readLines()
+        val nativeArgs = invocations.single { it.startsWith("symbol-sets upload") }
+        val proguardArgs = invocations.single { it.startsWith("exp proguard upload") }
+        assertTrue(nativeArgs.contains("--skip-on-conflict"), "got: $nativeArgs")
+        assertFalse(nativeArgs.contains("--force"), "got: $nativeArgs")
+        assertTrue(proguardArgs.contains("--force"), "got: $proguardArgs")
+        assertFalse(proguardArgs.contains("--skip-on-conflict"), "got: $proguardArgs")
+    }
+
+    @Test
+    fun `proguard uploads reject conflicting extension options`() {
+        val fakeCliLog =
+            setUpProject(uploadNativeSymbols = false, minifyEnabled = true, skipOnConflict = true, force = true)
+
+        val result = runner(":app:uploadPostHogProguardMappingsRelease").buildAndFail()
+
+        assertEquals(TaskOutcome.FAILED, result.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
+        assertTrue(result.output.contains("skipOnConflict and force cannot both be set"), result.output)
+        assertFalse(fakeCliLog.exists(), "the CLI must not run with conflicting flags")
     }
 
     @Test
@@ -202,7 +362,7 @@ internal class NativeSymbolsUploadFunctionalTest(
 
     @Test
     fun `supports the configuration cache on the hooked release path`() {
-        val fakeCliLog = setUpProject(uploadNativeSymbols = true)
+        val fakeCliLog = setUpProject(uploadNativeSymbols = true, skipOnConflict = true)
         // a non-cache warm-up stabilizes AGP's TestKit android.lock creation,
         // which can otherwise invalidate the first stored entry
         runner(":app:tasks").build()
@@ -218,7 +378,8 @@ internal class NativeSymbolsUploadFunctionalTest(
             ).build()
         assertTrue(first.output.contains("Configuration cache entry stored"), first.output)
         assertEquals(TaskOutcome.SUCCESS, first.task(":app:uploadPostHogNativeSymbolsRelease")?.outcome)
-        assertTrue(fakeCliLog.exists(), "the CLI must run for a successful hooked build")
+        assertEquals(1, fakeCliLog.readLines().size, "the CLI must run once for a successful hooked build")
+        File(projectDir.root, "app/src/main/jniLibs/arm64-v8a/libfake.so").appendBytes(byteArrayOf(1))
 
         val second =
             runner(
@@ -227,6 +388,9 @@ internal class NativeSymbolsUploadFunctionalTest(
                 "--configuration-cache-problems=fail",
             ).build()
         assertTrue(second.output.contains("Reusing configuration cache"), second.output)
+        assertEquals(TaskOutcome.SUCCESS, second.task(":app:uploadPostHogNativeSymbolsRelease")?.outcome)
+        assertEquals(2, fakeCliLog.readLines().size, "changed native libraries must upload on the reused configuration")
+        assertTrue(fakeCliLog.readLines().all { it.contains("--skip-on-conflict") }, fakeCliLog.readText())
     }
 
     @Test
@@ -234,5 +398,38 @@ internal class NativeSymbolsUploadFunctionalTest(
         setUpProject(uploadNativeSymbols = true)
         val scheduled = runner(":app:assembleDebug", "--dry-run").build()
         assertFalse(scheduled.output.contains(":app:uploadPostHogNativeSymbolsDebug"), scheduled.output)
+    }
+
+    @Test
+    fun `warns about the deprecated release mode on configuration-cache-reused builds`() {
+        val fakeCliLog = setUpProject(uploadNativeSymbols = false, minifyEnabled = true, skipOnConflict = true)
+        // a non-cache warm-up stabilizes AGP's TestKit android.lock creation,
+        // which can otherwise invalidate the first stored entry
+        runner(":app:tasks").build()
+
+        // --rerun-tasks on both runs keeps the cache key identical while forcing the upload task
+        // to execute on the reused entry, where a configuration-time warning cannot fire.
+        val arguments =
+            arrayOf(
+                ":app:uploadPostHogProguardMappingsRelease",
+                "--rerun-tasks",
+                "--configuration-cache",
+                "--configuration-cache-problems=fail",
+                "-Pposthog.releaseMode=event",
+            )
+        val warning = "is deprecated and ignored"
+
+        val first = runner(*arguments).build()
+        assertTrue(first.output.contains("Configuration cache entry stored"), first.output)
+        assertEquals(TaskOutcome.SUCCESS, first.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
+        assertTrue(first.output.contains(warning), first.output)
+
+        val second = runner(*arguments).build()
+        assertTrue(second.output.contains("Reusing configuration cache"), second.output)
+        assertEquals(TaskOutcome.SUCCESS, second.task(":app:uploadPostHogProguardMappingsRelease")?.outcome)
+        assertTrue(second.output.contains(warning), second.output)
+        val invocations = fakeCliLog.readLines()
+        assertEquals(2, invocations.size, "got: $invocations")
+        assertTrue(invocations.all { it.contains("--skip-on-conflict") }, "got: $invocations")
     }
 }

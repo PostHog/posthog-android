@@ -1,14 +1,17 @@
 package com.posthog.server
 
+import com.posthog.PostHogOnFeatureFlags
 import com.posthog.internal.PostHogFeatureFlagsInterface
 import com.posthog.server.internal.FeatureFlagError
 import com.posthog.server.internal.PostHogFeatureFlags
+import com.posthog.server.internal.PostHogMemoryQueue
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.spy
 import org.mockito.kotlin.verify
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -19,225 +22,307 @@ import kotlin.test.assertTrue
 
 @Suppress("DEPRECATION")
 internal class PostHogTest {
-    private fun createMockStateless(): PostHog {
-        return spy(PostHog())
+    private fun withClient(
+        flags: String = createEmptyFlagsResponse(),
+        configure: (PostHogConfig) -> Unit = {},
+        create: (PostHogConfig) -> PostHogInterface = { PostHog.with(it) },
+        block: (PostHogInterface, MockWebServer) -> Unit,
+    ) {
+        val server = MockWebServer()
+        server.dispatcher = CountingDispatcher({ MockResponse().setResponseCode(404) }, { jsonResponse(flags) })
+        server.start()
+        var client: PostHogInterface? = null
+        try {
+            val config = PostHogConfig(TEST_PROJECT_TOKEN, host = server.url("/").toString(), flushIntervalSeconds = 3600)
+            configure(config)
+            client = create(config)
+            block(client, server)
+        } finally {
+            try {
+                client?.close()
+            } finally {
+                server.shutdown()
+            }
+        }
     }
 
-    private fun createPostHogWithMock(mockInstance: PostHog): PostHog {
-        return mockInstance
+    private fun assertFlagRequest(server: MockWebServer) {
+        val request = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+        assertEquals("/flags/?v=2", request.path)
+        val body = com.google.gson.JsonParser.parseString(request.body.unGzip()).asJsonObject
+        assertEquals("user123", body["distinct_id"].asString)
+        assertEquals("org_123", body.getAsJsonObject("groups")["organization"].asString)
+        assertEquals("premium", body.getAsJsonObject("person_properties")["plan"].asString)
+        assertEquals("large", body.getAsJsonObject("group_properties").getAsJsonObject("organization")["size"].asString)
+    }
+
+    @Test
+    fun `public evaluation defers unsupported regex syntax and preserves local controls`() {
+        data class Case(val pattern: String, val input: String?, val localMatch: Boolean? = null)
+
+        val cases =
+            listOf(1000000, 1000000000).flatMap { count ->
+                listOf(
+                    Case("^a{0,$count}.$", "\r"),
+                    Case("^(?:a{0,$count}){1}.$", "\r"),
+                    Case("^a{0,$count}$", ""),
+                    Case("^(?:a{0,$count}){1}$", ""),
+                )
+            } +
+                listOf(
+                    Case("^(?:(?:a{0,1000}){1000}){1000}.$", "\r"),
+                    Case("^(?:(?:a{0,1000}){1000}){1000}$", ""),
+                    Case("^(?:a{2}){2}$", "aaaa"),
+                    Case("[\\b]", "\b"),
+                    Case("[\\b]", "abc"),
+                    Case("^a{0,1000}.$", "\r", true),
+                    Case("^(?:ab){2,3}.$", "abab\r", true),
+                    Case("^(?:(?:ab)){2,3}.$", "abab\r", true),
+                    Case("^a*.$", "\r", true),
+                    Case("^pro$", "free", false),
+                    Case("^pro$", null),
+                )
+        for (operator in listOf("regex", "not_regex")) {
+            for (case in cases) {
+                val patternJson = createTestConfig().serializer.gson.toJson(case.pattern)
+                val definition =
+                    """
+                    {"id":1,"key":"regex-flag","active":true,"filters":{"groups":[{
+                      "properties":[{"key":"value","value":$patternJson,"operator":"$operator","type":"person"}],
+                      "rollout_percentage":100
+                    }]}}
+                    """.trimIndent()
+                val server =
+                    createMockHttp(
+                        jsonResponse(createLocalEvaluationResponseFrom(definition)),
+                        jsonResponse(createFlagsResponse("regex-flag", variant = "remote-result")),
+                    )
+                val loaded = CountDownLatch(1)
+                val config =
+                    PostHogConfig(
+                        TEST_PROJECT_TOKEN,
+                        host = server.url("/").toString(),
+                        localEvaluation = true,
+                        personalApiKey = "test-personal-key",
+                        pollIntervalSeconds = 3600,
+                        sendFeatureFlagEvent = false,
+                        preloadFeatureFlags = false,
+                        onFeatureFlags = PostHogOnFeatureFlags { loaded.countDown() },
+                    )
+                val client = PostHog.with(config)
+                try {
+                    assertTrue(loaded.await(5, TimeUnit.SECONDS), "Definitions must finish loading")
+                    val props = case.input?.let { mapOf("value" to it) } ?: emptyMap()
+                    val label = "$operator $case"
+                    val local =
+                        client.evaluateFlags("user123", personProperties = props, onlyEvaluateLocally = true)
+                    assertEquals(if (case.localMatch == null) emptyList() else listOf("regex-flag"), local.keys, label)
+                    assertEquals(1, server.requestCount, "Local-only must not call /flags: $label")
+                    val expected =
+                        case.localMatch?.let { if (operator == "regex") it else !it } ?: "remote-result"
+                    assertEquals(expected, client.evaluateFlags("user123", personProperties = props).getFlag("regex-flag"), label)
+                    assertEquals(if (case.localMatch == null) 2 else 1, server.requestCount, label)
+                    assertTrue(server.takeRequest(5, TimeUnit.SECONDS)?.path?.contains("/local_evaluation") == true)
+                    if (case.localMatch == null) {
+                        val request = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+                        assertEquals("/flags/?v=2", request.path)
+                        val body = com.google.gson.JsonParser.parseString(request.body.unGzip()).asJsonObject
+                        assertEquals("user123", body["distinct_id"].asString)
+                        if (case.input != null) {
+                            assertEquals(case.input, body.getAsJsonObject("person_properties")["value"].asString)
+                        }
+                    }
+                } finally {
+                    client.close()
+                    server.shutdown()
+                }
+            }
+        }
     }
 
     @Test
     fun `setup creates PostHogStateless instance with core config`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
-        val postHog = PostHog()
-
-        postHog.setup(config)
-
-        // Verify that setup doesn't throw and the instance is configured
-        // The actual functionality is tested in PostHogStateless tests
+        withClient(create = { config -> PostHog().apply { setup(config) } }) { client, server ->
+            client.capture("user123", "setup-event")
+            client.flush()
+            val batch = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).parseBatch()
+            assertEquals("setup-event", batch.firstEvent?.get("event")?.asString)
+            assertEquals("posthog-server", batch.firstEventProperties()["\$lib"])
+        }
     }
 
     @Test
     fun `with companion method creates and sets up PostHog instance`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY, debug = true)
-
-        val postHogInterface = PostHog.with(config)
-
-        // Verify that we get a PostHogInterface back
-        assertEquals(PostHog::class, postHogInterface::class)
-
-        // The instance should be set up (we can't easily verify internal state,
-        // but the method should complete without throwing)
+        withClient(configure = { it.debug = true }) { client, server ->
+            assertEquals(PostHog::class, client::class)
+            client.capture("user123", "factory-event")
+            client.flush()
+            assertNotNull(assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).parseBatch().findEvent("factory-event"))
+        }
     }
 
     @Test
     fun `with companion method works with different config types`() {
-        val config =
-            PostHogConfig(
-                apiKey = "custom-key",
-                host = "https://custom.host.com",
-                debug = false,
-                flushAt = 5,
-            )
-
-        val postHogInterface = PostHog.with(config)
-
-        assertEquals(PostHog::class, postHogInterface::class)
+        withClient(configure = { it.flushAt = 2 }) { client, server ->
+            client.capture("user123", "first")
+            client.capture("user123", "second")
+            val batch = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).parseBatch()
+            assertEquals(listOf("first", "second"), batch.batch.map { it["event"].asString })
+        }
     }
 
     @Test
     fun `all methods work correctly after setup`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
-        val postHog = PostHog()
-
-        postHog.setup(config)
-
-        // These should all complete without throwing exceptions
-        postHog.identify("user123")
-        postHog.capture("user123", "test_event")
-        postHog.group("user123", "org", "test")
-        postHog.alias("user123", "alias")
-        postHog.flush()
-        postHog.debug(true)
-
-        // Feature flag methods should work
-        val featureEnabled = postHog.isFeatureEnabled("user123", "test_flag")
-        val featureFlag = postHog.getFeatureFlag("user123", "test_flag")
-        val flagPayload = postHog.getFeatureFlagPayload("user123", "test_flag")
-
-        // With no remote config, these should return defaults
-        assertFalse(featureEnabled)
-        assertNull(featureFlag)
-        assertNull(flagPayload)
-
-        postHog.close()
+        withClient { client, server ->
+            client.identify("user123", mapOf("plan" to "premium"))
+            client.capture("user123", "test_event")
+            client.group("user123", "org", "test")
+            client.alias("user123", "alias")
+            client.flush()
+            val batch = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).parseBatch()
+            assertEquals(listOf("\$identify", "test_event", "\$groupidentify", "\$create_alias"), batch.batch.map { it["event"].asString })
+            assertTrue(batch.batch.all { it["distinct_id"].asString == "user123" })
+            assertEquals("alias", batch.eventProperties("\$create_alias")["alias"])
+            assertEquals("test", batch.eventProperties("\$groupidentify")["\$group_key"])
+            assertFalse(client.isFeatureEnabled("user123", "missing"))
+            assertNull(client.getFeatureFlag("user123", "missing"))
+            assertNull(client.getFeatureFlagPayload("user123", "missing"))
+        }
     }
 
     @Test
     fun `capture with timestamp passes timestamp through`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
-        val postHog = PostHog()
-        postHog.setup(config)
+        withClient { client, server ->
+            client.capture("user123", "test_event", properties = mapOf("key" to "value"), timestamp = java.util.Date(1234567890L))
+            client.flush()
+            val batch = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).parseBatch()
+            assertEquals("1970-01-15T06:56:07.890Z", batch.firstEvent?.get("timestamp")?.asString)
+            assertEquals("value", batch.firstEventProperties()["key"])
+        }
+    }
 
-        val timestamp = java.util.Date(1234567890L)
-
-        // Should not throw
-        postHog.capture(
-            distinctId = "user123",
-            event = "test_event",
-            properties = mapOf("key" to "value"),
-            timestamp = timestamp,
-        )
-
-        postHog.close()
+    @Test
+    fun `identify with timestamp passes timestamp through`() {
+        withClient { client, server ->
+            client.identify("user123", mapOf("name" to "Ada"), null, java.util.Date(1234567890L))
+            client.flush()
+            val batch = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).parseBatch()
+            assertEquals("\$identify", batch.firstEvent?.get("event")?.asString)
+            assertEquals("1970-01-15T06:56:07.890Z", batch.firstEvent?.get("timestamp")?.asString)
+            assertEquals(mapOf("name" to "Ada"), batch.firstEventProperties()["\$set"])
+        }
     }
 
     @Test
     fun `capture with PostHogCaptureOptions works correctly`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
-        val postHog = PostHog()
-        postHog.setup(config)
-
-        val options =
-            PostHogCaptureOptions.builder()
-                .property("page", "home")
-                .userProperty("plan", "premium")
-                .build()
-
-        // Should not throw
-        postHog.capture("user123", "page_view", options)
-
-        postHog.close()
+        withClient { client, server ->
+            val options =
+                PostHogCaptureOptions.builder()
+                    .property("page", "home")
+                    .userProperty("plan", "premium")
+                    .userPropertySetOnce("signup", "docs")
+                    .group("organization", "org_123")
+                    .timestamp(1234567890L)
+                    .build()
+            client.capture("user123", "page_view", options)
+            client.flush()
+            val batch = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).parseBatch()
+            assertEquals("page_view", batch.firstEvent?.get("event")?.asString)
+            assertEquals("user123", batch.firstEvent?.get("distinct_id")?.asString)
+            assertEquals("1970-01-15T06:56:07.890Z", batch.firstEvent?.get("timestamp")?.asString)
+            val props = batch.firstEventProperties()
+            assertEquals("home", props["page"])
+            assertEquals(mapOf("plan" to "premium"), props["\$set"])
+            assertEquals(mapOf("signup" to "docs"), props["\$set_once"])
+            assertEquals(mapOf("organization" to "org_123"), props["\$groups"])
+        }
     }
 
     @Test
     fun `isFeatureEnabled with PostHogFeatureFlagOptions works correctly`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
-        val postHog = PostHog()
-        postHog.setup(config)
-
-        val options =
-            PostHogFeatureFlagOptions.builder()
-                .defaultValue(true)
-                .group("organization", "org_123")
-                .personProperty("plan", "premium")
-                .groupProperty("org_123", "size", "large")
-                .build()
-
-        val result = postHog.isFeatureEnabled("user123", "feature_key", options)
-
-        // Result depends on whether feature flags are loaded, but should not throw
-        assertNotNull(result)
-
-        postHog.close()
+        withClient { client, server ->
+            val options =
+                PostHogFeatureFlagOptions.builder()
+                    .defaultValue(true)
+                    .group("organization", "org_123")
+                    .personProperty("plan", "premium")
+                    .groupProperty("organization", "size", "large")
+                    .build()
+            assertTrue(client.isFeatureEnabled("user123", "feature_key", options))
+            assertFlagRequest(server)
+        }
     }
 
     @Test
     fun `getFeatureFlag with PostHogFeatureFlagOptions works correctly`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
-        val postHog = PostHog()
-        postHog.setup(config)
-
-        val options =
-            PostHogFeatureFlagOptions.builder()
-                .defaultValue("default")
-                .group("organization", "org_123")
-                .personProperty("plan", "premium")
-                .groupProperty("org_123", "size", "large")
-                .build()
-
-        // Should not throw
-        postHog.getFeatureFlag("user123", "feature_key", options)
-
-        postHog.close()
+        withClient(flags = createFlagsResponse("feature_key", variant = "blue")) { client, server ->
+            val options =
+                PostHogFeatureFlagOptions.builder()
+                    .defaultValue("default")
+                    .group("organization", "org_123")
+                    .personProperty("plan", "premium")
+                    .groupProperty("organization", "size", "large")
+                    .build()
+            assertEquals("blue", client.getFeatureFlag("user123", "feature_key", options))
+            assertEquals("default", client.getFeatureFlag("user123", "missing", options))
+            assertFlagRequest(server)
+        }
     }
 
     @Test
     fun `getFeatureFlagPayload with PostHogFeatureFlagOptions works correctly`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
-        val postHog = PostHog()
-        postHog.setup(config)
-
-        val options =
-            PostHogFeatureFlagOptions.builder()
-                .defaultValue(null)
-                .group("organization", "org_123")
-                .personProperty("plan", "premium")
-                .groupProperty("org_123", "size", "large")
-                .build()
-
-        // Should not throw
-        postHog.getFeatureFlagPayload("user123", "feature_key", options)
-
-        postHog.close()
+        withClient(flags = createFlagsResponse("feature_key", payload = "42")) { client, server ->
+            val options =
+                PostHogFeatureFlagOptions.builder()
+                    .defaultValue("fallback")
+                    .group("organization", "org_123")
+                    .personProperty("plan", "premium")
+                    .groupProperty("organization", "size", "large")
+                    .build()
+            assertEquals("42", client.getFeatureFlagPayload("user123", "feature_key", options))
+            assertEquals("fallback", client.getFeatureFlagPayload("user123", "missing", options))
+            assertFlagRequest(server)
+        }
     }
 
     @Test
     fun `getFeatureFlagResult works correctly`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
-        val postHog = PostHog()
-        postHog.setup(config)
-
-        // With no remote config, should return null
-        val result = postHog.getFeatureFlagResult("user123", "test_flag")
-        assertNull(result)
-
-        postHog.close()
+        withClient(flags = createFlagsResponse("test_flag", variant = "blue", payload = "42")) { client, _ ->
+            val result = assertNotNull(client.getFeatureFlagResult("user123", "test_flag"))
+            assertEquals("test_flag", result.key)
+            assertTrue(result.enabled)
+            assertEquals("blue", result.variant)
+            assertEquals("42", result.payload)
+            assertNull(client.getFeatureFlagResult("user123", "missing"))
+        }
     }
 
     @Test
     fun `getFeatureFlagResult with PostHogFeatureFlagOptions works correctly`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
-        val postHog = PostHog()
-        postHog.setup(config)
-
-        val options =
-            PostHogFeatureFlagResultOptions.builder()
-                .group("organization", "org_123")
-                .personProperty("plan", "premium")
-                .groupProperty("org_123", "size", "large")
-                .build()
-
-        // Should not throw
-        val result = postHog.getFeatureFlagResult("user123", "feature_key", options)
-
-        // With no remote config, should return null
-        assertNull(result)
-
-        postHog.close()
+        withClient(flags = createFlagsResponse("feature_key", enabled = false, payload = "42")) { client, server ->
+            val options =
+                PostHogFeatureFlagResultOptions.builder()
+                    .group("organization", "org_123")
+                    .personProperty("plan", "premium")
+                    .groupProperty("organization", "size", "large")
+                    .sendFeatureFlagEvent(false)
+                    .build()
+            val result = assertNotNull(client.getFeatureFlagResult("user123", "feature_key", options))
+            assertFalse(result.enabled)
+            assertEquals("42", result.payload)
+            assertFlagRequest(server)
+            client.capture("user123", "control")
+            client.flush()
+            val batch = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).parseBatch()
+            assertEquals(listOf("control"), batch.batch.map { it["event"].asString })
+        }
     }
 
     @Test
     fun `PostHog implements PostHogInterface correctly`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
-        val postHogInterface: PostHogInterface = PostHog.with(config)
-
-        // Verify the interface is implemented correctly and we get the right type
-        val postHog = postHogInterface as? PostHog
-        assertNotNull(postHog)
-
-        postHogInterface.close()
+        withClient { client, _ ->
+            assertTrue(client is PostHog)
+        }
     }
 
     @Test
@@ -323,7 +408,7 @@ internal class PostHogTest {
         val url = mockServer.url("/").toString()
         val postHog =
             PostHog.with(
-                PostHogConfig.builder(TEST_API_KEY)
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
                     .host(url)
                     .flushAt(1)
                     .releaseIdentifier("release-123")
@@ -349,6 +434,57 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `close flushes pending events before tearing down`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val url = mockServer.url("/").toString()
+        // default flushAt is 20, so this single captured event stays queued
+        // instead of auto-flushing on capture; only close() should deliver it
+        val postHog =
+            PostHog.with(
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                    .host(url)
+                    .build(),
+            )
+
+        postHog.capture("user123", "test_event")
+
+        postHog.close()
+
+        assertEquals(1, mockServer.requestCount, "Expected /batch request before close() returned")
+
+        mockServer.shutdown()
+    }
+
+    @Test
+    fun `close retries pending events despite retry pause`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(MockResponse().setResponseCode(500))
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val postHog =
+            PostHog.with(
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                    .host(mockServer.url("/").toString())
+                    .build(),
+            )
+
+        postHog.capture("user123", "test_event")
+        postHog.flush()
+
+        assertEquals(1, mockServer.requestCount)
+
+        postHog.close()
+
+        assertEquals(2, mockServer.requestCount, "Expected close() to bypass the retry pause")
+
+        mockServer.shutdown()
+    }
+
+    @Test
     fun `capture with appendFeatureFlags false does not enrich properties`() {
         val mockServer = MockWebServer()
         mockServer.enqueue(MockResponse().setResponseCode(200))
@@ -357,7 +493,7 @@ internal class PostHogTest {
         val url = mockServer.url("/").toString()
         val postHog =
             PostHog.with(
-                PostHogConfig.builder(TEST_API_KEY)
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
                     .host(url)
                     .flushAt(1)
                     .build(),
@@ -401,7 +537,7 @@ internal class PostHogTest {
         val url = mockServer.url("/").toString()
         val postHog =
             PostHog.with(
-                PostHogConfig.builder(TEST_API_KEY)
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
                     .host(url)
                     .personalApiKey("phx_test_personal_api_key")
                     .flushAt(1)
@@ -448,7 +584,7 @@ internal class PostHogTest {
         val url = mockServer.url("/").toString()
         val postHog =
             PostHog.with(
-                PostHogConfig.builder(TEST_API_KEY)
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
                     .host(url)
                     .personalApiKey("phx_test_personal_api_key")
                     .flushAt(1)
@@ -509,7 +645,7 @@ internal class PostHogTest {
         val url = mockServer.url("/").toString()
         val postHog =
             PostHog.with(
-                PostHogConfig.builder(TEST_API_KEY)
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
                     .host(url)
                     .flushAt(1)
                     .build(),
@@ -604,7 +740,7 @@ internal class PostHogTest {
         val url = mockServer.url("/").toString()
         val postHog =
             PostHog.with(
-                PostHogConfig.builder(TEST_API_KEY)
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
                     .host(url)
                     .personalApiKey("phx_test_personal_api_key")
                     .flushAt(1)
@@ -641,6 +777,207 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `capture enrichment preserves local success and omits failed remote placeholders`() {
+        for (errorBit in listOf("true", "false", null)) {
+            for (value in listOf("true", "false", "\"blue\"")) {
+                val variant = if (value == "\"blue\"") """, "multivariate":{"variants":[{"key":"blue","rollout_percentage":100}]}""" else ""
+                val active = value != "false"
+                val server = MockWebServer()
+                val definitions =
+                    createLocalEvaluationResponseFrom(
+                        """{"id":1,"key":"local","active":$active,"filters":{
+                        "groups":[{"properties":[],"rollout_percentage":100}]$variant,
+                        "payloads":{"true":"\"local\"","false":"\"local\"","blue":"\"local\""}
+                    }}""",
+                        """{"id":2,"key":"checkout","active":true,"filters":{"groups":[{
+                        "properties":[{"key":"email","value":"test","operator":"exact","type":"person"}],"rollout_percentage":100
+                    }]}}""",
+                    )
+                val global = errorBit?.let { "\"errorsWhileComputingFlags\":$it," } ?: ""
+                val remote = """{$global"flags":{
+                    "local":{"key":"local","enabled":false,"failed":true,"metadata":{"id":1,"version":1}},
+                    "checkout":{"key":"checkout","enabled":false,"variant":"placeholder","failed":true,"metadata":{"id":2,"version":1}}
+                }}"""
+                val dispatcher = CountingDispatcher({ jsonResponse(definitions) }, { jsonResponse(remote) })
+                server.dispatcher = dispatcher
+                server.start()
+                val loaded = CountDownLatch(1)
+                val client =
+                    PostHog.with(
+                        PostHogConfig(
+                            TEST_PROJECT_TOKEN,
+                            host = server.url("/").toString(),
+                            localEvaluation = true,
+                            personalApiKey = "personal-key",
+                            pollIntervalSeconds = 3600,
+                            flushIntervalSeconds = 3600,
+                            onFeatureFlags = { loaded.countDown() },
+                        ),
+                    )
+                try {
+                    assertTrue(loaded.await(5, TimeUnit.SECONDS))
+                    assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)) // Definitions.
+                    val expected: Any =
+                        when (value) {
+                            "true" -> true
+                            "false" -> false
+                            else -> "blue"
+                        }
+                    repeat(3) { call ->
+                        client.capture("user", "purchase", appendFeatureFlags = true)
+                        client.flush()
+                        if (call == 0) assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)) // Remote fallback.
+                        val batchRequest = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+                        assertTrue(batchRequest.path!!.contains("/batch"))
+                        val props = batchRequest.parseBatch().eventProperties("purchase")
+                        assertEquals(expected, props["\$feature/local"], "call=$call global=$errorBit")
+                        assertFalse(props.containsKey("\$feature/checkout"))
+                    }
+                    assertEquals(1, dispatcher.flagsCalls.get(), "Later captures must use the same remote cache")
+                } finally {
+                    client.close()
+                    server.shutdown()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `capture with cached failed flags does not reload unavailable definitions`() {
+        val server = MockWebServer()
+        val dispatcher =
+            CountingDispatcher(
+                { errorResponse(401, "Unauthorized") },
+                {
+                    jsonResponse(
+                        """{"flags":{
+                            "checkout":{"key":"checkout","enabled":false,"failed":true,"metadata":{"id":1,"version":1}},
+                            "disabled":{"key":"disabled","enabled":false,"metadata":{"id":2,"version":1}}
+                        }}""",
+                    )
+                },
+            )
+        server.dispatcher = dispatcher
+        server.start()
+        val config =
+            com.posthog.PostHogConfig(
+                TEST_PROJECT_TOKEN,
+                host = server.url("/").toString(),
+                preloadFeatureFlags = false,
+                flushIntervalSeconds = 3600,
+                remoteConfigProvider = { coreConfig, api, _, _, _, _ ->
+                    PostHogFeatureFlags(
+                        coreConfig,
+                        api,
+                        60000,
+                        100,
+                        localEvaluation = true,
+                        personalApiKey = "personal-key",
+                        pollerEnabled = false,
+                    )
+                },
+                queueProvider = { coreConfig, api, endpoint, _, executor ->
+                    PostHogMemoryQueue(coreConfig, api, endpoint, executor)
+                },
+            )
+        val client = PostHog().apply { setup(config) }
+        try {
+            repeat(3) {
+                client.capture("user", "purchase", appendFeatureFlags = true)
+                client.flush()
+                if (it == 0) {
+                    assertTrue(assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).path!!.contains("/local_evaluation"))
+                    assertTrue(assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)).path!!.contains("/flags"))
+                }
+                assertEquals(1, dispatcher.localEvaluationCalls.get(), "Cached capture enrichment must not reload definitions")
+                assertEquals(1, dispatcher.flagsCalls.get())
+                val request = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+                assertTrue(request.path!!.contains("/batch"))
+                val props = request.parseBatch().eventProperties("purchase")
+                assertEquals(false, props["\$feature/disabled"])
+                assertFalse(props.containsKey("\$feature/checkout"))
+            }
+        } finally {
+            client.close()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `failed direct and inconclusive local reads emit evaluation failure with missing response`() {
+        for (localEvaluation in listOf(false, true)) {
+            for (errorBit in listOf("true", "false", null)) {
+                val global = errorBit?.let { "\"errorsWhileComputingFlags\":$it," } ?: ""
+                val body = """{$global"requestId":"failed-request","flags":{
+                    "checkout":{"key":"checkout","enabled":false,"variant":"placeholder","failed":true,
+                        "metadata":{"id":1,"version":2,"payload":"\"remote\""},
+                        "reason":{"code":"error","description":"Evaluation failed"}},
+                    "disabled":{"key":"disabled","enabled":false,"failed":false,"metadata":{"id":2,"version":1}}
+                }}"""
+                val definition = """{"id":1,"key":"checkout","active":true,"filters":{"groups":[{
+                    "properties":[{"key":"email","value":"test","operator":"exact","type":"person"}],
+                    "rollout_percentage":100
+                }]}}"""
+                val server = MockWebServer()
+                server.dispatcher =
+                    CountingDispatcher(
+                        { jsonResponse(createLocalEvaluationResponseFrom(definition)) },
+                        { jsonResponse(body) },
+                    )
+                server.start()
+                val loaded = CountDownLatch(1)
+                val captured = java.util.concurrent.CopyOnWriteArrayList<String>()
+                val client =
+                    PostHog.with(
+                        PostHogConfig(
+                            TEST_PROJECT_TOKEN,
+                            host = server.url("/").toString(),
+                            localEvaluation = localEvaluation,
+                            personalApiKey = if (localEvaluation) "personal-key" else null,
+                            pollIntervalSeconds = 3600,
+                            flushIntervalSeconds = 3600,
+                            onFeatureFlags = { loaded.countDown() },
+                        ).apply {
+                            addBeforeSend {
+                                captured.add(it.event)
+                                it
+                            }
+                        },
+                    )
+                try {
+                    assertTrue(loaded.await(5, TimeUnit.SECONDS))
+                    assertNull(client.getFeatureFlagResult("user", "checkout", sendFeatureFlagEvent = false))
+                    assertTrue(captured.isEmpty())
+                    assertTrue(client.isFeatureEnabled("user", "checkout", defaultValue = true))
+                    assertEquals("default", client.getFeatureFlag("user", "checkout", defaultValue = "default"))
+                    assertNull(client.getFeatureFlagResult("user", "checkout"))
+                    assertFalse(client.isFeatureEnabled("user", "disabled", defaultValue = true))
+                    client.flush()
+                    if (localEvaluation) assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+                    assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+                    val batchRequest = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+                    val events = listOf(batchRequest).featureFlagCalledEvents()
+                    assertEquals(2, events.size)
+                    val props = events.first { it.first == "checkout" }.second
+                    assertEquals("", props["\$feature_flag_response"])
+                    assertEquals("failed-request", props["\$feature_flag_request_id"])
+                    assertEquals("Evaluation failed", props["\$feature_flag_reason"])
+                    val errors = (props["\$feature_flag_error"] as String).split(",")
+                    assertTrue("evaluation_failed" in errors)
+                    assertFalse("flag_missing" in errors)
+                    assertEquals(errorBit == "true", "errors_while_computing_flags" in errors)
+                    val healthy = events.first { it.first == "disabled" }.second
+                    assertEquals(false, healthy["\$feature_flag_response"])
+                    assertFalse((healthy["\$feature_flag_error"] as? String).orEmpty().contains("evaluation_failed"))
+                } finally {
+                    client.close()
+                    server.shutdown()
+                }
+            }
+        }
+    }
+
+    @Test
     fun `feature flag API error sends feature_flag_called event with feature_flag_error to batch`() {
         val mockServer = MockWebServer()
         // First request: /flags returns 500 error
@@ -652,7 +989,7 @@ internal class PostHogTest {
         val url = mockServer.url("/").toString()
         val postHog =
             PostHog.with(
-                PostHogConfig.builder(TEST_API_KEY)
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
                     .host(url)
                     .flushAt(1)
                     .build(),
@@ -678,6 +1015,418 @@ internal class PostHogTest {
         val props = batch.eventProperties("\$feature_flag_called")
         assertEquals("test-flag", props["\$feature_flag"])
         assertEquals(FeatureFlagError.apiError(500), props["\$feature_flag_error"])
+
+        postHog.close()
+        mockServer.shutdown()
+    }
+
+    /**
+     * `ignoredExceptionTypes` has no server-config builder yet, so configure it on the core config
+     * the server config produces — the same object the capture path reads at runtime.
+     */
+    private fun postHogWithIgnoredTypes(
+        url: String,
+        vararg ignored: Class<out Throwable>,
+    ): PostHog {
+        val coreConfig =
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                .host(url)
+                .flushAt(1)
+                .build()
+                .asCoreConfig()
+        coreConfig.errorTrackingConfig.ignoredExceptionTypes.addAll(ignored)
+        return PostHog().apply { setup(coreConfig) }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun framesOf(props: Map<String, Any?>): List<Map<String, Any?>> {
+        val exceptionList = props["\$exception_list"] as List<Map<String, Any?>>
+        val stacktrace = exceptionList.first()["stacktrace"] as Map<String, Any?>
+        return stacktrace["frames"] as List<Map<String, Any?>>
+    }
+
+    @Test
+    fun `captureException with options merges groups, flag and custom properties, and stamps frames`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(jsonResponse(createLocalEvaluationResponse("test-flag")))
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val url = mockServer.url("/").toString()
+        val postHog =
+            PostHog.with(
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                    .host(url)
+                    .personalApiKey("phx_test_personal_api_key")
+                    .flushAt(1)
+                    .inAppIncludes(listOf("com.posthog.server"))
+                    .inAppExcludes(listOf("org.", "jdk.", "java."))
+                    .releaseIdentifier("posthog-server@1.0.0")
+                    .build(),
+            )
+
+        postHog.captureException(
+            RuntimeException("boom"),
+            "user123",
+            PostHogCaptureOptions.builder()
+                .property("custom", "value")
+                .group("company", "acme")
+                .appendFeatureFlags(true)
+                .build(),
+        )
+
+        // Skip /local_evaluation request
+        mockServer.takeRequest(5, TimeUnit.SECONDS)
+
+        val batchRequest = mockServer.takeRequest(5, TimeUnit.SECONDS)
+        assertNotNull(batchRequest, "Expected /batch request within 5 seconds")
+
+        val batch = batchRequest.parseBatch()
+        assertNotNull(batch.findEvent("\$exception"), "Expected \$exception event in batch")
+
+        val props = batch.eventProperties("\$exception")
+        assertEquals("value", props["custom"])
+        assertEquals(true, props["\$feature/test-flag"])
+
+        @Suppress("UNCHECKED_CAST")
+        val groups = props["\$groups"] as Map<String, Any?>
+        assertEquals("acme", groups["company"])
+
+        val frames = framesOf(props)
+        assertTrue(frames.isNotEmpty())
+        frames.forEach { frame -> assertEquals("posthog-server@1.0.0", frame["map_id"]) }
+
+        val inAppFrames = frames.filter { it["in_app"] == true }
+        val notInAppFrames = frames.filter { it["in_app"] == false }
+        assertTrue(inAppFrames.isNotEmpty(), "Expected in-app frames from com.posthog.server")
+        assertTrue(
+            inAppFrames.all { (it["module"] as String).startsWith("com.posthog.server") },
+            "Only frames matching inAppIncludes should be in-app",
+        )
+        assertTrue(notInAppFrames.isNotEmpty(), "Expected frames outside inAppIncludes to not be in-app")
+
+        postHog.close()
+        mockServer.shutdown()
+    }
+
+    @Test
+    fun `captureException with flags snapshot attaches flag properties without another flags request`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(jsonResponse(createFlagsResponse("test-flag")))
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val url = mockServer.url("/").toString()
+        val postHog =
+            PostHog.with(
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                    .host(url)
+                    .flushAt(1)
+                    .build(),
+            )
+
+        val snapshot = postHog.evaluateFlags("user123")
+
+        postHog.captureException(
+            RuntimeException("boom"),
+            "user123",
+            PostHogCaptureOptions.builder()
+                .flags(snapshot)
+                .build(),
+        )
+
+        val flagsRequest = mockServer.takeRequest(5, TimeUnit.SECONDS)
+        assertNotNull(flagsRequest, "Expected /flags request within 5 seconds")
+        assertTrue(flagsRequest.path?.contains("/flags") == true, "First request should be /flags")
+
+        val batchRequest = mockServer.takeRequest(5, TimeUnit.SECONDS)
+        assertNotNull(batchRequest, "Expected /batch request within 5 seconds")
+        assertTrue(batchRequest.path?.contains("/batch") == true, "Second request should be /batch")
+
+        val props = batchRequest.parseBatch().eventProperties("\$exception")
+        assertEquals(true, props["\$feature/test-flag"])
+
+        postHog.close()
+        mockServer.shutdown()
+    }
+
+    @Test
+    fun `captureException with options allows overriding exception level via properties`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val url = mockServer.url("/").toString()
+        val postHog =
+            PostHog.with(
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                    .host(url)
+                    .flushAt(1)
+                    .build(),
+            )
+
+        postHog.captureException(
+            RuntimeException("boom"),
+            "user123",
+            PostHogCaptureOptions.builder()
+                .property("\$exception_level", "warning")
+                .property("\$exception_fingerprint", "custom-fingerprint")
+                .build(),
+        )
+
+        val batchRequest = mockServer.takeRequest(5, TimeUnit.SECONDS)
+        assertNotNull(batchRequest, "Expected /batch request within 5 seconds")
+
+        val props = batchRequest.parseBatch().eventProperties("\$exception")
+        assertEquals("warning", props["\$exception_level"])
+        assertEquals("custom-fingerprint", props["\$exception_fingerprint"])
+
+        postHog.close()
+        mockServer.shutdown()
+    }
+
+    @Test
+    fun `captureException with options and no distinct id stays personless`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val url = mockServer.url("/").toString()
+        val postHog =
+            PostHog.with(
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                    .host(url)
+                    .flushAt(1)
+                    .build(),
+            )
+
+        postHog.captureException(
+            RuntimeException("boom"),
+            PostHogCaptureOptions.builder()
+                .property("custom", "value")
+                .build(),
+        )
+
+        val batchRequest = mockServer.takeRequest(5, TimeUnit.SECONDS)
+        assertNotNull(batchRequest, "Expected /batch request within 5 seconds")
+
+        val batch = batchRequest.parseBatch()
+        val event = batch.findEvent("\$exception")
+        assertNotNull(event, "Expected \$exception event in batch")
+        val eventDistinctId = event.get("distinct_id").asString
+        assertTrue(
+            eventDistinctId.matches("[0-9a-fA-F-]{36}".toRegex()),
+            "Expected a generated UUID distinct id, got $eventDistinctId",
+        )
+
+        val props = batch.eventProperties("\$exception")
+        assertEquals(false, props["\$process_person_profile"])
+        assertEquals("value", props["custom"])
+
+        postHog.close()
+        mockServer.shutdown()
+    }
+
+    @Test
+    fun `captureException with default config splits in-app frames by DEFAULT_IN_APP_EXCLUDES`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val url = mockServer.url("/").toString()
+        val postHog =
+            PostHog.with(
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                    .host(url)
+                    .flushAt(1)
+                    .build(),
+            )
+
+        postHog.captureException(RuntimeException("boom"), "user123")
+
+        val batchRequest = mockServer.takeRequest(5, TimeUnit.SECONDS)
+        assertNotNull(batchRequest, "Expected /batch request within 5 seconds")
+
+        val props = batchRequest.parseBatch().eventProperties("\$exception")
+        val frames = framesOf(props)
+        assertTrue(frames.isNotEmpty())
+
+        val sdkFrames = frames.filter { (it["module"] as String).startsWith("com.posthog.") }
+        assertTrue(sdkFrames.isNotEmpty(), "Expected frames from the test class itself")
+        assertTrue(
+            sdkFrames.all { it["in_app"] == false },
+            "Frames matching DEFAULT_IN_APP_EXCLUDES (com.posthog.) should not be in-app",
+        )
+        assertTrue(
+            frames.any { it["in_app"] == true },
+            "Frames not matching any default exclude (e.g. junit/gradle) should stay in-app",
+        )
+        assertTrue(
+            frames.none { it.containsKey("map_id") },
+            "map_id should be absent when releaseIdentifier is not configured",
+        )
+
+        postHog.close()
+        mockServer.shutdown()
+    }
+
+    @Test
+    fun `captureException options overload without distinct id delegates to canonical overload`() {
+        val postHog = spy(PostHog())
+        val exception = RuntimeException("Test exception")
+        val options = PostHogCaptureOptions.builder().property("k", "v").build()
+
+        postHog.captureException(exception, options)
+
+        verify(postHog).captureException(exception, null, options)
+    }
+
+    @Test
+    fun `captureException with options drops throwables matching ignoredExceptionTypes`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val postHog = postHogWithIgnoredTypes(mockServer.url("/").toString(), IllegalStateException::class.java)
+
+        postHog.captureException(
+            IllegalStateException("suppressed"),
+            "user123",
+            PostHogCaptureOptions.builder().property("marker", "suppressed").build(),
+        )
+
+        assertNull(
+            mockServer.takeRequest(500, TimeUnit.MILLISECONDS),
+            "An ignored exception must not reach /batch through the options overload",
+        )
+
+        // control: the same overload still ships a type that is not ignored
+        postHog.captureException(
+            RuntimeException("kept"),
+            "user123",
+            PostHogCaptureOptions.builder().property("marker", "kept").build(),
+        )
+
+        val batchRequest = mockServer.takeRequest(5, TimeUnit.SECONDS)
+        assertNotNull(batchRequest, "Expected /batch request within 5 seconds")
+        assertEquals("kept", batchRequest.parseBatch().eventProperties("\$exception")["marker"])
+
+        postHog.close()
+        mockServer.shutdown()
+    }
+
+    @Test
+    fun `captureException with options drops a throwable whose cause matches ignoredExceptionTypes`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val postHog = postHogWithIgnoredTypes(mockServer.url("/").toString(), IllegalStateException::class.java)
+
+        postHog.captureException(
+            RuntimeException("outer", IllegalStateException("ignored cause")),
+            "user123",
+            PostHogCaptureOptions.builder().property("marker", "suppressed").build(),
+        )
+
+        assertNull(
+            mockServer.takeRequest(500, TimeUnit.MILLISECONDS),
+            "An ignored type anywhere in the cause chain must not reach /batch",
+        )
+
+        postHog.close()
+        mockServer.shutdown()
+    }
+
+    @Test
+    fun `captureException with options merges options for types outside ignoredExceptionTypes`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val postHog = postHogWithIgnoredTypes(mockServer.url("/").toString(), IllegalStateException::class.java)
+
+        postHog.captureException(
+            RuntimeException("boom"),
+            "user123",
+            PostHogCaptureOptions.builder()
+                .property("custom", "value")
+                .property("\$exception_level", "warning")
+                .group("company", "acme")
+                .userProperty("plan", "enterprise")
+                .userPropertySetOnce("signup", "2020")
+                .build(),
+        )
+
+        val batchRequest = mockServer.takeRequest(5, TimeUnit.SECONDS)
+        assertNotNull(batchRequest, "Expected /batch request within 5 seconds")
+
+        val props = batchRequest.parseBatch().eventProperties("\$exception")
+        assertEquals("value", props["custom"])
+        assertEquals("warning", props["\$exception_level"])
+        assertNotNull(props["\$exception_list"], "The coerced exception properties should still be present")
+
+        @Suppress("UNCHECKED_CAST")
+        val groups = props["\$groups"] as Map<String, Any?>
+        assertEquals("acme", groups["company"])
+
+        // person updates are dropped by the error-tracking ingestion pipeline, so the SDK must not
+        // pretend otherwise by putting them on the wire
+        assertNull(props["\$set"], "\$exception events must not carry \$set")
+        assertNull(props["\$set_once"], "\$exception events must not carry \$set_once")
+
+        postHog.close()
+        mockServer.shutdown()
+    }
+
+    @Test
+    fun `captureException with options does not evaluate flags for an ignored throwable`() {
+        withClient(create = { config ->
+            val core = config.asCoreConfig()
+            core.errorTrackingConfig.ignoredExceptionTypes.add(IllegalStateException::class.java)
+            PostHog().apply { setup(core) }
+        }) { client, server ->
+            val options = PostHogCaptureOptions.builder().appendFeatureFlags(true).build()
+            client.captureException(IllegalStateException("suppressed"), "user123", options)
+            client.flush()
+            assertEquals(0, server.requestCount, "Ignored exceptions must not evaluate flags or enqueue events")
+
+            // A positive control distinguishes the ignore gate from a dead client.
+            client.captureException(RuntimeException("kept"), "user123", options)
+            client.flush()
+            val flagsRequest = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            assertEquals("/flags/?v=2", flagsRequest.path)
+            val batchRequest = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            assertEquals("/batch", batchRequest.path)
+            assertEquals(listOf("\$exception"), batchRequest.parseBatch().batch.map { it["event"].asString })
+        }
+    }
+
+    @Test
+    fun `captureException with options sends nothing when the client is opted out`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val coreConfig =
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                .host(mockServer.url("/").toString())
+                .flushAt(1)
+                .build()
+                .asCoreConfig()
+        coreConfig.optOut = true
+        val postHog = PostHog().apply { setup(coreConfig) }
+
+        postHog.captureException(
+            RuntimeException("boom"),
+            "user123",
+            PostHogCaptureOptions.builder().appendFeatureFlags(true).build(),
+        )
+
+        assertNull(
+            mockServer.takeRequest(500, TimeUnit.MILLISECONDS),
+            "An opted-out client must not fire a /flags request nor a \$exception event",
+        )
 
         postHog.close()
         mockServer.shutdown()

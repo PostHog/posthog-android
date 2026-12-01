@@ -35,6 +35,9 @@ dryReleaseSurveysCompose:
 dryReleaseServer:
 	./gradlew :posthog-server:publishToMavenLocal
 
+dryReleaseServerOpenFeature:
+	./gradlew :posthog-server-openfeature:publishToMavenLocal
+
 dryReleaseAndroidPlugin:
 	./gradlew :posthog-android-gradle-plugin:publishToMavenLocal
 
@@ -53,15 +56,18 @@ releaseSurveysCompose:
 releaseServer:
 	./gradlew :posthog-server:publishToSonatype closeAndReleaseSonatypeStagingRepository
 
+releaseServerOpenFeature:
+	./gradlew :posthog-server-openfeature:publishToSonatype closeAndReleaseSonatypeStagingRepository
+
 releaseAndroidPlugin:
 	./gradlew :posthog-android-gradle-plugin:publishToSonatype :posthog-android-gradle-plugin:closeAndReleaseSonatypeStagingRepository
 
 testReport:
 	./gradlew koverHtmlReport
 
-# compile already runs the tests (tests java and android)
+# Include debug-only Compose interactions even when invoked in CI.
 test:
-	./gradlew testDebugUnitTest
+	./gradlew -PenableDebugTests=true test :posthog-android:testWithoutCompose :posthog-android-gradle-plugin:test :posthog-android-gradle-plugin:functionalTest
 
 # compile already runs the tests (tests only java)
 testJava:
@@ -82,3 +88,15 @@ checkRelease:
 updateLocks:
 	./gradlew build :posthog-android-gradle-plugin:build --write-locks
 	CI=false ./gradlew publishToMavenLocal :posthog-android-gradle-plugin:publishToMavenLocal --write-locks
+
+.PHONY: testSurveyUI maskingSnapshots recordMaskingSnapshots
+
+maskingSnapshots:
+	./gradlew -PenableDebugTests=true :posthog-android:testDebugUnitTest --tests '*PostHogReplayMaskingSnapshotsTest' --tests '*PostHogReplaySceneSchedulingTest.stacked dialogs masking snapshot' --rerun
+
+recordMaskingSnapshots:
+	UPDATE_MASKING_SNAPSHOTS=1 $(MAKE) maskingSnapshots
+
+# Compose interaction tests require the debug variant, which CI otherwise skips.
+testSurveyUI:
+	./gradlew -PenableDebugTests=true :posthog-android-surveys-compose:testDebugUnitTest

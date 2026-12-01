@@ -1,8 +1,11 @@
 package com.posthog.internal
 
-import com.posthog.API_KEY
 import com.posthog.BuildConfig
+import com.posthog.DISTINCT_ID
+import com.posthog.PROJECT_TOKEN
+import com.posthog.PostHogCompression
 import com.posthog.PostHogConfig
+import com.posthog.TestHttpServers
 import com.posthog.generateEvent
 import com.posthog.logs.PostHogLogRecord
 import com.posthog.logs.PostHogLogSeverity
@@ -11,17 +14,20 @@ import com.posthog.unGzip
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
-import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertThrows
+import org.junit.Rule
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
 import java.io.File
 import java.io.IOException
-import java.net.InetAddress
+import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.SocketException
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -30,6 +36,14 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 internal class PostHogApiTest {
+    @get:Rule
+    val httpServers = TestHttpServers()
+
+    private fun mockHttp(
+        total: Int = 1,
+        response: MockResponse = MockResponse().setBody(""),
+    ) = httpServers.mockHttp(total, response)
+
     private class TestLogger : PostHogLogger {
         val messages = mutableListOf<String>()
 
@@ -46,11 +60,13 @@ internal class PostHogApiTest {
         debug: Boolean = false,
         logger: PostHogLogger? = null,
         httpClient: OkHttpClient? = null,
-        maxRetries: Int? = null,
+        pushNotificationSubscriptionMaxRetries: Int? = null,
         featureFlagRequestMaxRetries: Int? = null,
         requestHeaders: Map<String, String>? = null,
+        compression: PostHogCompression = PostHogCompression.GZIP,
     ): PostHogApi {
-        val config = PostHogConfig(API_KEY, host)
+        val config = PostHogConfig(PROJECT_TOKEN, host)
+        config.compression = compression
         config.proxy = proxy
         config.debug = debug
         if (!requestHeaders.isNullOrEmpty()) {
@@ -62,8 +78,8 @@ internal class PostHogApiTest {
         if (httpClient != null) {
             config.httpClient = httpClient
         }
-        if (maxRetries != null) {
-            config.maxRetries = maxRetries
+        if (pushNotificationSubscriptionMaxRetries != null) {
+            config.pushNotificationSubscriptionMaxRetries = pushNotificationSubscriptionMaxRetries
         }
         if (featureFlagRequestMaxRetries != null) {
             config.featureFlagRequestMaxRetries = featureFlagRequestMaxRetries
@@ -91,6 +107,48 @@ internal class PostHogApiTest {
         assertEquals("gzip", request.headers["Content-Encoding"])
         assertEquals("gzip", request.headers["Accept-Encoding"])
         assertEquals("application/json; charset=utf-8", request.headers["Content-Type"])
+    }
+
+    @Test
+    fun `batch does not compress the body when compression is off`() {
+        val http = mockHttp()
+        val url = http.url("/")
+
+        val sut = getSut(host = url.toString(), compression = PostHogCompression.NONE)
+
+        sut.batch(listOf(generateEvent()))
+
+        val request = http.takeRequest()
+
+        assertNull(request.headers["Content-Encoding"])
+        assertTrue(request.body.readUtf8().contains(DISTINCT_ID))
+    }
+
+    @Test
+    fun `flags does not compress the body when compression is off`() {
+        val file = File("src/test/resources/json/flags-v1/basic-flags-no-errors.json")
+        val http = mockHttp(response = MockResponse().setBody(file.readText()))
+        val url = http.url("/")
+
+        val sut = getSut(host = url.toString(), compression = PostHogCompression.NONE)
+
+        sut.flags("distinctId")
+
+        val request = http.takeRequest()
+
+        assertNull(request.headers["Content-Encoding"])
+    }
+
+    @Test
+    fun `explicit flags GeoIP setting overrides the config`() {
+        val http = mockHttp(response = MockResponse().setBody("{}"))
+        val config = PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply { disableGeoIp = true }
+        val sut = PostHogApi(config)
+
+        sut.flags(DISTINCT_ID, disableGeoip = false)
+
+        val body = config.serializer.deserialize<Map<String, Any>>(http.takeRequest().body.unGzip().reader())
+        assertEquals(false, body["geoip_disable"])
     }
 
     @Test
@@ -134,11 +192,146 @@ internal class PostHogApiTest {
     }
 
     @Test
+    fun `flagRemoteConfigPayload sends a GET with token query and bearer header`() {
+        val http = mockHttp(response = MockResponse().setBody("{}"))
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.flagRemoteConfigPayload("test-flag", "test-secret")
+
+        val request = http.takeRequest()
+        assertEquals("GET", request.method)
+        assertEquals("/api/projects/@current/feature_flags/test-flag/remote_config?token=$PROJECT_TOKEN", request.path)
+        assertEquals("Bearer test-secret", request.headers["Authorization"])
+        assertEquals("posthog-java/${BuildConfig.VERSION_NAME}", request.headers["User-Agent"])
+        assertEquals("application/json; charset=utf-8", request.headers["Content-Type"])
+    }
+
+    @Test
+    fun `flagRemoteConfigPayload returns the raw body`() {
+        val http = mockHttp(response = MockResponse().setBody("{\"a\":1}"))
+        val sut = getSut(host = http.url("/").toString())
+
+        assertEquals("{\"a\":1}", sut.flagRemoteConfigPayload("test-flag", "test-secret"))
+    }
+
+    @Test
+    fun `flagRemoteConfigPayload returns an empty result for an empty body`() {
+        val http = mockHttp(response = MockResponse().setResponseCode(204))
+        val sut = getSut(host = http.url("/").toString())
+
+        assertTrue(sut.flagRemoteConfigPayload("test-flag", "test-secret").isNullOrEmpty())
+    }
+
+    @Test
+    fun `flagRemoteConfigPayload encodes reserved characters in the flag key as one path segment`() {
+        val http = mockHttp()
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.flagRemoteConfigPayload("a/b?c#d e%f", "test-secret")
+
+        val request = http.takeRequest()
+        assertTrue(request.path!!.contains("/feature_flags/a%2Fb%3Fc%23d%20e%25f/remote_config"))
+        assertEquals(6, request.requestUrl!!.pathSegments.size)
+        assertEquals(
+            listOf("api", "projects", "@current", "feature_flags", "a/b?c#d e%f", "remote_config"),
+            request.requestUrl!!.pathSegments,
+        )
+    }
+
+    @Test
+    fun `flagRemoteConfigPayload encodes the project token in the query`() {
+        val http = mockHttp()
+        val token = "a b&c=d"
+        val sut = PostHogApi(PostHogConfig(token, http.url("/").toString()))
+
+        sut.flagRemoteConfigPayload("test-flag", "test-secret")
+
+        val request = http.takeRequest()
+        assertTrue(request.path!!.endsWith("?token=a%20b%26c%3Dd"))
+        assertEquals(token, request.requestUrl!!.queryParameter("token"))
+    }
+
+    @Test
+    fun `flagRemoteConfigPayload keeps a path prefix on the host`() {
+        val http = mockHttp()
+        val sut = getSut(host = http.url("/ph/").toString())
+
+        sut.flagRemoteConfigPayload("test-flag", "test-secret")
+
+        val request = http.takeRequest()
+        assertTrue(request.path!!.startsWith("/ph/api/projects/@current/feature_flags/test-flag/remote_config"))
+    }
+
+    @Test
+    fun `flagRemoteConfigPayload rejects a blank, dot, or dot-dot key without a request`() {
+        val http = mockHttp()
+        val sut = getSut(host = http.url("/").toString())
+
+        listOf("", " ", ".", "..").forEach { key ->
+            assertThrows(IllegalArgumentException::class.java) {
+                sut.flagRemoteConfigPayload(key, "test-secret")
+            }
+        }
+
+        assertEquals(0, http.requestCount)
+    }
+
+    @Test
+    fun `flagRemoteConfigPayload throws PostHogApiError on a non-2xx status`() {
+        listOf(404, 500).forEach { code ->
+            val http = mockHttp(response = MockResponse().setResponseCode(code).setBody("{\"detail\":\"nope\"}"))
+            val sut = getSut(host = http.url("/").toString())
+
+            val error =
+                assertThrows(PostHogApiError::class.java) {
+                    sut.flagRemoteConfigPayload("test-flag", "test-secret")
+                }
+
+            assertEquals(code, error.statusCode)
+            assertEquals(1, http.requestCount)
+        }
+    }
+
+    @Test
+    fun `flagRemoteConfigPayload throws IOException when the connection fails`() {
+        val http = mockHttp()
+        val sut = getSut(host = http.url("/").toString())
+        http.shutdown()
+
+        assertThrows(IOException::class.java) {
+            sut.flagRemoteConfigPayload("test-flag", "test-secret")
+        }
+    }
+
+    @Test
+    fun `flagRemoteConfigPayload does not log the response body or the secret key in debug mode`() {
+        val http = mockHttp(response = MockResponse().setBody("{\"secret-payload\":\"top-secret-value\"}"))
+        val logger = TestLogger()
+        val sut = getSut(host = http.url("/").toString(), debug = true, logger = logger)
+
+        sut.flagRemoteConfigPayload("test-flag", "phx_super_secret_key")
+
+        assertTrue(logger.messages.none { it.contains("top-secret-value") })
+        assertTrue(logger.messages.none { it.contains("phx_super_secret_key") })
+    }
+
+    @Test
+    fun `custom Authorization header does not override flagRemoteConfigPayload secret key`() {
+        val http = mockHttp()
+        val sut = getSut(host = http.url("/").toString(), requestHeaders = mapOf("Authorization" to "Bearer custom"))
+
+        sut.flagRemoteConfigPayload("test-flag", "test-secret")
+
+        val request = http.takeRequest()
+        assertEquals("Bearer test-secret", request.headers["Authorization"])
+    }
+
+    @Test
     fun `does not attach custom headers when the request host differs from the configured host`() {
         val http = mockHttp()
 
         // Configured host differs from the request host, mirroring the static-config CDN.
-        val config = PostHogConfig(API_KEY, "https://different-host.example.com")
+        val config = PostHogConfig(PROJECT_TOKEN, "https://different-host.example.com")
         config.requestHeaders = mapOf("Authorization" to "Bearer test-jwt")
         val client = OkHttpClient.Builder().addInterceptor(CustomHeadersInterceptor(config)).build()
 
@@ -358,14 +551,16 @@ internal class PostHogApiTest {
         }
     }
 
-    @Test
-    fun `flags does not retry connection refused`() {
+    private fun assertFlagsRetries(
+        error: IOException,
+        expectedAttempts: Int,
+    ) {
         val attempts = AtomicInteger(0)
         val client =
             OkHttpClient.Builder()
                 .addInterceptor {
                     attempts.incrementAndGet()
-                    throw SocketException("Connection refused")
+                    throw error
                 }
                 .build()
         val http = mockHttp(response = MockResponse().setBody("{}"))
@@ -378,11 +573,31 @@ internal class PostHogApiTest {
                 sut.flags("distinctId", anonymousId = "anonId", groups = emptyMap())
             }
 
-            assertEquals(1, attempts.get())
+            assertEquals(expectedAttempts, attempts.get())
             assertEquals(0, http.requestCount)
         } finally {
             http.shutdown()
         }
+    }
+
+    @Test
+    fun `flags does not retry connection refused`() {
+        assertFlagsRetries(ConnectException("Connection refused"), expectedAttempts = 1)
+    }
+
+    @Test
+    fun `flags retries dns resolution failures`() {
+        assertFlagsRetries(UnknownHostException("app.posthog.com"), expectedAttempts = 2)
+    }
+
+    @Test
+    fun `flags retries tls transport failures`() {
+        assertFlagsRetries(SSLException("handshake aborted"), expectedAttempts = 2)
+    }
+
+    @Test
+    fun `flags does not retry non transport IO failures`() {
+        assertFlagsRetries(IOException("unexpected end of stream"), expectedAttempts = 1)
     }
 
     @Test
@@ -407,7 +622,7 @@ internal class PostHogApiTest {
         assertNotNull(response)
         assertEquals("posthog-java/${BuildConfig.VERSION_NAME}", request.headers["User-Agent"])
         assertEquals("GET", request.method)
-        assertEquals("/array/${API_KEY}/config", request.path)
+        assertEquals("/array/${PROJECT_TOKEN}/config", request.path)
         assertEquals("gzip", request.headers["Accept-Encoding"])
         assertEquals("application/json; charset=utf-8", request.headers["Content-Type"])
     }
@@ -433,25 +648,19 @@ internal class PostHogApiTest {
         val file = File("src/test/resources/json/basic-remote-config.json")
         val responseApi = file.readText()
 
-        val hostname = "localhost"
-        val port = 6375
-        val proxyAddress = InetSocketAddress(hostname, port)
-        val proxy = Proxy(Proxy.Type.HTTP, proxyAddress)
+        val server = httpServers.create()
+        server.start()
+        try {
+            server.enqueue(MockResponse().setBody(responseApi))
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(server.hostName, server.port))
+            val sut = getSut(host = "http://origin.invalid", proxy = proxy)
 
-        val server = MockWebServer()
-        val inetAddress = InetAddress.getByName(hostname)
-        server.start(inetAddress, port)
-        server.enqueue(MockResponse().setBody(responseApi))
-
-        val url = server.url("/")
-        val sut = getSut(host = url.toString(), proxy = proxy)
-        val response = sut.remoteConfig()
-        val request = server.takeRequest()
-
-        assertNotNull(response)
-        assertEquals(port, request.requestUrl?.port)
-        assertEquals(hostname, request.requestUrl?.host)
-        server.shutdown()
+            assertNotNull(sut.remoteConfig())
+            val request = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            assertEquals("GET http://origin.invalid/array/$PROJECT_TOKEN/config HTTP/1.1", request.requestLine)
+        } finally {
+            server.shutdown()
+        }
     }
 
     // Local Evaluation ETag Tests
@@ -713,7 +922,7 @@ internal class PostHogApiTest {
 
         val request = http.takeRequest()
         assertEquals("POST", request.method)
-        assertEquals("/i/v1/logs?token=$API_KEY", request.path)
+        assertEquals("/i/v1/logs?token=$PROJECT_TOKEN", request.path)
         assertEquals("gzip", request.headers["Content-Encoding"])
         assertEquals("application/json; charset=utf-8", request.headers["Content-Type"])
 
@@ -774,7 +983,6 @@ internal class PostHogApiTest {
         sut.pushSubscription(
             distinctId = "distinctId",
             deviceToken = "fcm-token-123",
-            platform = "android",
             appId = "firebase-project-id",
         )
 
@@ -786,12 +994,12 @@ internal class PostHogApiTest {
         assertEquals("application/json; charset=utf-8", request.headers["Content-Type"])
 
         val body = request.body.unGzip()
-        val parsed = PostHogSerializer(PostHogConfig(API_KEY)).deserialize<Map<String, Any>>(body.reader())
+        val parsed = PostHogSerializer(PostHogConfig(PROJECT_TOKEN)).deserialize<Map<String, Any>>(body.reader())
         // Vector 3: the body serializes exactly the five snake_case names.
-        assertEquals(API_KEY, parsed["api_key"])
+        assertEquals(PROJECT_TOKEN, parsed["api_key"])
         assertEquals("distinctId", parsed["distinct_id"])
         assertEquals("fcm-token-123", parsed["device_token"])
-        assertEquals("android", parsed["platform"])
+        assertFalse(parsed.containsKey("platform"))
         assertEquals("firebase-project-id", parsed["app_id"])
         // Vector 10: no identity token -> the key is omitted entirely, not serialized as null.
         assertFalse(body.contains("identity_token"))
@@ -807,13 +1015,12 @@ internal class PostHogApiTest {
         sut.pushSubscription(
             distinctId = "distinctId",
             deviceToken = "fcm-token-123",
-            platform = "android",
             appId = "firebase-project-id",
             identityToken = "jwt-abc",
         )
 
         val request = http.takeRequest()
-        val parsed = PostHogSerializer(PostHogConfig(API_KEY)).deserialize<Map<String, Any>>(request.body.unGzip().reader())
+        val parsed = PostHogSerializer(PostHogConfig(PROJECT_TOKEN)).deserialize<Map<String, Any>>(request.body.unGzip().reader())
         assertEquals("jwt-abc", parsed["identity_token"])
     }
 
@@ -829,7 +1036,6 @@ internal class PostHogApiTest {
                 sut.pushSubscription(
                     distinctId = "distinctId",
                     deviceToken = "fcm-token-123",
-                    platform = "android",
                     appId = "firebase-project-id",
                 )
             }
@@ -846,7 +1052,6 @@ internal class PostHogApiTest {
         sut.pushUnsubscription(
             distinctId = "distinctId",
             deviceToken = "fcm-token-123",
-            platform = "android",
             appId = "firebase-project-id",
         )
 
@@ -856,12 +1061,12 @@ internal class PostHogApiTest {
         assertEquals("/api/push_subscriptions/", request.path)
 
         val body = request.body.unGzip()
-        val parsed = PostHogSerializer(PostHogConfig(API_KEY)).deserialize<Map<String, Any>>(body.reader())
+        val parsed = PostHogSerializer(PostHogConfig(PROJECT_TOKEN)).deserialize<Map<String, Any>>(body.reader())
         // Same 5 snake_case fields as the POST register (decision 6).
-        assertEquals(API_KEY, parsed["api_key"])
+        assertEquals(PROJECT_TOKEN, parsed["api_key"])
         assertEquals("distinctId", parsed["distinct_id"])
         assertEquals("fcm-token-123", parsed["device_token"])
-        assertEquals("android", parsed["platform"])
+        assertFalse(parsed.containsKey("platform"))
         assertEquals("firebase-project-id", parsed["app_id"])
         // Vector 10: no identity token -> the key is omitted entirely, not serialized as null.
         assertFalse(body.contains("identity_token"))
@@ -877,14 +1082,13 @@ internal class PostHogApiTest {
         sut.pushUnsubscription(
             distinctId = "distinctId",
             deviceToken = "fcm-token-123",
-            platform = "android",
             appId = "firebase-project-id",
             identityToken = "jwt-abc",
         )
 
         val request = http.takeRequest()
         assertEquals("DELETE", request.method)
-        val parsed = PostHogSerializer(PostHogConfig(API_KEY)).deserialize<Map<String, Any>>(request.body.unGzip().reader())
+        val parsed = PostHogSerializer(PostHogConfig(PROJECT_TOKEN)).deserialize<Map<String, Any>>(request.body.unGzip().reader())
         assertEquals("jwt-abc", parsed["identity_token"])
     }
 
@@ -900,7 +1104,6 @@ internal class PostHogApiTest {
                 sut.pushUnsubscription(
                     distinctId = "distinctId",
                     deviceToken = "fcm-token-123",
-                    platform = "android",
                     appId = "firebase-project-id",
                 )
             }
@@ -921,7 +1124,7 @@ internal class PostHogApiFlagsRetryableHttpErrorTest(
         val url = http.url("/")
 
         try {
-            val sut = PostHogApi(PostHogConfig(API_KEY, url.toString()))
+            val sut = PostHogApi(PostHogConfig(PROJECT_TOKEN, url.toString()))
 
             val response = sut.flags("distinctId", anonymousId = "anonId", groups = emptyMap())
 
@@ -939,7 +1142,7 @@ internal class PostHogApiFlagsRetryableHttpErrorTest(
         val url = http.url("/")
 
         try {
-            val config = PostHogConfig(API_KEY, url.toString())
+            val config = PostHogConfig(PROJECT_TOKEN, url.toString())
             config.featureFlagRequestMaxRetries = 0
             val sut = PostHogApi(config)
 
@@ -963,7 +1166,7 @@ internal class PostHogApiFlagsRetryableHttpErrorTest(
         val url = http.url("/")
 
         try {
-            val config = PostHogConfig(API_KEY, url.toString())
+            val config = PostHogConfig(PROJECT_TOKEN, url.toString())
             config.featureFlagRequestMaxRetries = 2
             val sut = PostHogApi(config)
 
@@ -989,7 +1192,7 @@ internal class PostHogApiFlagsRetryableHttpErrorTest(
         val url = http.url("/")
 
         try {
-            val config = PostHogConfig(API_KEY, url.toString())
+            val config = PostHogConfig(PROJECT_TOKEN, url.toString())
             config.featureFlagRequestMaxRetries = 2
             val sut = PostHogApi(config)
 
@@ -1024,7 +1227,7 @@ internal class PostHogApiFlagsHttpErrorTest(
         val url = http.url("/")
 
         try {
-            val sut = PostHogApi(PostHogConfig(API_KEY, url.toString()))
+            val sut = PostHogApi(PostHogConfig(PROJECT_TOKEN, url.toString()))
 
             val exc =
                 assertThrows(PostHogApiError::class.java) {

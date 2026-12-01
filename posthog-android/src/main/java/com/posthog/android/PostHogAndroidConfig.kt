@@ -1,6 +1,7 @@
 package com.posthog.android
 
 import com.posthog.PostHogConfig
+import com.posthog.PostHogInternal
 import com.posthog.android.replay.PostHogReplayQueue
 import com.posthog.android.replay.PostHogSessionReplayConfig
 import com.posthog.internal.EndpointSpec
@@ -10,11 +11,19 @@ import com.posthog.internal.PostHogQueue
 /**
  * Android SDK configuration.
  *
- * @param apiKey PostHog project API key. Leading and trailing whitespace is trimmed.
+ * @param projectToken Your PostHog project token, which starts with `phc_`. Required, no default.
+ *   Find it in your PostHog project settings: https://us.posthog.com/settings/project-details#variables.
+ *   Leading and trailing whitespace is trimmed. Versions before 3.72.0 take `apiKey`. Example:
+ *   `PostHogAndroidConfig(projectToken = "phc_your_project_token")`.
  * @param host PostHog ingestion host. Defaults to [DEFAULT_HOST].
  * @property captureApplicationLifecycleEvents Whether to capture application lifecycle events
  *   automatically, including app installed, app updated, app opened, and app backgrounded.
  * @property captureDeepLinks Whether to capture `Deep Link Opened` events automatically.
+ *   For warm links delivered to `singleTop` or `singleTask` activities, call `setIntent(intent)`
+ *   in `Activity.onNewIntent` after `super.onNewIntent(intent)`. The SDK checks the current intent
+ *   on resume and captures each new Intent instance, even if its URL is unchanged. Ordinary
+ *   resumes do not recapture the same intent. Creation capture, including activity recreation,
+ *   is unchanged. Default: `true`.
  * @property captureScreenViews Whether to capture a `$screen` event whenever a foreground
  *   Activity starts (via `ActivityLifecycleCallbacks.onActivityStarted`). When enabled, the most
  *   recent screen name is also attached as `$screen_name` to every subsequent event captured by
@@ -24,17 +33,22 @@ import com.posthog.internal.PostHogQueue
  * @property capturePushNotificationSubscriptions Whether to auto-register this device's push
  *   token at startup. When enabled and Firebase Messaging is on the classpath, the SDK fetches the
  *   FCM token + Firebase `project_id` and registers them so PostHog Workflows can deliver push
- *   notifications. No effect when Firebase is absent (a single debug log). Instant token refresh
- *   still needs the app to forward `onNewToken` to `registerPushNotificationToken(...)`. Default: `true`.
+ *   notifications. When the manifest enables `firebase_messaging_installation_id_enabled`, the
+ *   Firebase Installation ID is registered instead. No effect when Firebase is absent (a single
+ *   debug log). Instant token refresh still needs the app to forward `onNewToken` (or, in
+ *   installation ID mode, `onRegistered`) to `registerPushNotificationToken(...)`. Default: `true`.
  * @property capturePushNotificationOpened Whether to auto-capture `$push_notification_opened` for
  *   cold-start taps on a tray notification (detected via the launch intent's `google.message_id`
- *   extra). Foreground data messages and warm-start `onNewIntent` are not observable here — forward
- *   those to `capturePushNotificationOpened(...)` manually. Default: `true`.
+ *   extra). A warm-start tap arrives at `Activity.onNewIntent`, which is not observable here —
+ *   forward that intent to [PostHogAndroid.capturePushNotificationOpened], which is deduped against
+ *   this path. Foreground data messages and push delivered outside FCM need
+ *   [PostHog.capturePushNotificationOpened], which dedupes only notifications sent by PostHog. Also gates
+ *   [PostHogAndroid.capturePushNotificationOpened]. Default: `true`.
  */
 public open class PostHogAndroidConfig
     @JvmOverloads
     constructor(
-        apiKey: String,
+        projectToken: String,
         host: String = DEFAULT_HOST,
         public var captureApplicationLifecycleEvents: Boolean = true,
         public var captureDeepLinks: Boolean = true,
@@ -44,7 +58,7 @@ public open class PostHogAndroidConfig
         public var capturePushNotificationSubscriptions: Boolean = true,
         public var capturePushNotificationOpened: Boolean = true,
     ) : PostHogConfig(
-            apiKey = apiKey,
+            projectToken = projectToken,
             host = host,
             queueProvider = { config, api, endpoint, storagePrefix, executor ->
                 val spec =
@@ -62,5 +76,34 @@ public open class PostHogAndroidConfig
                 }
             },
         ) {
+        /**
+         * Captures `$autocapture` for actionable View and Compose taps. Default: false.
+         * Configure before setup. Independent of session replay; sends types and resource IDs/test
+         * tags and window-local touch coordinates in dp, never text, content descriptions or input
+         * values. Use only non-sensitive test tags.
+         * Exclude a View subtree with `com.posthog.android.R.id.posthog_autocapture_no_capture` set to
+         * true, or use [postHogAutocaptureNoCapture] for Compose.
+         */
+        public var captureElementInteractions: Boolean = false
+
+        /** Captures `$rageclick` after four nearby taps on the same target within one second. Default: false.
+         * Independent of semantic capture and replay; shares their interaction exclusions and privacy-safe properties.
+         */
+        public var captureRageClicks: Boolean = false
+
+        /** Captures `$dead_click` when a supported target has no observed meaningful UI response for three seconds.
+         * Default: false. Bounded local View/Compose change detection may transiently process unmasked UI text;
+         * raw text is not retained and neither text nor its ephemeral digest is sent. Unsupported/incomplete observations are skipped.
+         * Independent of semantic capture and replay; shares interaction exclusions.
+         */
+        public var captureDeadClicks: Boolean = false
+
+        /**
+         * Whether the SDK detects `$app_language` itself. Wrappers that translate outside of native
+         * resources, such as Flutter, turn this off and report the language they resolved.
+         */
+        @PostHogInternal
+        public var detectAppLanguage: Boolean = true
+
         internal var replayQueueHolder: PostHogReplayQueue? = null
     }

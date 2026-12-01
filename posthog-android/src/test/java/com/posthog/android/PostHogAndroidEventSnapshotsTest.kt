@@ -3,8 +3,8 @@ package com.posthog.android
 import android.content.Context
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.gson.GsonBuilder
+import com.posthog.PostHogFeatureFlagsCallback
 import com.posthog.PostHogInterface
-import com.posthog.PostHogOnFeatureFlags
 import com.posthog.internal.PostHogContext
 import com.posthog.internal.PostHogDateProvider
 import com.posthog.internal.PostHogDeviceDateProvider
@@ -24,12 +24,14 @@ import java.util.Date
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -66,7 +68,11 @@ internal class PostHogAndroidEventSnapshotsTest {
     @Test
     fun `batch request and enriched event shapes match snapshot`() {
         val fixture = createFixture()
+        val flagsLoaded = CountDownLatch(1)
         val sut = fixture.client
+        // this test blocks the main thread, where listeners otherwise run
+        fixture.config.featureFlagsListenerExecutor = Executor { it.run() }
+        sut.onFeatureFlags { flagsLoaded.countDown() }
 
         sut.capture(
             event = "checkout completed",
@@ -87,11 +93,15 @@ internal class PostHogAndroidEventSnapshotsTest {
             userPropertiesSetOnce = mapOf("signed_up_at" to "2020-01-01"),
         )
         sut.group("company", "posthog", mapOf("industry" to "analytics", "employees" to 100))
+        assertTrue(flagsLoaded.await(10, TimeUnit.SECONDS), "Identify-triggered flags reload did not finish")
         assertEquals("snapshot-variant", sut.getFeatureFlag("snapshot-flag"))
         sut.captureException(fixedThrowable(), mapOf("handled" to true, "component" to "checkout"))
         sut.flush()
 
-        val request = fixture.server.takeRequests("/flags/?v=2", "/batch").single { it.path == "/batch" }
+        val request =
+            fixture.server.takeRequests(CONFIG_PATH, "/flags/?v=2", "/i/v1/analytics/events").single {
+                it.path == "/i/v1/analytics/events"
+            }
         val snapshot = requestSnapshot(request, fixture.config)
         normalizeBatchVolatileFields(snapshot)
 
@@ -112,10 +122,10 @@ internal class PostHogAndroidEventSnapshotsTest {
             mapOf("industry" to "analytics"),
             reloadFeatureFlags = false,
         )
-        fixture.client.reloadFeatureFlags(PostHogOnFeatureFlags { loaded.countDown() })
+        fixture.client.reloadFeatureFlags(PostHogFeatureFlagsCallback { loaded.countDown() })
 
         assertTrue(loaded.await(10, TimeUnit.SECONDS), "Feature flags request did not finish")
-        val request = fixture.server.takeRequests("/flags/?v=2").single()
+        val request = fixture.server.takeRequests(CONFIG_PATH, "/flags/?v=2").single { it.path == "/flags/?v=2" }
 
         assertSnapshot("flags-request.json", requestSnapshot(request, fixture.config), fixture.config)
     }
@@ -149,7 +159,7 @@ internal class PostHogAndroidEventSnapshotsTest {
         )
         fixture.client.flush()
 
-        val request = fixture.server.takeRequests("/s/").single()
+        val request = fixture.server.takeRequests(CONFIG_PATH, "/s/").single { it.path == "/s/" }
         val snapshot = requestSnapshot(request, fixture.config)
         normalizeReplayVolatileFields(snapshot)
 
@@ -160,6 +170,8 @@ internal class PostHogAndroidEventSnapshotsTest {
         mockContextAppStart(context, tmpDir)
         val server =
             MockWebServer().apply {
+                // setup always requests /config first
+                enqueue(MockResponse().setBody(CONFIG_RESPONSE).setHeader("Content-Type", "application/json"))
                 repeat(10) {
                     enqueue(MockResponse().setBody(FLAGS_RESPONSE).setHeader("Content-Type", "application/json"))
                 }
@@ -177,13 +189,11 @@ internal class PostHogAndroidEventSnapshotsTest {
         preferences.setValue("feature_flag_request_id", "flag-request-123")
 
         val config =
-            PostHogAndroidConfig(API_KEY, server.url("/").toString()).apply {
+            PostHogAndroidConfig(PROJECT_TOKEN, server.url("/").toString()).apply {
                 flushAt = 20
                 flushIntervalSeconds = 60
                 maxBatchSize = 20
                 preloadFeatureFlags = false
-                @Suppress("DEPRECATION")
-                remoteConfig = false
                 captureApplicationLifecycleEvents = false
                 captureDeepLinks = false
                 captureScreenViews = false
@@ -200,6 +210,8 @@ internal class PostHogAndroidEventSnapshotsTest {
 
         val client = PostHogAndroid.with(context, config)
         clients += client
+        // PostHogAndroid only wires the session clock on API 33+; the fixture runs below that.
+        PostHogSessionManager.setDateProvider(config.dateProvider)
         PostHogSessionManager.setSessionId(SESSION_ID)
         return Fixture(client, config, server)
     }
@@ -210,9 +222,11 @@ internal class PostHogAndroidEventSnapshotsTest {
     ): MutableMap<String, Any?> {
         assertEquals("POST", request.method)
         assertEquals("gzip", request.getHeader("Content-Encoding"))
-        assertEquals("application/json; charset=utf-8", request.getHeader("Content-Type"))
+        assertTrue(assertNotNull(request.getHeader("Content-Type")).startsWith("application/json"))
         val userAgent = assertNotNull(request.getHeader("User-Agent"))
         assertEquals("posthog-android/${config.sdkVersion}", userAgent)
+        // capture v1 names the SDK in its own header too; other requests don't send it
+        request.getHeader("PostHog-Sdk-Info")?.let { assertEquals(userAgent, it) }
         assertTrue(config.sdkVersion.isNotEmpty())
         assertEquals("android-events-v1", request.getHeader("X-PostHog-Snapshot"))
 
@@ -225,18 +239,21 @@ internal class PostHogAndroidEventSnapshotsTest {
             "path" to request.path,
             "headers" to
                 linkedMapOf(
+                    "Authorization" to request.getHeader("Authorization"),
                     "Content-Encoding" to request.getHeader("Content-Encoding"),
                     "Content-Type" to request.getHeader("Content-Type"),
+                    "PostHog-Attempt" to request.getHeader("PostHog-Attempt"),
+                    "PostHog-Sdk-Info" to request.getHeader("PostHog-Sdk-Info")?.let { "posthog-android/<sdk-version>" },
                     "User-Agent" to "posthog-android/<sdk-version>",
                     "X-PostHog-Snapshot" to request.getHeader("X-PostHog-Snapshot"),
-                ),
+                ).filterValues { it != null },
             "body" to decodedBody,
         )
     }
 
     private fun normalizeBatchVolatileFields(snapshot: MutableMap<String, Any?>) {
         val body = snapshot.map("body")
-        assertEquals(FIXED_TIMESTAMP, body["sent_at"])
+        assertEquals(FIXED_TIMESTAMP, body["created_at"])
 
         val batch = body["batch"]
         assertIs<List<*>>(batch)
@@ -251,8 +268,16 @@ internal class PostHogAndroidEventSnapshotsTest {
             val uuid = assertIs<String>(event["uuid"])
             UUID.fromString(uuid)
             event["uuid"] = "<uuid>"
-            normalizeSdkVersion(event.map("properties"))
+            val properties = event.map("properties")
+            normalizeSdkVersion(properties)
+            assertFalse(properties.containsKey("\$sdk_debug_pending_queue_size"))
         }
+
+        val featureFlagEvent = batch.single { (it as Map<*, *>)["event"] == "\$feature_flag_called" } as Map<*, *>
+        val featureFlagProperties = featureFlagEvent["properties"] as Map<*, *>
+        assertEquals(123, featureFlagProperties["\$feature_flag_id"])
+        assertEquals(7, featureFlagProperties["\$feature_flag_version"])
+        assertEquals("", featureFlagProperties["\$feature_flag_reason"])
 
         val exceptionEvent = batch.last() as Map<*, *>
         val exceptionProperties = exceptionEvent["properties"] as Map<*, *>
@@ -395,6 +420,8 @@ internal class PostHogAndroidEventSnapshotsTest {
         private val FIXED_DATE = Date(FIXED_MILLIS)
         private val SESSION_ID = UUID.fromString("018bcfe5-687b-7abc-8def-0123456789ab")
         private const val FIXED_TIMESTAMP = "2023-11-14T22:13:20.123Z"
+        private const val CONFIG_PATH = "/array/$PROJECT_TOKEN/config"
+        private const val CONFIG_RESPONSE = """{"hasFeatureFlags":true}"""
         private const val FLAGS_RESPONSE =
             """{
                 "flags": {

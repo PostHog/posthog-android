@@ -10,7 +10,6 @@ import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Optional
 import org.gradle.work.DisableCachingByDefault
-import java.io.File
 
 @DisableCachingByDefault(because = "abstract task, should not be used directly")
 public abstract class PostHogCliExecTask : Exec() {
@@ -42,21 +41,29 @@ public abstract class PostHogCliExecTask : Exec() {
         // Probe against the task's environment (defaults to the process env but
         // respects a PATH configured on the task) so discovery and execution agree.
         val taskEnvironment = environment.mapValues { it.value.toString() }
-        val resolved = resolvePostHogCliExecutable(configured, logger, taskEnvironment)
-        executable = resolved
+        val resolved =
+            resolvePostHogCliExecutable(
+                configured = configured,
+                logger = logger,
+                environment = taskEnvironment,
+                // Upload task registrations set workingDir(project.rootDir), which is android/
+                // in a standard React Native project. The resolver also checks its parent.
+                workingDirectory = workingDir,
+            )
         if (resolved != configured) {
             // npm installs posthog-cli as a node shim; prepend the discovered
             // bin dir so the shim's `env node` resolves alongside it.
-            val binDir = File(resolved).parent
-            val path = taskEnvironment["PATH"].orEmpty()
-            environment("PATH", "$binDir${File.pathSeparator}$path")
+            val executables = listOfNotNull(resolved, resolveNodeExecutable(taskEnvironment))
+            val (pathKey, pathValue) = prependExecutableDirectoriesToPath(executables, taskEnvironment)
+            environment(pathKey, pathValue)
         }
 
-        val args =
-            computeCommandLineArgs().also {
-                logger.info("cli args: $it")
+        val commandLine =
+            postHogCliCommandLine(resolved, computeCommandLineArgs()).also {
+                logger.info("cli command line: $it")
             }
-        args(args)
+        executable = commandLine.first()
+        args(commandLine.drop(1))
 
         // Setup environment variables for authentication etc
         postHogHost.orNull?.let {
@@ -80,13 +87,20 @@ public abstract class PostHogCliExecTask : Exec() {
     /** Computes the full list of arguments for the task */
     private fun computeCommandLineArgs(): List<String> {
         val args = mutableListOf<String>()
-        if (Os.isFamily(Os.FAMILY_WINDOWS)) {
-            args.add(0, "cmd")
-            args.add(1, "/c")
-        }
-
         getArguments(args)
-
         return args
     }
+}
+
+internal fun postHogCliCommandLine(
+    executable: String,
+    args: List<String>,
+    isWindows: Boolean = Os.isFamily(Os.FAMILY_WINDOWS),
+): List<String> {
+    // On Windows a bare name may be the npm posthog-cli.cmd shim, which only cmd can find and
+    // run. An .exe runs directly, which also keeps cmd from mangling a quoted path with spaces.
+    if (isWindows && !executable.endsWith(".exe", ignoreCase = true)) {
+        return listOf("cmd", "/c", executable) + args
+    }
+    return listOf(executable) + args
 }

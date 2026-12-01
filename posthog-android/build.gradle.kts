@@ -1,6 +1,7 @@
 @file:Suppress("ktlint:standard:max-line-length")
 
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+import java.util.zip.ZipFile
 
 
 version = properties["androidVersion"].toString()
@@ -52,6 +53,7 @@ android {
         unitTests.apply {
             isReturnDefaultValues = true
             isIncludeAndroidResources = true
+            all { it.maxHeapSize = "1g" }
         }
     }
 
@@ -69,7 +71,9 @@ android {
     }
 
     androidComponents.beforeVariants {
-        it.enable = !PosthogBuildConfig.shouldSkipDebugVariant(it.name)
+        it.enable =
+            !PosthogBuildConfig.shouldSkipDebugVariant(it.name) ||
+            providers.gradleProperty("enableDebugTests").orNull.toBoolean()
     }
 
     buildFeatures {
@@ -82,8 +86,13 @@ kotlin {
     compilerOptions.postHogConfig()
 }
 
+val composeTestCompiler by configurations.creating
+
 tasks.withType<KotlinCompile>().configureEach {
     compilerOptions.postHogConfig(false)
+    if (name.endsWith("UnitTestKotlin")) {
+        pluginClasspath.from(composeTestCompiler)
+    }
 }
 
 animalsniffer {
@@ -120,6 +129,7 @@ dependencies {
     )
 
     // tests
+    composeTestCompiler("org.jetbrains.kotlin:kotlin-compose-compiler-plugin-embeddable:${PosthogBuildConfig.Kotlin.KOTLIN}")
     testImplementation(testFixtures(project(":posthog")))
     // exercises the Firebase-present token fetch path via mockStatic
     testImplementation("com.google.firebase:firebase-messaging:${PosthogBuildConfig.Dependencies.FIREBASE_MESSAGING}")
@@ -134,9 +144,44 @@ dependencies {
     testImplementation("androidx.test:core-ktx:${PosthogBuildConfig.Dependencies.ANDROIDX_CORE}")
     testImplementation("androidx.test:rules:${PosthogBuildConfig.Dependencies.ANDROIDX_CORE}")
     testImplementation("org.robolectric:robolectric:${PosthogBuildConfig.Dependencies.ROBOLECTRIC}")
-    testRuntimeOnly("androidx.compose.ui:ui:${PosthogBuildConfig.Dependencies.ANDROIDX_COMPOSE}") {
+    testImplementation("androidx.activity:activity-compose:1.13.0")
+    testImplementation(platform("androidx.compose:compose-bom:2026.06.01"))
+    testImplementation("androidx.compose.material3:material3")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("androidx.compose.ui:ui:${PosthogBuildConfig.Dependencies.ANDROIDX_COMPOSE}") {
         exclude(group = "androidx.savedstate", module = "savedstate")
     }
+}
+
+// Compile against Compose as usual, but prove the optional runtime is genuinely absent.
+// Inspect jar contents rather than AGP's transformed filenames (which may be classes.jar).
+val testWithoutCompose by tasks.registering(Test::class) {
+    group = "verification"
+    description = "Runs native interaction resolution with Compose removed from the runtime classpath."
+    val source = tasks.named<Test>("testReleaseUnitTest").get()
+    testClassesDirs = source.testClassesDirs
+    classpath =
+        source.classpath.filter { file ->
+            !file.isFile || file.extension != "jar" ||
+                ZipFile(file).use { jar ->
+                    jar.entries().asSequence().none { entry ->
+                        // Keep AGP's merged R jar: it also contains our own SDK resource IDs.
+                        entry.name.startsWith("androidx/compose/") && entry.name.endsWith(".class") &&
+                            !entry.name.endsWith("/R.class") && !entry.name.substringAfterLast('/').startsWith("R$")
+                    }
+                }
+        }
+    javaLauncher.set(source.javaLauncher)
+    systemProperties(source.systemProperties)
+    systemProperty("posthog.test.noCompose", "true")
+    maxHeapSize = "1g"
+    useJUnit()
+    filter.includeTestsMatching("com.posthog.android.internal.InteractionTargetTest")
+    filter.includeTestsMatching("com.posthog.android.replay.PostHogReplayTouchWithoutComposeTest")
+}
+
+tasks.named("check") {
+    dependsOn(testWithoutCompose)
 }
 
 project.publishingAndroidConfig()

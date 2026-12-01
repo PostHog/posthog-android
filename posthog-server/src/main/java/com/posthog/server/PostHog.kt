@@ -2,9 +2,13 @@ package com.posthog.server
 
 import com.posthog.FeatureFlagResult
 import com.posthog.PostHogStateless
+import com.posthog.errortracking.PostHogErrorTrackingAutoCaptureIntegration
 import com.posthog.internal.FeatureFlag
 import com.posthog.server.internal.EvaluationsHost
+import com.posthog.server.internal.KnownAbsentPropertyKeys
 import com.posthog.server.internal.PostHogFeatureFlags
+import com.posthog.server.internal.PostHogUncaughtExceptionCapture
+import com.posthog.server.internal.withActiveTraceContext
 
 @Suppress("DEPRECATION")
 public class PostHog : PostHogStateless(), PostHogInterface {
@@ -26,12 +30,51 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             }
         }
 
+    /**
+     * Uncaught-exception integration installed when [PostHogConfig.captureUncaughtExceptions] is
+     * enabled, retained so it can be uninstalled on [close].
+     */
+    private var uncaughtExceptionIntegration: PostHogErrorTrackingAutoCaptureIntegration? = null
+
     override fun <T : PostHogConfig> setup(config: T) {
-        super.setup(config.asCoreConfig())
+        // Hold setupLock across the whole lifecycle so the enabled-transition check and the handler
+        // install stay atomic with the base's own setup. The monitor is reentrant, so super.setup
+        // re-acquires it harmlessly. Without this, two concurrent setup() calls could both observe
+        // alreadySetUp as false and the rejected one would install a handler bound to a config the
+        // base discarded; and a concurrent close() could read uncaughtExceptionIntegration before it
+        // was assigned and leak the process-wide handler after the client closed.
+        synchronized(setupLock) {
+            // The base keeps its original state when it rejects a setup (already set up, or an invalid
+            // config), so only wire anything on top when THIS call is the one that enabled the client —
+            // otherwise a second setup() could install a handler bound to a config the base discarded.
+            val alreadySetUp = isEnabled()
+            super.setup(config.asCoreConfig())
+            if (alreadySetUp || !isEnabled()) {
+                return
+            }
+
+            // Core setup never installs integrations for the stateless base, so wire the uncaught
+            // handler explicitly (all mechanics live in PostHogUncaughtExceptionCapture).
+            // Single-owner by design: the handler is process-wide, so only the first client that opts in
+            // installs it. With several live clients all opting in, closing the owner restores the
+            // previous handler and the remaining clients do not take over — capture stops until a client
+            // is set up again. Server apps use one client per process, so we don't ref-count here.
+            if (config.captureUncaughtExceptions) {
+                getConfig<com.posthog.PostHogConfig>()?.let { coreConfig ->
+                    uncaughtExceptionIntegration = PostHogUncaughtExceptionCapture.install(this, coreConfig)
+                }
+            }
+        }
     }
 
     override fun close() {
-        super.close()
+        // Same lock as setup so the uninstall + field clear cannot race a concurrent setup() that is
+        // still assigning uncaughtExceptionIntegration; super.close re-acquires the reentrant lock.
+        synchronized(setupLock) {
+            uncaughtExceptionIntegration?.uninstall()
+            uncaughtExceptionIntegration = null
+            super.close()
+        }
     }
 
     override fun identify(
@@ -39,10 +82,20 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         userProperties: Map<String, Any>?,
         userPropertiesSetOnce: Map<String, Any>?,
     ) {
-        super<PostHogStateless>.identify(
+        identify(distinctId, userProperties, userPropertiesSetOnce, null)
+    }
+
+    override fun identify(
+        distinctId: String,
+        userProperties: Map<String, Any>?,
+        userPropertiesSetOnce: Map<String, Any>?,
+        timestamp: java.util.Date?,
+    ) {
+        super.identifyStateless(
             distinctId,
             userProperties,
             userPropertiesSetOnce,
+            timestamp,
         )
     }
 
@@ -67,34 +120,14 @@ public class PostHog : PostHogStateless(), PostHogInterface {
     ) {
         val captureContext = PostHogRequestContext.resolveCaptureContext(distinctId, properties)
         val mergedProperties =
-            when {
-                flags != null -> {
-                    if (appendFeatureFlags) {
-                        getConfig<com.posthog.PostHogConfig>()?.logger?.log(
-                            "capture() received both `flags` and `appendFeatureFlags=true`; " +
-                                "using the supplied snapshot and skipping the redundant /flags fetch.",
-                        )
-                    }
-                    mergeFeatureFlagPropertiesFromSnapshot(captureContext.properties, flags)
-                }
-                appendFeatureFlags -> {
-                    getConfig<com.posthog.PostHogConfig>()?.logger?.log(
-                        "DEPRECATION: capture(appendFeatureFlags = true) is deprecated and will be " +
-                            "removed in the next major. Call evaluateFlags(distinctId) once and pass the " +
-                            "snapshot via capture(flags = …) instead — that path attaches " +
-                            "\$feature/<key> properties without a redundant /flags request and lets you " +
-                            "scope which flags to attach via flags.onlyAccessed() or flags.only(...).",
-                    )
-                    mergeFeatureFlagProperties(
-                        distinctId = captureContext.distinctId,
-                        groups = groups,
-                        userProperties = userProperties,
-                        groupProperties = null,
-                        properties = captureContext.properties,
-                    )
-                }
-                else -> captureContext.properties
-            }
+            mergeCaptureProperties(
+                distinctId = captureContext.distinctId,
+                properties = captureContext.properties,
+                userProperties = userProperties,
+                groups = groups,
+                appendFeatureFlags = appendFeatureFlags,
+                flags = flags,
+            )
 
         super.captureStateless(
             event,
@@ -106,6 +139,48 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             timestamp,
         )
     }
+
+    /**
+     * Applies the shared capture-options merging semantics: a pre-evaluated [flags] snapshot wins,
+     * otherwise [appendFeatureFlags] triggers a (deprecated) flag evaluation, otherwise
+     * [properties] pass through unchanged.
+     */
+    private fun mergeCaptureProperties(
+        distinctId: String,
+        properties: Map<String, Any>?,
+        userProperties: Map<String, Any>?,
+        groups: Map<String, String>?,
+        appendFeatureFlags: Boolean,
+        flags: PostHogFeatureFlagEvaluations?,
+    ): Map<String, Any>? =
+        when {
+            flags != null -> {
+                if (appendFeatureFlags) {
+                    getConfig<com.posthog.PostHogConfig>()?.logger?.log(
+                        "capture() received both `flags` and `appendFeatureFlags=true`; " +
+                            "using the supplied snapshot and skipping the redundant /flags fetch.",
+                    )
+                }
+                mergeFeatureFlagPropertiesFromSnapshot(properties, flags)
+            }
+            appendFeatureFlags -> {
+                getConfig<com.posthog.PostHogConfig>()?.logger?.log(
+                    "DEPRECATION: capture(appendFeatureFlags = true) is deprecated and will be " +
+                        "removed in the next major. Call evaluateFlags(distinctId) once and pass the " +
+                        "snapshot via capture(flags = …) instead — that path attaches " +
+                        "\$feature/<key> properties without a redundant /flags request and lets you " +
+                        "scope which flags to attach via flags.onlyAccessed() or flags.only(...).",
+                )
+                mergeFeatureFlagProperties(
+                    distinctId = distinctId,
+                    groups = groups,
+                    userProperties = userProperties,
+                    groupProperties = null,
+                    properties = properties,
+                )
+            }
+            else -> properties
+        }
 
     @Deprecated(
         message = "Prefer evaluateFlags(distinctId).isEnabled(key). Will be removed in the next major.",
@@ -197,6 +272,253 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         )
     }
 
+    @Deprecated(
+        message = "Prefer evaluateFlags(distinctId).isEnabled(key). Will be removed in the next major.",
+    )
+    override fun isFeatureEnabled(
+        distinctId: String,
+        key: String,
+        options: PostHogFeatureFlagOptions,
+    ): Boolean {
+        val value =
+            getFeatureFlagWithLookupInputs(distinctId, key, options, options.defaultValue as? Boolean ?: false)
+                ?: return super<PostHogInterface>.isFeatureEnabled(distinctId, key, options)
+        return when (val flagValue = value.value) {
+            is Boolean -> flagValue
+            is String -> flagValue.isNotEmpty()
+            else -> false
+        }
+    }
+
+    @Deprecated(
+        message = "Prefer evaluateFlags(distinctId).getFlag(key). Will be removed in the next major.",
+    )
+    override fun getFeatureFlag(
+        distinctId: String,
+        key: String,
+        options: PostHogFeatureFlagOptions,
+    ): Any? {
+        val lookupValue =
+            getFeatureFlagWithLookupInputs(distinctId, key, options, options.defaultValue)
+                ?: return super<PostHogInterface>.getFeatureFlag(distinctId, key, options)
+        return lookupValue.value
+    }
+
+    @Deprecated(
+        message = "Prefer evaluateFlags(distinctId).getFlagPayload(key). Will be removed in the next major.",
+    )
+    override fun getFeatureFlagPayload(
+        distinctId: String,
+        key: String,
+        options: PostHogFeatureFlagOptions,
+    ): Any? {
+        val lookup =
+            resolveFlagLookupInputs(
+                options.personPropertyKeysKnownAbsent,
+                options.groupPropertyKeysKnownAbsent,
+                options.deviceId,
+            ) ?: return super<PostHogInterface>.getFeatureFlagPayload(distinctId, key, options)
+        if (lookup.invalid || !isEnabled()) return options.defaultValue
+        return getFeatureFlagResultWithLookupInputs(
+            distinctId,
+            key,
+            options.groups,
+            options.personProperties,
+            options.groupProperties,
+            lookup,
+            sendFeatureFlagEvent = false,
+        )?.payload ?: options.defaultValue
+    }
+
+    @Deprecated(
+        message =
+            "Prefer evaluateFlags(distinctId) and read flag values + payload from the snapshot. " +
+                "Will be removed in the next major.",
+    )
+    override fun getFeatureFlagResult(
+        distinctId: String,
+        key: String,
+        options: PostHogFeatureFlagResultOptions,
+    ): FeatureFlagResult? {
+        val lookup =
+            resolveFlagLookupInputs(
+                options.personPropertyKeysKnownAbsent,
+                options.groupPropertyKeysKnownAbsent,
+                options.deviceId,
+            ) ?: return super<PostHogInterface>.getFeatureFlagResult(distinctId, key, options)
+        if (lookup.invalid || !isEnabled()) return null
+        return getFeatureFlagResultWithLookupInputs(
+            distinctId,
+            key,
+            options.groups,
+            options.personProperties,
+            options.groupProperties,
+            lookup,
+            options.sendFeatureFlagEvent,
+        )
+    }
+
+    /**
+     * The server-only inputs of one evaluation: known-absent keys and a device ID. [invalid] is
+     * true when a known-absent list is over the `/flags` limit or holds a null key, in which case
+     * the caller returns its unavailable result.
+     */
+    private class FlagLookupInputs(
+        val invalid: Boolean,
+        val knownAbsent: KnownAbsentPropertyKeys?,
+        val deviceId: String?,
+    )
+
+    /**
+     * Returns null when nothing is listed and no device ID is given, so the call keeps the existing
+     * path unchanged. Over the limit or with a null key this logs a warning and nothing is evaluated
+     * or sent; lists are never truncated or filtered. A blank device ID counts as none.
+     */
+    private fun resolveFlagLookupInputs(
+        personPropertyKeysKnownAbsent: List<String>?,
+        groupPropertyKeysKnownAbsent: Map<String, List<String>>?,
+        deviceId: String?,
+    ): FlagLookupInputs? {
+        val error = KnownAbsentPropertyKeys.inputError(personPropertyKeysKnownAbsent, groupPropertyKeysKnownAbsent)
+        if (error != null) {
+            getConfig<com.posthog.PostHogConfig>()?.logger?.logWarning(
+                "PostHog: $error. No feature flags were evaluated and no request was sent.",
+            )
+            return FlagLookupInputs(invalid = true, knownAbsent = null, deviceId = null)
+        }
+        val knownAbsent = KnownAbsentPropertyKeys.of(personPropertyKeysKnownAbsent, groupPropertyKeysKnownAbsent)
+        // A blank device id is dropped like the /flags request serializer drops it, so local and remote agree.
+        val usableDeviceId = deviceId?.takeIf { it.isNotBlank() }
+        if (knownAbsent == null && usableDeviceId == null) return null
+        return FlagLookupInputs(invalid = false, knownAbsent = knownAbsent, deviceId = usableDeviceId)
+    }
+
+    /**
+     * Mirrors the core flag getter for a lookup with known-absent keys. Returns null when nothing
+     * is listed; otherwise wraps the value, which is [defaultValue] when the flag is unavailable.
+     */
+    private fun getFeatureFlagWithLookupInputs(
+        distinctId: String,
+        key: String,
+        options: PostHogFeatureFlagOptions,
+        defaultValue: Any?,
+    ): FeatureFlagLookupValue? {
+        val lookup =
+            resolveFlagLookupInputs(
+                options.personPropertyKeysKnownAbsent,
+                options.groupPropertyKeysKnownAbsent,
+                options.deviceId,
+            ) ?: return null
+        if (lookup.invalid || !isEnabled()) return FeatureFlagLookupValue(defaultValue)
+        val resolvedDistinctId = PostHogRequestContext.resolveDistinctId(distinctId) ?: distinctId
+        val featureFlagsImpl = featureFlags as? PostHogFeatureFlags ?: return FeatureFlagLookupValue(defaultValue)
+        val result =
+            featureFlagsImpl.getFeatureFlagResult(
+                key,
+                resolvedDistinctId,
+                options.groups,
+                options.personProperties,
+                options.groupProperties,
+                lookup.knownAbsent,
+                lookup.deviceId,
+            )
+        val flagValue = result?.value ?: defaultValue
+        val failed =
+            result == null &&
+                featureFlagsImpl.getCacheEntry(
+                    resolvedDistinctId,
+                    options.groups,
+                    options.personProperties,
+                    options.groupProperties,
+                    lookup.knownAbsent,
+                    lookup.deviceId,
+                )?.flags?.get(key)?.failed == true
+        sendFeatureFlagCalledWithLookupInputs(
+            resolvedDistinctId,
+            key,
+            if (failed) null else flagValue,
+            options.groups,
+            options.personProperties,
+            options.groupProperties,
+            lookup,
+            sendFeatureFlagEvent = null,
+        )
+        return FeatureFlagLookupValue(flagValue)
+    }
+
+    private class FeatureFlagLookupValue(val value: Any?)
+
+    private fun getFeatureFlagResultWithLookupInputs(
+        distinctId: String,
+        key: String,
+        groups: Map<String, String>?,
+        personProperties: Map<String, Any?>?,
+        groupProperties: Map<String, Map<String, Any?>>?,
+        lookup: FlagLookupInputs,
+        sendFeatureFlagEvent: Boolean?,
+    ): FeatureFlagResult? {
+        val resolvedDistinctId = PostHogRequestContext.resolveDistinctId(distinctId) ?: distinctId
+        val featureFlagsImpl = featureFlags as? PostHogFeatureFlags ?: return null
+        val result =
+            featureFlagsImpl.getFeatureFlagResult(
+                key,
+                resolvedDistinctId,
+                groups,
+                personProperties,
+                groupProperties,
+                lookup.knownAbsent,
+                lookup.deviceId,
+            )
+        sendFeatureFlagCalledWithLookupInputs(
+            resolvedDistinctId,
+            key,
+            result?.value,
+            groups,
+            personProperties,
+            groupProperties,
+            lookup,
+            sendFeatureFlagEvent,
+        )
+        return result
+    }
+
+    // Same properties as the core `$feature_flag_called` path, read from the cache entry of these lookup inputs.
+    private fun sendFeatureFlagCalledWithLookupInputs(
+        distinctId: String,
+        key: String,
+        value: Any?,
+        groups: Map<String, String>?,
+        personProperties: Map<String, Any?>?,
+        groupProperties: Map<String, Map<String, Any?>>?,
+        lookup: FlagLookupInputs,
+        sendFeatureFlagEvent: Boolean?,
+    ) {
+        if (!(sendFeatureFlagEvent ?: getConfig<com.posthog.PostHogConfig>()?.sendFeatureFlagEvent ?: true)) return
+        val featureFlagsImpl = featureFlags as? PostHogFeatureFlags ?: return
+        val entry =
+            featureFlagsImpl.getCacheEntry(distinctId, groups, personProperties, groupProperties, lookup.knownAbsent, lookup.deviceId)
+        val props = mutableMapOf<String, Any>()
+        entry?.requestId?.let { props["\$feature_flag_request_id"] = it }
+        entry?.evaluatedAt?.let { props["\$feature_flag_evaluated_at"] = it }
+        featureFlagsImpl.getFeatureFlagError(
+            key,
+            distinctId,
+            groups,
+            personProperties,
+            groupProperties,
+            lookup.knownAbsent,
+            lookup.deviceId,
+        )
+            ?.let { props["\$feature_flag_error"] = it }
+        entry?.flags?.get(key)?.let { details ->
+            props["\$feature_flag_id"] = details.metadata.id
+            props["\$feature_flag_version"] = details.metadata.version
+            details.reason?.description?.let { props["\$feature_flag_reason"] = it }
+            details.metadata.hasExperiment?.let { props["\$feature_flag_has_experiment"] = it }
+        }
+        captureFeatureFlagCalledEvent(distinctId, key, value, props, groups)
+    }
+
     override fun group(
         distinctId: String,
         type: String,
@@ -225,6 +547,11 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         (featureFlags as? PostHogFeatureFlags)?.loadFeatureFlagDefinitions()
     }
 
+    override fun getRemoteConfigPayload(key: String): Any? {
+        if (!isEnabled()) return null
+        return (featureFlags as? PostHogFeatureFlags)?.getRemoteConfigPayload(key)
+    }
+
     override fun captureException(
         exception: Throwable,
         distinctId: String?,
@@ -243,8 +570,48 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         super.captureExceptionStateless(
             exception,
             distinctId = captureContext.distinctId,
-            properties = captureContext.properties,
+            properties = withActiveTraceContext(captureContext.properties),
         )
+    }
+
+    override fun captureException(
+        exception: Throwable,
+        distinctId: String?,
+        options: PostHogCaptureOptions,
+    ) {
+        if (!enabled) {
+            return
+        }
+
+        try {
+            val captureContext = PostHogRequestContext.resolveCaptureContext(distinctId, options.properties)
+
+            // captureExceptionStateless cannot carry groups/timestamp, so this overload takes the
+            // shared core route instead: it runs the same enabled/opt-out and ignoredExceptionTypes
+            // gates and merges the provided properties AFTER the coerced exception properties (so
+            // options can still override reserved keys like $exception_level). The merge is passed
+            // as a provider so `appendFeatureFlags` cannot fire a /flags request for an event the
+            // gates then drop; options.userProperties feeds flag evaluation only — $exception
+            // events do not perform person updates.
+            super.captureExceptionEvent(
+                exception,
+                distinctId = captureContext.distinctId,
+                groups = options.groups,
+                timestamp = options.timestamp,
+            ) {
+                mergeCaptureProperties(
+                    distinctId = captureContext.distinctId,
+                    properties = withActiveTraceContext(captureContext.properties),
+                    userProperties = options.userProperties,
+                    groups = options.groups,
+                    appendFeatureFlags = options.appendFeatureFlags,
+                    flags = options.flags,
+                )
+            }
+        } catch (e: Throwable) {
+            // error capture must never throw into user code (parity with captureExceptionStateless)
+            getConfig<com.posthog.PostHogConfig>()?.logger?.log("captureException has thrown an exception: $e.")
+        }
     }
 
     private fun mergeFeatureFlagProperties(
@@ -308,6 +675,43 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         flagKeys: List<String>?,
         onlyEvaluateLocally: Boolean,
         disableGeoip: Boolean,
+    ): PostHogFeatureFlagEvaluations =
+        evaluateFlags(distinctId, groups, personProperties, groupProperties, flagKeys, onlyEvaluateLocally, disableGeoip, null, null)
+
+    override fun evaluateFlags(
+        distinctId: String?,
+        options: PostHogEvaluateFlagsOptions,
+    ): PostHogFeatureFlagEvaluations {
+        val lookup =
+            resolveFlagLookupInputs(
+                options.personPropertyKeysKnownAbsent,
+                options.groupPropertyKeysKnownAbsent,
+                options.deviceId,
+            ) ?: return super<PostHogInterface>.evaluateFlags(distinctId, options)
+        if (lookup.invalid) return PostHogFeatureFlagEvaluations.empty(evaluationsHost)
+        return evaluateFlags(
+            distinctId,
+            options.groups,
+            options.personProperties,
+            options.groupProperties,
+            options.flagKeys,
+            options.onlyEvaluateLocally,
+            options.disableGeoip,
+            lookup.knownAbsent,
+            lookup.deviceId,
+        )
+    }
+
+    private fun evaluateFlags(
+        distinctId: String?,
+        groups: Map<String, String>?,
+        personProperties: Map<String, Any?>?,
+        groupProperties: Map<String, Map<String, Any?>>?,
+        flagKeys: List<String>?,
+        onlyEvaluateLocally: Boolean,
+        disableGeoip: Boolean,
+        knownAbsent: KnownAbsentPropertyKeys?,
+        deviceId: String?,
     ): PostHogFeatureFlagEvaluations {
         val resolvedDistinctId = PostHogRequestContext.resolveDistinctId(distinctId)
         if (resolvedDistinctId.isNullOrBlank()) {
@@ -327,6 +731,8 @@ public class PostHog : PostHogStateless(), PostHogInterface {
                 flagKeys = flagKeys,
                 onlyEvaluateLocally = onlyEvaluateLocally,
                 disableGeoip = disableGeoip,
+                knownAbsent = knownAbsent,
+                deviceId = deviceId,
             )
 
         return PostHogFeatureFlagEvaluations(
@@ -339,6 +745,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             responseError = result.responseError,
             host = evaluationsHost,
             groups = groups,
+            unresolvedFlags = result.unresolvedFlags,
         )
     }
 

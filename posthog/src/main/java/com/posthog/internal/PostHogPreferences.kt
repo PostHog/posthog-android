@@ -34,26 +34,35 @@ public interface PostHogPreferences {
      */
     public fun isAvailable(): Boolean = true
 
+    @PostHogInternal
     public companion object {
         public const val GROUPS: String = "groups"
         public const val ANONYMOUS_ID: String = "anonymousId"
         public const val DISTINCT_ID: String = "distinctId"
         internal const val IS_IDENTIFIED = "isIdentified"
         internal const val PERSON_PROCESSING = "personProcessingEnabled"
+        internal const val REGISTERED_OPTIONS = "registeredOptions"
         internal const val OPT_OUT = "opt-out"
         internal const val FLAGS = "flags"
         internal const val FEATURE_FLAGS = "featureFlags"
         internal const val FEATURE_FLAGS_PAYLOAD = "featureFlagsPayload"
         internal const val FEATURE_FLAG_REQUEST_ID = "feature_flag_request_id"
         internal const val FEATURE_FLAG_EVALUATED_AT = "feature_flag_evaluated_at"
+        internal const val ERRORS_WHILE_COMPUTING_FLAGS = "errors_while_computing_flags"
         internal const val MINIMAL_FLAG_CALLED_EVENTS = "minimal_flag_called_events"
         internal const val SESSION_REPLAY = "sessionReplay"
         internal const val SURVEYS = "surveys"
         internal const val ERROR_TRACKING = "errorTracking"
         internal const val CAPTURE_PERFORMANCE = "capturePerformance"
         internal const val PUSH = "push"
+
+        @PostHogInternal
+        public const val PUSH_OPENED_MESSAGE_IDS: String = "pushOpenedMessageIds"
+
+        internal const val PUSH_SUBSCRIPTION_REJECTED: String = "pushSubscriptionRejected"
         internal const val PERSON_PROPERTIES_FOR_FLAGS = "personPropertiesForFlags"
         internal const val GROUP_PROPERTIES_FOR_FLAGS = "groupPropertiesForFlags"
+        public const val SURVEY_PROGRESS: String = "surveyProgress"
         public const val SURVEY_SEEN: String = "surveySeen"
         public const val LAST_SEEN_SURVEY_DATE: String = "lastSeenSurveyDate"
         public const val VERSION: String = "version"
@@ -63,17 +72,21 @@ public interface PostHogPreferences {
 
         public val ALL_INTERNAL_KEYS: Set<String> =
             setOf(
+                PUSH_OPENED_MESSAGE_IDS,
+                PUSH_SUBSCRIPTION_REJECTED,
                 GROUPS,
                 ANONYMOUS_ID,
                 DISTINCT_ID,
                 IS_IDENTIFIED,
                 PERSON_PROCESSING,
+                REGISTERED_OPTIONS,
                 OPT_OUT,
                 FEATURE_FLAGS,
                 FEATURE_FLAGS_PAYLOAD,
                 SESSION_REPLAY,
                 SURVEYS,
                 SURVEY_SEEN,
+                SURVEY_PROGRESS,
                 LAST_SEEN_SURVEY_DATE,
                 VERSION,
                 BUILD,
@@ -81,6 +94,7 @@ public interface PostHogPreferences {
                 STRINGIFIED_KEYS,
                 FEATURE_FLAG_REQUEST_ID,
                 FEATURE_FLAG_EVALUATED_AT,
+                ERRORS_WHILE_COMPUTING_FLAGS,
                 MINIMAL_FLAG_CALLED_EVENTS,
                 FLAGS,
                 PERSON_PROPERTIES_FOR_FLAGS,

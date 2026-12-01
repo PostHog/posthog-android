@@ -16,11 +16,13 @@ import java.util.Collections
  *   - [isEnabled] / [getFlag] fire `$feature_flag_called` (deduped by the same per-distinct-id LRU
  *     used by [PostHogInterface.getFeatureFlag]). Empty/blank distinctId short-circuits the event.
  *     Reads for unknown keys still fire a `$feature_flag_called` event with
- *     `$feature_flag_error: flag_missing` so dashboards see the lookup attempt.
+ *     `$feature_flag_error: flag_missing` so dashboards see the lookup attempt. Reads for keys in
+ *     [unresolvedFlags] report `local_evaluation_inconclusive` instead.
  *   - [getFlagPayload] does not fire any event.
  *
  * Filtered clones from [onlyAccessed] / [only] are independent of the parent — accessing flags on
- * the clone does not back-propagate into the parent's "accessed" set.
+ * the clone does not back-propagate into the parent's "accessed" set. Clones do not carry
+ * [unresolvedFlags]; inspect them on the original snapshot.
  *
  * @property distinctId The distinct ID the snapshot was evaluated for, or null for an empty snapshot.
  * @property requestId Request ID returned by the `/flags` API, when available.
@@ -38,10 +40,23 @@ public class PostHogFeatureFlagEvaluations internal constructor(
     private val host: EvaluationsHost,
     initialAccessed: Set<String> = emptySet(),
     groups: Map<String, String>? = null,
+    unresolvedFlags: Map<String, PostHogUnresolvedFlagReason> = emptyMap(),
 ) {
     private val flagMap: Map<String, FeatureFlag> = Collections.unmodifiableMap(LinkedHashMap(flagMap))
     private val locallyEvaluated: Map<String, Boolean> = Collections.unmodifiableMap(HashMap(locallyEvaluated))
     private val groups: Map<String, String>? = groups?.let { Collections.unmodifiableMap(HashMap(it)) }
+
+    /**
+     * Flags in the requested scope that have a local definition but no value in this snapshot,
+     * because local evaluation could not resolve them and no `/flags` fallback filled them. This
+     * happens with local-only evaluation, or when the fallback fails or does not return the flag.
+     * The flags stay absent from [keys] and read as missing. Reading this map does not fire any
+     * event and does not record an access. When several causes apply to a flag, the reason is the
+     * first one in the order of [PostHogUnresolvedFlagReason]. Always empty on snapshots returned by
+     * [only] and [onlyAccessed].
+     */
+    public val unresolvedFlags: Map<String, PostHogUnresolvedFlagReason> =
+        Collections.unmodifiableMap(LinkedHashMap(unresolvedFlags))
 
     private val accessLock = Any()
     private val accessed: MutableSet<String> = HashSet(initialAccessed)
@@ -98,6 +113,9 @@ public class PostHogFeatureFlagEvaluations internal constructor(
      * Returns the raw payload string for the flag, or null when the flag is unknown or has no
      * payload. The server returns payloads as JSON-encoded strings; use [getFlagPayloadAs] when
      * you want the deserialized value. Does not fire any event and does not record the access.
+     *
+     * A remote config flag with an encrypted payload is not available here. Use
+     * [PostHogInterface.getRemoteConfigPayload].
      *
      * @param key Feature flag key.
      * @return The raw JSON payload string, or null when absent.
@@ -157,20 +175,7 @@ public class PostHogFeatureFlagEvaluations internal constructor(
      * @param keys Feature flag keys to keep.
      * @return A new snapshot containing only the requested known flags.
      */
-    public fun only(keys: Collection<String>): PostHogFeatureFlagEvaluations {
-        val resolved = LinkedHashSet<String>()
-        for (key in keys) {
-            if (flagMap.containsKey(key)) {
-                resolved.add(key)
-            } else {
-                host.logWarning(
-                    "PostHogFeatureFlagEvaluations.only(...) called with unknown flag key '$key'; " +
-                        "dropping it from the filtered snapshot.",
-                )
-            }
-        }
-        return cloneWith(resolved)
-    }
+    public fun only(keys: Collection<String>): PostHogFeatureFlagEvaluations = only(PostHogFeatureFlagFilter(keys = keys))
 
     /**
      * Java-friendly varargs alias of [only].
@@ -179,6 +184,41 @@ public class PostHogFeatureFlagEvaluations internal constructor(
      * @return A new snapshot containing only the requested known flags.
      */
     public fun only(vararg keys: String): PostHogFeatureFlagEvaluations = only(keys.toList())
+
+    /**
+     * Returns a filtered snapshot containing only the flags that satisfy every criterion set on
+     * [filter]. Use it to pick the flags to forward to a client, for example:
+     *
+     * ```kotlin
+     * val forBrowser = snapshot.only(PostHogFeatureFlagFilter(evaluationRuntimes = setOf("client", "all")))
+     * ```
+     *
+     * A flag whose evaluation runtime is unknown does not satisfy a runtime criterion. Filtering
+     * is in memory: it does not evaluate flags, fire any event, or record access.
+     *
+     * @param filter Criteria a flag must satisfy to be kept.
+     * @return A new snapshot containing only the matching flags.
+     */
+    public fun only(filter: PostHogFeatureFlagFilter): PostHogFeatureFlagEvaluations {
+        val resolved = LinkedHashSet<String>()
+        val candidates = filter.keys ?: flagMap.keys
+        for (key in candidates) {
+            val flag = flagMap[key]
+            if (flag == null) {
+                host.logWarning(
+                    "PostHogFeatureFlagEvaluations.only(...) called with unknown flag key '$key'; " +
+                        "dropping it from the filtered snapshot.",
+                )
+                continue
+            }
+            val runtimes = filter.evaluationRuntimes
+            // Checked before the lookup: a JDK immutable collection throws on `contains(null)`.
+            val runtime = flag.metadata.evaluationRuntime
+            if (runtimes != null && (runtime == null || runtime !in runtimes)) continue
+            resolved.add(key)
+        }
+        return cloneWith(resolved)
+    }
 
     private fun cloneWith(keep: Collection<String>): PostHogFeatureFlagEvaluations {
         val filtered = LinkedHashMap<String, FeatureFlag>()
@@ -224,7 +264,15 @@ public class PostHogFeatureFlagEvaluations internal constructor(
         val error =
             buildList<String> {
                 responseError?.let { add(it) }
-                if (flag == null) add(FeatureFlagError.FLAG_MISSING)
+                if (flag == null) {
+                    add(
+                        if (key in unresolvedFlags) {
+                            FeatureFlagError.LOCAL_EVALUATION_INCONCLUSIVE
+                        } else {
+                            FeatureFlagError.FLAG_MISSING
+                        },
+                    )
+                }
             }
         if (error.isNotEmpty()) {
             props["\$feature_flag_error"] = error.joinToString(",")

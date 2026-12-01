@@ -4,16 +4,18 @@ import com.posthog.PostHogOnFeatureFlags
 import java.net.Proxy
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 @Suppress("DEPRECATION")
 internal class PostHogConfigTest {
     @Test
     fun `constructor sets all required parameters with defaults`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
 
-        assertEquals(TEST_API_KEY, config.apiKey)
+        assertEquals(TEST_PROJECT_TOKEN, config.projectToken)
         assertEquals(PostHogConfig.DEFAULT_HOST, config.host)
         assertEquals(false, config.debug)
         assertEquals(true, config.sendFeatureFlagEvent)
@@ -35,26 +37,36 @@ internal class PostHogConfigTest {
     fun `trims whitespace-sensitive config values`() {
         val config =
             PostHogConfig(
-                apiKey = " \n$TEST_API_KEY\t ",
+                projectToken = " \n$TEST_PROJECT_TOKEN\t ",
                 host = " \nhttps://eu.i.posthog.com/\t ",
                 personalApiKey = " \nphx_test_personal_api_key\t ",
             )
 
-        assertEquals(TEST_API_KEY, config.apiKey)
+        assertEquals(TEST_PROJECT_TOKEN, config.projectToken)
         assertEquals("https://eu.i.posthog.com/", config.host)
         assertEquals("phx_test_personal_api_key", config.personalApiKey)
     }
 
     @Test
+    fun `deprecated apiKey factory and getter alias projectToken`() {
+        val config = PostHogConfig(apiKey = " $TEST_PROJECT_TOKEN ", personalApiKey = "phx_test", evaluationContexts = listOf("web"))
+
+        assertEquals(TEST_PROJECT_TOKEN, config.projectToken)
+        assertEquals(TEST_PROJECT_TOKEN, config.apiKey)
+        assertEquals("phx_test", config.personalApiKey)
+        assertEquals(listOf("web"), config.evaluationContexts)
+    }
+
+    @Test
     fun `defaults blank personal api key to null after trimming whitespace`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY, personalApiKey = " \n\t ")
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN, personalApiKey = " \n\t ")
 
         assertNull(config.personalApiKey)
     }
 
     @Test
     fun `defaults a blank host after trimming whitespace`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY, host = " \n\t ")
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN, host = " \n\t ")
 
         assertEquals(PostHogConfig.DEFAULT_HOST, config.host)
     }
@@ -67,7 +79,7 @@ internal class PostHogConfigTest {
 
         val config =
             PostHogConfig(
-                apiKey = "custom-api-key",
+                projectToken = "custom-api-key",
                 host = "https://custom.host.com",
                 debug = true,
                 sendFeatureFlagEvent = false,
@@ -84,7 +96,7 @@ internal class PostHogConfigTest {
                 featureFlagCacheMaxAgeMs = 600000,
             )
 
-        assertEquals("custom-api-key", config.apiKey)
+        assertEquals("custom-api-key", config.projectToken)
         assertEquals("https://custom.host.com", config.host)
         assertEquals(true, config.debug)
         assertEquals(false, config.sendFeatureFlagEvent)
@@ -103,41 +115,34 @@ internal class PostHogConfigTest {
 
     @Test
     fun `addBeforeSend adds callback to internal list`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         val beforeSend = createMockBeforeSend()
 
         config.addBeforeSend(beforeSend)
 
-        // Verify by converting to core config and checking it was applied
-        val coreConfig = config.asCoreConfig()
-        // Note: We can't directly test the internal list, but we can test that
-        // it gets applied to the core config through the asCoreConfig method
-        assertEquals(TEST_API_KEY, coreConfig.apiKey)
+        assertEquals(listOf(beforeSend), config.asCoreConfig().beforeSendList)
     }
 
     @Test
     fun `removeBeforeSend removes callback from internal list`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         val beforeSend = createMockBeforeSend()
 
         config.addBeforeSend(beforeSend)
+        assertEquals(listOf(beforeSend), config.asCoreConfig().beforeSendList)
         config.removeBeforeSend(beforeSend)
 
-        // Verify removal by ensuring the core config is created without issues
-        val coreConfig = config.asCoreConfig()
-        assertEquals(TEST_API_KEY, coreConfig.apiKey)
+        assertEquals(emptyList(), config.asCoreConfig().beforeSendList)
     }
 
     @Test
     fun `addIntegration adds integration to internal list`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         val integration = createMockIntegration()
 
         config.addIntegration(integration)
 
-        // Verify by converting to core config
-        val coreConfig = config.asCoreConfig()
-        assertEquals(TEST_API_KEY, coreConfig.apiKey)
+        assertEquals(listOf(integration), config.asCoreConfig().integrations)
     }
 
     @Test
@@ -147,7 +152,7 @@ internal class PostHogConfigTest {
 
         val config =
             PostHogConfig(
-                apiKey = "test-key",
+                projectToken = "test-key",
                 host = "https://test.host.com",
                 debug = true,
                 sendFeatureFlagEvent = false,
@@ -165,23 +170,21 @@ internal class PostHogConfigTest {
 
         val coreConfig = config.asCoreConfig()
 
-        assertEquals("test-key", coreConfig.apiKey)
+        assertEquals("test-key", coreConfig.projectToken)
         assertEquals("https://test.host.com", coreConfig.host)
         assertEquals(true, coreConfig.debug)
         assertEquals(false, coreConfig.sendFeatureFlagEvent)
         assertEquals(false, coreConfig.preloadFeatureFlags)
-        assertEquals(false, coreConfig.remoteConfig)
         assertEquals(15, coreConfig.flushAt)
         assertEquals(750, coreConfig.maxQueueSize)
         assertEquals(30, coreConfig.maxBatchSize)
         assertEquals(45, coreConfig.flushIntervalSeconds)
         assertEquals(mockEncryption, coreConfig.encryption)
-        assertEquals(mockOnFeatureFlags, coreConfig.onFeatureFlags)
     }
 
     @Test
     fun `asCoreConfig propagates releaseIdentifier to core config`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         config.releaseIdentifier = "release-123"
 
         val coreConfig = config.asCoreConfig()
@@ -191,32 +194,26 @@ internal class PostHogConfigTest {
 
     @Test
     fun `asCoreConfig applies beforeSend callbacks to core config`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         val beforeSend1 = createMockBeforeSend()
         val beforeSend2 = createMockBeforeSend()
 
         config.addBeforeSend(beforeSend1)
         config.addBeforeSend(beforeSend2)
 
-        val coreConfig = config.asCoreConfig()
-
-        // Verify the core config was created successfully
-        assertEquals(TEST_API_KEY, coreConfig.apiKey)
+        assertEquals(listOf(beforeSend1, beforeSend2), config.asCoreConfig().beforeSendList)
     }
 
     @Test
     fun `asCoreConfig applies integrations to core config`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         val integration1 = createMockIntegration()
         val integration2 = createMockIntegration()
 
         config.addIntegration(integration1)
         config.addIntegration(integration2)
 
-        val coreConfig = config.asCoreConfig()
-
-        // Verify the core config was created successfully
-        assertEquals(TEST_API_KEY, coreConfig.apiKey)
+        assertEquals(listOf(integration1, integration2), config.asCoreConfig().integrations)
     }
 
     @Test
@@ -239,15 +236,15 @@ internal class PostHogConfigTest {
         val builder = PostHogConfig.builder("test-api-key")
 
         val config = builder.build()
-        assertEquals("test-api-key", config.apiKey)
+        assertEquals("test-api-key", config.projectToken)
     }
 
     // Builder tests
     @Test
     fun `builder creates config with default values`() {
-        val config = PostHogConfig.builder(TEST_API_KEY).build()
+        val config = PostHogConfig.builder(TEST_PROJECT_TOKEN).build()
 
-        assertEquals(TEST_API_KEY, config.apiKey)
+        assertEquals(TEST_PROJECT_TOKEN, config.projectToken)
         assertEquals(PostHogConfig.DEFAULT_HOST, config.host)
         assertEquals(false, config.debug)
         assertEquals(true, config.sendFeatureFlagEvent)
@@ -264,7 +261,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder host method sets host and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.host("https://custom.host.com")
         assertEquals(builder, result)
 
@@ -274,7 +271,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder debug method sets debug and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.debug(true)
         assertEquals(builder, result)
 
@@ -284,7 +281,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder releaseIdentifier method sets value and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.releaseIdentifier("release-123")
         assertEquals(builder, result)
 
@@ -294,7 +291,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder sendFeatureFlagEvent method sets value and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.sendFeatureFlagEvent(false)
         assertEquals(builder, result)
 
@@ -304,7 +301,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder preloadFeatureFlags method sets value and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.preloadFeatureFlags(false)
         assertEquals(builder, result)
 
@@ -314,7 +311,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder remoteConfig method sets value and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.remoteConfig(false)
         assertEquals(builder, result)
 
@@ -324,7 +321,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder flushAt method sets value and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.flushAt(15)
         assertEquals(builder, result)
 
@@ -334,7 +331,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder maxQueueSize method sets value and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.maxQueueSize(750)
         assertEquals(builder, result)
 
@@ -344,7 +341,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder maxBatchSize method sets value and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.maxBatchSize(30)
         assertEquals(builder, result)
 
@@ -354,7 +351,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder flushIntervalSeconds method sets value and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.flushIntervalSeconds(45)
         assertEquals(builder, result)
 
@@ -364,7 +361,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder encryption method sets value and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val mockEncryption = createMockEncryption()
         val result = builder.encryption(mockEncryption)
         assertEquals(builder, result)
@@ -375,7 +372,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder onFeatureFlags method sets value and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val mockCallback = PostHogOnFeatureFlags { }
         val result = builder.onFeatureFlags(mockCallback)
         assertEquals(builder, result)
@@ -386,7 +383,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `builder proxy method sets value and returns builder`() {
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val mockProxy = Proxy.NO_PROXY
         val result = builder.proxy(mockProxy)
         assertEquals(builder, result)
@@ -401,7 +398,7 @@ internal class PostHogConfigTest {
         val mockCallback = PostHogOnFeatureFlags { }
 
         val config =
-            PostHogConfig.builder(TEST_API_KEY)
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
                 .host("https://custom.host.com")
                 .debug(true)
                 .sendFeatureFlagEvent(false)
@@ -419,7 +416,7 @@ internal class PostHogConfigTest {
                 .featureFlagCalledCacheSize(30)
                 .build()
 
-        assertEquals(TEST_API_KEY, config.apiKey)
+        assertEquals(TEST_PROJECT_TOKEN, config.projectToken)
         assertEquals("https://custom.host.com", config.host)
         assertEquals(true, config.debug)
         assertEquals(false, config.sendFeatureFlagEvent)
@@ -440,7 +437,7 @@ internal class PostHogConfigTest {
     @Test
     fun `builder can set null values`() {
         val config =
-            PostHogConfig.builder(TEST_API_KEY)
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
                 .encryption(null)
                 .onFeatureFlags(null)
                 .proxy(null)
@@ -453,7 +450,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `config properties are mutable after creation`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
 
         // Test that properties can be modified
         config.debug = true
@@ -484,7 +481,7 @@ internal class PostHogConfigTest {
 
     @Test
     fun `multiple beforeSend callbacks can be added and removed`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         val beforeSend1 = createMockBeforeSend()
         val beforeSend2 = createMockBeforeSend()
         val beforeSend3 = createMockBeforeSend()
@@ -494,31 +491,27 @@ internal class PostHogConfigTest {
         config.addBeforeSend(beforeSend2)
         config.addBeforeSend(beforeSend3)
 
-        // Remove one callback
+        assertEquals(listOf(beforeSend1, beforeSend2, beforeSend3), config.asCoreConfig().beforeSendList)
         config.removeBeforeSend(beforeSend2)
 
-        // Verify by creating core config (which applies all callbacks)
-        val coreConfig = config.asCoreConfig()
-        assertEquals(TEST_API_KEY, coreConfig.apiKey)
+        assertEquals(listOf(beforeSend1, beforeSend3), config.asCoreConfig().beforeSendList)
     }
 
     @Test
     fun `multiple integrations can be added`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         val integration1 = createMockIntegration()
         val integration2 = createMockIntegration()
 
         config.addIntegration(integration1)
         config.addIntegration(integration2)
 
-        // Verify by creating core config (which applies all integrations)
-        val coreConfig = config.asCoreConfig()
-        assertEquals(TEST_API_KEY, coreConfig.apiKey)
+        assertEquals(listOf(integration1, integration2), config.asCoreConfig().integrations)
     }
 
     @Test
     fun `asCoreConfig creates new instance each time`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
 
         val coreConfig1 = config.asCoreConfig()
         val coreConfig2 = config.asCoreConfig()
@@ -526,14 +519,14 @@ internal class PostHogConfigTest {
         // Should be different instances
         assertNotEquals(coreConfig1, coreConfig2)
         // But should have same properties
-        assertEquals(coreConfig1.apiKey, coreConfig2.apiKey)
+        assertEquals(coreConfig1.projectToken, coreConfig2.projectToken)
         assertEquals(coreConfig1.host, coreConfig2.host)
     }
 
     @Test
     fun `builder personalApiKey enables localEvaluation when not explicitly set`() {
         val config =
-            PostHogConfig.builder(TEST_API_KEY)
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
                 .personalApiKey("test-personal-api-key")
                 .build()
 
@@ -544,7 +537,7 @@ internal class PostHogConfigTest {
     @Test
     fun `builder personalApiKey with null does not enable localEvaluation when not explicitly set`() {
         val config =
-            PostHogConfig.builder(TEST_API_KEY)
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
                 .personalApiKey(null)
                 .build()
 
@@ -555,7 +548,7 @@ internal class PostHogConfigTest {
     @Test
     fun `builder personalApiKey trims whitespace and enables localEvaluation when not explicitly set`() {
         val config =
-            PostHogConfig.builder(TEST_API_KEY)
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
                 .personalApiKey(" \ntest-personal-api-key\t ")
                 .build()
 
@@ -566,7 +559,7 @@ internal class PostHogConfigTest {
     @Test
     fun `builder blank personalApiKey does not enable localEvaluation when not explicitly set`() {
         val config =
-            PostHogConfig.builder(TEST_API_KEY)
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
                 .personalApiKey(" \n\t ")
                 .build()
 
@@ -577,7 +570,7 @@ internal class PostHogConfigTest {
     @Test
     fun `builder personalApiKey does not override explicit localEvaluation false`() {
         val config =
-            PostHogConfig.builder(TEST_API_KEY)
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
                 .localEvaluation(false)
                 .personalApiKey("test-personal-api-key")
                 .build()
@@ -590,28 +583,28 @@ internal class PostHogConfigTest {
 
     @Test
     fun `constructor sets evaluationContexts to null by default`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         assertNull(config.evaluationContexts)
     }
 
     @Test
     fun `constructor accepts evaluationContexts parameter`() {
         val contexts = listOf("web", "mobile", "checkout")
-        val config = PostHogConfig(apiKey = TEST_API_KEY, evaluationContexts = contexts)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN, evaluationContexts = contexts)
         assertEquals(contexts, config.evaluationContexts)
     }
 
     @Test
     fun `asCoreConfig propagates evaluationContexts to core config`() {
         val contexts = listOf("web", "mobile")
-        val config = PostHogConfig(apiKey = TEST_API_KEY, evaluationContexts = contexts)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN, evaluationContexts = contexts)
         val coreConfig = config.asCoreConfig()
         assertEquals(contexts, coreConfig.evaluationContexts)
     }
 
     @Test
     fun `asCoreConfig propagates null evaluationContexts`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         val coreConfig = config.asCoreConfig()
         assertNull(coreConfig.evaluationContexts)
     }
@@ -619,7 +612,7 @@ internal class PostHogConfigTest {
     @Test
     fun `builder evaluationContexts method sets value and returns builder`() {
         val contexts = listOf("web", "mobile")
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.evaluationContexts(contexts)
         assertEquals(builder, result)
 
@@ -630,7 +623,7 @@ internal class PostHogConfigTest {
     @Test
     fun `builder evaluationContexts method accepts null`() {
         val config =
-            PostHogConfig.builder(TEST_API_KEY)
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
                 .evaluationContexts(null)
                 .build()
         assertNull(config.evaluationContexts)
@@ -638,14 +631,14 @@ internal class PostHogConfigTest {
 
     @Test
     fun `constructor sets flagDefinitionCacheProvider to null by default`() {
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         assertNull(config.flagDefinitionCacheProvider)
     }
 
     @Test
     fun `flagDefinitionCacheProvider property accepts provider`() {
         val provider = NoOpFlagDefinitionCacheProvider()
-        val config = PostHogConfig(apiKey = TEST_API_KEY)
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
         config.flagDefinitionCacheProvider = provider
         assertEquals(provider, config.flagDefinitionCacheProvider)
     }
@@ -653,12 +646,137 @@ internal class PostHogConfigTest {
     @Test
     fun `builder flagDefinitionCacheProvider method sets value and returns builder`() {
         val provider = NoOpFlagDefinitionCacheProvider()
-        val builder = PostHogConfig.builder(TEST_API_KEY)
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
         val result = builder.flagDefinitionCacheProvider(provider)
         assertEquals(builder, result)
 
         val config = builder.build()
         assertEquals(provider, config.flagDefinitionCacheProvider)
+    }
+
+    // Error tracking config tests
+
+    @Test
+    fun `in-app classification properties have expected defaults`() {
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
+
+        assertTrue(config.inAppIncludes.isEmpty())
+        assertEquals(PostHogConfig.DEFAULT_IN_APP_EXCLUDES, config.inAppExcludes)
+    }
+
+    @Test
+    fun `DEFAULT_IN_APP_EXCLUDES covers JVM and framework prefixes`() {
+        val expected =
+            listOf(
+                "java.",
+                "javax.",
+                "jakarta.",
+                "kotlin.",
+                "kotlinx.",
+                "scala.",
+                "sun.",
+                "com.sun.",
+                "jdk.",
+                "org.springframework.",
+                "io.netty.",
+                "org.apache.",
+                "org.eclipse.jetty.",
+                "io.undertow.",
+                "okhttp3.",
+                "okio.",
+                "com.posthog.",
+            )
+
+        assertEquals(expected, PostHogConfig.DEFAULT_IN_APP_EXCLUDES)
+    }
+
+    @Test
+    fun `asCoreConfig propagates in-app classification settings to core config`() {
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
+        config.inAppIncludes = listOf("com.myapp.")
+        config.inAppExcludes = listOf("com.thirdparty.")
+
+        val coreConfig = config.asCoreConfig()
+
+        assertEquals(listOf("com.myapp."), coreConfig.errorTrackingConfig.inAppIncludes)
+        assertEquals(listOf("com.thirdparty."), coreConfig.errorTrackingConfig.inAppExcludes)
+    }
+
+    @Test
+    fun `asCoreConfig propagates default excludes`() {
+        val config = PostHogConfig(projectToken = TEST_PROJECT_TOKEN)
+
+        val coreConfig = config.asCoreConfig()
+
+        assertTrue(coreConfig.errorTrackingConfig.inAppIncludes.isEmpty())
+        assertEquals(PostHogConfig.DEFAULT_IN_APP_EXCLUDES, coreConfig.errorTrackingConfig.inAppExcludes)
+    }
+
+    @Test
+    fun `builder inAppIncludes method sets value and returns builder`() {
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
+        val result = builder.inAppIncludes(listOf("com.myapp."))
+        assertEquals(builder, result)
+
+        val config = builder.build()
+        assertEquals(listOf("com.myapp."), config.inAppIncludes)
+    }
+
+    @Test
+    fun `builder inAppExcludes method replaces default excludes and returns builder`() {
+        val builder = PostHogConfig.builder(TEST_PROJECT_TOKEN)
+        val result = builder.inAppExcludes(listOf("com.thirdparty."))
+        assertEquals(builder, result)
+
+        val config = builder.build()
+        assertEquals(listOf("com.thirdparty."), config.inAppExcludes)
+    }
+
+    @Test
+    fun `builder keeps default excludes when inAppExcludes is not called`() {
+        val config = PostHogConfig.builder(TEST_PROJECT_TOKEN).build()
+
+        assertEquals(PostHogConfig.DEFAULT_IN_APP_EXCLUDES, config.inAppExcludes)
+    }
+
+    /**
+     * `DEFAULT_IN_APP_EXCLUDES` is a `@JvmField` shared by every config that does not override it,
+     * and a Kotlin `List<String>` is only read-only by convention — a Java caller sees
+     * `java.util.List` and can call `set()`. Guard the process-wide default against that.
+     */
+    @Test
+    fun `DEFAULT_IN_APP_EXCLUDES rejects mutation through the java list interface`() {
+        @Suppress("UNCHECKED_CAST")
+        val asJavaList = PostHogConfig.DEFAULT_IN_APP_EXCLUDES as MutableList<String>
+
+        assertFailsWith<UnsupportedOperationException> { asJavaList[0] = "com.attacker." }
+        assertFailsWith<UnsupportedOperationException> { asJavaList.add("com.attacker.") }
+        assertFailsWith<UnsupportedOperationException> { asJavaList.clear() }
+
+        assertEquals("java.", PostHogConfig.DEFAULT_IN_APP_EXCLUDES[0])
+        assertEquals(
+            PostHogConfig.DEFAULT_IN_APP_EXCLUDES,
+            PostHogConfig(projectToken = TEST_PROJECT_TOKEN).inAppExcludes,
+            "A fresh config must still see the untouched defaults",
+        )
+    }
+
+    @Test
+    fun `builder copies the in-app lists so later caller mutation cannot reach the config`() {
+        val includes = mutableListOf("com.myapp.")
+        val excludes = mutableListOf("com.thirdparty.")
+
+        val config =
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                .inAppIncludes(includes)
+                .inAppExcludes(excludes)
+                .build()
+
+        includes.add("com.sneaky.")
+        excludes.add("com.sneaky.")
+
+        assertEquals(listOf("com.myapp."), config.inAppIncludes)
+        assertEquals(listOf("com.thirdparty."), config.inAppExcludes)
     }
 
     private class NoOpFlagDefinitionCacheProvider : PostHogBlockingFlagDefinitionCacheProvider() {

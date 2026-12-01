@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.posthog.android.surveys.compose.internal.DeferredSurveyContent
 import com.posthog.android.surveys.compose.internal.theme.LocalSurveyAppearance
 import com.posthog.android.surveys.compose.internal.theme.localAppearance
 import com.posthog.android.surveys.compose.internal.theme.resolve
@@ -93,13 +94,19 @@ internal fun SurveySheet(
             confirmValueChange = { it != SheetValue.Hidden },
         )
 
-    var currentQuestionIndex by rememberSaveable { mutableStateOf(0) }
+    var currentQuestionIndex by rememberSaveable(survey.id) { mutableStateOf(survey.initialQuestionIndex) }
     var showingConfirmation by rememberSaveable { mutableStateOf(false) }
-    val question = survey.questions.getOrNull(currentQuestionIndex)
-
-    LaunchedEffect(survey.id) {
-        onSurveyShown()
+    // Advancing past the intro is a pure UI transition: no response is recorded and no
+    // survey event is sent. The X button keeps dismissing the whole survey as usual.
+    // The intro has no default header, so an intro with no copy at all is skipped instead
+    // of drawing an empty sheet with a lone button (resolve() normalizes blank copy to null).
+    var showingIntroScreen by rememberSaveable {
+        mutableStateOf(
+            survey.initialQuestionIndex == 0 && appearance.displayIntroScreen &&
+                (appearance.introScreenHeader != null || appearance.introScreenDescription != null),
+        )
     }
+    val question = survey.questions.getOrNull(currentQuestionIndex)
 
     if (question == null && !showingConfirmation) {
         // Defensive: an empty survey would otherwise leave the sheet stuck open.
@@ -144,54 +151,64 @@ internal fun SurveySheet(
         properties =
             ModalBottomSheetProperties(
                 shouldDismissOnBackPress = false,
+                shouldDismissOnClickOutside = false,
             ),
     ) {
-        // Base survey body size. Without a MaterialTheme the default Text size is 14sp, which
-        // reads small; 15sp is the survey body scale. Components inherit this unless they
-        // override (e.g. the question header).
-        CompositionLocalProvider(
-            LocalSurveyAppearance provides appearance,
-            LocalTextStyle provides LocalTextStyle.current.copy(fontSize = 15.sp),
-            LocalSaveableStateRegistry provides hostSaveableRegistry,
-        ) {
-            Box(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
-                            .padding(
-                                PaddingValues(
-                                    start = 16.dp,
-                                    end = 16.dp,
-                                    top = 48.dp,
-                                    bottom = 16.dp,
+        DeferredSurveyContent {
+            LaunchedEffect(survey.id) { onSurveyShown() }
+            // Base survey body size. Without a MaterialTheme the default Text size is 14sp, which
+            // reads small; 15sp is the survey body scale. Components inherit this unless they
+            // override (e.g. the question header).
+            CompositionLocalProvider(
+                LocalSurveyAppearance provides appearance,
+                LocalTextStyle provides
+                    LocalTextStyle.current.copy(
+                        fontSize = 15.sp,
+                        fontFamily = appearance.fontFamily ?: LocalTextStyle.current.fontFamily,
+                    ),
+                LocalSaveableStateRegistry provides hostSaveableRegistry,
+            ) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(
+                                    PaddingValues(
+                                        start = 16.dp,
+                                        end = 16.dp,
+                                        top = 48.dp,
+                                        bottom = 16.dp,
+                                    ),
                                 ),
-                            ),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    if (showingConfirmation || question == null) {
-                        ConfirmationScreen(onClose = dismissSheet)
-                    } else {
-                        QuestionContent(
-                            question = question,
-                            onSubmit = onSubmitResponse,
-                            onClose = dismissSheet,
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        if (showingConfirmation || question == null) {
+                            ConfirmationScreen(onClose = dismissSheet)
+                        } else if (showingIntroScreen) {
+                            IntroScreen(onStart = { showingIntroScreen = false })
+                        } else {
+                            QuestionContent(
+                                question = question,
+                                onSubmit = onSubmitResponse,
+                                onClose = dismissSheet,
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = dismissSheet,
+                        modifier =
+                            Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 4.dp, end = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Close survey",
+                            tint = appearance.textColor,
                         )
                     }
-                }
-                IconButton(
-                    onClick = dismissSheet,
-                    modifier =
-                        Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 4.dp, end = 4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Close,
-                        contentDescription = "Close survey",
-                        tint = appearance.textColor,
-                    )
                 }
             }
         }
@@ -225,26 +242,34 @@ private fun RatingQuestionDispatch(
 ) {
     var rating by rememberSaveable(question.id) { mutableStateOf<Int?>(null) }
     val canSubmit = question.isOptional || rating != null
+    val onRatingSelected: (Int?) -> Unit = { value ->
+        rating = value
+        if (question.skipSubmitButton && value != null) {
+            onSubmit(PostHogSurveyResponse.Rating(value))
+        }
+    }
 
     QuestionHeader(question)
     if (question.ratingType == PostHogDisplaySurveyRatingType.EMOJI) {
         EmojiRating(
             question = question,
             selectedValue = rating,
-            onSelect = { rating = it },
+            onSelect = onRatingSelected,
         )
     } else {
         NumberRating(
             question = question,
             selectedValue = rating,
-            onSelect = { rating = it },
+            onSelect = onRatingSelected,
         )
     }
-    BottomSection(
-        label = question.buttonText ?: localAppearance().submitButtonText,
-        enabled = canSubmit,
-        onClick = { onSubmit(PostHogSurveyResponse.Rating(rating)) },
-    )
+    if (!question.skipSubmitButton) {
+        BottomSection(
+            label = question.buttonText ?: localAppearance().submitButtonText,
+            enabled = canSubmit,
+            onClick = { onSubmit(PostHogSurveyResponse.Rating(rating)) },
+        )
+    }
 }
 
 @Composable
@@ -301,18 +326,25 @@ private fun SingleChoiceQuestionDispatch(
     SingleChoice(
         question = question,
         selectedChoice = selected,
-        onSelectedChoiceChange = { selected = it },
+        onSelectedChoiceChange = { value ->
+            selected = value
+            if (question.shouldAutoSubmit && value != null) {
+                onSubmit(PostHogSurveyResponse.SingleChoice(value))
+            }
+        },
         openChoiceInput = openInput,
         onOpenChoiceInputChange = { openInput = it },
     )
-    BottomSection(
-        label = question.buttonText ?: localAppearance().submitButtonText,
-        enabled = canSubmit,
-        onClick = {
-            val response = if (hasOpenChoiceSelected) openInput.trim() else selected
-            onSubmit(PostHogSurveyResponse.SingleChoice(response))
-        },
-    )
+    if (!question.shouldAutoSubmit) {
+        BottomSection(
+            label = question.buttonText ?: localAppearance().submitButtonText,
+            enabled = canSubmit,
+            onClick = {
+                val response = if (hasOpenChoiceSelected) openInput.trim() else selected
+                onSubmit(PostHogSurveyResponse.SingleChoice(response))
+            },
+        )
+    }
 }
 
 @Composable

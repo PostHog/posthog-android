@@ -19,11 +19,15 @@ import com.posthog.internal.PostHogPreferences.Companion.GROUPS
 import com.posthog.internal.PostHogPreferences.Companion.IS_IDENTIFIED
 import com.posthog.internal.PostHogPreferences.Companion.OPT_OUT
 import com.posthog.internal.PostHogPreferences.Companion.PERSON_PROCESSING
+import com.posthog.internal.PostHogPreferences.Companion.PUSH_OPENED_MESSAGE_IDS
+import com.posthog.internal.PostHogPreferences.Companion.PUSH_SUBSCRIPTION_REJECTED
+import com.posthog.internal.PostHogPreferences.Companion.REGISTERED_OPTIONS
 import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogPreferences.Companion.SURVEYS
 import com.posthog.internal.PostHogPreferences.Companion.VERSION
 import com.posthog.internal.PostHogPrintLogger
 import com.posthog.internal.PostHogPushSubscriptionManager
+import com.posthog.internal.PostHogPushSubscriptionReceiver
 import com.posthog.internal.PostHogQueue
 import com.posthog.internal.PostHogQueueInterface
 import com.posthog.internal.PostHogRemoteConfig
@@ -31,21 +35,77 @@ import com.posthog.internal.PostHogSendCachedEventsIntegration
 import com.posthog.internal.PostHogSerializer
 import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
+import com.posthog.internal.captureAiMaxStoredEventBytes
 import com.posthog.internal.errortracking.PostHogExceptionStepsBuffer
+import com.posthog.internal.executeSafely
+import com.posthog.internal.fillLibraryIdentity
+import com.posthog.internal.logIntegrationFailure
 import com.posthog.internal.personPropertiesContext
 import com.posthog.internal.replay.PostHogSessionReplayHandler
+import com.posthog.internal.serializedSize
 import com.posthog.internal.sortMapRecursively
 import com.posthog.internal.surveys.PostHogSurveysHandler
 import com.posthog.logs.PostHogLogRecord
 import com.posthog.logs.PostHogLogSeverity
 import com.posthog.logs.PostHogLogger
+import com.posthog.surveys.Survey
 import com.posthog.vendor.uuid.TimeBasedEpochGenerator
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 private const val PUSH_NOTIFICATION_OPENED_EVENT = "\$push_notification_opened"
+private const val MAX_DEBUG_ERROR_LENGTH = 500
+private const val APP_LANGUAGE = "\$app_language"
+
+// Stands in for the hash of a person-properties update that cannot be serialized: such an update
+// is always sent and never cached, as no real hash is empty.
+private const val UNHASHABLE_PERSON_PROPERTIES = ""
+private const val REPLAY_DEBUG_PROPERTIES_INTERVAL_MILLIS = 30_000L
+
+// Kept on every event because the app reads them per event; the rest of the replay debug bundle is throttled.
+private val REQUIRED_REPLAY_DEBUG_PROPERTY_KEYS =
+    setOf(
+        "\$recording_status",
+        "\$sdk_debug_replay_event_trigger_status",
+        "\$sdk_debug_replay_linked_flag_trigger_status",
+        "\$sdk_debug_replay_internal_buffer_length",
+    )
+
+// On every event whether or not the bundle is claimed; the rest of the bundle needs the claim.
+private val UNTHROTTLED_DEBUG_PROPERTY_KEYS =
+    REQUIRED_REPLAY_DEBUG_PROPERTY_KEYS + setOf("\$sdk_debug_pending_queue_size", "\$sdk_debug_error_capturing_properties")
+
+// Wrapper builds waiting for their send, and recent sends. A build the wrapper drops is evicted by
+// newer ones; an evicted build can no longer be sent.
+private const val MAX_TRACKED_WRAPPER_EVENTS = 1000
+
+private fun requiresPersonProcessing(
+    userProperties: Map<String, Any>?,
+    userPropertiesSetOnce: Map<String, Any>?,
+    groups: Map<String, String>?,
+): Boolean = userProperties?.isEmpty() == false || userPropertiesSetOnce?.isEmpty() == false || groups?.isEmpty() == false
+
+private fun isReplayDebugEvent(event: String): Boolean =
+    event.startsWith("\$") &&
+        event != PostHogEventName.FEATURE_FLAG_CALLED.event &&
+        event != PostHogEventName.SNAPSHOT.event
+
+// A duplicate report of one tap arrives within the same launch: milliseconds after a warm tap, seconds
+// after a cold start while the host's JS/Dart handlers register. Finite so that a re-send carrying no
+// delivery id to tell it apart still counts once the window has passed.
+private const val PUSH_OPEN_DEDUPE_WINDOW_MILLIS = 5 * 60 * 1000L
+
+// Only needs the opens of the last few minutes; the cap bounds memory for hosts that call this in bulk.
+private const val MAX_RECENT_PUSH_OPENS = 20
+
+// FCM stamps every message it delivers with its own id and puts it on the launch intent, so a payload
+// built from that intent's extras identifies the delivery, not just the workflow step. `RemoteMessage.getData()`
+// strips the `google.` prefix keys, so a foreground data message relayed by the host carries none — which is
+// exactly the repeat this dedupe exists for.
+private const val PUSH_DELIVERY_ID_KEY = "google.message_id"
 
 public class PostHog private constructor(
     private val queueExecutor: ExecutorService =
@@ -60,6 +120,10 @@ public class PostHog private constructor(
         Executors.newSingleThreadScheduledExecutor(
             PostHogThreadFactory("PostHogLogsQueueThread"),
         ),
+    private val aiExecutor: ExecutorService =
+        Executors.newSingleThreadScheduledExecutor(
+            PostHogThreadFactory("PostHogAiQueueThread"),
+        ),
     private val remoteConfigExecutor: ExecutorService =
         Executors.newSingleThreadScheduledExecutor(
             PostHogThreadFactory("PostHogRemoteConfigThread"),
@@ -73,19 +137,38 @@ public class PostHog private constructor(
             PostHogThreadFactory("PostHogPushSubscriptionThread"),
         ),
     private val reloadFeatureFlags: Boolean = true,
-) : PostHogInterface, PostHogStateless() {
+) : PostHogInterface, PostHogStateless(), PostHogPushSubscriptionReceiver {
     private val anonymousLock = Any()
     private val deviceIdLock = Any()
     private val identifiedLock = Any()
     private val groupsLock = Any()
+    private val registeredOptionsLock = Any()
     private val personProcessingLock: Any = Any()
 
     private val featureFlagsCalledLock = Any()
     private val cachedPersonPropertiesLock = Any()
+    private val replayDebugPropertiesLock = Any()
+
+    // Guarded by replayDebugPropertiesLock.
+    private var lastReplayDebugPropertiesAt: Long? = null
+    private var replayDebugClaimOutstanding = false
+
+    // Keyed by event uuid in build order. Both guarded by pendingWrapperBuilds.
+    private val pendingWrapperBuilds = LinkedHashMap<UUID, WrapperBuild>()
+    private val sentWrapperEvents = LinkedHashSet<UUID>()
+
+    // Incremented by reset(), so a send can tell the user changed since the build even when
+    // reuseAnonymousId keeps the distinct id the same.
+    @Volatile
+    private var resetGeneration = 0L
 
     private var replayQueue: PostHogQueueInterface<PostHogEvent>? = null
 
     private var logsQueue: PostHogQueueInterface<PostHogLogRecord>? = null
+
+    // The AI lane never shares a queue, executor or retry state with analytics events.
+    @Volatile
+    private var aiQueue: PostHogQueue<PostHogEvent>? = null
 
     private var pushSubscriptionManager: PostHogPushSubscriptionManager? = null
 
@@ -116,6 +199,15 @@ public class PostHog private constructor(
     private var logsRateCapWindowStartMillis: Long = 0
     private var logsRateCapWindowCount: Int = 0
 
+    // Recently captured PostHog push opens, keyed by `invocation_id/action_id`, oldest first. In memory
+    // only: both reports of one tap happen in the same launch.
+    private val recentPushOpens = LinkedHashMap<String, RecentPushOpen>()
+
+    private class RecentPushOpen(
+        val capturedAt: Long,
+        val deliveryId: String?,
+    )
+
     private val remoteConfig: PostHogRemoteConfig?
         get() = config?.remoteConfigHolder
 
@@ -124,7 +216,13 @@ public class PostHog private constructor(
     // Used to deduplicate setPersonProperties calls
     private var cachedPersonPropertiesHash: String? = null
 
+    @Volatile
     private var sessionReplayHandler: PostHogSessionReplayHandler? = null
+
+    // Whether the app wants session replay on, so optIn restarts it: the sessionReplay config at setup,
+    // then the app's own start/stop calls made while opted in. Internal stops don't change it.
+    @Volatile
+    private var sessionReplayWanted = false
     private var surveysHandler: PostHogSurveysHandler? = null
 
     @Volatile
@@ -133,16 +231,92 @@ public class PostHog private constructor(
     private var isIdentifiedLoaded: Boolean = false
     private var isPersonProcessingLoaded: Boolean = false
 
+    // Public onFeatureFlags listeners. Owned by this instance rather than the remote config, so
+    // listeners registered before setup() (or across close()/setup()) keep receiving updates.
+    private val featureFlagsListeners = CopyOnWriteArrayList<FeatureFlagsListener>()
+
+    // The last update delivered to listeners, replayed to late subscribers. Null until flags load,
+    // and cleared by reset() and close() so an update they superseded is dropped.
+    @Volatile
+    private var lastFeatureFlagsLoaded: PostHogFeatureFlagsLoaded? = null
+
+    // Bumped by reset() and close(), so a flags load that started before them can't reach listeners.
+    @Volatile
+    private var featureFlagsGeneration = 0
+    private val featureFlagsGenerationLock = Any()
+
+    private class FeatureFlagsListener(val callback: PostHogFeatureFlagsCallback) {
+        @Volatile
+        var active = true
+
+        // Only touched on the listener thread (see runFeatureFlagsListener), where every delivery and replay runs.
+        var lastDelivered: PostHogFeatureFlagsLoaded? = null
+    }
+
+    // Runs on the remote config thread after every flags load, whether it succeeded or failed.
+    // Create it when the load starts, so listeners skip a load that reset() or close() superseded.
+    private fun internalOnFeatureFlagsLoaded(generation: Int = featureFlagsGeneration): (errorsLoading: Boolean) -> Unit {
+        return { errorsLoading ->
+            startSessionReplayOnFeatureFlagsLoaded()
+            notifyFeatureFlagsListeners(errorsLoading, generation)
+        }
+    }
+
+    private fun clearFeatureFlagsLoaded() {
+        synchronized(featureFlagsGenerationLock) {
+            featureFlagsGeneration++
+            lastFeatureFlagsLoaded = null
+        }
+    }
+
     // this is called if the feature flags are loaded for the first time and recording isn't started yet
-    private val internalOnFeatureFlagsLoaded =
-        PostHogOnFeatureFlags {
+    private fun startSessionReplayOnFeatureFlagsLoaded() {
+        // under setupLock so a concurrent optOut can't uninstall replay between the check and the start
+        synchronized(setupLock) {
             sessionReplayHandler?.let {
-                if (isSessionReplayConfigEnabled()) {
+                it.onFeatureFlagsLoaded()
+                // an explicit stopSessionReplay holds until the app asks to start again
+                if (isSessionReplayConfigEnabled() && sessionReplayWanted) {
                     // start will bail if session replay is already active anyway
-                    startSessionReplay(resumeCurrent = true)
+                    startSessionReplayInternal(resumeCurrent = true)
                 }
             }
         }
+    }
+
+    private fun notifyFeatureFlagsListeners(
+        errorsLoading: Boolean,
+        generation: Int,
+    ) {
+        val loaded = PostHogFeatureFlagsLoaded(remoteConfig?.getFeatureFlags() ?: emptyMap(), errorsLoading)
+        synchronized(featureFlagsGenerationLock) {
+            if (featureFlagsGeneration != generation) return
+            lastFeatureFlagsLoaded = loaded
+        }
+        featureFlagsListeners.forEach { listener -> runFeatureFlagsListener { deliverFeatureFlags(listener, loaded) } }
+    }
+
+    // Called on the remote config thread. Hands the block to the platform's listener executor (the main
+    // thread on Android), or runs it right away when there's none.
+    private fun runFeatureFlagsListener(block: () -> Unit) {
+        val executor = config?.featureFlagsListenerExecutor ?: return block()
+        executor.executeSafely(block)
+    }
+
+    private fun deliverFeatureFlags(
+        listener: FeatureFlagsListener,
+        loaded: PostHogFeatureFlagsLoaded,
+    ) {
+        // An earlier callback may have unsubscribed this one, or reset()/close() or a newer load
+        // may have superseded this update. A replay queued next to the same update is skipped too.
+        if (!listener.active || lastFeatureFlagsLoaded !== loaded || listener.lastDelivered === loaded) return
+        listener.lastDelivered = loaded
+        try {
+            listener.callback.loaded(loaded)
+        } catch (e: Throwable) {
+            config?.logger?.log("Executing the feature flags listener failed: $e")
+        }
+    }
 
     public override fun <T : PostHogConfig> setup(config: T) {
         synchronized(setupLock) {
@@ -154,13 +328,23 @@ public class PostHog private constructor(
                 config.logger =
                     if (config.logger is PostHogNoOpLogger) PostHogPrintLogger(config) else config.logger
 
-                if (config.apiKey.isEmpty()) {
-                    config.logger.log("PostHog SDK is disabled because the API key is required and was empty after trimming whitespace.")
+                if (config.projectToken.isEmpty()) {
+                    config.logger.logWarning(
+                        "PostHog SDK is disabled because the project token is required and was empty after trimming whitespace.",
+                    )
                     return
                 }
 
-                if (!apiKeys.add(config.apiKey)) {
-                    config.logger.log("API Key: ${config.apiKey} already has a PostHog instance.")
+                if (config.projectToken.startsWith("phx_")) {
+                    config.logger.logWarning(
+                        "PostHog SDK is disabled because the project token is a personal API key (phx_...), " +
+                            "use your project token (phc_...).",
+                    )
+                    return
+                }
+
+                if (!projectTokens.add(config.projectToken)) {
+                    config.logger.log("Project token: ${config.projectToken} already has a PostHog instance.")
                 }
 
                 val cachePreferences = config.cachePreferences ?: memoryPreferences
@@ -193,6 +377,22 @@ public class PostHog private constructor(
                         EndpointSpec.logs(config, api, config.logsStoragePrefix),
                         logsExecutor,
                     )
+                val aiEventBytesCeiling = PostHogConfig.DEFAULT_CAPTURE_AI_MAX_EVENT_BYTES
+                if (config.captureAiMaxEventBytes > aiEventBytesCeiling) {
+                    config.logger.log(
+                        "captureAiMaxEventBytes ${config.captureAiMaxEventBytes} is over the " +
+                            "$aiEventBytesCeiling byte ceiling, using $aiEventBytesCeiling.",
+                    )
+                }
+                val aiQueue =
+                    PostHogQueue(
+                        config,
+                        EndpointSpec.ai(config, api, config.aiStoragePrefix),
+                        aiExecutor,
+                    )
+                // the loader this setup builds below, so its replies can be told apart from a later
+                // setup's even when the same config object is reused after close()
+                var loader: PostHogRemoteConfig? = null
                 val onRemoteConfigLoaded =
                     PostHogOnRemoteConfigLoaded {
                         // The callback fires whether the attempt succeeded or terminally failed;
@@ -227,9 +427,9 @@ public class PostHog private constructor(
                             }
 
                             // Notify all integrations about remote config changes
-                            notifyIntegrationsRemoteConfig(config, loaded = true)
+                            notifyIntegrationsRemoteConfig(config, loader, loaded = true)
                         } else {
-                            notifyIntegrationsRemoteConfig(config, loaded = false)
+                            notifyIntegrationsRemoteConfig(config, loader, loaded = false)
                         }
                     }
 
@@ -262,6 +462,7 @@ public class PostHog private constructor(
                 this.queue = queue
                 this.replayQueue = replayQueue
                 this.logsQueue = logsQueue
+                this.aiQueue = aiQueue
                 this.pushSubscriptionManager =
                     PostHogPushSubscriptionManager(
                         config,
@@ -287,6 +488,7 @@ public class PostHog private constructor(
 
                 if (featureFlags is PostHogRemoteConfig) {
                     config.remoteConfigHolder = featureFlags
+                    loader = featureFlags
                 }
 
                 config.addIntegration(sendCachedEventsIntegration)
@@ -296,7 +498,18 @@ public class PostHog private constructor(
 
                 applyBootstrapIfNeeded(config)
 
+                clearWrapperBuilds()
                 super.enabled = true
+
+                // Captured before any user callout below (integrations, session hooks), any of
+                // which may close() and so supersede setup's flags load.
+                val generation = featureFlagsGeneration
+
+                // Queued before integrations install, so a reload one starts there can't hold the
+                // bootstrapped flags behind its network response. Listeners run on the remote config thread.
+                if (reloadFeatureFlags && remoteConfig?.hasBootstrapFlags() == true) {
+                    remoteConfigExecutor.executeSafely { notifyFeatureFlagsListeners(errorsLoading = false, generation) }
+                }
 
                 // Initialize device_id if not already set. getDeviceId() handles lazy init
                 // by seeding from the anonymous ID, providing a stable identifier for
@@ -305,6 +518,7 @@ public class PostHog private constructor(
 
                 queue.start()
                 logsQueue.start()
+                aiQueue.start()
 
                 // Force the persisted OPT_OUT to hydrate before this passive push trigger: the
                 // manager reads config.optOut directly, and it is otherwise resolved lazily on
@@ -313,6 +527,7 @@ public class PostHog private constructor(
                 pushSubscriptionManager?.retryPending()
 
                 PostHogSessionManager.setOnSessionIdChangedListener {
+                    config.notifyIntegrationsChanged()
                     try {
                         sessionReplayHandler?.onSessionIdChanged()
                     } catch (e: Throwable) {
@@ -322,52 +537,28 @@ public class PostHog private constructor(
 
                 startSession()
 
-                config.integrations.forEach {
-                    try {
-                        it.install(this)
-
-                        if (it is PostHogSessionReplayHandler) {
-                            sessionReplayHandler = it
-
-                            // resume because we just created the session id above with
-                            // the startSession call
-                            if (isSessionReplayConfigEnabled()) {
-                                startSessionReplay(resumeCurrent = true)
-                            }
-                        } else if (it is PostHogSurveysHandler) {
-                            // surveys integration so we can notify it about captured events
-                            surveysHandler = it
-                            // Immediately push any cached surveys from remote config
-                            try {
-                                val surveys = remoteConfig?.getSurveys() ?: emptyList()
-                                it.onSurveysLoaded(surveys)
-                            } catch (e: Throwable) {
-                                config.logger.log("Pushing cached surveys to integration failed: $e.")
-                            }
-                        }
-                    } catch (e: Throwable) {
-                        config.logger.log("Integration ${it.javaClass.name} failed to install: $e.")
-                    }
+                // integrations are installed on optIn instead
+                sessionReplayWanted = isSessionReplayConfigEnabled()
+                if (!isOptedOut()) {
+                    installIntegrations(
+                        resumeSessionReplay = true,
+                        startSessionReplay = isSessionReplayConfigEnabled(),
+                        surveys = cachedSurveys(),
+                    )
                 }
 
                 // only because of testing in isolation, this flag is always enabled
-                @Suppress("DEPRECATION")
                 if (reloadFeatureFlags) {
-                    // Bootstrap already seeded the flags in RemoteConfig's init; fire the flags-loaded
-                    // callbacks now so listeners aren't blocked on the first network response.
+                    // Bootstrap already seeded the flags in RemoteConfig's init, so replay can start
+                    // without waiting for the first network response.
                     if (remoteConfig?.hasBootstrapFlags() == true) {
-                        notifyFeatureFlagsCallback(internalOnFeatureFlagsLoaded)
-                        notifyFeatureFlagsCallback(config.onFeatureFlags)
+                        try {
+                            startSessionReplayOnFeatureFlagsLoaded()
+                        } catch (e: Throwable) {
+                            config.logger.log("Executing the internal feature flags callback failed: $e")
+                        }
                     }
-                    when {
-                        config.remoteConfig ->
-                            loadRemoteConfigRequest(
-                                internalOnFeatureFlagsLoaded,
-                                config.onFeatureFlags,
-                            )
-
-                        config.preloadFeatureFlags -> reloadFeatureFlags(config.onFeatureFlags)
-                    }
+                    loadRemoteConfigRequest(internalOnFeatureFlagsLoaded(generation))
                 }
 
                 // Reconcile a differing identified bootstrap after the setup reload is dispatched.
@@ -384,13 +575,79 @@ public class PostHog private constructor(
 
     private fun notifyIntegrationsRemoteConfig(
         config: PostHogConfig,
+        loader: PostHogRemoteConfig?,
         loaded: Boolean,
     ) {
-        config.integrations.forEach { integration ->
+        // under setupLock so it can't interleave with close/optOut/optIn, where some integrations
+        // would otherwise reinstall themselves on a closed or opted-out client, and a reply from
+        // a closed setup can't re-arm its integrations once the client is set up again
+        synchronized(setupLock) {
+            if (!isEnabled() || isOptedOut() || config !== this.config || loader !== remoteConfig) {
+                return
+            }
+            config.integrations.forEach { integration ->
+                try {
+                    integration.onRemoteConfig(loaded)
+                } catch (e: Throwable) {
+                    config.logger.log("Integration ${integration.javaClass.name} onRemoteConfig failed: $e.")
+                }
+            }
+        }
+    }
+
+    private fun installIntegrations(
+        resumeSessionReplay: Boolean,
+        startSessionReplay: Boolean,
+        surveys: List<Survey>?,
+    ) {
+        val config = config ?: return
+        config.integrations.forEach {
             try {
-                integration.onRemoteConfig(loaded)
+                it.install(this)
+
+                if (it is PostHogSessionReplayHandler) {
+                    sessionReplayHandler = it
+
+                    if (startSessionReplay) {
+                        // setup() resumes the current session and optIn() has already started a new one
+                        startSessionReplayInternal(resumeCurrent = resumeSessionReplay, rotateSession = false)
+                    }
+                } else if (it is PostHogSurveysHandler) {
+                    surveysHandler = it
+                    try {
+                        surveys?.let(it::onSurveysLoaded)
+                    } catch (e: Throwable) {
+                        config.logger.log("Pushing cached surveys to integration failed: $e.")
+                    }
+                }
             } catch (e: Throwable) {
-                config.logger.log("Integration ${integration.javaClass.name} onRemoteConfig failed: $e.")
+                config.logIntegrationFailure(it.javaClass.name, e)
+            }
+        }
+    }
+
+    private fun cachedSurveys(): List<Survey>? =
+        try {
+            remoteConfig?.getSurveys()
+        } catch (e: Throwable) {
+            safeLog("Reading cached surveys failed: $e.")
+            null
+        }
+
+    private fun uninstallIntegrations() {
+        stopSessionReplay()
+        val config = config ?: return
+        config.integrations.forEach {
+            try {
+                it.uninstall()
+
+                if (it is PostHogSessionReplayHandler) {
+                    sessionReplayHandler = null
+                } else if (it is PostHogSurveysHandler) {
+                    surveysHandler = null
+                }
+            } catch (e: Throwable) {
+                config.logger.log("Integration ${it.javaClass.name} failed to uninstall: $e.")
             }
         }
     }
@@ -399,7 +656,7 @@ public class PostHog private constructor(
         config: PostHogConfig,
         serializer: PostHogSerializer,
     ) {
-        val cachedPrefs = getPreferences().getValue(config.apiKey) as? String
+        val cachedPrefs = getPreferences().getValue(config.projectToken) as? String
         cachedPrefs?.let {
             try {
                 serializer.deserialize<Map<String, Any>?>(it.reader())?.let { props ->
@@ -413,7 +670,7 @@ public class PostHog private constructor(
                         this.distinctId = distinctId
                     }
 
-                    getPreferences().remove(config.apiKey)
+                    getPreferences().remove(config.projectToken)
                 }
             } catch (e: Throwable) {
                 config.logger.log("Legacy cached prefs: $cachedPrefs failed to parse: $e.")
@@ -504,41 +761,38 @@ public class PostHog private constructor(
     }
 
     public override fun close() {
+        if (isEnabled()) config.notifyIntegrationsChanged()
         synchronized(setupLock) {
             try {
                 if (!isEnabled()) {
                     return
                 }
 
+                // flush pending events before tearing down so queued data isn't lost
+                flush()
+
                 enabled = false
 
                 config?.let { config ->
-                    apiKeys.remove(config.apiKey)
-
-                    config.integrations.forEach {
-                        try {
-                            it.uninstall()
-
-                            if (it is PostHogSessionReplayHandler) {
-                                sessionReplayHandler = null
-                            } else if (it is PostHogSurveysHandler) {
-                                surveysHandler = null
-                            }
-                        } catch (e: Throwable) {
-                            config.logger
-                                .log("Integration ${it.javaClass.name} failed to uninstall: $e.")
-                        }
-                    }
+                    projectTokens.remove(config.projectToken)
+                    uninstallIntegrations()
                 }
 
                 queue?.stop()
                 replayQueue?.stop()
                 logsQueue?.stop()
+                aiQueue?.stop()
                 pushSubscriptionManager?.close()
                 pushSubscriptionManager = null
 
                 featureFlagsCalled.clear()
+                clearFeatureFlagsLoaded()
                 lastScreenName = null
+                clearWrapperBuilds()
+                synchronized(replayDebugPropertiesLock) {
+                    lastReplayDebugPropertiesAt = null
+                    replayDebugClaimOutstanding = false
+                }
 
                 PostHogSessionManager.setOnSessionIdChangedListener(null)
 
@@ -629,6 +883,9 @@ public class PostHog private constructor(
             }
         }
 
+    @Volatile
+    private var appLanguage: String? = null
+
     private fun buildProperties(
         distinctId: String,
         properties: Map<String, Any>?,
@@ -637,21 +894,27 @@ public class PostHog private constructor(
         groups: Map<String, String>?,
         appendSharedProps: Boolean = true,
         appendGroups: Boolean = true,
+        timestamp: Date? = null,
+        isIdentityEvent: Boolean = false,
+        claimReplayDebugBundle: () -> Boolean = { false },
+        readReplayDebugProperties: () -> Map<String, Any> = ::readReplayDebugProperties,
     ): MutableMap<String, Any> {
         val props = mutableMapOf<String, Any>()
 
+        // Values the SDK sets itself. Registered super properties and then the caller's properties
+        // override them below, and beforeSend has the final say. `$lib` and `$lib_version` are the
+        // exception: they're filled last, as a pair (see fillLibraryIdentity).
         if (appendSharedProps) {
-            val registeredPrefs = getPreferences().getAll()
-            if (registeredPrefs.isNotEmpty()) {
-                props.putAll(registeredPrefs)
-            }
-
             config?.context?.getStaticContext()?.let {
                 props.putAll(it)
             }
 
             config?.context?.getDynamicContext()?.let {
                 props.putAll(it)
+            }
+
+            appLanguage?.let {
+                props[APP_LANGUAGE] = it
             }
 
             if (config?.sendFeatureFlagEvent == true) {
@@ -661,8 +924,8 @@ public class PostHog private constructor(
                         for (entry in it.entries) {
                             props["\$feature/${entry.key}"] = entry.value
 
-                            // only add active feature flags
-                            val active = entry.value as? Boolean ?: true
+                            // only add active feature flags; an empty variant reads as disabled
+                            val active = entry.value != false && entry.value != ""
 
                             if (active) {
                                 keys.add(entry.key)
@@ -673,29 +936,12 @@ public class PostHog private constructor(
                 }
             }
 
-            userProperties?.let {
-                props["\$set"] = it
-            }
-
-            userPropertiesSetOnce?.let {
-                props["\$set_once"] = it
-            }
-
-            if (appendGroups) {
-                // merge groups
-                mergeGroups(groups)?.let {
-                    props["\$groups"] = it
-                }
-            }
+            stampCachedScreenName(props)
 
             props["\$is_identified"] = isIdentified
-            props["\$process_person_profile"] = hasPersonProcessing()
-            stampCachedScreenName(props)
-        }
-
-        // Session replay should have the SDK info as well
-        config?.context?.getSdkInfo()?.let {
-            props.putAll(it)
+            // No `$process_person_profile`: person processing is sent as the `process_person_profile`
+            // option, only when it's off (see optionsForEvent). A registered or caller
+            // `$process_person_profile` wins over it when the send hoists the property.
         }
 
         val isSessionReplayActive = isSessionReplayActive()
@@ -717,8 +963,55 @@ public class PostHog private constructor(
             }
         }
 
+        if (appendSharedProps) {
+            // After session resolution so the debug snapshot never precedes a rotation triggered by
+            // getActiveSessionId() above.
+            props.putAll(sdkDebugProperties(sessionIdString, timestamp, claimReplayDebugBundle, readReplayDebugProperties))
+
+            // Registered super properties win over everything the SDK set above.
+            val registeredPrefs = getPreferences().getAll()
+            if (registeredPrefs.isNotEmpty()) {
+                props.putAll(registeredPrefs)
+            }
+            if (isIdentityEvent) {
+                props.remove("\$process_person_profile")
+            }
+
+            // Per-call values win over registered ones.
+            userProperties?.let {
+                props["\$set"] = it
+            }
+
+            userPropertiesSetOnce?.let {
+                props["\$set_once"] = it
+            }
+
+            if (appendGroups) {
+                // merge groups
+                mergeGroups(groups)?.let {
+                    props["\$groups"] = it
+                }
+            }
+        }
+
+        // Caller-supplied properties win over registered super properties and SDK-set values.
+        val currentGroups = props["\$groups"] as? Map<*, *>
         properties?.let {
             props.putAll(it)
+        }
+        if (appendSharedProps) {
+            putTypedValuesOverCaller(
+                props,
+                properties,
+                userProperties,
+                userPropertiesSetOnce,
+                groups.takeIf { appendGroups },
+                currentGroups,
+            )
+            // After the caller merge so a caller value can't re-enable GeoIP.
+            if (config?.disableGeoIp == true) {
+                props["\$geoip_disable"] = true
+            }
         }
 
         // only Session replay needs distinct_id also in the props
@@ -729,7 +1022,152 @@ public class PostHog private constructor(
             props["distinct_id"] = distinctId
         }
 
+        // Last, so it fills only what every layer above left unset. Session replay needs it too.
+        config?.context?.getSdkInfo()?.let { fillLibraryIdentity(props, it) }
+
         return props
+    }
+
+    private fun readReplayDebugProperties(): Map<String, Any> =
+        sessionReplayHandler?.debugProperties() ?: mapOf("\$recording_status" to "disabled")
+
+    private fun sdkDebugProperties(
+        sessionId: String?,
+        timestamp: Date?,
+        claimReplayDebugBundle: () -> Boolean,
+        readReplayDebugProperties: () -> Map<String, Any> = ::readReplayDebugProperties,
+    ): Map<String, Any> {
+        val props = mutableMapOf<String, Any>()
+        val managerStart = PostHogSessionManager.getSessionStartedAt()
+        // The keys describe the SDK state when the event occurred. An explicit timestamp from before
+        // this session started (a previous-process crash reported on this launch) did not occur here.
+        if (timestamp != null && managerStart > 0 && timestamp.time < managerStart) {
+            return props
+        }
+        val replayOff = isSessionReplayIntentionallyOff()
+        val claimed = !replayOff && claimReplayDebugBundle()
+        // Guarded separately from the session and queue keys below: those come from the session
+        // manager and the queue, not from replay, so a handler that throws must not suppress them.
+        try {
+            val replayProps = if (replayOff) mapOf("\$recording_status" to "disabled") else readReplayDebugProperties()
+            if (claimed) {
+                props.putAll(replayProps)
+            } else {
+                REQUIRED_REPLAY_DEBUG_PROPERTY_KEYS.forEach { key -> replayProps[key]?.let { props[key] = it } }
+            }
+        } catch (e: Throwable) {
+            props["\$sdk_debug_error_capturing_properties"] = e.toString().take(MAX_DEBUG_ERROR_LENGTH)
+        }
+        try {
+            if (claimed) {
+                sessionStart(sessionId, managerStart)?.let { props["\$sdk_debug_session_start"] = it }
+            }
+            queue?.backedUpSize?.let { props["\$sdk_debug_pending_queue_size"] = it }
+        } catch (e: Throwable) {
+            props["\$sdk_debug_error_capturing_properties"] = e.toString().take(MAX_DEBUG_ERROR_LENGTH)
+        }
+        return props
+    }
+
+    private fun currentTimeMillis(): Long = config?.dateProvider?.currentTimeMillis() ?: System.currentTimeMillis()
+
+    private fun isWithinReplayDebugInterval(
+        since: Long?,
+        now: Long,
+    ): Boolean = since != null && now - since < REPLAY_DEBUG_PROPERTIES_INTERVAL_MILLIS
+
+    /**
+     * Single outstanding claim, so a capture inside `beforeSend` can't also take it. It never expires
+     * by age: the claiming capture already carries the bundle however long `beforeSend` takes, and
+     * always releases on exit. The window starts at commit, on wall clock so a future-dated capture
+     * can't hold it shut.
+     */
+    private fun claimReplayDebugPropertiesWindow(): Boolean {
+        synchronized(replayDebugPropertiesLock) {
+            if (replayDebugClaimOutstanding ||
+                isWithinReplayDebugInterval(lastReplayDebugPropertiesAt, currentTimeMillis())
+            ) {
+                return false
+            }
+            replayDebugClaimOutstanding = true
+            return true
+        }
+    }
+
+    private fun commitReplayDebugPropertiesWindow() {
+        synchronized(replayDebugPropertiesLock) {
+            lastReplayDebugPropertiesAt = currentTimeMillis()
+        }
+    }
+
+    private fun releaseReplayDebugPropertiesClaim() {
+        synchronized(replayDebugPropertiesLock) {
+            replayDebugClaimOutstanding = false
+        }
+    }
+
+    // The manager's clock for its own session. A caller-supplied id (the RN/Flutter bridges) carries
+    // its start in the UUIDv7 timestamp, the derivation posthog-js applies to a bootstrapped id.
+    private fun sessionStart(
+        sessionId: String?,
+        managerStart: Long,
+    ): Long? {
+        if (sessionId == null || sessionId == PostHogSessionManager.peekSessionId()?.toString()) {
+            return managerStart.takeIf { it > 0 }
+        }
+        val uuid =
+            try {
+                UUID.fromString(sessionId)
+            } catch (e: IllegalArgumentException) {
+                return null
+            }
+        if (uuid.version() != 7) return null
+        return uuid.mostSignificantBits ushr 16
+    }
+
+    /**
+     * The event's [options] over the wrapper-registered ones, plus `process_person_profile: false`
+     * when the SDK doesn't process person profiles for this event, unless an option or a non-null
+     * legacy `$process_person_profile` property in [properties] (per call or registered) already
+     * says otherwise. Nothing is added otherwise: PostHog processes person profiles by default.
+     * [personProcessingPending] counts a person processing change a wrapper build defers to its
+     * send. An [isIdentityEvent] skips the registered `process_person_profile`. Returns a copy, so
+     * `beforeSend` edits never reach the caller's map.
+     */
+    private fun optionsForEvent(
+        options: Map<String, Any?>?,
+        properties: Map<String, Any>,
+        personProcessingPending: Boolean = false,
+        isIdentityEvent: Boolean = false,
+    ): MutableMap<String, Any?>? {
+        val registered = getRegisteredOptions().let { if (isIdentityEvent) it - "process_person_profile" else it }
+        val eventOptions =
+            if (registered.isEmpty()) {
+                options?.toMutableMap()
+            } else {
+                registered.toMutableMap<String, Any?>().apply { options?.let { putAll(it) } }
+            }
+        if ((personProcessingPending && config?.personProfiles != PersonProfiles.NEVER) ||
+            hasPersonProcessing() ||
+            properties["\$process_person_profile"] != null
+        ) {
+            return eventOptions
+        }
+        val result = eventOptions ?: mutableMapOf()
+        if (result["process_person_profile"] == null) {
+            result["process_person_profile"] = false
+        }
+        return result
+    }
+
+    /**
+     * Whether a `$set` sent with [options] surely updates the person: the setting is missing or a
+     * Boolean `true`. Any other value, including a false one, might not, so it never records a hash.
+     * Registered values don't apply to identity events, so only [options] counts.
+     */
+    private fun surelyProcessesPersonProfile(options: Map<String, Any?>?): Boolean {
+        val value = options?.get("process_person_profile")
+        return value == null || value == true
     }
 
     /**
@@ -754,122 +1192,552 @@ public class PostHog private constructor(
         userPropertiesSetOnce: Map<String, Any>?,
         groups: Map<String, String>?,
         timestamp: Date?,
+        options: Map<String, Any?>?,
     ) {
+        captureInternal(
+            event,
+            distinctId,
+            properties,
+            userProperties,
+            userPropertiesSetOnce,
+            groups,
+            timestamp,
+            options,
+            aiLane = false,
+        )
+    }
+
+    public override fun captureAi(
+        event: String,
+        distinctId: String?,
+        properties: Map<String, Any>?,
+        userProperties: Map<String, Any>?,
+        userPropertiesSetOnce: Map<String, Any>?,
+        groups: Map<String, String>?,
+        timestamp: Date?,
+        options: Map<String, Any?>?,
+    ): UUID? {
+        if (!event.startsWith("\$ai_")) {
+            config?.logger?.log("captureAi event $event doesn't start with \$ai_, so PostHog will drop it. Use capture for non-AI events.")
+        }
+        return captureInternal(
+            event,
+            distinctId,
+            properties,
+            userProperties,
+            userPropertiesSetOnce,
+            groups,
+            timestamp,
+            options,
+            aiLane = true,
+        )
+    }
+
+    /**
+     * Hands [event] to [aiQueue] unless, serialized and before [PostHogConfig.encryption], it's over
+     * the AI event limit or the queue is shut down. Runs on the caller's
+     * thread so captureAi can return null; writing stops at the limit, but the properties JSON tree is
+     * built in full first. Logs the name and size only: AI properties can hold prompts and media.
+     */
+    private fun queueAiEvent(
+        aiQueue: PostHogQueue<PostHogEvent>,
+        event: PostHogEvent,
+    ): Boolean {
+        val config = config ?: return false
+        val limit = config.captureAiMaxStoredEventBytes
+        val bytes = config.serializedSize(event, stopAfter = limit)
+        if (bytes > limit) {
+            config.logger.log("Dropping AI event ${event.event} of more than $limit bytes, over the limit.")
+            return false
+        }
+        if (!aiQueue.addMeasured(event, bytes)) {
+            config.logger.log("Dropping AI event ${event.event} of $bytes bytes, the AI queue is shut down.")
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Enriches and queues one event. Returns its uuid once it's handed to the queue, or null when
+     * it isn't. [aiLane] sends it through the AI queue instead of the analytics (or replay) queue.
+     * [personPropertiesHash], when set, is recorded or cleared once the event is queued, from the
+     * event as sent; see [updatePersonPropertiesHashForQueuedEvent].
+     */
+    private fun captureInternal(
+        event: String,
+        distinctId: String?,
+        properties: Map<String, Any>?,
+        userProperties: Map<String, Any>?,
+        userPropertiesSetOnce: Map<String, Any>?,
+        groups: Map<String, String>?,
+        timestamp: Date?,
+        options: Map<String, Any?>?,
+        aiLane: Boolean,
+        personPropertiesHash: String? = null,
+    ): UUID? {
+        // Tracked on this call rather than derived from the event, so it survives beforeSend renaming
+        // or replacing the event.
+        var claimedReplayDebugBundle = false
         try {
-            if (!isEnabled()) {
-                return
-            }
-            if (isOptedOut()) {
-                config?.logger?.log("PostHog is in OptOut state.")
-                return
-            }
-
-            val newDistinctId = distinctId ?: this.distinctId
-
-            // if the user isn't identified but passed userProperties, userPropertiesSetOnce or groups,
-            // we should still enable person processing since this is intentional
-            if (userProperties?.isEmpty() == false || userPropertiesSetOnce?.isEmpty() == false || groups?.isEmpty() == false) {
-                requirePersonProcessing("capture", ignoreMessage = true)
-            }
-
-            // Automatically set person properties for feature flags during capture event
-            setPersonPropertiesForFlagsIfNeeded(userProperties, userPropertiesSetOnce)
-
-            if (newDistinctId.isBlank()) {
-                config?.logger?.log("capture call not allowed, distinctId is invalid: $newDistinctId.")
-                return
-            }
-
-            var isSnapshotEvent = event == PostHogEventName.SNAPSHOT.event
-            var groupIdentify = false
-            if (event == PostHogEventName.GROUP_IDENTIFY.event) {
-                groupIdentify = true
-            }
-
-            // Externally-built $exception events (e.g. the Flutter/RN bridge) carry only
-            // serialized class names, so they are matched by name instead of isInstance.
-            val ignored = config?.errorTrackingConfig?.ignoredExceptionTypes
-            if (!ignored.isNullOrEmpty() &&
-                event == PostHogEventName.EXCEPTION.event &&
-                hasIgnoredTypeInExceptionList(properties, ignored)
-            ) {
-                config?.logger?.log(
-                    "Skipping \$exception: an entry in \$exception_list matches ignoredExceptionTypes",
-                )
-                return
-            }
-
-            // Attach the buffered exception steps to any $exception event (unless the caller
-            // already supplied them), so externally-built exceptions (e.g. from the Flutter/RN
-            // bridge) carry steps too, not only those captured via captureException(throwable).
-            val stepsBuffer = exceptionStepsBuffer
-            val effectiveProperties =
-                if (event == PostHogEventName.EXCEPTION.event && stepsBuffer != null) {
-                    val mutableProperties = properties?.toMutableMap() ?: mutableMapOf()
-                    stepsBuffer.attachTo(mutableProperties)
-                    mutableProperties
-                } else {
-                    properties
-                }
-
-            val mergedProperties =
-                buildProperties(
-                    newDistinctId,
-                    properties = effectiveProperties,
-                    userProperties = userProperties,
-                    userPropertiesSetOnce = userPropertiesSetOnce,
-                    groups = groups,
-                    // only append shared props if not a snapshot event
-                    appendSharedProps = !isSnapshotEvent,
-                    // only append groups if not a group identify event and not a snapshot
-                    appendGroups = !groupIdentify,
-                )
-
-            val postHogEvent = buildEvent(event, newDistinctId, mergedProperties, timestamp)
-            if (postHogEvent == null) {
-                val originalMessage = "PostHog event $event was dropped"
-                val message =
-                    if (PostHogEventName.isUnsafeEditable(event)) {
-                        "$originalMessage. This can cause unexpected behavior."
-                    } else {
-                        originalMessage
-                    }
-                config?.logger?.log(message)
-                return
-            }
-            // Reevaluate if this is a snapshot event because the event might have been updated by the beforeSend hook
-            isSnapshotEvent = postHogEvent.event == PostHogEventName.SNAPSHOT.event
-            // if this is a $snapshot event and $session_id is missing, don't process then event
-            if (isSnapshotEvent && postHogEvent.properties?.get("\$session_id") == null) {
-                config?.logger?.log("${postHogEvent.event} event dropped, because the \$session_id property is missing")
-                return
-            }
-            // Replay has its own queue
-            if (isSnapshotEvent) {
-                replayQueue?.add(postHogEvent)
-            } else {
-                super.captureStateless(
-                    postHogEvent.event,
-                    newDistinctId,
-                    postHogEvent.properties ?: emptyMap(),
+            val prepared =
+                prepareEvent(
+                    event,
+                    distinctId,
+                    properties,
                     userProperties,
                     userPropertiesSetOnce,
                     groups,
                     timestamp,
-                )
-                // Notify surveys integration about the event
-                surveysHandler?.onEvent(event, mergedProperties)
-                // Notify session replay handler about the event for event triggers
-                sessionReplayHandler?.onEvent(event, mergedProperties)
+                    options,
+                    aiLane,
+                    claimReplayDebugBundle = { claimReplayDebugPropertiesWindow().also { claimedReplayDebugBundle = it } },
+                ) ?: return null
+            // An AI event is measured on this thread but written later, so it gets its own nested
+            // values: the caller reusing a list can't grow it past the size check.
+            val postHogEvent = runBeforeSend(prepared.event, prepared.event.uuid, copyNested = aiLane)
+            if (postHogEvent == null) {
+                logDroppedEvent(event)
+                return null
+            }
+            return enqueueEvent(postHogEvent, event, prepared.mergedProperties, aiLane) {
+                if (claimedReplayDebugBundle) {
+                    commitReplayDebugPropertiesWindow()
+                }
+                if (personPropertiesHash != null) {
+                    updatePersonPropertiesHashForQueuedEvent(event, postHogEvent, personPropertiesHash)
+                }
             }
         } catch (e: Throwable) {
             config?.logger?.log("Capture failed: $e.")
+            return null
+        } finally {
+            if (claimedReplayDebugBundle) {
+                releaseReplayDebugPropertiesClaim()
+            }
+        }
+    }
+
+    /**
+     * An event enriched for capture, before the `beforeSend` chain runs.
+     *
+     * @property mergedProperties the enriched properties before the `$feature_flag_called`
+     *   minimization, which the surveys handler reads.
+     */
+    private class PreparedEvent(
+        val event: PostHogEvent,
+        val mergedProperties: Map<String, Any>,
+    )
+
+    /**
+     * What [buildEventForWrapper] decided from the call, read back by [sendBuiltEventForWrapper]:
+     * the wrapper's hook can rename the event, and a build changes no SDK state.
+     * [deferredReplayDebug] holds the replay debug values from the build, sent only if the send
+     * claims the window; null when the event can't carry them.
+     * [builtAsScreen] is true for a `$screen` build: a plain event the wrapper names `$screen` doesn't
+     * move the current screen.
+     */
+    private class WrapperBuild(
+        val deferredReplayDebug: Map<String, Any>?,
+        val requiresPersonProcessing: Boolean,
+        val sdkDistinctId: String,
+        val resetGeneration: Long,
+        val builtAsScreen: Boolean,
+    )
+
+    /**
+     * Checks and enriches one event without running `beforeSend` or queueing it. Returns null when
+     * the SDK wouldn't capture it. [claimReplayDebugBundle] is called only for events that may carry
+     * the replay debug bundle.
+     */
+    private fun prepareEvent(
+        event: String,
+        distinctId: String?,
+        properties: Map<String, Any>?,
+        userProperties: Map<String, Any>?,
+        userPropertiesSetOnce: Map<String, Any>?,
+        groups: Map<String, String>?,
+        timestamp: Date?,
+        options: Map<String, Any?>?,
+        aiLane: Boolean,
+        claimReplayDebugBundle: () -> Boolean,
+        readReplayDebugProperties: () -> Map<String, Any> = ::readReplayDebugProperties,
+        setFlagPersonProperties: Boolean = true,
+        deferPersonProcessing: Boolean = false,
+    ): PreparedEvent? {
+        if (!isEnabled()) {
+            return null
+        }
+        if (isOptedOut()) {
+            config?.logger?.log("PostHog is in OptOut state.")
+            return null
+        }
+
+        // A blank distinct ID falls back to the current one, like null, instead of PostHog dropping the event.
+        val newDistinctId = distinctId?.takeIf { it.isNotBlank() } ?: this.distinctId
+
+        // if the user isn't identified but passed userProperties, userPropertiesSetOnce or groups,
+        // we should still enable person processing since this is intentional
+        val requiresPersonProcessing = requiresPersonProcessing(userProperties, userPropertiesSetOnce, groups)
+        if (requiresPersonProcessing && !deferPersonProcessing) {
+            requirePersonProcessing("capture", ignoreMessage = true)
+        }
+
+        // Automatically set person properties for feature flags during capture event
+        if (setFlagPersonProperties) {
+            setPersonPropertiesForFlagsIfNeeded(userProperties, userPropertiesSetOnce)
+        }
+
+        if (newDistinctId.isBlank()) {
+            config?.logger?.log("capture call not allowed, distinctId is invalid: $newDistinctId.")
+            return null
+        }
+
+        // The AI lane always uses its own queue.
+        val isSnapshotEvent = !aiLane && event == PostHogEventName.SNAPSHOT.event
+        var groupIdentify = false
+        if (event == PostHogEventName.GROUP_IDENTIFY.event) {
+            groupIdentify = true
+        }
+        val isIdentityEvent = event in IDENTITY_EVENTS
+
+        // Externally-built $exception events (e.g. the Flutter/RN bridge) carry only
+        // serialized class names, so they are matched by name instead of isInstance.
+        val ignored = config?.errorTrackingConfig?.ignoredExceptionTypes
+        if (!ignored.isNullOrEmpty() &&
+            event == PostHogEventName.EXCEPTION.event &&
+            hasIgnoredTypeInExceptionList(properties, ignored)
+        ) {
+            config?.logger?.log(
+                "Skipping \$exception: an entry in \$exception_list matches ignoredExceptionTypes",
+            )
+            return null
+        }
+
+        // Attach the buffered exception steps to any $exception event (unless the caller
+        // already supplied them), so externally-built exceptions (e.g. from the Flutter/RN
+        // bridge) carry steps too, not only those captured via captureException(throwable).
+        val stepsBuffer = exceptionStepsBuffer
+        val effectiveProperties =
+            if (event == PostHogEventName.EXCEPTION.event && stepsBuffer != null) {
+                val mutableProperties = properties?.toMutableMap() ?: mutableMapOf()
+                stepsBuffer.attachTo(mutableProperties)
+                mutableProperties
+            } else {
+                properties
+            }
+
+        val buildMergedProperties = {
+            buildProperties(
+                newDistinctId,
+                properties = effectiveProperties,
+                userProperties = userProperties,
+                userPropertiesSetOnce = userPropertiesSetOnce,
+                groups = groups,
+                // only append shared props if not a snapshot event
+                appendSharedProps = !isSnapshotEvent,
+                // only append groups if not a group identify event and not a snapshot
+                appendGroups = !groupIdentify,
+                timestamp = timestamp,
+                isIdentityEvent = isIdentityEvent,
+                claimReplayDebugBundle = { isReplayDebugEvent(event) && claimReplayDebugBundle() },
+                readReplayDebugProperties = readReplayDebugProperties,
+            )
+        }
+        // buildProperties can rotate the session, and the session listener runs before the replay
+        // handler sees this event.
+        val mergedProperties =
+            if (event == PostHogEventName.SCREEN.event) {
+                PostHogSessionManager.withScreenCaptureInFlight(buildMergedProperties)
+            } else {
+                buildMergedProperties()
+            }
+
+        val eventProperties = minimizeIfFeatureFlagCalled(event, mergedProperties)
+
+        // Snapshots don't carry the SDK's person-processing option.
+        val eventOptions =
+            if (isSnapshotEvent) {
+                options?.toMutableMap()
+            } else {
+                optionsForEvent(options, mergedProperties, deferPersonProcessing && requiresPersonProcessing, isIdentityEvent)
+            }
+
+        // This capture's identity, kept through beforeSend.
+        val uuid = TimeBasedEpochGenerator.generate()
+        return PreparedEvent(newEvent(event, newDistinctId, eventProperties, timestamp, eventOptions, uuid), mergedProperties)
+    }
+
+    private fun logDroppedEvent(event: String) {
+        val originalMessage = "PostHog event $event was dropped"
+        val message =
+            if (PostHogEventName.isUnsafeEditable(event)) {
+                "$originalMessage. This can cause unexpected behavior."
+            } else {
+                originalMessage
+            }
+        config?.logger?.log(message)
+    }
+
+    /**
+     * Queues [postHogEvent], already through `beforeSend`, on its lane and notifies the surveys
+     * handler with [event] and [mergedProperties] from before the hook, and the replay handler with
+     * [postHogEvent] as queued. Returns the event's
+     * uuid when it's queued. [onQueued] runs right after the event is added to the analytics or AI
+     * queue.
+     */
+    private fun enqueueEvent(
+        postHogEvent: PostHogEvent,
+        event: String,
+        mergedProperties: Map<String, Any>,
+        aiLane: Boolean,
+        onQueued: () -> Unit = {},
+    ): UUID? {
+        if (isEmptyNameDropped(postHogEvent)) {
+            return null
+        }
+        // Reevaluate if this is a snapshot event because the event might have been updated by the beforeSend hook
+        val isSnapshotEvent = !aiLane && postHogEvent.event == PostHogEventName.SNAPSHOT.event
+        // if this is a $snapshot event and $session_id is missing, don't process then event
+        if (isSnapshotEvent && postHogEvent.properties?.get("\$session_id") == null) {
+            config?.logger?.log("${postHogEvent.event} event dropped, because the \$session_id property is missing")
+            return null
+        }
+        // Replay has its own queue
+        if (isSnapshotEvent) {
+            replayQueue?.add(postHogEvent)
+            return postHogEvent.uuid
+        }
+        val targetQueue = if (aiLane) aiQueue ?: return null else queue
+        var queued = false
+        // beforeSend may have opted out
+        val optedOut = isOptedOut()
+        if (optedOut) {
+            config?.logger?.log("PostHog is in OptOut state.")
+        } else if (targetQueue != null) {
+            // AI events are measured and admitted here rather than in the queue, so captureAi returns null
+            queued =
+                if (aiLane) {
+                    queueAiEvent(aiQueue ?: return null, postHogEvent)
+                } else {
+                    targetQueue.add(postHogEvent)
+                    true
+                }
+            if (queued) {
+                onQueued()
+            }
+        }
+        // The event is already queued, so a handler failure can't change the result or skip the other handler.
+        // Notify surveys integration about the event
+        try {
+            surveysHandler?.onEvent(event, mergedProperties)
+        } catch (e: Throwable) {
+            config?.logger?.log("Surveys onEvent failed: $e.")
+        }
+        // Replay trigger groups match property filters, so like posthog-js they see the event as queued:
+        // after the beforeSend hooks changed it, and not at all if a hook dropped it.
+        if (!optedOut) {
+            try {
+                sessionReplayHandler?.onEvent(postHogEvent.event, postHogEvent.properties)
+            } catch (e: Throwable) {
+                config?.logger?.log("Session replay onEvent failed: $e.")
+            }
+        }
+        return if (queued) postHogEvent.uuid else null
+    }
+
+    @PostHogInternal
+    override fun buildEventForWrapper(
+        event: String,
+        distinctId: String?,
+        properties: Map<String, Any>?,
+        userProperties: Map<String, Any>?,
+        userPropertiesSetOnce: Map<String, Any>?,
+        groups: Map<String, String>?,
+        options: Map<String, Any?>?,
+        ai: Boolean,
+        timestamp: Date?,
+    ): PostHogEvent? {
+        try {
+            if (!isEnabled()) {
+                return null
+            }
+            // The wrapper may drop the event after this, so state changes wait for the send.
+            val builtAsScreen = !ai && event == PostHogEventName.SCREEN.event
+            val eventProperties =
+                if (builtAsScreen) {
+                    val screenTitle = properties?.get("\$screen_name") as? String ?: return null
+                    screenProperties(screenTitle, properties, cacheScreenName = false) ?: return null
+                } else {
+                    properties
+                }
+            // Read before the event takes its distinct ID, so a reset() or identify() during the build
+            // makes the send see a different identity instead of pairing the old event with the new one.
+            val sdkDistinctId = this.distinctId
+            val buildResetGeneration = resetGeneration
+            // One replay read for the build's required keys and the deferred bundle, so a replay
+            // transition between them can't pair keys from two different states.
+            val replayDebugSnapshot by lazy { runCatching { readReplayDebugProperties() } }
+            val readReplayDebugSnapshot = { replayDebugSnapshot.getOrThrow() }
+            val built =
+                prepareEvent(
+                    event,
+                    distinctId,
+                    eventProperties,
+                    userProperties,
+                    userPropertiesSetOnce,
+                    groups,
+                    timestamp,
+                    options,
+                    ai,
+                    claimReplayDebugBundle = { false },
+                    readReplayDebugProperties = readReplayDebugSnapshot,
+                    setFlagPersonProperties = false,
+                    deferPersonProcessing = true,
+                )?.event ?: return null
+            built.uuid?.let { uuid ->
+                // Snapshotted now, so a new session during the round trip doesn't change them.
+                val deferredReplayDebug =
+                    if (isReplayDebugEvent(event)) {
+                        sdkDebugProperties(
+                            built.properties?.get("\$session_id") as? String,
+                            built.timestamp,
+                            claimReplayDebugBundle = { true },
+                            readReplayDebugProperties = readReplayDebugSnapshot,
+                        )
+                            .filterKeys { it !in UNTHROTTLED_DEBUG_PROPERTY_KEYS }
+                            .takeIf { it.isNotEmpty() }
+                    } else {
+                        null
+                    }
+                val build =
+                    WrapperBuild(
+                        deferredReplayDebug = deferredReplayDebug,
+                        requiresPersonProcessing = requiresPersonProcessing(userProperties, userPropertiesSetOnce, groups),
+                        sdkDistinctId = sdkDistinctId,
+                        resetGeneration = buildResetGeneration,
+                        builtAsScreen = builtAsScreen,
+                    )
+                synchronized(pendingWrapperBuilds) {
+                    pendingWrapperBuilds[uuid] = build
+                    if (pendingWrapperBuilds.size > MAX_TRACKED_WRAPPER_EVENTS) {
+                        pendingWrapperBuilds.remove(pendingWrapperBuilds.keys.first())
+                    }
+                }
+            }
+            return built
+        } catch (e: Throwable) {
+            config?.logger?.log("Capture failed: $e.")
+            return null
+        }
+    }
+
+    private fun clearWrapperBuilds() {
+        synchronized(pendingWrapperBuilds) {
+            pendingWrapperBuilds.clear()
+        }
+    }
+
+    @PostHogInternal
+    override fun sendBuiltEventForWrapper(
+        event: PostHogEvent,
+        ai: Boolean,
+    ): UUID? {
+        var claimedReplayDebugBundle = false
+        try {
+            var alreadySent = false
+            val build =
+                event.uuid?.let { uuid ->
+                    synchronized(pendingWrapperBuilds) {
+                        // Checked and recorded together, so two concurrent sends can't both queue it.
+                        alreadySent = !sentWrapperEvents.add(uuid)
+                        if (sentWrapperEvents.size > MAX_TRACKED_WRAPPER_EVENTS) {
+                            sentWrapperEvents.remove(sentWrapperEvents.first())
+                        }
+                        pendingWrapperBuilds.remove(uuid)
+                    }
+                }
+            if (alreadySent) {
+                config?.logger?.log("Event ${event.uuid} was already sent.")
+                return null
+            }
+            // Builds are cleared on setup() and close() and kept per instance, so this also drops an
+            // event built by another instance or before a reconfigure.
+            if (build == null) {
+                config?.logger?.log("Event ${event.event} wasn't built by buildEventForWrapper on this setup, so it was dropped.")
+                return null
+            }
+            if (!isEnabled()) {
+                return null
+            }
+            if (isOptedOut()) {
+                config?.logger?.log("PostHog is in OptOut state.")
+                return null
+            }
+            // Person processing and flag person properties apply only while the SDK still has the
+            // identity the event was built for: after a reset() or identify(), it belongs to the previous one.
+            // A wrapper that moves the event to another distinct id moves its \$set to that person too.
+            val sameIdentity =
+                build.sdkDistinctId == this.distinctId &&
+                    event.distinctId == build.sdkDistinctId &&
+                    build.resetGeneration == resetGeneration
+            if (sameIdentity && build.requiresPersonProcessing) {
+                requirePersonProcessing("capture", ignoreMessage = true)
+            }
+            val uuid = event.uuid
+            val properties = event.properties ?: mutableMapOf()
+            if (sameIdentity) {
+                @Suppress("UNCHECKED_CAST")
+                setPersonPropertiesForFlagsIfNeeded(
+                    properties["\$set"] as? Map<String, Any>,
+                    properties["\$set_once"] as? Map<String, Any>,
+                )
+            }
+            // A reset() since the build cleared the screen name, so the old one isn't restored.
+            if (!ai && build.builtAsScreen && build.resetGeneration == resetGeneration && event.event == PostHogEventName.SCREEN.event) {
+                (properties["\$screen_name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { cacheScreenName(it) }
+            }
+            // The build added only the required replay debug keys. The window is claimed here, so a
+            // built event the wrapper drops never holds or starts it. Eligibility and values come from
+            // the build, since the wrapper's hook can rename the event and the session can change.
+            val deferredReplayDebug = build.deferredReplayDebug
+            if (deferredReplayDebug != null && claimReplayDebugPropertiesWindow()) {
+                claimedReplayDebugBundle = true
+                // Only keys the event lacks, so the wrapper's values win.
+                deferredReplayDebug.forEach { (key, value) ->
+                    if (!properties.containsKey(key)) {
+                        properties[key] = value
+                    }
+                }
+            }
+            val builtEvent = if (event.properties == null) event.copy(properties = properties) else event
+            // Copied before the hooks run, which can change the map in place.
+            val handlerProperties =
+                if (surveysHandler != null || sessionReplayHandler != null) properties.toMap() else emptyMap()
+            // As in captureInternal: an AI event is measured now but written later.
+            val postHogEvent = runBeforeSend(builtEvent, uuid, copyNested = ai)
+            if (postHogEvent == null) {
+                logDroppedEvent(builtEvent.event)
+                return null
+            }
+            return enqueueEvent(postHogEvent, builtEvent.event, handlerProperties, ai) {
+                if (claimedReplayDebugBundle) {
+                    commitReplayDebugPropertiesWindow()
+                }
+            }
+        } catch (e: Throwable) {
+            config?.logger?.log("Capture failed: $e.")
+            return null
+        } finally {
+            if (claimedReplayDebugBundle) {
+                releaseReplayDebugPropertiesClaim()
+            }
         }
     }
 
     override fun captureException(
         throwable: Throwable,
         properties: Map<String, Any>?,
+        options: Map<String, Any?>?,
     ) {
         if (!isEnabled()) {
             return
@@ -894,7 +1762,7 @@ public class PostHog private constructor(
 
             // $exception_steps are attached in capture() for all $exception events,
             // so externally-built exceptions (e.g. the Flutter/RN bridge) get them too.
-            capture(PostHogEventName.EXCEPTION.event, properties = exceptionProperties)
+            capture(PostHogEventName.EXCEPTION.event, properties = exceptionProperties, options = options)
         } catch (e: Throwable) {
             // we swallow all exceptions that the SDK has thrown by trying to convert
             // a captured exception to a PostHog exception event
@@ -1100,6 +1968,11 @@ public class PostHog private constructor(
 
     private fun isOptedOut(): Boolean {
         val config = this.config ?: return true
+        // The host owns consent: config.optOut is the truth, and a value this SDK stored on an
+        // earlier launch must not outrank it.
+        if (!config.persistOptOut) {
+            return config.optOut
+        }
         if (!optOutLoaded) {
             synchronized(optOutLock) {
                 if (!optOutLoaded && getPreferences().isAvailable()) {
@@ -1118,11 +1991,47 @@ public class PostHog private constructor(
             return
         }
 
-        synchronized(optOutLock) {
-            config?.optOut = false
-            getPreferences().setValue(OPT_OUT, false)
-            // an explicit runtime choice; the deferred read must not override it
-            optOutLoaded = true
+        // read before setupLock: getSurveys() takes remoteConfigLock, which the remote config
+        // thread can hold while it waits on setupLock
+        val surveys = cachedSurveys()
+
+        // under setupLock so the consent write and its integration transition apply together:
+        // a concurrent optOut can't land between them and leave integrations out of step
+        synchronized(setupLock) {
+            // close() may have run since the isEnabled() check above
+            if (!isEnabled()) {
+                return
+            }
+            val wasOptedOut = isOptedOut()
+            synchronized(optOutLock) {
+                config?.optOut = false
+                if (config?.persistOptOut != false) {
+                    getPreferences().setValue(OPT_OUT, false)
+                }
+                // an explicit runtime choice; the deferred read must not override it
+                optOutLoaded = true
+            }
+
+            if (wasOptedOut) {
+                // rotate even if the linked flag or remote config then holds replay off, so a later start
+                // doesn't resume the session that was active while opted out
+                if (sessionReplayWanted) {
+                    PostHogSessionManager.endSession()
+                    PostHogSessionManager.startSession()
+                }
+                installIntegrations(resumeSessionReplay = false, startSessionReplay = sessionReplayWanted, surveys = surveys)
+                // the uninstall on optOut dropped the stop hold with the rest of the handler's state; put it
+                // back before the remote config below, or any later automatic start, can restart replay the
+                // app had stopped
+                if (!sessionReplayWanted) {
+                    sessionReplayHandler?.onStopRequested()
+                }
+                // install re-arms each integration from local config; re-apply the cached remote
+                // config (e.g. exception autocapture turned off remotely) instead of waiting for a reload
+                if (remoteConfig?.hasRemoteConfigFetched() == true) {
+                    config?.let { notifyIntegrationsRemoteConfig(it, remoteConfig, loaded = true) }
+                }
+            }
         }
 
         // Re-arm integrations that stood down while opted out (e.g. push refetches the token and
@@ -1142,11 +2051,25 @@ public class PostHog private constructor(
             return
         }
 
-        synchronized(optOutLock) {
-            config?.optOut = true
-            getPreferences().setValue(OPT_OUT, true)
-            optOutLoaded = true
-            exceptionStepsBuffer?.clear()
+        // under setupLock for the same reason as optIn
+        synchronized(setupLock) {
+            if (!isEnabled()) {
+                return
+            }
+            val wasOptedOut = isOptedOut()
+            if (!wasOptedOut) config.notifyIntegrationsChanged()
+            synchronized(optOutLock) {
+                config?.optOut = true
+                if (config?.persistOptOut != false) {
+                    getPreferences().setValue(OPT_OUT, true)
+                }
+                optOutLoaded = true
+                exceptionStepsBuffer?.clear()
+            }
+
+            if (!wasOptedOut) {
+                uninstallIntegrations()
+            }
         }
         // Clear cached identity-token state so a stale token/401 flag isn't reused after
         // re-opting-in; the send guard in the manager already blocks sends while opted out.
@@ -1172,37 +2095,63 @@ public class PostHog private constructor(
      * To override the auto-attached value on a specific event, pass `$screen_name`
      * in that event's `properties` on the next [capture] call.
      *
-     * @param screenTitle the screen name to record
+     * @param screenTitle the screen name to record. It takes precedence over a `$screen_name`
+     *   key in [properties].
      * @param properties additional properties to attach to this `$screen` event
      */
     public override fun screen(
         screenTitle: String,
         properties: Map<String, Any>?,
+        options: Map<String, Any?>?,
     ) {
         if (!isEnabled()) {
             return
         }
 
+        val props = screenProperties(screenTitle, properties) ?: return
+
+        capture(PostHogEventName.SCREEN.event, properties = props, options = options)
+    }
+
+    /**
+     * Caches [screenTitle], trimmed, as the current screen and returns [properties] with it as
+     * `$screen_name`. Returns null for a blank title.
+     */
+    private fun screenProperties(
+        screenTitle: String,
+        properties: Map<String, Any>?,
+        cacheScreenName: Boolean = true,
+    ): MutableMap<String, Any>? {
         val trimmedTitle = screenTitle.trim()
         if (trimmedTitle.isEmpty()) {
-            return
+            return null
         }
 
-        // Cache for capture-time context snapshot on log records and for the
-        // $screen_name auto-attach on subsequent events (see buildProperties).
-        this.lastScreenName = trimmedTitle
+        if (cacheScreenName) {
+            cacheScreenName(trimmedTitle)
+        }
 
         val props = mutableMapOf<String, Any>()
-        props["\$screen_name"] = trimmedTitle
-
         properties?.let {
             props.putAll(it)
         }
 
-        capture(PostHogEventName.SCREEN.event, properties = props)
+        // The title wins over a caller-supplied $screen_name, matching the cached value.
+        props["\$screen_name"] = trimmedTitle
+        return props
     }
 
-    public override fun alias(alias: String) {
+    // Cache for capture-time context snapshot on log records and for the
+    // $screen_name auto-attach on subsequent events (see buildProperties).
+    private fun cacheScreenName(screenName: String) {
+        if (lastScreenName != screenName) config.notifyIntegrationsChanged()
+        this.lastScreenName = screenName
+    }
+
+    public override fun alias(
+        alias: String,
+        options: Map<String, Any?>?,
+    ) {
         if (!isEnabled()) {
             return
         }
@@ -1211,10 +2160,23 @@ public class PostHog private constructor(
             return
         }
 
+        // Resolved once and passed to capture too, so the envelope and the property can't diverge
+        // under a concurrent identify(). Guarded because a custom getAnonymousId may throw.
+        val sourceDistinctId =
+            try {
+                distinctId
+            } catch (e: Throwable) {
+                config?.logger?.log("alias call failed to resolve distinctId: $e.")
+                return
+            }
+
         val props = mutableMapOf<String, Any>()
         props["alias"] = alias
+        // The source identity is also duplicated into the properties so consumers that only
+        // read the event properties can resolve both sides of the alias linkage.
+        props["distinct_id"] = sourceDistinctId
 
-        capture(PostHogEventName.CREATE_ALIAS.event, properties = props)
+        capture(PostHogEventName.CREATE_ALIAS.event, distinctId = sourceDistinctId, properties = props, options = options)
     }
 
     public override fun captureFeatureView(
@@ -1307,6 +2269,15 @@ public class PostHog private constructor(
         userProperties: Map<String, Any>?,
         userPropertiesSetOnce: Map<String, Any>?,
     ) {
+        identify(distinctId, userProperties, userPropertiesSetOnce, options = null)
+    }
+
+    public override fun identify(
+        distinctId: String,
+        userProperties: Map<String, Any>?,
+        userPropertiesSetOnce: Map<String, Any>?,
+        options: Map<String, Any?>?,
+    ) {
         if (!isEnabled()) {
             return
         }
@@ -1350,13 +2321,20 @@ public class PostHog private constructor(
             }
         }
 
+        if (shouldIdentify || shouldTransitionToIdentified) config.notifyIntegrationsChanged()
+
         if (shouldIdentify) {
-            capture(
+            captureInternal(
                 PostHogEventName.IDENTIFY.event,
                 distinctId = distinctId,
                 properties = props,
                 userProperties = userProperties,
                 userPropertiesSetOnce = userPropertiesSetOnce,
+                groups = null,
+                timestamp = null,
+                options = options,
+                aiLane = false,
+                personPropertiesHash = personPropertiesHashToRecord(distinctId, userProperties, userPropertiesSetOnce, options),
             )
 
             if (config?.reuseAnonymousId != true) {
@@ -1378,7 +2356,7 @@ public class PostHog private constructor(
 
             // only because of testing in isolation, this flag is always enabled
             if (reloadFeatureFlags) {
-                reloadFeatureFlags(config?.onFeatureFlags)
+                reloadFeatureFlags()
             }
             // we need to make sure the user props update is for the same user
             // otherwise they have to reset and identify again
@@ -1391,37 +2369,47 @@ public class PostHog private constructor(
 
             setPersonPropertiesForFlagsIfNeeded(userProperties, userPropertiesSetOnce)
 
-            capture(
+            // The transition event must fire even when an identical property call was cached
+            // earlier, so it skips the duplicate check and only records the hash once queued.
+            captureInternal(
                 PostHogEventName.SET.event,
                 distinctId = distinctId,
+                properties = null,
                 userProperties = userProperties ?: emptyMap(),
                 userPropertiesSetOnce = userPropertiesSetOnce ?: emptyMap(),
+                groups = null,
+                timestamp = null,
+                options = options,
+                aiLane = false,
+                personPropertiesHash = personPropertiesHashToRecord(distinctId, userProperties, userPropertiesSetOnce, options),
             )
-
-            // The transition event must fire even when an identical property call was cached
-            // earlier; cache only after capture so deduplication cannot suppress it.
-            synchronized(cachedPersonPropertiesLock) {
-                cachedPersonPropertiesHash = getPersonPropertiesHash(distinctId, userProperties, userPropertiesSetOnce)
-            }
 
             // The identified state itself is not part of the flags request; reload only when the
             // caller supplied properties that can affect flag evaluation.
             if ((userProperties?.isNotEmpty() == true || userPropertiesSetOnce?.isNotEmpty() == true) && reloadFeatureFlags) {
-                reloadFeatureFlags(config?.onFeatureFlags)
+                reloadFeatureFlags()
             }
         } else if (!hasDifferentDistinctId && (userProperties?.isNotEmpty() == true || userPropertiesSetOnce?.isNotEmpty() == true)) {
-            if (shouldCapturePersonPropertiesEvent(
+            val hash =
+                personPropertiesHashIfChanged(
                     distinctId,
                     userProperties,
                     userPropertiesSetOnce,
+                    options,
                     "A duplicate identify call was made with the same properties. The \$set event has been ignored.",
                 )
-            ) {
-                capture(
+            if (hash != null) {
+                captureInternal(
                     PostHogEventName.SET.event,
                     distinctId = distinctId,
+                    properties = null,
                     userProperties = userProperties,
                     userPropertiesSetOnce = userPropertiesSetOnce,
+                    groups = null,
+                    timestamp = null,
+                    options = options,
+                    aiLane = false,
+                    personPropertiesHash = hash,
                 )
             }
             // Note we don't reload flags on property changes as these get processed async
@@ -1433,6 +2421,7 @@ public class PostHog private constructor(
     public override fun setPersonProperties(
         userPropertiesToSet: Map<String, Any>?,
         userPropertiesToSetOnce: Map<String, Any>?,
+        options: Map<String, Any?>?,
     ) {
         if (!isEnabled()) {
             return
@@ -1448,15 +2437,14 @@ public class PostHog private constructor(
 
         val currentDistinctId = this.distinctId
 
-        if (!shouldCapturePersonPropertiesEvent(
+        val hash =
+            personPropertiesHashIfChanged(
                 currentDistinctId,
                 userPropertiesToSet,
                 userPropertiesToSetOnce,
+                options,
                 "A duplicate setPersonProperties call was made with the same properties. It has been ignored.",
-            )
-        ) {
-            return
-        }
+            ) ?: return
 
         // Update person properties for flags (setOnce properties are applied first, then set properties override)
         val allProperties = mutableMapOf<String, Any>()
@@ -1467,11 +2455,17 @@ public class PostHog private constructor(
         }
 
         // Send the $set event
-        capture(
+        captureInternal(
             PostHogEventName.SET.event,
             distinctId = currentDistinctId,
+            properties = null,
             userProperties = userPropertiesToSet,
             userPropertiesSetOnce = userPropertiesToSetOnce,
+            groups = null,
+            timestamp = null,
+            options = options,
+            aiLane = false,
+            personPropertiesHash = hash,
         )
     }
 
@@ -1484,42 +2478,109 @@ public class PostHog private constructor(
         distinctId: String,
         userPropertiesToSet: Map<String, Any>?,
         userPropertiesToSetOnce: Map<String, Any>?,
-    ): String {
-        // Sort keys recursively to ensure deterministic hashing regardless of map insertion order
-        val sortedSet = userPropertiesToSet?.let { sortMapRecursively(it) }
-        val sortedSetOnce = userPropertiesToSetOnce?.let { sortMapRecursively(it) }
+    ): String? {
+        // Gson throws on values such as Double.NaN, and deeply nested properties can overflow the
+        // recursive sort. A string fallback could equate different values (1 and "1"), so an update
+        // that cannot be hashed has no hash and is never deduplicated.
+        return try {
+            // Sort keys recursively to ensure deterministic hashing regardless of map insertion order.
+            // An empty map hashes like a missing one, as both send no properties.
+            val sortedSet = userPropertiesToSet?.takeIf { it.isNotEmpty() }?.let { sortMapRecursively(it) }
+            val sortedSetOnce = userPropertiesToSetOnce?.takeIf { it.isNotEmpty() }?.let { sortMapRecursively(it) }
 
-        // Create a consistent JSON-like string representation similar to JS SDK's jsonStringify
-        val hashData =
-            sortedMapOf(
-                "distinct_id" to distinctId,
-                "userPropertiesToSet" to sortedSet,
-                "userPropertiesToSetOnce" to sortedSetOnce,
-            )
-        return config?.serializer?.serializeObject(hashData) ?: hashData.toString()
+            // Create a consistent JSON-like string representation similar to JS SDK's jsonStringify
+            val hashData =
+                sortedMapOf(
+                    "distinct_id" to distinctId,
+                    "userPropertiesToSet" to sortedSet,
+                    "userPropertiesToSetOnce" to sortedSetOnce,
+                )
+            config?.serializer?.serializeObject(hashData)
+        } catch (e: Throwable) {
+            config?.logger?.log("Failed to hash person properties for deduplication: $e.")
+            null
+        }
     }
 
     /**
-     * Checks if person properties have changed by comparing hash values.
-     * Updates the cached hash if different and returns true if the event should be captured.
-     * Returns false if the hash matches (duplicate call), logging the provided message.
+     * The hash to record once an update sent with [options] is queued, skipping the duplicate check.
+     * An update that may not process the person (see [surelyProcessesPersonProfile]) gets
+     * [UNHASHABLE_PERSON_PROPERTIES], so queueing it clears the stored hash.
      */
-    private fun shouldCapturePersonPropertiesEvent(
+    private fun personPropertiesHashToRecord(
         distinctId: String,
         userPropertiesToSet: Map<String, Any>?,
         userPropertiesToSetOnce: Map<String, Any>?,
+        options: Map<String, Any?>?,
+    ): String {
+        if (!surelyProcessesPersonProfile(options)) return UNHASHABLE_PERSON_PROPERTIES
+        return getPersonPropertiesHash(distinctId, userPropertiesToSet, userPropertiesToSetOnce)
+            ?: UNHASHABLE_PERSON_PROPERTIES
+    }
+
+    /**
+     * Returns the hash of this person-properties update, or null when it matches the last update
+     * that was queued (a duplicate call), logging the provided message. The hash is not stored here:
+     * [updatePersonPropertiesHashForQueuedEvent] stores it once the event is queued. An update sent
+     * with [options] that may not process the person is never a duplicate: it gets
+     * [UNHASHABLE_PERSON_PROPERTIES], so queueing it clears the stored hash and a later update back
+     * to the previous properties is sent too.
+     */
+    private fun personPropertiesHashIfChanged(
+        distinctId: String,
+        userPropertiesToSet: Map<String, Any>?,
+        userPropertiesToSetOnce: Map<String, Any>?,
+        options: Map<String, Any?>?,
         duplicateLogMessage: String,
-    ): Boolean {
-        val hash = getPersonPropertiesHash(distinctId, userPropertiesToSet, userPropertiesToSetOnce)
+    ): String? {
+        if (!surelyProcessesPersonProfile(options)) return UNHASHABLE_PERSON_PROPERTIES
+        val hash =
+            getPersonPropertiesHash(distinctId, userPropertiesToSet, userPropertiesToSetOnce)
+                ?: return UNHASHABLE_PERSON_PROPERTIES
 
         synchronized(cachedPersonPropertiesLock) {
             if (cachedPersonPropertiesHash == hash) {
                 config?.logger?.log(duplicateLogMessage)
-                return false
+                return null
             }
-            cachedPersonPropertiesHash = hash
         }
-        return true
+        return hash
+    }
+
+    /**
+     * Runs once [queuedEvent] is queued; a dropped event leaves the hash alone. The event as sent,
+     * after `beforeSend`, decides: an update that keeps its name, its distinct id and its `$set` and
+     * `$set_once` payload, and whose `process_person_profile` option (or, when that is missing or null,
+     * the legacy `$process_person_profile` property) is missing or the Boolean `true`, surely
+     * processes the person, so its hash is recorded. Anything else may not have sent these properties
+     * to the person, so the hash is cleared and a later identical update is sent.
+     */
+    private fun updatePersonPropertiesHashForQueuedEvent(
+        capturedEvent: String,
+        queuedEvent: PostHogEvent,
+        hash: String,
+    ) {
+        // Mirrors captureV1Json: the legacy property fills the option only when it's missing or null.
+        val processPersonProfile =
+            queuedEvent.options?.get("process_person_profile")
+                ?: queuedEvent.properties?.get("\$process_person_profile")
+        val surelyProcessesPerson =
+            hash != UNHASHABLE_PERSON_PROPERTIES &&
+                queuedEvent.event == capturedEvent &&
+                (processPersonProfile == null || processPersonProfile == true) &&
+                sentPersonPropertiesHash(queuedEvent) == hash
+        synchronized(cachedPersonPropertiesLock) {
+            cachedPersonPropertiesHash = if (surelyProcessesPerson) hash else null
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun sentPersonPropertiesHash(queuedEvent: PostHogEvent): String? {
+        val properties = queuedEvent.properties
+        val set = properties?.get("\$set")
+        val setOnce = properties?.get("\$set_once")
+        if ((set != null && set !is Map<*, *>) || (setOnce != null && setOnce !is Map<*, *>)) return null
+        return getPersonPropertiesHash(queuedEvent.distinctId, set as Map<String, Any>?, setOnce as Map<String, Any>?)
     }
 
     private fun hasPersonProcessing(): Boolean {
@@ -1583,6 +2644,7 @@ public class PostHog private constructor(
         type: String,
         key: String,
         groupProperties: Map<String, Any>?,
+        options: Map<String, Any?>?,
     ) {
         if (!isEnabled()) {
             return
@@ -1628,41 +2690,67 @@ public class PostHog private constructor(
             preferences.setValue(GROUPS, newGroups)
         }
 
-        super.groupStateless(this.distinctId, type, key, groupProperties)
+        capture(PostHogEventName.GROUP_IDENTIFY.event, distinctId = this.distinctId, properties = props, options = options)
 
         // Automatically set group properties for feature flags
         setGroupPropertiesForFlagsIfNeeded(type, groupProperties)
 
         // only because of testing in isolation, this flag is always enabled
         if (reloadFeatureFlags && reloadFeatureFlagsIfNewGroup) {
-            reloadFeatureFlags(config?.onFeatureFlags)
+            reloadFeatureFlags()
         }
     }
 
     // Invokes the feature flags callback, swallowing exceptions like runOnFeatureFlagsCallbacks.
-    private fun notifyFeatureFlagsCallback(onFeatureFlags: PostHogOnFeatureFlags?) {
+    private fun notifyFeatureFlagsCallback(
+        onFeatureFlags: PostHogFeatureFlagsCallback?,
+        featureFlags: Map<String, Any>?,
+        errorsLoading: Boolean,
+    ) {
         try {
-            onFeatureFlags?.loaded()
+            onFeatureFlags?.loaded(PostHogFeatureFlagsLoaded(featureFlags ?: emptyMap(), errorsLoading))
         } catch (e: Throwable) {
             config?.logger?.log("Executing the feature flags callback failed: $e")
         }
     }
 
-    public override fun reloadFeatureFlags(onFeatureFlags: PostHogOnFeatureFlags?) {
+    public override fun reloadFeatureFlags(onFeatureFlags: PostHogFeatureFlagsCallback?) {
         if (!isEnabled()) {
             // Still invoke the callback so awaiting callers aren't left hanging.
-            notifyFeatureFlagsCallback(onFeatureFlags)
+            notifyFeatureFlagsCallback(onFeatureFlags, featureFlags = null, errorsLoading = true)
             return
         }
         loadFeatureFlagsRequest(
-            internalOnFeatureFlags = internalOnFeatureFlagsLoaded,
+            internalOnFeatureFlags = internalOnFeatureFlagsLoaded(),
             onFeatureFlags = onFeatureFlags,
         )
     }
 
+    public override fun onFeatureFlags(callback: PostHogFeatureFlagsCallback): PostHogFeatureFlagsSubscription {
+        val listener = FeatureFlagsListener(callback)
+        featureFlagsListeners.add(listener)
+
+        // Read at delivery time so a delivery already queued can't be followed by an older value.
+        val replay = { lastFeatureFlagsLoaded?.let { deliverFeatureFlags(listener, it) } }
+        // Post straight to the listener executor (the main thread on Android), so the replay doesn't
+        // wait behind a flags request in flight on the remote config thread. Without one, listeners
+        // run on the remote config thread, so the replay queues there.
+        val executor = config?.featureFlagsListenerExecutor
+        if (executor != null) {
+            executor.executeSafely { replay() }
+        } else {
+            remoteConfigExecutor.executeSafely { runFeatureFlagsListener { replay() } }
+        }
+
+        return PostHogFeatureFlagsSubscription {
+            listener.active = false
+            featureFlagsListeners.remove(listener)
+        }
+    }
+
     private fun loadFeatureFlagsRequest(
-        internalOnFeatureFlags: PostHogOnFeatureFlags,
-        onFeatureFlags: PostHogOnFeatureFlags? = null,
+        internalOnFeatureFlags: (errorsLoading: Boolean) -> Unit,
+        onFeatureFlags: PostHogFeatureFlagsCallback? = null,
     ) {
         @Suppress("UNCHECKED_CAST")
         val groups = getPreferences().getValue(GROUPS) as? Map<String, String>
@@ -1677,7 +2765,7 @@ public class PostHog private constructor(
         if (distinctId.isBlank()) {
             config?.logger?.log("Feature flags not loaded, distinctId is invalid: $distinctId")
             // Still invoke the callback so awaiting callers aren't left hanging.
-            notifyFeatureFlagsCallback(onFeatureFlags)
+            notifyFeatureFlagsCallback(onFeatureFlags, remoteConfig?.getFeatureFlags(), errorsLoading = true)
             return
         }
 
@@ -1690,10 +2778,7 @@ public class PostHog private constructor(
         )
     }
 
-    private fun loadRemoteConfigRequest(
-        internalOnFeatureFlags: PostHogOnFeatureFlags?,
-        onFeatureFlags: PostHogOnFeatureFlags?,
-    ) {
+    private fun loadRemoteConfigRequest(internalOnFeatureFlags: ((errorsLoading: Boolean) -> Unit)?) {
         @Suppress("UNCHECKED_CAST")
         val groups = getPreferences().getValue(GROUPS) as? Map<String, String>
 
@@ -1709,7 +2794,6 @@ public class PostHog private constructor(
             anonymousId = anonymousId,
             groups,
             internalOnFeatureFlags,
-            onFeatureFlags,
         )
     }
 
@@ -1718,7 +2802,7 @@ public class PostHog private constructor(
         defaultValue: Boolean,
         sendFeatureFlagEvent: Boolean?,
     ): Boolean {
-        val value = getFeatureFlag(key, defaultValue, sendFeatureFlagEvent)
+        val value = getFeatureFlag(key, sendFeatureFlagEvent) ?: defaultValue
 
         if (value is Boolean) {
             return value
@@ -1764,17 +2848,21 @@ public class PostHog private constructor(
 
                     val props = mutableMapOf<String, Any>()
                     props["\$feature_flag"] = key
-                    // value should never be nullabe anyway
-                    props["\$feature_flag_response"] = value ?: ""
+                    // omit for a missing flag: "" means an empty variant
+                    value?.let { props["\$feature_flag_response"] = it }
+                    it.getFlagError(key)?.let { error -> props["\$feature_flag_error"] = error }
                     requestId?.let { props["\$feature_flag_request_id"] = it }
                     evaluatedAt?.let { props["\$feature_flag_evaluated_at"] = it }
                     flagDetails?.let {
-                        props["\$feature_flag_id"] = it.metadata.id
-                        props["\$feature_flag_version"] = it.metadata.version
-                        props["\$feature_flag_reason"] = it.reason?.description ?: ""
-                        it.metadata.hasExperiment?.let { hasExperiment ->
-                            props["\$feature_flag_has_experiment"] = hasExperiment
+                        // Gson can hydrate retained failed records without the non-null metadata object.
+                        it.metadata?.let { metadata ->
+                            props["\$feature_flag_id"] = metadata.id
+                            props["\$feature_flag_version"] = metadata.version
+                            metadata.hasExperiment?.let { hasExperiment ->
+                                props["\$feature_flag_has_experiment"] = hasExperiment
+                            }
                         }
+                        props["\$feature_flag_reason"] = it.reason?.description ?: ""
                     }
                     // Snapshot the three bootstrap fields under one lock so a concurrent reset()
                     // can't tear this event (a response present but its payload dropped, or a
@@ -1799,11 +2887,10 @@ public class PostHog private constructor(
 
     public override fun getFeatureFlag(
         key: String,
-        defaultValue: Any?,
         sendFeatureFlagEvent: Boolean?,
     ): Any? {
-        if (!isEnabled()) return defaultValue
-        val flagValue = remoteConfig?.getFeatureFlagResult(key)?.value ?: defaultValue
+        if (!isEnabled()) return null
+        val flagValue = remoteConfig?.getFeatureFlagResult(key)?.value
         sendFeatureFlagCalled(key, flagValue, sendFeatureFlagEvent)
         return flagValue
     }
@@ -1817,18 +2904,6 @@ public class PostHog private constructor(
                 featureFlagResult
             }
         return results
-    }
-
-    @Deprecated(
-        message = "Use getFeatureFlagResult() instead; note it sends the \$feature_flag_called event by default.",
-        replaceWith = ReplaceWith("getFeatureFlagResult(key)?.payload"),
-    )
-    public override fun getFeatureFlagPayload(
-        key: String,
-        defaultValue: Any?,
-    ): Any? {
-        if (!isEnabled()) return defaultValue
-        return getFeatureFlagResult(key, sendFeatureFlagEvent = false)?.payload ?: defaultValue
     }
 
     public override fun getFeatureFlagResult(
@@ -1852,6 +2927,7 @@ public class PostHog private constructor(
         super.flush()
         replayQueue?.flush()
         logsQueue?.flush()
+        aiQueue?.flush()
         // See the setup() call site: hydrate opt-out before the manager reads the raw config field.
         isOptedOut()
         pushSubscriptionManager?.retryPending()
@@ -1915,6 +2991,8 @@ public class PostHog private constructor(
             return
         }
 
+        config.notifyIntegrationsChanged()
+        resetGeneration++
         // Capture the logging-out identity before preferences are cleared, so the push token can be
         // unregistered for it and re-registered under the new anonymous id (decision 5/6).
         val previousDistinctId = distinctId
@@ -1924,14 +3002,42 @@ public class PostHog private constructor(
         // stable feature flag bucketing across identity changes.
         // Preserve SESSION_REPLAY, ERROR_TRACKING, CAPTURE_PERFORMANCE, and SURVEYS (project-level config
         // from /config, not user data) so each survives an identity change without an app restart.
-        val except = mutableListOf(VERSION, BUILD, DEVICE_ID, SESSION_REPLAY, ERROR_TRACKING, CAPTURE_PERFORMANCE, SURVEYS)
+        // Preserve PUSH_OPENED_MESSAGE_IDS for the same reason: it is device state that stops one
+        // notification tap being counted twice, so clearing it would re-enable a duplicate.
+        // Preserve PUSH_SUBSCRIPTION_REJECTED too: it records that the project API key names no
+        // project, which a logout does not change, and clearing it restarts the registration loop.
+        val except =
+            mutableListOf(
+                VERSION,
+                BUILD,
+                DEVICE_ID,
+                SESSION_REPLAY,
+                ERROR_TRACKING,
+                CAPTURE_PERFORMANCE,
+                SURVEYS,
+                PUSH_OPENED_MESSAGE_IDS,
+                PUSH_SUBSCRIPTION_REJECTED,
+            )
         // preserve the ANONYMOUS_ID if reuseAnonymousId is enabled (for preserving a guest user
         // account on the device)
         if (config?.reuseAnonymousId == true) {
             except.add(ANONYMOUS_ID)
         }
-        getPreferences().clear(except = except.toList())
+        val surveysConfig = config?.surveysConfig
+        if (surveysConfig != null) {
+            synchronized(surveysConfig) {
+                getPreferences().clear(except = except.toList())
+                try {
+                    surveysHandler?.onReset()
+                } catch (error: Throwable) {
+                    config?.logger?.log("Resetting survey presentation failed: $error")
+                }
+            }
+        } else {
+            getPreferences().clear(except = except.toList())
+        }
         remoteConfig?.clear()
+        clearFeatureFlagsLoaded()
         featureFlagsCalled.clear()
         lastScreenName = null
         synchronized(cachedPersonPropertiesLock) {
@@ -1957,7 +3063,7 @@ public class PostHog private constructor(
         // reload flags as anon user
         // only because of testing in isolation, this flag is always enabled
         if (reloadFeatureFlags) {
-            reloadFeatureFlags(config?.onFeatureFlags)
+            reloadFeatureFlags()
         }
     }
 
@@ -1980,6 +3086,38 @@ public class PostHog private constructor(
             return
         }
         getPreferences().remove(key)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun getRegisteredOptions(): Map<String, Any> = getPreferences().getValue(REGISTERED_OPTIONS) as? Map<String, Any> ?: emptyMap()
+
+    @PostHogInternal
+    override fun registerOptionsForWrapper(options: Map<String, Any>) {
+        if (!isEnabled()) {
+            return
+        }
+        synchronized(registeredOptionsLock) {
+            getPreferences().setValue(REGISTERED_OPTIONS, getRegisteredOptions() + options)
+        }
+    }
+
+    @PostHogInternal
+    override fun unregisterOptionsForWrapper(key: String) {
+        if (!isEnabled()) {
+            return
+        }
+        synchronized(registeredOptionsLock) {
+            val remaining = getRegisteredOptions() - key
+            if (remaining.isEmpty()) {
+                getPreferences().remove(REGISTERED_OPTIONS)
+            } else {
+                getPreferences().setValue(REGISTERED_OPTIONS, remaining)
+            }
+        }
+    }
+
+    public override fun setAppLanguage(language: String?) {
+        appLanguage = language?.trim()?.replace('_', '-')?.ifEmpty { null }
     }
 
     override fun distinctId(): String {
@@ -2047,6 +3185,22 @@ public class PostHog private constructor(
         deviceToken: String,
         appId: String,
     ) {
+        registerPushNotificationToken(deviceToken, appId, refresh = true)
+    }
+
+    @PostHogInternal
+    override fun registerPushNotificationTokenIfNeeded(
+        deviceToken: String,
+        appId: String,
+    ) {
+        registerPushNotificationToken(deviceToken, appId, refresh = false)
+    }
+
+    private fun registerPushNotificationToken(
+        deviceToken: String,
+        appId: String,
+        refresh: Boolean,
+    ) {
         if (!isEnabled()) {
             return
         }
@@ -2066,7 +3220,7 @@ public class PostHog private constructor(
         pushSubscriptionManager?.register(
             deviceToken = deviceToken,
             appId = appId,
-            platform = "android",
+            refresh = refresh,
         )
     }
 
@@ -2096,18 +3250,59 @@ public class PostHog private constructor(
             return
         }
 
+        val posthogPayload = payload?.get("posthog")?.let { posthogPayloadMap(it) }
+        if (!recordPushOpen(posthogPayload, payload?.get(PUSH_DELIVERY_ID_KEY) as? String)) {
+            return
+        }
+
         val props = mutableMapOf<String, Any>()
         title?.takeIf { it.isNotEmpty() }?.let { props["\$notification_title"] = it }
         body?.takeIf { it.isNotEmpty() }?.let { props["\$notification_body"] = it }
         action?.takeIf { it.isNotEmpty() }?.let { props["\$notification_action"] = it }
 
-        payload?.get("posthog")?.let { raw ->
-            posthogPayloadMap(raw)?.forEach { (key, value) ->
-                value?.let { props["\$notification_$key"] = it }
-            }
+        posthogPayload?.forEach { (key, value) ->
+            value?.let { props["\$notification_$key"] = it }
         }
 
         capture(PUSH_NOTIFICATION_OPENED_EVENT, properties = props)
+    }
+
+    private fun recordPushOpen(
+        posthogPayload: Map<String, Any?>?,
+        deliveryId: String?,
+    ): Boolean {
+        val invocationId = posthogPayload?.get("invocation_id") as? String
+        if (invocationId.isNullOrEmpty()) {
+            return true
+        }
+        // Every step of one workflow run shares the run's invocation_id, so action_id tells the steps apart.
+        val key = "$invocationId/${posthogPayload?.get("action_id") as? String ?: ""}"
+        val dateProvider = config?.dateProvider ?: return true
+
+        synchronized(recentPushOpens) {
+            // Sampled under the lock so two concurrent reports can't be admitted out of order and read
+            // the inversion as a backwards clock.
+            val now = dateProvider.currentTimeMillis()
+            val previous = recentPushOpens[key]
+            if (previous != null) {
+                // A negative gap means the wall clock moved back; capture rather than risk dropping an open.
+                val insideWindow = now - previous.capturedAt in 0 until PUSH_OPEN_DEDUPE_WINDOW_MILLIS
+                // A re-send of the same workflow step reuses the key, so only delivery ids that are present
+                // on both reports and disagree prove a second notification rather than a second report of
+                // one tap.
+                val resent = previous.deliveryId != null && deliveryId != null && previous.deliveryId != deliveryId
+                if (insideWindow && !resent) {
+                    config?.logger?.log("Skipped \$push_notification_opened: notification $key was already captured.")
+                    return false
+                }
+                recentPushOpens.remove(key)
+            }
+            recentPushOpens[key] = RecentPushOpen(now, deliveryId)
+            if (recentPushOpens.size > MAX_RECENT_PUSH_OPENS) {
+                recentPushOpens.remove(recentPushOpens.keys.first())
+            }
+            return true
+        }
     }
 
     /**
@@ -2136,6 +3331,15 @@ public class PostHog private constructor(
 
     private fun isSessionReplayConfigEnabled(): Boolean {
         return config?.sessionReplay == true
+    }
+
+    // Not off while sampled out, awaiting remote config, or waiting on a trigger: those keys explain
+    // why replay isn't recording. A running recorder is never off: a flags reload can restart it after
+    // an explicit stop, and a remote off stops it only after the app's flags callback has run.
+    private fun isSessionReplayIntentionallyOff(): Boolean {
+        val handler = sessionReplayHandler ?: return true
+        return !handler.isActive() &&
+            (!sessionReplayWanted || remoteConfig?.isSessionRecordingRemotelyDisabled() == true)
     }
 
     // this is used in cases where we know the session is already active
@@ -2167,6 +3371,28 @@ public class PostHog private constructor(
             return
         }
 
+        // under setupLock so the intent and the start apply together, against a concurrent
+        // stopSessionReplay or optOut
+        synchronized(setupLock) {
+            // a start asked for while opted out is ignored, so it doesn't change the intent either
+            if (!isOptedOut()) {
+                sessionReplayWanted = true
+                // an explicit request must lift the stop hold even if the gates below refuse it,
+                // but not while opted out
+                sessionReplayHandler?.onStartRequested()
+            }
+            startSessionReplayInternal(resumeCurrent)
+        }
+    }
+
+    private fun startSessionReplayInternal(
+        resumeCurrent: Boolean,
+        rotateSession: Boolean = !resumeCurrent,
+    ) {
+        if (!isEnabled()) {
+            return
+        }
+
         if (!isSessionReplayFlagEnabled()) {
             config?.logger?.log(
                 "Could not start recording. Session replay is disabled, or remote config and feature flags are still being executed.",
@@ -2187,8 +3413,10 @@ public class PostHog private constructor(
 
                 it.start(true)
             } else {
-                endSession()
-                startSession()
+                if (rotateSession) {
+                    endSession()
+                    startSession()
+                }
 
                 if (!shouldRecordSession()) {
                     return
@@ -2206,15 +3434,16 @@ public class PostHog private constructor(
             return
         }
 
-        sessionReplayHandler?.let {
-            // already inactive
-            if (!it.isActive()) {
-                return
+        // under setupLock for the same reason as startSessionReplay
+        synchronized(setupLock) {
+            // also reached from optOut's uninstall, by which point consent is already opted out
+            if (!isOptedOut()) {
+                sessionReplayWanted = false
+                sessionReplayHandler?.onStopRequested()
             }
-
-            it.stop()
-        } ?: run {
-            config?.logger?.log("Session replay isn't installed.")
+            sessionReplayHandler?.stop() ?: run {
+                config?.logger?.log("Session replay isn't installed.")
+            }
         }
     }
 
@@ -2230,7 +3459,12 @@ public class PostHog private constructor(
         private var shared: PostHogInterface = PostHog()
         private var defaultSharedInstance = shared
 
-        private val apiKeys = mutableSetOf<String>()
+        private val projectTokens = mutableSetOf<String>()
+
+        // Events that change a person or group. PostHog drops or ignores them when person
+        // processing is off, so a registered `process_person_profile` doesn't apply to them.
+        private val IDENTITY_EVENTS =
+            setOf("\$identify", "\$create_alias", "\$merge_dangerously", "\$groupidentify", "\$set", "\$set_once")
 
         /**
          * Captures application log records into PostHog's logs product
@@ -2290,12 +3524,17 @@ public class PostHog private constructor(
                 Executors.newSingleThreadScheduledExecutor(
                     PostHogThreadFactory("PostHogLogsQueueThread"),
                 ),
+            aiExecutor: ExecutorService =
+                Executors.newSingleThreadScheduledExecutor(
+                    PostHogThreadFactory("PostHogAiQueueThread"),
+                ),
         ): PostHogInterface {
             val instance =
                 PostHog(
                     queueExecutor = queueExecutor,
                     replayExecutor = replayExecutor,
                     logsExecutor = logsExecutor,
+                    aiExecutor = aiExecutor,
                     remoteConfigExecutor = featureFlagsExecutor,
                     cachedEventsExecutor = cachedEventsExecutor,
                     reloadFeatureFlags = reloadFeatureFlags,
@@ -2320,6 +3559,7 @@ public class PostHog private constructor(
             userPropertiesSetOnce: Map<String, Any>?,
             groups: Map<String, String>?,
             timestamp: Date?,
+            options: Map<String, Any?>?,
         ) {
             shared.capture(
                 event,
@@ -2329,14 +3569,37 @@ public class PostHog private constructor(
                 userPropertiesSetOnce = userPropertiesSetOnce,
                 groups = groups,
                 timestamp = timestamp,
+                options = options,
             )
         }
+
+        public override fun captureAi(
+            event: String,
+            distinctId: String?,
+            properties: Map<String, Any>?,
+            userProperties: Map<String, Any>?,
+            userPropertiesSetOnce: Map<String, Any>?,
+            groups: Map<String, String>?,
+            timestamp: Date?,
+            options: Map<String, Any?>?,
+        ): UUID? =
+            shared.captureAi(
+                event,
+                distinctId = distinctId,
+                properties = properties,
+                userProperties = userProperties,
+                userPropertiesSetOnce = userPropertiesSetOnce,
+                groups = groups,
+                timestamp = timestamp,
+                options = options,
+            )
 
         public override fun captureException(
             throwable: Throwable,
             properties: Map<String, Any>?,
+            options: Map<String, Any?>?,
         ) {
-            shared.captureException(throwable, properties)
+            shared.captureException(throwable, properties, options)
         }
 
         public override fun addExceptionStep(
@@ -2350,17 +3613,22 @@ public class PostHog private constructor(
             distinctId: String,
             userProperties: Map<String, Any>?,
             userPropertiesSetOnce: Map<String, Any>?,
+            options: Map<String, Any?>?,
         ) {
             shared.identify(
                 distinctId,
                 userProperties = userProperties,
                 userPropertiesSetOnce = userPropertiesSetOnce,
+                options = options,
             )
         }
 
-        public override fun reloadFeatureFlags(onFeatureFlags: PostHogOnFeatureFlags?) {
+        public override fun reloadFeatureFlags(onFeatureFlags: PostHogFeatureFlagsCallback?) {
             shared.reloadFeatureFlags(onFeatureFlags)
         }
+
+        public override fun onFeatureFlags(callback: PostHogFeatureFlagsCallback): PostHogFeatureFlagsSubscription =
+            shared.onFeatureFlags(callback)
 
         public override fun isFeatureEnabled(
             key: String,
@@ -2375,23 +3643,12 @@ public class PostHog private constructor(
 
         public override fun getFeatureFlag(
             key: String,
-            defaultValue: Any?,
             sendFeatureFlagEvent: Boolean?,
-        ): Any? = shared.getFeatureFlag(key, defaultValue = defaultValue, sendFeatureFlagEvent)
+        ): Any? = shared.getFeatureFlag(key, sendFeatureFlagEvent)
 
         override fun getAllFeatureFlags(): List<FeatureFlagResult>? {
             return shared.getAllFeatureFlags()
         }
-
-        @Deprecated(
-            message = "Use getFeatureFlagResult() instead; note it sends the \$feature_flag_called event by default.",
-            replaceWith = ReplaceWith("getFeatureFlagResult(key)?.payload"),
-        )
-        @Suppress("DEPRECATION")
-        public override fun getFeatureFlagPayload(
-            key: String,
-            defaultValue: Any?,
-        ): Any? = shared.getFeatureFlagPayload(key, defaultValue = defaultValue)
 
         public override fun getFeatureFlagResult(
             key: String,
@@ -2405,8 +3662,9 @@ public class PostHog private constructor(
         public override fun setPersonProperties(
             userPropertiesToSet: Map<String, Any>?,
             userPropertiesToSetOnce: Map<String, Any>?,
+            options: Map<String, Any?>?,
         ) {
-            shared.setPersonProperties(userPropertiesToSet, userPropertiesToSetOnce)
+            shared.setPersonProperties(userPropertiesToSet, userPropertiesToSetOnce, options)
         }
 
         public override fun setPersonPropertiesForFlags(
@@ -2451,19 +3709,24 @@ public class PostHog private constructor(
             type: String,
             key: String,
             groupProperties: Map<String, Any>?,
+            options: Map<String, Any?>?,
         ) {
-            shared.group(type, key, groupProperties = groupProperties)
+            shared.group(type, key, groupProperties = groupProperties, options = options)
         }
 
         public override fun screen(
             screenTitle: String,
             properties: Map<String, Any>?,
+            options: Map<String, Any?>?,
         ) {
-            shared.screen(screenTitle, properties = properties)
+            shared.screen(screenTitle, properties = properties, options = options)
         }
 
-        public override fun alias(alias: String) {
-            shared.alias(alias)
+        public override fun alias(
+            alias: String,
+            options: Map<String, Any?>?,
+        ) {
+            shared.alias(alias, options)
         }
 
         public override fun captureFeatureView(
@@ -2493,6 +3756,10 @@ public class PostHog private constructor(
             shared.unregister(key)
         }
 
+        public override fun setAppLanguage(language: String?) {
+            shared.setAppLanguage(language)
+        }
+
         override fun distinctId(): String = shared.distinctId()
 
         override fun getAnonymousId(): String = shared.getAnonymousId()
@@ -2513,6 +3780,46 @@ public class PostHog private constructor(
 
         override fun <T : PostHogConfig> getConfig(): T? {
             return shared.getConfig()
+        }
+
+        @PostHogInternal
+        override fun buildEventForWrapper(
+            event: String,
+            distinctId: String?,
+            properties: Map<String, Any>?,
+            userProperties: Map<String, Any>?,
+            userPropertiesSetOnce: Map<String, Any>?,
+            groups: Map<String, String>?,
+            options: Map<String, Any?>?,
+            ai: Boolean,
+            timestamp: Date?,
+        ): PostHogEvent? =
+            shared.buildEventForWrapper(
+                event,
+                distinctId = distinctId,
+                properties = properties,
+                userProperties = userProperties,
+                userPropertiesSetOnce = userPropertiesSetOnce,
+                groups = groups,
+                options = options,
+                ai = ai,
+                timestamp = timestamp,
+            )
+
+        @PostHogInternal
+        override fun sendBuiltEventForWrapper(
+            event: PostHogEvent,
+            ai: Boolean,
+        ): UUID? = shared.sendBuiltEventForWrapper(event, ai)
+
+        @PostHogInternal
+        override fun registerOptionsForWrapper(options: Map<String, Any>) {
+            shared.registerOptionsForWrapper(options)
+        }
+
+        @PostHogInternal
+        override fun unregisterOptionsForWrapper(key: String) {
+            shared.unregisterOptionsForWrapper(key)
         }
 
         override fun isSessionActive(): Boolean {
