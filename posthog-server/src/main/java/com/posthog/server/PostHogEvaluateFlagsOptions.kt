@@ -40,7 +40,7 @@ package com.posthog.server
  *   (`bucketing_identifier` set to `device_id`). When null or blank, a non-blank string
  *   `$device_id` person property is used instead. Without either, local evaluation of a
  *   device-bucketed flag is inconclusive with `missing_context` for each person condition whose
- *   filters match, whatever its rollout or variants, and for a holdout above 0%. A non-blank value is sent to `/flags` as `$device_id`
+ *   filters match, whatever its rollout or variants, and for a person-level holdout above 0%. A non-blank value is sent to `/flags` as `$device_id`
  *   when the evaluation falls back to it.
  *
  * Known-absent keys are not available on [PostHogCaptureOptions]; evaluate a snapshot with these
