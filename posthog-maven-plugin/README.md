@@ -81,7 +81,7 @@ Set it in the application module, not in a parent POM that library modules share
 |---|---|---|---|
 | `skip` | `posthog.skip` | `false` | Skip the upload. |
 | `requireUpload` | `posthog.requireUpload` | `false` | Upload from every build, also outside CI and in library modules, and fail the build when the upload can't run. |
-| `cliExecutable` | `posthog.cliExecutable` | found automatically | Path to `hog`, relative to the project directory. Without it, the plugin checks `PATH`, then `~/.local/bin`, nvm, `/usr/local/bin` and `/opt/homebrew/bin`, then `node_modules/.bin` in the project directory and its parent, as the PostHog Android Gradle plugin does. On Windows, it checks `PATH` as cmd does, then `~/.local/bin/hog.exe`, and runs the binary of the npm package behind `hog.cmd`. |
+| `hogExecutable` | `posthog.hogExecutable` | found automatically | Path to `hog`, relative to the project directory. Without it, the plugin checks `PATH`, then `~/.local/bin`, nvm, `/usr/local/bin` and `/opt/homebrew/bin`, then `node_modules/.bin` in the project directory and its parent, as the PostHog Android Gradle plugin does. On Windows, it checks `PATH` as cmd does, then `~/.local/bin/hog.exe`, and runs the binary of the npm package behind `hog.cmd`. |
 | `dotenvFile` | `posthog.dotenvFile` | none | A dotenv file hog reads credentials from. |
 | `releaseName` | `posthog.releaseName` | `${project.artifactId}` | The release the build belongs to. |
 | `releaseVersion` | `posthog.releaseVersion` | the git commit | The version of that release. Set it to `${project.version}` if you bump the project version on every release. |

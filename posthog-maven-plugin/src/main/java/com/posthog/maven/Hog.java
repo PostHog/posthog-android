@@ -13,7 +13,7 @@ import java.util.Map;
  * Finds hog, PostHog's command line, and builds the command line that runs it. It looks for hog in
  * the same places and order as the PostHog Android Gradle plugin.
  */
-final class PostHogCli {
+final class Hog {
     static final String EXECUTABLE = "hog";
 
     static final String DOTENV_FILE_VARIABLE = "HOG_DOTENV_FILE";
@@ -26,7 +26,7 @@ final class PostHogCli {
     private static final List<String> NPM_PLATFORM_PACKAGES =
             Arrays.asList("@posthog/hog-windows-x64", "@posthog/hog-windows-arm64");
 
-    private PostHogCli() {}
+    private Hog() {}
 
     /**
      * Returns the hog to run, or null when none is installed. A configured value other than a bare

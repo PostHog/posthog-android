@@ -50,10 +50,10 @@ public class UploadSourcesMojo extends AbstractMojo {
 
     private static final String UNIX_INSTALL_HINT =
             " Install hog (curl -fsSL https://releases.posthog.com/hog/install.sh | sh, brew install"
-                    + " posthog/tap/hog, or npm install -g hog) or set posthog.cliExecutable.";
+                    + " posthog/tap/hog, or npm install -g hog) or set posthog.hogExecutable.";
     private static final String WINDOWS_INSTALL_HINT =
             " Install hog (irm https://releases.posthog.com/hog/install.ps1 | iex, or npm install -g"
-                    + " hog) or set posthog.cliExecutable.";
+                    + " hog) or set posthog.hogExecutable.";
     private static final String UPDATE_HINT = " Update hog with `hog upgrade`.";
     private static final String CREDENTIALS_HINT =
             " Set HOG_PERSONAL_API_KEY and HOG_PROJECT_ID, set posthog.dotenvFile, or run hog auth"
@@ -87,8 +87,8 @@ public class UploadSourcesMojo extends AbstractMojo {
      * Path to hog. When unset, or set to {@code hog}, the plugin looks on PATH, then in common
      * install locations, then in the project's {@code node_modules/.bin}.
      */
-    @Parameter(property = "posthog.cliExecutable")
-    String cliExecutable;
+    @Parameter(property = "posthog.hogExecutable")
+    String hogExecutable;
 
     /**
      * A dotenv file hog reads its credentials from ({@code HOG_PERSONAL_API_KEY}, {@code
@@ -160,7 +160,7 @@ public class UploadSourcesMojo extends AbstractMojo {
             return;
         }
 
-        boolean isWindows = PostHogCli.isWindows();
+        boolean isWindows = Hog.isWindows();
         String installHint = isWindows ? WINDOWS_INSTALL_HINT : UNIX_INSTALL_HINT;
         String configured = configuredExecutable();
         if (configured != null && isPath(configured) && !isInstalledAt(configured, isWindows)) {
@@ -168,7 +168,7 @@ public class UploadSourcesMojo extends AbstractMojo {
             return;
         }
         String executable =
-                PostHogCli.resolve(
+                Hog.resolve(
                         configured,
                         System.getenv(),
                         new File(System.getProperty("user.home")),
@@ -183,17 +183,17 @@ public class UploadSourcesMojo extends AbstractMojo {
 
         roots = utf8Roots(roots);
         List<String> args = hogArguments(roots);
-        if (PostHogCli.runsThroughCmd(executable, isWindows)) {
+        if (Hog.runsThroughCmd(executable, isWindows)) {
             List<String> values = new ArrayList<>(args);
             values.add(0, executable);
-            String unsafe = PostHogCli.firstUnsafeForCmd(values);
-            if (unsafe == null && PostHogCli.cmdSplitsPath(executable, args)) {
+            String unsafe = Hog.firstUnsafeForCmd(values);
+            if (unsafe == null && Hog.cmdSplitsPath(executable, args)) {
                 skipOrFail(
                         "hog ("
                                 + executable
                                 + ") runs through cmd, which cannot start a path with spaces"
                                 + " together with an argument with spaces. Set"
-                                + " posthog.cliExecutable to hog.exe, which runs directly.",
+                                + " posthog.hogExecutable to hog.exe, which runs directly.",
                         null);
                 return;
             }
@@ -203,7 +203,7 @@ public class UploadSourcesMojo extends AbstractMojo {
                                 + executable
                                 + ") runs through cmd, which would not pass this value unchanged: "
                                 + unsafe
-                                + ". Set posthog.cliExecutable to hog.exe, which runs directly.",
+                                + ". Set posthog.hogExecutable to hog.exe, which runs directly.",
                         null);
                 return;
             }
@@ -223,7 +223,7 @@ public class UploadSourcesMojo extends AbstractMojo {
             skipOrFail("Could not read the hog output.", e);
             return;
         }
-        if (exitCode == PostHogCli.EXIT_NEEDS_PERSON) {
+        if (exitCode == Hog.EXIT_NEEDS_PERSON) {
             skipOrFail(
                     "hog found no PostHog credentials, or needs a person to act first, as its"
                             + " output above says."
@@ -280,15 +280,15 @@ public class UploadSourcesMojo extends AbstractMojo {
     }
 
     /**
-     * {@code cliExecutable} with a relative path resolved against the project directory, so that
+     * {@code hogExecutable} with a relative path resolved against the project directory, so that
      * a reactor build started from the parent finds it. A bare name stays as it is, for a PATH
      * lookup.
      */
     private String configuredExecutable() {
-        if (!isNotBlank(cliExecutable)) {
+        if (!isNotBlank(hogExecutable)) {
             return null;
         }
-        String trimmed = cliExecutable.trim();
+        String trimmed = hogExecutable.trim();
         if (!isPath(trimmed)) {
             return trimmed;
         }
@@ -513,7 +513,7 @@ public class UploadSourcesMojo extends AbstractMojo {
 
     private Process start(String executable, List<String> args, boolean isWindows)
             throws IOException {
-        List<String> command = PostHogCli.commandLine(executable, args, isWindows);
+        List<String> command = Hog.commandLine(executable, args, isWindows);
         getLog().debug("Running " + String.join(" ", command));
 
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
@@ -523,17 +523,17 @@ public class UploadSourcesMojo extends AbstractMojo {
         }
         Map<String, String> environment = builder.environment();
         if (dotenvFile != null) {
-            environment.put(PostHogCli.DOTENV_FILE_VARIABLE, dotenvFile.getAbsolutePath());
+            environment.put(Hog.DOTENV_FILE_VARIABLE, dotenvFile.getAbsolutePath());
         }
         String path =
-                PostHogCli.launcherPath(
+                Hog.launcherPath(
                         executable,
                         environment,
                         new File(System.getProperty("user.home")),
                         isWindows,
                         null);
         if (path != null) {
-            environment.put(PostHogCli.pathKey(environment, isWindows), path);
+            environment.put(Hog.pathKey(environment, isWindows), path);
         }
         return builder.start();
     }

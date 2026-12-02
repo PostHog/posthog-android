@@ -75,7 +75,7 @@ public class UploadSourcesMojoTest {
         mojo.project.addCompileSourceRoot(new File(basedir, "src/main/missing").getAbsolutePath());
         mojo.project.addCompileSourceRoot(kotlin.getAbsolutePath());
         mojo.dotenvFile = new File(basedir, ".env");
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
 
         mojo.execute();
 
@@ -125,7 +125,7 @@ public class UploadSourcesMojoTest {
         plugin.setArtifactId("kotlin-maven-plugin");
         plugin.addExecution(compile);
         mojo.project.getBuild().addPlugin(plugin);
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
 
         mojo.execute();
 
@@ -143,7 +143,7 @@ public class UploadSourcesMojoTest {
         mojo.sourceRoots = Collections.singletonList(custom);
         mojo.releaseName = " ";
         mojo.releaseVersion = null;
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
 
         mojo.execute();
 
@@ -185,7 +185,7 @@ public class UploadSourcesMojoTest {
         compiler.setArtifactId("maven-compiler-plugin");
         compiler.setConfiguration(configuration);
         mojo.project.getBuild().addPlugin(compiler);
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
 
         mojo.execute();
 
@@ -216,7 +216,7 @@ public class UploadSourcesMojoTest {
                 launcher.toPath(),
                 script.replace("#!/bin/sh", "#!/usr/bin/env node").getBytes(StandardCharsets.UTF_8));
         assertTrue(launcher.setExecutable(true));
-        mojo.cliExecutable = launcher.getAbsolutePath();
+        mojo.hogExecutable = launcher.getAbsolutePath();
 
         mojo.execute();
 
@@ -227,7 +227,7 @@ public class UploadSourcesMojoTest {
     public void aFailedUploadFailsOnlyARequiredUpload() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(1, false).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(1, false).getAbsolutePath();
 
         mojo.execute();
 
@@ -246,7 +246,7 @@ public class UploadSourcesMojoTest {
     public void missingCredentialsFailOnlyARequiredUpload() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(PostHogCli.EXIT_NEEDS_PERSON, false).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(Hog.EXIT_NEEDS_PERSON, false).getAbsolutePath();
 
         mojo.execute();
 
@@ -266,7 +266,7 @@ public class UploadSourcesMojoTest {
     public void skipsOutsideCiAndDeletesTheStaleFile() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
         mojo.environment = Collections.singletonMap("CI", "false");
         File stale = staleMetaProperties(classes);
 
@@ -280,7 +280,7 @@ public class UploadSourcesMojoTest {
     public void aRequiredUploadRunsOutsideCi() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
         mojo.environment = Collections.emptyMap();
         mojo.requireUpload = true;
 
@@ -293,7 +293,7 @@ public class UploadSourcesMojoTest {
     public void skipsWhenMavenRunsOffline() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
         mojo.offline = true;
 
         mojo.execute();
@@ -306,7 +306,7 @@ public class UploadSourcesMojoTest {
     public void skipsALibraryThatAnotherModuleOfTheBuildDependsOn() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
         MavenProject app = new MavenProject();
         app.setArtifactId("demo-app");
         mojo.dependents = Collections.singletonList(app);
@@ -326,7 +326,7 @@ public class UploadSourcesMojoTest {
     public void uploadsAnApplicationThatNoModuleOfTheBuildDependsOn() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
 
         mojo.execute();
 
@@ -338,7 +338,7 @@ public class UploadSourcesMojoTest {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
         mojo.project.setPackaging("pom");
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
 
         mojo.execute();
 
@@ -357,10 +357,10 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
-    public void skipsWhenTheCliUploadsNothing() throws Exception {
+    public void skipsWhenHogUploadsNothing() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(0, false).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, false).getAbsolutePath();
 
         mojo.execute();
 
@@ -368,10 +368,10 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
-    public void aRequiredUploadFailsTheBuildWhenTheCliWritesNoFile() throws Exception {
+    public void aRequiredUploadFailsTheBuildWhenHogWritesNoFile() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(0, false).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, false).getAbsolutePath();
         mojo.requireUpload = true;
 
         try {
@@ -386,7 +386,7 @@ public class UploadSourcesMojoTest {
     @Test
     public void skipsWhenHogIsMissing() throws Exception {
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = new File(temp.getRoot(), "no-such-hog").getAbsolutePath();
+        mojo.hogExecutable = new File(temp.getRoot(), "no-such-hog").getAbsolutePath();
         File stale = staleMetaProperties(classes);
 
         mojo.execute();
@@ -399,7 +399,7 @@ public class UploadSourcesMojoTest {
     public void aUsageErrorPointsAtHogUpgrade() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(2, false).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(2, false).getAbsolutePath();
 
         mojo.execute();
 
@@ -418,7 +418,7 @@ public class UploadSourcesMojoTest {
     @Test
     public void aRequiredUploadFailsWithAnInstallHintWhenHogIsMissing() throws Exception {
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = new File(temp.getRoot(), "no-such-hog").getAbsolutePath();
+        mojo.hogExecutable = new File(temp.getRoot(), "no-such-hog").getAbsolutePath();
         mojo.requireUpload = true;
 
         try {
@@ -426,14 +426,14 @@ public class UploadSourcesMojoTest {
             fail("expected a MojoExecutionException");
         } catch (MojoExecutionException e) {
             assertTrue(e.getMessage(), e.getMessage().contains("Install hog"));
-            assertTrue(e.getMessage(), e.getMessage().contains("posthog.cliExecutable"));
+            assertTrue(e.getMessage(), e.getMessage().contains("posthog.hogExecutable"));
         }
     }
 
     @Test
     public void skipRunsNothingAndRemovesAStaleId() throws Exception {
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
         File stale = staleMetaProperties(classes);
         mojo.skip = true;
 
@@ -446,7 +446,7 @@ public class UploadSourcesMojoTest {
     @Test
     public void skipsWhenNoSourceRootExists() throws Exception {
         mojo.project.addCompileSourceRoot(new File(basedir, "src/main/java").getAbsolutePath());
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
 
         mojo.execute();
 
@@ -484,7 +484,7 @@ public class UploadSourcesMojoTest {
         File node = executable(new File(temp.newFolder("node-bin"), "node"));
         assertEquals(
                 projectLauncher.getAbsolutePath(),
-                PostHogCli.resolve(
+                Hog.resolve(
                         null,
                         env(""),
                         temp.getRoot(),
@@ -501,7 +501,7 @@ public class UploadSourcesMojoTest {
         executable(new File(project, "node_modules/.bin/hog"));
 
         String resolved =
-                PostHogCli.resolve(
+                Hog.resolve(
                         null,
                         env(""),
                         temp.getRoot(),
@@ -564,11 +564,11 @@ public class UploadSourcesMojoTest {
                         "say \"hi\"",
                         "a^b",
                         "a\nb")) {
-            assertEquals(unsafe, PostHogCli.firstUnsafeForCmd(Arrays.asList("--source", unsafe)));
+            assertEquals(unsafe, Hog.firstUnsafeForCmd(Arrays.asList("--source", unsafe)));
         }
         assertEquals(
                 null,
-                PostHogCli.firstUnsafeForCmd(
+                Hog.firstUnsafeForCmd(
                         Arrays.asList(
                                 "hog",
                                 "--source",
@@ -581,23 +581,23 @@ public class UploadSourcesMojoTest {
     @Test
     public void launcherPathPrependsOnlyTheDirectoriesPathLacks() throws Exception {
         assumeUnix();
-        File cliDir = temp.newFolder("cli-bin");
+        File hogDir = temp.newFolder("hog-bin");
         File nodeDir = temp.newFolder("node-bin");
         File node = executable(new File(nodeDir, "node"));
         List<File> nodeLocations = Collections.singletonList(node);
-        String cli = new File(cliDir, "hog").getAbsolutePath();
+        String hog = new File(hogDir, "hog").getAbsolutePath();
         String otherDir = temp.newFolder("other-bin").getAbsolutePath();
 
         assertEquals(
-                cliDir.getAbsolutePath()
+                hogDir.getAbsolutePath()
                         + File.pathSeparator
                         + nodeDir.getAbsolutePath()
                         + File.pathSeparator
                         + otherDir,
-                PostHogCli.launcherPath(cli, env(otherDir), temp.getRoot(), false, nodeLocations));
-        String both = cliDir.getAbsolutePath() + File.pathSeparator + nodeDir.getAbsolutePath();
+                Hog.launcherPath(hog, env(otherDir), temp.getRoot(), false, nodeLocations));
+        String both = hogDir.getAbsolutePath() + File.pathSeparator + nodeDir.getAbsolutePath();
         assertEquals(
-                null, PostHogCli.launcherPath(cli, env(both), temp.getRoot(), false, nodeLocations));
+                null, Hog.launcherPath(hog, env(both), temp.getRoot(), false, nodeLocations));
     }
 
     @Test
@@ -606,13 +606,13 @@ public class UploadSourcesMojoTest {
 
         assertEquals(
                 Arrays.asList("cmd", "/c", "C:\\npm\\hog.cmd", "error-tracking", "process"),
-                PostHogCli.commandLine("C:\\npm\\hog.cmd", args, true));
+                Hog.commandLine("C:\\npm\\hog.cmd", args, true));
         assertEquals(
                 Arrays.asList("C:\\bin\\hog.exe", "error-tracking", "process"),
-                PostHogCli.commandLine("C:\\bin\\hog.exe", args, true));
+                Hog.commandLine("C:\\bin\\hog.exe", args, true));
         assertEquals(
                 Arrays.asList("/bin/hog", "error-tracking", "process"),
-                PostHogCli.commandLine("/bin/hog", args, false));
+                Hog.commandLine("/bin/hog", args, false));
     }
 
     private File sourceRoot(String relative) {
@@ -701,7 +701,7 @@ public class UploadSourcesMojoTest {
         File shared = sourceRoot("../shared/src/main/java");
         mojo.project.addCompileSourceRoot(java.getAbsolutePath());
         mojo.additionalSourceRoots = Collections.singletonList(new File(basedir, "../shared/src/main/java"));
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
 
         mojo.execute();
 
@@ -716,7 +716,7 @@ public class UploadSourcesMojoTest {
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
         File typo = new File(basedir, "src/main/jav");
         mojo.additionalSourceRoots = Collections.singletonList(typo);
-        mojo.cliExecutable = fakeHog(0, true).getAbsolutePath();
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
 
         mojo.execute();
 
@@ -744,14 +744,14 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
-    public void aRelativeCliExecutableResolvesAgainstTheProject() throws Exception {
+    public void aRelativeHogExecutableResolvesAgainstTheProject() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
-        File cli = new File(basedir, "tools/hog");
-        assertTrue(cli.getParentFile().mkdirs());
-        Files.copy(fakeHog(0, true).toPath(), cli.toPath());
-        assertTrue(cli.setExecutable(true));
-        mojo.cliExecutable = "tools/hog";
+        File hog = new File(basedir, "tools/hog");
+        assertTrue(hog.getParentFile().mkdirs());
+        Files.copy(fakeHog(0, true).toPath(), hog.toPath());
+        assertTrue(hog.setExecutable(true));
+        mojo.hogExecutable = "tools/hog";
 
         mojo.execute();
 
@@ -763,14 +763,14 @@ public class UploadSourcesMojoTest {
         String spaced = "C:\\Users\\Jane Doe\\npm\\hog.cmd";
 
         assertTrue(
-                PostHogCli.cmdSplitsPath(
+                Hog.cmdSplitsPath(
                         spaced, Arrays.asList("--source", "C:\\Users\\Jane Doe\\src")));
-        assertTrue(PostHogCli.cmdSplitsPath(spaced, Arrays.asList("--release-version", "")));
+        assertTrue(Hog.cmdSplitsPath(spaced, Arrays.asList("--release-version", "")));
         assertFalse(
-                PostHogCli.cmdSplitsPath(
+                Hog.cmdSplitsPath(
                         spaced, Arrays.asList("error-tracking", "process", "--help")));
         assertFalse(
-                PostHogCli.cmdSplitsPath(
+                Hog.cmdSplitsPath(
                         "C:\\npm\\hog.cmd",
                         Arrays.asList("--source", "C:\\Users\\Jane Doe\\src")));
     }
@@ -781,7 +781,7 @@ public class UploadSourcesMojoTest {
         executable(new File(home, ".nvm/versions/node/v18.20.0/bin/hog"));
         File newest = executable(new File(home, ".nvm/versions/node/v20.11.1/bin/hog"));
 
-        assertEquals(newest, PostHogCli.nvmBinaries(home, "hog").get(0));
+        assertEquals(newest, Hog.nvmBinaries(home, "hog").get(0));
     }
 
     @Test
@@ -834,7 +834,7 @@ public class UploadSourcesMojoTest {
         }
         assertEquals("${posthog.skip}", expressions.get("skip"));
         assertEquals("${posthog.requireUpload}", expressions.get("requireUpload"));
-        assertEquals("${posthog.cliExecutable}", expressions.get("cliExecutable"));
+        assertEquals("${posthog.hogExecutable}", expressions.get("hogExecutable"));
         assertEquals("${posthog.dotenvFile}", expressions.get("dotenvFile"));
         assertEquals("${posthog.releaseName}", expressions.get("releaseName"));
         assertEquals("${posthog.releaseVersion}", expressions.get("releaseVersion"));
@@ -902,7 +902,7 @@ public class UploadSourcesMojoTest {
             File workingDirectory,
             boolean isWindows,
             List<File> installLocations) {
-        return PostHogCli.resolve(
+        return Hog.resolve(
                 configured,
                 environment,
                 temp.getRoot(),
@@ -923,6 +923,6 @@ public class UploadSourcesMojoTest {
     }
 
     private static void assumeUnix() {
-        Assume.assumeFalse(PostHogCli.isWindows());
+        Assume.assumeFalse(Hog.isWindows());
     }
 }
