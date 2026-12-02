@@ -1065,6 +1065,64 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `minimal feature flag called event keeps the ingestion inputs the context attaches`() {
+        val file = File("src/test/resources/json/basic-flags-minimal-flag-called-events.json")
+        val responseFlagsApi = file.readText()
+
+        val http =
+            mockHttp(
+                response =
+                    MockResponse()
+                        .setBody(responseFlagsApi),
+            )
+        http.enqueue(
+            MockResponse()
+                .setBody(""),
+        )
+        val url = http.url("/")
+
+        val context =
+            object : PostHogContext {
+                override fun getStaticContext(): Map<String, Any> = emptyMap()
+
+                override fun getDynamicContext(): Map<String, Any> =
+                    mapOf(
+                        "\$raw_user_agent" to "Dalvik/2.1.0 (Linux; U; Android 14)",
+                        "\$timezone" to "Europe/London",
+                        "\$user_agent" to "Dalvik/2.1.0 (Linux; U; Android 14)",
+                        "\$locale" to "en-GB",
+                    )
+
+                override fun getSdkInfo(): Map<String, Any> = emptyMap()
+            }
+        val sut =
+            getSut(
+                url.toString(),
+                preloadFeatureFlags = false,
+                context = context,
+            )
+
+        sut.reloadFeatureFlags()
+
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+
+        // remove from the http queue
+        http.takeRequest()
+
+        assertFalse(sut.getFeatureFlag("IAmInactive") as Boolean)
+
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val properties = firstBatchEvent(http).properties!!
+        assertEquals("Dalvik/2.1.0 (Linux; U; Android 14)", properties["\$raw_user_agent"])
+        assertEquals("Europe/London", properties["\$timezone"])
+        assertFalse(properties.containsKey("\$user_agent"))
+        assertFalse(properties.containsKey("\$locale"))
+
+        sut.close()
+    }
+
+    @Test
     fun `minimal feature flag called event keeps the registered legacy option properties`() {
         val file = File("src/test/resources/json/basic-flags-minimal-flag-called-events.json")
         val responseFlagsApi = file.readText()

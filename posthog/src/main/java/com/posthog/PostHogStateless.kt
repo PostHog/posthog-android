@@ -704,8 +704,18 @@ public open class PostHogStateless protected constructor(
             return properties
         }
 
-        return properties.filterKeys { it in MINIMAL_FEATURE_FLAG_CALLED_PROPERTIES }.toMutableMap()
+        return properties
+            .filterKeys { it in MINIMAL_FEATURE_FLAG_CALLED_PROPERTIES || it in minimalFlagCalledDeviceProperties }
+            .toMutableMap()
     }
+
+    /**
+     * Device properties that a client SDK also keeps on a minimal `$feature_flag_called` event.
+     * A server SDK strips them, because on a server they describe the request it handles, not its
+     * own host.
+     */
+    internal open val minimalFlagCalledDeviceProperties: Set<String>
+        get() = emptySet()
 
     /**
      * Whether the server enabled minimal `$feature_flag_called` events for this team. The client
@@ -959,14 +969,16 @@ public open class PostHogStateless protected constructor(
                 "\$window_id",
                 "\$lib",
                 "\$lib_version",
-                // The sessions table takes a session's initial OS, device type and attribution from
-                // its first event. A flag call can be that first event. Ingestion copies $os_name into
-                // $os. The attribution keys are present only when the app registered them as super
-                // properties.
-                "\$os_name",
-                "\$os_version",
-                "\$device_type",
-                "\$app_version",
+                // Ingestion reads these for GeoIP and for the cookieless distinct id and session id,
+                // so they stay whether or not the event is in cookieless mode.
+                "\$ip",
+                "\$raw_user_agent",
+                "\$host",
+                "\$timezone",
+                "\$cookieless_extra",
+                // The sessions table takes a session's initial attribution from its first event. A
+                // flag call can be that first event. The attribution keys are present only when the
+                // app registered them as super properties.
                 "\$referring_domain",
                 "utm_source",
                 "utm_medium",

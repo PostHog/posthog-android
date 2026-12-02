@@ -2885,6 +2885,11 @@ public class PostHog private constructor(
         return remoteConfig?.isMinimalFlagCalledEventsEnabled() == true
     }
 
+    // The sessions table takes a session's initial OS and device type from its first event. A flag
+    // call can be that first event. Ingestion copies $os_name into $os.
+    override val minimalFlagCalledDeviceProperties: Set<String>
+        get() = MINIMAL_FEATURE_FLAG_CALLED_DEVICE_PROPERTIES
+
     public override fun getFeatureFlag(
         key: String,
         sendFeatureFlagEvent: Boolean?,
@@ -3465,6 +3470,9 @@ public class PostHog private constructor(
         // processing is off, so a registered `process_person_profile` doesn't apply to them.
         private val IDENTITY_EVENTS =
             setOf("\$identify", "\$create_alias", "\$merge_dangerously", "\$groupidentify", "\$set", "\$set_once")
+
+        private val MINIMAL_FEATURE_FLAG_CALLED_DEVICE_PROPERTIES =
+            setOf("\$os_name", "\$os_version", "\$device_type", "\$app_version")
 
         /**
          * Captures application log records into PostHog's logs product

@@ -2,6 +2,7 @@ package com.posthog
 
 import com.posthog.internal.FeatureFlag
 import com.posthog.internal.FeatureFlagMetadata
+import com.posthog.internal.PostHogContext
 import com.posthog.internal.PostHogFeatureFlagCalledCache
 import com.posthog.internal.PostHogFeatureFlagsInterface
 import com.posthog.internal.PostHogMemoryPreferences
@@ -101,6 +102,7 @@ internal class PostHogStatelessTest {
     }
 
     private class MockFeatureFlags : PostHogFeatureFlagsInterface {
+        var minimalFlagCalledEvents = false
         private val flags = mutableMapOf<String, Any>()
         private val payloads = mutableMapOf<String, Any?>()
         private val details = mutableMapOf<String, FeatureFlag>()
@@ -213,6 +215,8 @@ internal class PostHogStatelessTest {
         ): FeatureFlag? {
             return details[key]
         }
+
+        override fun isMinimalFlagCalledEventsEnabled(): Boolean = minimalFlagCalledEvents
 
         override fun clear() {
             flags.clear()
@@ -786,6 +790,60 @@ internal class PostHogStatelessTest {
         assertEquals(2, mockQueue.events.size)
         assertEquals(true, mockQueue.events[0].properties!!["\$feature_flag_has_experiment"])
         assertEquals(false, mockQueue.events[1].properties!!["\$feature_flag_has_experiment"])
+    }
+
+    @Test
+    fun `minimal feature flag called event strips caller device properties and keeps ingestion inputs`() {
+        val mockQueue = MockQueue()
+        val mockFeatureFlags = MockFeatureFlags()
+        mockFeatureFlags.minimalFlagCalledEvents = true
+        mockFeatureFlags.setFlagDetails(
+            "plain_flag",
+            FeatureFlag(
+                key = "plain_flag",
+                enabled = true,
+                variant = null,
+                metadata = FeatureFlagMetadata(id = 2, payload = null, version = 1, hasExperiment = false),
+                reason = null,
+            ),
+        )
+
+        sut = createStatelessInstance()
+        config =
+            createConfig(sendFeatureFlagEvent = true).apply {
+                // posthog-server passes request context properties to events through the dynamic context.
+                context =
+                    object : PostHogContext {
+                        override fun getStaticContext(): Map<String, Any> = emptyMap()
+
+                        override fun getDynamicContext(): Map<String, Any> =
+                            mapOf(
+                                "\$device_type" to "Mobile",
+                                "\$os_name" to "iOS",
+                                "\$os_version" to "17.0",
+                                "\$app_version" to "2.0.0",
+                                "\$raw_user_agent" to "Mozilla/5.0 (iPhone)",
+                                "\$ip" to "203.0.113.7",
+                            )
+
+                        override fun getSdkInfo(): Map<String, Any> = emptyMap()
+                    }
+            }
+
+        sut.setup(config)
+        sut.setMockQueue(mockQueue)
+        sut.setMockFeatureFlags(mockFeatureFlags)
+
+        sut.getFeatureFlagResultStateless("user123", "plain_flag")
+
+        val properties = mockQueue.events.single().properties!!
+        assertEquals(false, properties["\$feature_flag_has_experiment"])
+        assertFalse(properties.containsKey("\$device_type"))
+        assertFalse(properties.containsKey("\$os_name"))
+        assertFalse(properties.containsKey("\$os_version"))
+        assertFalse(properties.containsKey("\$app_version"))
+        assertEquals("Mozilla/5.0 (iPhone)", properties["\$raw_user_agent"])
+        assertEquals("203.0.113.7", properties["\$ip"])
     }
 
     @Test
