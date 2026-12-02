@@ -2,9 +2,7 @@ package com.posthog.maven;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -69,12 +67,16 @@ final class Utf8Sources {
                         public FileVisitResult visitFile(Path file, BasicFileAttributes attributes)
                                 throws IOException {
                             String name = file.getFileName().toString();
+                            boolean java = name.endsWith(".java");
+                            if (!java && !name.endsWith(".kt")) {
+                                return FileVisitResult.CONTINUE;
+                            }
+
                             Path target = copyRoot.resolve(root.relativize(file).toString());
-                            if (name.endsWith(".java")) {
-                                Files.createDirectories(target.getParent());
+                            Files.createDirectories(target.getParent());
+                            if (java) {
                                 Files.write(target, decode(Files.readAllBytes(file), encoding));
-                            } else if (name.endsWith(".kt")) {
-                                Files.createDirectories(target.getParent());
+                            } else {
                                 Files.copy(file, target);
                             }
                             return FileVisitResult.CONTINUE;
@@ -85,16 +87,10 @@ final class Utf8Sources {
         return copies;
     }
 
-    // A byte the encoding cannot map becomes U+FFFD, as javac would report it, instead of dropping
-    // the file.
-    private static byte[] decode(byte[] bytes, Charset encoding) throws IOException {
-        String text =
-                encoding.newDecoder()
-                        .onMalformedInput(CodingErrorAction.REPLACE)
-                        .onUnmappableCharacter(CodingErrorAction.REPLACE)
-                        .decode(ByteBuffer.wrap(bytes))
-                        .toString();
-        return text.getBytes(StandardCharsets.UTF_8);
+    // new String replaces a byte the encoding cannot map with U+FFFD, as javac would report it,
+    // instead of dropping the file.
+    private static byte[] decode(byte[] bytes, Charset encoding) {
+        return new String(bytes, encoding).getBytes(StandardCharsets.UTF_8);
     }
 
     private static void deleteRecursively(Path path) throws IOException {

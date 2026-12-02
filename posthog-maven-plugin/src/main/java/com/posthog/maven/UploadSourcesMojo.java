@@ -43,8 +43,6 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
 public class UploadSourcesMojo extends AbstractMojo {
     static final String META_PROPERTIES_FILE = "posthog-meta.properties";
 
-    private static final int EXIT_USAGE = 2;
-
     private static final String KOTLIN_MAVEN_PLUGIN = "org.jetbrains.kotlin:kotlin-maven-plugin";
     private static final String COMPILER_PLUGIN = "org.apache.maven.plugins:maven-compiler-plugin";
 
@@ -54,10 +52,6 @@ public class UploadSourcesMojo extends AbstractMojo {
     private static final String WINDOWS_INSTALL_HINT =
             " Install hog (irm https://releases.posthog.com/hog/install.ps1 | iex, or npm install -g"
                     + " hog) or set posthog.hogExecutable.";
-    private static final String UPDATE_HINT = " Update hog with `hog upgrade`.";
-    private static final String CREDENTIALS_HINT =
-            " Set HOG_PERSONAL_API_KEY and HOG_PROJECT_ID, set posthog.dotenvFile, or run hog auth"
-                    + " login.";
 
     @Parameter(defaultValue = "${project}", readonly = true, required = true)
     MavenProject project;
@@ -164,47 +158,34 @@ public class UploadSourcesMojo extends AbstractMojo {
         String installHint = isWindows ? WINDOWS_INSTALL_HINT : UNIX_INSTALL_HINT;
         String configured = configuredExecutable();
         if (configured != null && isPath(configured) && !isInstalledAt(configured, isWindows)) {
-            skipOrFail("hog was not found at " + configured + "." + installHint, null);
+            skipOrFail("hog was not found at " + configured + "." + installHint);
             return;
         }
         String executable =
                 Hog.resolve(
-                        configured,
-                        System.getenv(),
-                        new File(System.getProperty("user.home")),
-                        project.getBasedir(),
-                        isWindows,
-                        null,
-                        null);
+                        configured, environment, home(), project.getBasedir(), isWindows, null, null);
         if (executable == null) {
-            skipOrFail("hog was not found." + installHint, null);
+            skipOrFail("hog was not found." + installHint);
             return;
         }
 
         roots = utf8Roots(roots);
         List<String> args = hogArguments(roots);
         if (Hog.runsThroughCmd(executable, isWindows)) {
-            List<String> values = new ArrayList<>(args);
-            values.add(0, executable);
-            String unsafe = Hog.firstUnsafeForCmd(values);
-            if (unsafe == null && Hog.cmdSplitsPath(executable, args)) {
+            String unsafe = Hog.firstUnsafeForCmd(executable, args);
+            String problem =
+                    unsafe != null
+                            ? "would not pass this value unchanged: " + unsafe
+                            : Hog.cmdSplitsPath(executable, args)
+                                    ? "cannot start a path with spaces with an argument with spaces"
+                                    : null;
+            if (problem != null) {
                 skipOrFail(
                         "hog ("
                                 + executable
-                                + ") runs through cmd, which cannot start a path with spaces"
-                                + " together with an argument with spaces. Set"
-                                + " posthog.hogExecutable to hog.exe, which runs directly.",
-                        null);
-                return;
-            }
-            if (unsafe != null) {
-                skipOrFail(
-                        "hog ("
-                                + executable
-                                + ") runs through cmd, which would not pass this value unchanged: "
-                                + unsafe
-                                + ". Set posthog.hogExecutable to hog.exe, which runs directly.",
-                        null);
+                                + ") runs through cmd, which "
+                                + problem
+                                + ". Set posthog.hogExecutable to hog.exe, which runs directly.");
                 return;
             }
         }
@@ -225,26 +206,20 @@ public class UploadSourcesMojo extends AbstractMojo {
         }
         if (exitCode == Hog.EXIT_NEEDS_PERSON) {
             skipOrFail(
-                    "hog found no PostHog credentials, or needs a person to act first, as its"
-                            + " output above says."
-                            + CREDENTIALS_HINT,
-                    null);
-            return;
-        }
-        if (exitCode == EXIT_USAGE) {
-            // A hog from before JVM source uploads rejects --kind jvm and --meta-out as a usage
-            // error.
-            skipOrFail("hog exited with code " + exitCode + "." + UPDATE_HINT, null);
+                    "hog found no PostHog credentials. Set HOG_PERSONAL_API_KEY and HOG_PROJECT_ID,"
+                            + " set posthog.dotenvFile, or run hog auth login.");
             return;
         }
         if (exitCode != 0) {
-            skipOrFail("hog exited with code " + exitCode + ".", null);
+            // A hog from before JVM source uploads rejects --kind jvm and --meta-out as a usage
+            // error.
+            String hint = exitCode == Hog.EXIT_USAGE ? " Update hog with `hog upgrade`." : "";
+            skipOrFail("hog exited with code " + exitCode + "." + hint);
             return;
         }
 
-        File written = new File(classesDirectory(), META_PROPERTIES_FILE);
-        if (!written.isFile()) {
-            skipOrFail("hog exited successfully but did not write " + written + ".", null);
+        if (!metaPropertiesFile().isFile()) {
+            skipOrFail("hog exited successfully but did not write " + metaPropertiesFile() + ".");
         }
     }
 
@@ -285,7 +260,7 @@ public class UploadSourcesMojo extends AbstractMojo {
      * lookup.
      */
     private String configuredExecutable() {
-        if (!isNotBlank(hogExecutable)) {
+        if (Hog.isBlank(hogExecutable)) {
             return null;
         }
         String trimmed = hogExecutable.trim();
@@ -331,11 +306,11 @@ public class UploadSourcesMojo extends AbstractMojo {
         // classes directory that the jar, war and Spring Boot archive are built from.
         args.add("--meta-out");
         args.add(classesDirectory().getAbsolutePath());
-        if (isNotBlank(releaseName)) {
+        if (!Hog.isBlank(releaseName)) {
             args.add("--release-name");
             args.add(releaseName);
         }
-        if (isNotBlank(releaseVersion)) {
+        if (!Hog.isBlank(releaseVersion)) {
             args.add("--release-version");
             args.add(releaseVersion);
         }
@@ -442,8 +417,11 @@ public class UploadSourcesMojo extends AbstractMojo {
         Plugin compiler = project.getPlugin(COMPILER_PLUGIN);
         if (compiler != null) {
             for (PluginExecution execution : compiler.getExecutions()) {
-                if (encoding == null && execution.getGoals().contains("compile")) {
+                if (execution.getGoals().contains("compile")) {
                     encoding = childValue(execution.getConfiguration(), "encoding");
+                    if (encoding != null) {
+                        break;
+                    }
                 }
             }
             if (encoding == null) {
@@ -453,7 +431,7 @@ public class UploadSourcesMojo extends AbstractMojo {
         if (encoding == null) {
             encoding = project.getProperties().getProperty("project.build.sourceEncoding");
         }
-        if (!isNotBlank(encoding)) {
+        if (Hog.isBlank(encoding)) {
             return platformDefault;
         }
         try {
@@ -469,7 +447,7 @@ public class UploadSourcesMojo extends AbstractMojo {
             return null;
         }
         Xpp3Dom child = ((Xpp3Dom) configuration).getChild(name);
-        return child != null && isNotBlank(child.getValue()) ? child.getValue().trim() : null;
+        return child != null && !Hog.isBlank(child.getValue()) ? child.getValue().trim() : null;
     }
 
     private void addSourceDirs(Object configuration, List<File> dirs) {
@@ -481,24 +459,35 @@ public class UploadSourcesMojo extends AbstractMojo {
             return;
         }
         for (Xpp3Dom sourceDir : sourceDirs.getChildren()) {
-            String value = sourceDir.getValue();
-            if (value == null || value.trim().isEmpty()) {
+            if (Hog.isBlank(sourceDir.getValue())) {
                 continue;
             }
-            File dir = new File(value.trim());
-            dirs.add(dir.isAbsolute() ? dir : new File(project.getBasedir(), value.trim()));
+            File dir = new File(sourceDir.getValue().trim());
+            dirs.add(dir.isAbsolute() ? dir : new File(project.getBasedir(), dir.getPath()));
         }
     }
 
     private void deleteStaleMetaProperties() throws MojoExecutionException {
-        File stale = new File(classesDirectory(), META_PROPERTIES_FILE);
+        File stale = metaPropertiesFile();
         if (stale.exists() && !stale.delete()) {
             throw new MojoExecutionException("Could not delete the stale " + stale);
         }
     }
 
+    private File metaPropertiesFile() {
+        return new File(classesDirectory(), META_PROPERTIES_FILE);
+    }
+
     private File classesDirectory() {
         return new File(project.getBuild().getOutputDirectory());
+    }
+
+    private static File home() {
+        return new File(System.getProperty("user.home"));
+    }
+
+    private void skipOrFail(String message) throws MojoExecutionException {
+        skipOrFail(message, null);
     }
 
     private void skipOrFail(String message, Exception cause) throws MojoExecutionException {
@@ -525,13 +514,7 @@ public class UploadSourcesMojo extends AbstractMojo {
         if (dotenvFile != null) {
             environment.put(Hog.DOTENV_FILE_VARIABLE, dotenvFile.getAbsolutePath());
         }
-        String path =
-                Hog.launcherPath(
-                        executable,
-                        environment,
-                        new File(System.getProperty("user.home")),
-                        isWindows,
-                        null);
+        String path = Hog.launcherPath(executable, environment, home(), isWindows, null);
         if (path != null) {
             environment.put(Hog.pathKey(environment, isWindows), path);
         }
@@ -555,9 +538,5 @@ public class UploadSourcesMojo extends AbstractMojo {
             Thread.currentThread().interrupt();
             throw new MojoExecutionException("Interrupted while waiting for hog", e);
         }
-    }
-
-    private static boolean isNotBlank(String value) {
-        return value != null && !value.trim().isEmpty();
     }
 }

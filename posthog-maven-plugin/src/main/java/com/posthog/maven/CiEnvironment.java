@@ -13,18 +13,14 @@ final class CiEnvironment {
 
     static boolean isCi(Map<String, String> environment) {
         String ci = environment.get("CI");
-        if (isSet(ci) && !ci.trim().equalsIgnoreCase("false") && !ci.trim().equals("0")) {
+        if (!Hog.isBlank(ci) && !ci.trim().equalsIgnoreCase("false") && !ci.trim().equals("0")) {
             return true;
         }
         for (String name : CI_SERVICE_VARIABLES) {
-            if (isSet(environment.get(name))) {
+            if (!Hog.isBlank(environment.get(name))) {
                 return true;
             }
         }
         return false;
-    }
-
-    private static boolean isSet(String value) {
-        return value != null && !value.trim().isEmpty();
     }
 }

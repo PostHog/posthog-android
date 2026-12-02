@@ -18,6 +18,7 @@ final class Hog {
 
     static final String DOTENV_FILE_VARIABLE = "HOG_DOTENV_FILE";
 
+    static final int EXIT_USAGE = 2;
     /** hog's exit code when a person has to act first, such as logging in. */
     static final int EXIT_NEEDS_PERSON = 3;
 
@@ -49,7 +50,7 @@ final class Hog {
             boolean isWindows,
             List<File> installLocations,
             List<File> nodeLocations) {
-        if (configured != null && !configured.trim().isEmpty()) {
+        if (!isBlank(configured)) {
             String trimmed = configured.trim();
             if (!trimmed.equals(EXECUTABLE)) {
                 return trimmed;
@@ -88,9 +89,10 @@ final class Hog {
         }
         for (File directory : projectDirectories) {
             File launcher = new File(directory, "node_modules/.bin/" + EXECUTABLE);
-            if (isRunnable(launcher, false)
-                    && resolveNode(environment, home, false, nodeLocations) != null) {
-                return launcher.getAbsolutePath();
+            if (isRunnable(launcher, false)) {
+                return resolveNode(environment, home, false, nodeLocations) != null
+                        ? launcher.getAbsolutePath()
+                        : null;
             }
         }
         return null;
@@ -110,7 +112,7 @@ final class Hog {
         String pathExt = variable(environment, "PATHEXT", true);
         List<String> extensions = new ArrayList<>();
         for (String extension : (pathExt != null ? pathExt : WINDOWS_DEFAULT_PATHEXT).split(";")) {
-            if (!extension.trim().isEmpty()) {
+            if (!isBlank(extension)) {
                 extensions.add(extension.trim().toLowerCase(Locale.ROOT));
             }
         }
@@ -214,13 +216,15 @@ final class Hog {
     }
 
     /**
-     * The first of {@code values} that cmd would not pass through unchanged, or null when all are
-     * safe. Java quotes an argument with spaces, but cmd still reads operators such as {@code &}
+     * The first of {@code executable} and {@code args} that cmd would not pass through unchanged,
+     * or null when all are safe. Java quotes an argument with spaces, but cmd still reads operators such as {@code &}
      * and {@code |}, expands {@code %VAR%}, and ends the command at a line break. Parentheses are
      * allowed, because they start no command, and versions such as {@code 1.0(5)} hold them. The
      * Gradle plugin uses the same characters.
      */
-    static String firstUnsafeForCmd(List<String> values) {
+    static String firstUnsafeForCmd(String executable, List<String> args) {
+        List<String> values = new ArrayList<>(args);
+        values.add(0, executable);
         for (String value : values) {
             for (int i = 0; i < value.length(); i++) {
                 if (CMD_UNSAFE_CHARACTERS.indexOf(value.charAt(i)) >= 0) {
@@ -293,24 +297,27 @@ final class Hog {
         return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     }
 
+    static boolean isBlank(String value) {
+        return value == null || value.trim().isEmpty();
+    }
+
     /** The PATH key of {@code environment}. Windows spells it Path, and is case-insensitive. */
     static String pathKey(Map<String, String> environment, boolean isWindows) {
-        for (String key : environment.keySet()) {
-            if (isWindows ? key.equalsIgnoreCase("PATH") : key.equals("PATH")) {
-                return key;
-            }
-        }
-        return "PATH";
+        return key(environment, "PATH", isWindows);
     }
 
     // Windows variable names are case-insensitive, and Java keeps whichever case the system used.
-    private static String variable(Map<String, String> environment, String name, boolean isWindows) {
-        for (Map.Entry<String, String> entry : environment.entrySet()) {
-            if (isWindows ? entry.getKey().equalsIgnoreCase(name) : entry.getKey().equals(name)) {
-                return entry.getValue();
+    private static String key(Map<String, String> environment, String name, boolean isWindows) {
+        for (String key : environment.keySet()) {
+            if (isWindows ? key.equalsIgnoreCase(name) : key.equals(name)) {
+                return key;
             }
         }
-        return null;
+        return name;
+    }
+
+    private static String variable(Map<String, String> environment, String name, boolean isWindows) {
+        return environment.get(key(environment, name, isWindows));
     }
 
     private static List<String> pathEntries(String path, boolean isWindows) {
