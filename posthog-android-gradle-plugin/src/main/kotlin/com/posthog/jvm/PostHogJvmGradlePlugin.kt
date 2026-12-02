@@ -1,5 +1,6 @@
 package com.posthog.jvm
 
+import com.posthog.android.PostHogCli
 import com.posthog.android.resolvePostHogDotenvFile
 import org.gradle.api.Plugin
 import org.gradle.api.Project
@@ -26,7 +27,7 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
         extension.requireUpload.convention(booleanGradleProperty(providers, "posthog.requireUpload"))
         extension.releaseName.convention(providers.gradleProperty("posthog.releaseName").orElse(project.name))
         extension.releaseVersion.convention(providers.gradleProperty("posthog.releaseVersion"))
-        extension.cliExecutable.convention(providers.gradleProperty("posthog.cliExecutable"))
+        extension.hogExecutable.convention(providers.gradleProperty("posthog.hogExecutable"))
 
         project.pluginManager.withPlugin("com.android.application") {
             project.logger.warn(
@@ -67,13 +68,14 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
                     skip.set(extension.skip)
                     ci.set(isCiBuild(providers))
                     offline.set(project.gradle.startParameter.isOffline)
-                    // A blank value, such as -Pposthog.cliExecutable="$HOG" with the variable unset,
-                    // means no value, and the task looks for hog.
+                    // A blank value, such as -Pposthog.hogExecutable="$HOG" with the variable unset,
+                    // means no value.
                     postHogExecutable.set(
-                        extension.cliExecutable
+                        extension.hogExecutable
                             .map { it.trim() }
                             .filter { it.isNotEmpty() }
-                            .map { resolveAgainst(projectDir, it) },
+                            .map { resolveAgainst(projectDir, it) }
+                            .orElse(PostHogCli.HOG.executableName),
                     )
                     resolvePostHogDotenvFile(project)?.let { postHogDotenvFile.set(it) }
                 }

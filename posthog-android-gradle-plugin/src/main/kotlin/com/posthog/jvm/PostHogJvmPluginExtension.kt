@@ -52,10 +52,10 @@ public abstract class PostHogJvmPluginExtension {
 
     /**
      * Path to hog, PostHog's command line, which runs the upload. When unset, the plugin looks on
-     * PATH, in the common install locations and in the root project's node_modules. A path runs
-     * as hog only when its file is named `hog`. Gradle property: `posthog.cliExecutable`.
+     * PATH, in the common install locations and in the root project's node_modules.
+     * Gradle property: `posthog.hogExecutable`.
      */
-    public abstract val cliExecutable: Property<String>
+    public abstract val hogExecutable: Property<String>
 
     /**
      * More source directories to upload with the `main` source set, for example those of the

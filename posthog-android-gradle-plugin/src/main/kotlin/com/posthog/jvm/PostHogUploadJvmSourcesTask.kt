@@ -1,9 +1,7 @@
 package com.posthog.jvm
 
-import com.posthog.android.CMD_UNSAFE_HINT
 import com.posthog.android.HOG_EXIT_NEEDS_PERSON
 import com.posthog.android.HOG_INSTALL_COMMANDS
-import com.posthog.android.HOG_LOGIN_HINT
 import com.posthog.android.PostHogCli
 import com.posthog.android.PostHogCliExecTask
 import com.posthog.android.isPostHogCliInstalled
@@ -25,8 +23,6 @@ import java.nio.charset.Charset
  * every archive of the application carries the ids of the sources it was built from and of its
  * release. The PostHog server SDK reads the file at startup, sends the first id on every exception
  * frame, and sends the release id with every exception.
- *
- * Only hog has this upload. When the build would run posthog-cli, the task skips the upload.
  */
 @DisableCachingByDefault(because = "Uploads should not be cached")
 public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
@@ -95,6 +91,8 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         offline.convention(false)
         javaLibrary.convention(false)
         packagesApplication.convention(false)
+        // A failed upload only warns unless the upload is required, which exec() decides.
+        isIgnoreExitValue = true
         // The file holds the release id, and the default release version is the git commit,
         // which is no input of this task. Without credentials the task uploads nothing, and a
         // later build with credentials must still upload. The bundle id comes from the sources
@@ -116,7 +114,8 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             logger.lifecycle("[PostHog] Skipping the source upload (posthog.skip is set)")
             return
         }
-        if (existingSourceDirectories().isEmpty()) {
+        val sourceRoots = sourceDirectories.files.filter { it.isDirectory }
+        if (sourceRoots.isEmpty()) {
             logger.info("[PostHog] Skipping the source upload: none of the source directories exist")
             return
         }
@@ -127,31 +126,18 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             }
         }
 
-        val resolved = resolveCli(warnWhenMissing = false)
-        if (resolved.cli != PostHogCli.HOG) {
-            skipOrFail(
-                "[PostHog] Only hog uploads JVM sources, and this build would run posthog-cli " +
-                    "(${resolved.executable}). Install hog ($HOG_INSTALL_COMMANDS), or point " +
-                    "posthog.cliExecutable at hog.",
-            )
-            return
-        }
+        // The plugin looks for hog only, and a configured path runs as hog whatever its file name.
+        val resolved = resolveCli(warnWhenMissing = false).copy(cli = PostHogCli.HOG)
         if (!isPostHogCliInstalled(resolved.executable, taskEnvironment())) {
-            skipOrFail("[PostHog] hog was not found. Install it ($HOG_INSTALL_COMMANDS), or set posthog.cliExecutable.")
+            skipOrFail("[PostHog] hog was not found. Install it ($HOG_INSTALL_COMMANDS), or set posthog.hogExecutable.")
             return
         }
 
-        uploadRoots = sourceRootsToUpload()
-        cmdProblemWithArguments(resolved)?.let {
-            skipOrFail("[PostHog] $it $CMD_UNSAFE_HINT")
-            return
-        }
-
-        isIgnoreExitValue = true
+        uploadRoots = utf8Roots(sourceRoots)
         try {
             runCli(resolved)
         } catch (e: Exception) {
-            skipOrFail("[PostHog] Could not run hog (${resolved.executable}): ${e.message}")
+            skipOrFail("[PostHog] Could not run hog (${resolved.executable}): ${e.message?.removePrefix("[PostHog] ")}")
             return
         }
         exitProblem(executionResult.get().exitValue)?.let {
@@ -189,7 +175,7 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
                     "A hog from before JVM source uploads has no such command, so update it (hog upgrade)."
             HOG_EXIT_NEEDS_PERSON ->
                 "[PostHog] hog exited with code $HOG_EXIT_NEEDS_PERSON: it found no PostHog credentials, or " +
-                    "needs a person to log in again. $HOG_LOGIN_HINT"
+                    "needs a person to log in again. $CREDENTIALS_HINT"
             else -> "[PostHog] hog exited with code $exitValue."
         }
 
@@ -210,10 +196,7 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         logger.warn("$message $SKIPPED_WARNING")
     }
 
-    private fun existingSourceDirectories() = sourceDirectories.files.filter { it.isDirectory }
-
-    private fun sourceRootsToUpload(): List<File> {
-        val roots = existingSourceDirectories()
+    private fun utf8Roots(roots: List<File>): List<File> {
         val encoding = sourceEncoding.orNull?.takeIf { it.isNotBlank() }?.let { Charset.forName(it.trim()) }
         if (encoding == null || Utf8Sources.isUtf8(encoding)) {
             return roots
@@ -226,6 +209,9 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         const val POSTHOG_META_PROPERTIES_FILE: String = "posthog-meta.properties"
 
         private const val HOG_EXIT_USAGE = 2
+
+        private const val CREDENTIALS_HINT =
+            "Set HOG_PERSONAL_API_KEY and HOG_PROJECT_ID, log the CI job in with `hog ci setup`, or run `hog auth login`."
 
         private const val SKIPPED_WARNING =
             "Exceptions from this build show no source code. Set posthog.requireUpload to fail " +

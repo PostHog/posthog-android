@@ -15,7 +15,7 @@ A build of unchanged code reuses the existing upload and sends no source files, 
 
 ### Requirements
 
-- [`hog`](https://github.com/PostHog/posthog/tree/master/hog), in a release with JVM source uploads, installed with `npm install --save-dev hog`, `brew install posthog/tap/hog`, `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, or on Windows `irm https://releases.posthog.com/hog/install.ps1 | iex`. In GitHub Actions, the `PostHog/setup-hog` action installs it. `posthog-cli` can't run this upload.
+- [`hog`](https://github.com/PostHog/posthog/tree/master/hog), in a release with JVM source uploads, installed with `npm install --save-dev hog`, `brew install posthog/tap/hog`, `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, or on Windows `irm https://releases.posthog.com/hog/install.ps1 | iex`. In GitHub Actions, the `PostHog/setup-hog` action installs it.
 - `posthog-server` with `posthog-meta.properties` support, and no `releaseIdentifier` set in code (an explicit value wins over the file).
 - PostHog credentials with error tracking write access, for the upload. See [Credentials](#credentials).
 - Gradle 8.12 or newer, with the `java` plugin or a plugin that applies it, such as `org.jetbrains.kotlin.jvm` or `org.springframework.boot`.
@@ -49,7 +49,7 @@ The upload task runs after `compileJava`, and every task that takes the `main` o
 
 The upload includes the `main` source set and the sources that annotation processors such as MapStruct generate. hog walks each folder and keys every file by the package it declares. It leaves out hidden folders, `node_modules`, test source sets and build output folders, and skips a file over 1 MiB or one that isn't UTF-8, with a warning. When `compileJava` reads Java sources in an encoding other than UTF-8 (`options.encoding`), the plugin uploads UTF-8 copies, so non-ASCII characters show correctly. Line numbers stay the same.
 
-On Windows, a `hog.exe` runs directly. An npm install puts a `hog.cmd` launcher on `PATH`, which runs through `cmd`, and then the plugin refuses arguments that `cmd` would change, such as a path or release version with `&` or `%` in it, and asks you to install `hog.exe` or point `cliExecutable` at it.
+On Windows, a `hog.exe` runs directly. An npm install puts a `hog.cmd` launcher on `PATH`, which runs through `cmd`, and then the plugin refuses arguments that `cmd` would change, such as a path or release version with `&` or `%` in it, and asks you to install `hog.exe` or point `hogExecutable` at it.
 
 ### Releases
 
@@ -65,7 +65,7 @@ hog reads them from the environment, from a dotenv file, from the CI job's OIDC 
 - `HOG_PROJECT_ID`: your project id
 - `HOG_PERSONAL_API_KEY`: a personal API key with error tracking write access
 
-To use a dotenv file, set the Gradle property `posthog.dotenvFile`, for example `posthog.dotenvFile=.env` in `gradle.properties`. A relative path resolves against the root project, and the plugin passes it to hog as `HOG_DOTENV_FILE`. `POSTHOG_CLI_` variables still work: the plugin passes each one to hog under its `HOG_` name and warns once per build to rename it. If this machine logged in with `posthog-cli login`, run `hog auth migrate`.
+To use a dotenv file, set the Gradle property `posthog.dotenvFile`, for example `posthog.dotenvFile=.env` in `gradle.properties`. A relative path resolves against the root project, and the plugin passes it to hog as `HOG_DOTENV_FILE`.
 
 ### When it uploads
 
@@ -73,7 +73,7 @@ By default, only a CI build uploads. A build counts as CI when the `CI` environm
 
 A project that applies `java-library` is a library, and it skips the upload, unless it also applies a plugin that packages an application, such as `application`, `org.springframework.boot`, `war` or Shadow. The SDK reads the first `posthog-meta.properties` on the classpath, so a library's file could replace the application's. Apply the plugin in the application module, and add the library's source directories to its `additionalSourceDirs`.
 
-When the upload can't run, the task warns and the build continues. That happens when hog is missing or too old to upload JVM sources, when the build would run `posthog-cli` instead, when hog finds no credentials, or when the upload fails, for example because PostHog can't be reached. That build ships no id, so its exceptions show no source code. Every build also deletes the `posthog-meta.properties` an earlier build left behind, so the app never reports an id that belongs to other code.
+When the upload can't run, the task warns and the build continues. That happens when hog is missing or too old to upload JVM sources, when hog finds no credentials, or when the upload fails, for example because PostHog can't be reached. That build ships no id, so its exceptions show no source code. Every build also deletes the `posthog-meta.properties` an earlier build left behind, so the app never reports an id that belongs to other code.
 
 ### Requiring the upload
 
@@ -95,7 +95,7 @@ posthog {
 | `requireUpload` | `posthog.requireUpload` | `false` | Upload from every build, also outside CI and in a `java-library` project, and fail the build when the upload can't run. |
 | `releaseName` | `posthog.releaseName` | the project name | The release the build belongs to. |
 | `releaseVersion` | `posthog.releaseVersion` | the git commit | The version of that release. Set it to `project.version.toString()` if you bump the project version on every release. |
-| `cliExecutable` | `posthog.cliExecutable` | found automatically | Path to `hog`, relative to the project. A path runs as hog only when its file is named `hog` (`hog.exe`, `hog.cmd`). Without it, or when it is blank, the plugin checks `PATH`, the common install locations, then the root project's `node_modules`. |
+| `hogExecutable` | `posthog.hogExecutable` | found automatically | Path to `hog`, relative to the project. Without it, or when it is blank, the plugin checks `PATH`, the common install locations, then the root project's `node_modules`. |
 | `additionalSourceDirs` | none, set it in the build script | none | More source directories to upload with the `main` source set. |
 
 ### What it doesn't cover yet

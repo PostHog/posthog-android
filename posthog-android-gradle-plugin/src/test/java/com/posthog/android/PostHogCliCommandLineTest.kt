@@ -39,14 +39,14 @@ internal class PostHogCliCommandLineTest {
     @Test
     fun `refuses an argument that cmd would run or expand`() {
         for (unsafe in listOf("v1&whoami", "C:\\work\\R&D\\src", "a|b", "a>b", "%PATH%", "!x!", "say \"hi\"", "a^b", "a\nb")) {
-            assertEquals(unsafe, firstUnsafeForCmd(listOf("--release-version", unsafe)))
             val error =
                 assertFailsWith<GradleException> {
                     postHogCliCommandLine("hog", listOf("--release-version", unsafe), isWindows = true)
                 }
+            assertTrue(error.message!!.contains("\"$unsafe\""), error.message)
             assertTrue(error.message!!.contains("hog.exe"), error.message)
         }
-        assertNull(firstUnsafeForCmd(listOf("C:\\My Projects\\app (1)\\src", "1.2.3+build.4", "1.0(5)")))
+        assertNull(cmdProblem("hog", listOf("C:\\My Projects\\app (1)\\src", "1.2.3+build.4", "1.0(5)"), isWindows = true))
         // An exe runs without cmd, so the same value reaches it unchanged.
         assertEquals(
             listOf("C:\\hog.exe", "--release-version", "v1&whoami"),

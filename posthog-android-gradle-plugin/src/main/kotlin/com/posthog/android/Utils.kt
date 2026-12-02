@@ -406,7 +406,7 @@ internal fun runsThroughCmd(
 private const val CMD_UNSAFE_CHARACTERS = "&|<>^%!\"\r\n"
 
 /** The first of [values] that cmd would not pass on unchanged, or null when all are safe. */
-internal fun firstUnsafeForCmd(values: List<String>): String? = values.firstOrNull { value -> value.any { it in CMD_UNSAFE_CHARACTERS } }
+private fun firstUnsafeForCmd(values: List<String>): String? = values.firstOrNull { value -> value.any { it in CMD_UNSAFE_CHARACTERS } }
 
 /**
  * Why cmd would not run [executable] with [args] as given, or null when it would or when they do

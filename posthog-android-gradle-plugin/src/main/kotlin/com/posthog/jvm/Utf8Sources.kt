@@ -14,10 +14,11 @@ internal object Utf8Sources {
     fun isUtf8(encoding: Charset): Boolean = encoding == Charsets.UTF_8 || encoding == Charsets.US_ASCII
 
     /**
-     * Copies each root into `<outputDirectory>/<index of the root>` with the same relative paths,
-     * and returns the copies. Java files are decoded from [encoding] and written as UTF-8. Kotlin
-     * files are copied unchanged, because the Kotlin compiler reads only UTF-8. Characters and line
-     * breaks stay the same, so every line keeps its number.
+     * Copies each root that holds Java files into `<outputDirectory>/<index of the root>` with the
+     * same relative paths, and returns the copies, and the other roots as they are. Java files are
+     * decoded from [encoding] and written as UTF-8. Kotlin files are copied unchanged, because the
+     * Kotlin compiler reads only UTF-8. Characters and line breaks stay the same, so every line
+     * keeps its number.
      */
     fun copy(
         roots: List<File>,
@@ -30,22 +31,28 @@ internal object Utf8Sources {
         val build = buildDirectory.absoluteFile
         return roots.mapIndexed { index, directory ->
             val root = directory.absoluteFile
+            val files =
+                root.walkTopDown()
+                    .onEnter { dir ->
+                        // A root such as the project directory holds the build directory, and with it
+                        // these copies.
+                        dir == root || !(dir.name.startsWith(".") || dir == output || (dir == build && !root.startsWith(build)))
+                    }.filter { it.isFile && (it.extension == "java" || it.extension == "kt") }
+                    .toList()
+            if (files.none { it.extension == "java" }) {
+                return@mapIndexed directory
+            }
+
             val copyRoot = File(output, index.toString()).apply { mkdirs() }
-            root.walkTopDown()
-                .onEnter { dir ->
-                    // A root such as the project directory holds the build directory, and with it
-                    // these copies.
-                    dir == root || !(dir.name.startsWith(".") || dir == output || (dir == build && !root.startsWith(build)))
-                }.filter { it.isFile && (it.extension == "java" || it.extension == "kt") }
-                .forEach { file ->
-                    val target = File(copyRoot, file.relativeTo(root).path)
-                    target.parentFile.mkdirs()
-                    if (file.extension == "java") {
-                        target.writeBytes(decode(file.readBytes(), encoding).toByteArray(Charsets.UTF_8))
-                    } else {
-                        file.copyTo(target)
-                    }
+            files.forEach { file ->
+                val target = File(copyRoot, file.relativeTo(root).path)
+                target.parentFile.mkdirs()
+                if (file.extension == "java") {
+                    target.writeBytes(decode(file.readBytes(), encoding).toByteArray(Charsets.UTF_8))
+                } else {
+                    file.copyTo(target)
                 }
+            }
             copyRoot
         }
     }

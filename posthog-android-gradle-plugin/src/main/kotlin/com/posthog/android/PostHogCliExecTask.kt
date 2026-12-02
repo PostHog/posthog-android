@@ -82,10 +82,6 @@ public abstract class PostHogCliExecTask : Exec() {
             warnWhenMissing = warnWhenMissing,
         )
 
-    /** Why cmd would not run [resolved] with this task's arguments as given, or null. */
-    internal fun cmdProblemWithArguments(resolved: ResolvedPostHogCli): String? =
-        cmdProblem(resolved.executable, cliArguments(resolved.cli))
-
     /** Runs [resolved] with this task's arguments and credentials. */
     internal fun runCli(resolved: ResolvedPostHogCli) {
         val configured = postHogExecutable.orNull

@@ -31,10 +31,10 @@ internal class JvmSourcesUploadFunctionalTest(
     @get:Rule
     val projectDir = TemporaryFolder()
 
-    private lateinit var cliLog: File
+    private lateinit var hogLog: File
 
-    // Every Java and Kotlin file the CLI received, as a "FILE <path>" line followed by its text.
-    private lateinit var cliFiles: File
+    // Every Java and Kotlin file hog received, as a "FILE <path>" line followed by its text.
+    private lateinit var hogFiles: File
 
     // Gradle resolves the project directory to its canonical path, which differs from the
     // temporary folder's path on macOS (/private/var instead of /var).
@@ -60,14 +60,14 @@ internal class JvmSourcesUploadFunctionalTest(
 
     @Before
     fun setUp() {
-        // The fake CLI is a shell script.
+        // The fake hog is a shell script.
         Assume.assumeFalse(System.getProperty("os.name").lowercase().contains("win"))
-        cliLog = File(root, "cli-args.txt")
-        cliFiles = File(root, "cli-files.txt")
+        hogLog = File(root, "hog-args.txt")
+        hogFiles = File(root, "hog-files.txt")
     }
 
-    // The task runs a configured path as hog only when its file is named hog.
-    private val fakeHog: File get() = File(root, "fake-bin/hog")
+    // Not named hog: a configured path runs as hog whatever its file name.
+    private val fakeHog: File get() = File(root, "tools/fake-hog")
 
     /**
      * Writes the build. With [exitCode] 0 the fake hog writes posthog-meta.properties into the
@@ -84,7 +84,7 @@ internal class JvmSourcesUploadFunctionalTest(
         fakeHog.writeText(
             """
             |#!/bin/sh
-            |echo "$@" >> '${cliLog.absolutePath}'
+            |echo "$@" >> '${hogLog.absolutePath}'
             |meta=''
             |prev=''
             |for arg in "$@"; do
@@ -95,8 +95,8 @@ internal class JvmSourcesUploadFunctionalTest(
             |for arg in "$@"; do
             |  case "${'$'}arg" in -*) break;; esac
             |  find "${'$'}arg" -type f | sort | while read -r file; do
-            |    echo "FILE ${'$'}file" >> '${cliFiles.absolutePath}'
-            |    cat "${'$'}file" >> '${cliFiles.absolutePath}'
+            |    echo "FILE ${'$'}file" >> '${hogFiles.absolutePath}'
+            |    cat "${'$'}file" >> '${hogFiles.absolutePath}'
             |  done
             |done
             |if [ $exitCode -ne 0 ]; then
@@ -127,7 +127,7 @@ internal class JvmSourcesUploadFunctionalTest(
             }
 
             posthog {
-                cliExecutable = '${fakeHog.absolutePath}'
+                hogExecutable = '${fakeHog.absolutePath}'
                 $posthogBlock
             }
             """.trimIndent(),
@@ -164,7 +164,7 @@ internal class JvmSourcesUploadFunctionalTest(
         }
 
     @Test
-    fun `the jar carries the id the CLI wrote, and the upload runs on every build`() {
+    fun `the jar carries the id hog wrote, and the upload runs on every build`() {
         setUpProject()
 
         val first = runner("jar").build()
@@ -176,18 +176,18 @@ internal class JvmSourcesUploadFunctionalTest(
                 "${File(root, "build/generated/sources/annotationProcessor/java/main")} " +
                 "--kind jvm --meta-out ${File(root, "build/generated/posthog/main")} " +
                 "--release-name demo-app -o text",
-            cliLog.readLines().single(),
+            hogLog.readLines().single(),
         )
 
         val second = runner("jar").build()
 
         assertTrue(second.output.contains("Reusing configuration cache"), second.output)
         assertEquals(TaskOutcome.SUCCESS, second.task(":uploadPostHogJvmSources")?.outcome)
-        assertEquals(2, cliLog.readLines().size)
+        assertEquals(2, hogLog.readLines().size)
     }
 
     @Test
-    fun `configured values and Kotlin sources reach the CLI`() {
+    fun `configured values and Kotlin sources reach hog`() {
         setUpProject(
             plugins = "id 'org.jetbrains.kotlin.jvm' version '${System.getProperty("kotlinVersion")}'",
             posthogBlock =
@@ -203,7 +203,7 @@ internal class JvmSourcesUploadFunctionalTest(
 
         runner("uploadPostHogJvmSources").build()
 
-        val args = cliLog.readLines().single()
+        val args = hogLog.readLines().single()
         for (dir in listOf("src/main/kotlin", "src/main/java", "shared/src/main/java")) {
             assertTrue(args.contains(" ${File(root, dir)} "), args)
         }
@@ -260,11 +260,11 @@ internal class JvmSourcesUploadFunctionalTest(
         runner("uploadPostHogJvmSources").build()
 
         val generated = File(root, "build/generated/sources/annotationProcessor/java/main/com/acme/AppMapper.java")
-        assertTrue(cliFiles.readText().contains("FILE $generated\npackage com.acme;"), cliFiles.readText())
+        assertTrue(hogFiles.readText().contains("FILE $generated\npackage com.acme;"), hogFiles.readText())
     }
 
     @Test
-    fun `Java sources in another encoding reach the CLI as UTF-8`() {
+    fun `Java sources in another encoding reach hog as UTF-8`() {
         setUpProject()
         File(root, "build.gradle").appendText("\ntasks.withType(JavaCompile).configureEach { options.encoding = 'ISO-8859-1' }\n")
         File(root, "src/main/java/com/acme/App.java").writeBytes(
@@ -274,8 +274,13 @@ internal class JvmSourcesUploadFunctionalTest(
         runner("jar").build()
 
         val copy = File(root, "build/tmp/uploadPostHogJvmSources/utf8-sources/0/com/acme/App.java")
-        assertTrue(cliLog.readText().contains(" ${copy.parentFile.parentFile.parentFile} "), cliLog.readText())
-        assertTrue(cliFiles.readText(Charsets.UTF_8).contains("FILE $copy\npackage com.acme;\n\n// Précis: été\n"), cliFiles.readText())
+        assertTrue(hogLog.readText().contains(" ${copy.parentFile.parentFile.parentFile} "), hogLog.readText())
+        // A root without Java files, such as the empty annotation processor output, needs no copy.
+        assertTrue(
+            hogLog.readText().contains(" ${File(root, "build/generated/sources/annotationProcessor/java/main")} "),
+            hogLog.readText(),
+        )
+        assertTrue(hogFiles.readText(Charsets.UTF_8).contains("FILE $copy\npackage com.acme;\n\n// Précis: été\n"), hogFiles.readText())
     }
 
     @Test
@@ -323,10 +328,10 @@ internal class JvmSourcesUploadFunctionalTest(
 
         assertTrue(local.output.contains("this is not a CI build"), local.output)
         assertNull(jarEntry("posthog-meta.properties"))
-        assertEquals(1, cliLog.readLines().size)
+        assertEquals(1, hogLog.readLines().size)
 
         runner("jar", ci = "false").build()
-        assertEquals(1, cliLog.readLines().size)
+        assertEquals(1, hogLog.readLines().size)
 
         runner("jar", "-Pposthog.requireUpload=true", ci = null).build()
 
@@ -340,7 +345,7 @@ internal class JvmSourcesUploadFunctionalTest(
         val offline = runner("jar", "--offline").build()
 
         assertTrue(offline.output.contains("Gradle runs offline"), offline.output)
-        assertFalse(cliLog.exists())
+        assertFalse(hogLog.exists())
     }
 
     @Test
@@ -350,7 +355,7 @@ internal class JvmSourcesUploadFunctionalTest(
         val library = runner("jar").build()
 
         assertTrue(library.output.contains("so it is a library"), library.output)
-        assertFalse(cliLog.exists())
+        assertFalse(hogLog.exists())
 
         setUpProject(plugins = "id 'java-library'\n    id 'application'")
         runner("jar").build()
@@ -371,39 +376,18 @@ internal class JvmSourcesUploadFunctionalTest(
     }
 
     @Test
-    fun `a blank cliExecutable looks for hog on PATH`() {
+    fun `a blank hogExecutable looks for hog on PATH`() {
         setUpProject()
+        val bin = File(root, "bin").apply { mkdirs() }
+        fakeHog.copyTo(File(bin, "hog")).setExecutable(true)
         File(root, "build.gradle").writeText(
-            File(root, "build.gradle").readText().replace(Regex("cliExecutable = '.*'"), ""),
+            File(root, "build.gradle").readText().replace(Regex("hogExecutable = '.*'"), ""),
         )
 
-        val result = runner("jar", "-Pposthog.cliExecutable=   ", pathPrefix = fakeHog.parentFile).build()
+        val result = runner("jar", "-Pposthog.hogExecutable=   ", pathPrefix = bin).build()
 
         assertEquals(TaskOutcome.SUCCESS, result.task(":uploadPostHogJvmSources")?.outcome)
         assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties"))
-    }
-
-    @Test
-    fun `posthog-cli skips the upload with a hint to install hog, and fails only when the upload is required`() {
-        setUpProject()
-        val postHogCli = File(root, "fake-bin/posthog-cli")
-        fakeHog.renameTo(postHogCli)
-        File(root, "build.gradle").writeText(
-            File(root, "build.gradle").readText().replace(fakeHog.absolutePath, postHogCli.absolutePath),
-        )
-
-        val skipped = runner("jar").build()
-
-        assertEquals(TaskOutcome.SUCCESS, skipped.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(skipped.output.contains("Only hog uploads JVM sources"), skipped.output)
-        assertTrue(skipped.output.contains("Install hog (npm install --save-dev hog"), skipped.output)
-        assertFalse(cliLog.exists())
-        assertNull(jarEntry("posthog-meta.properties"))
-
-        val required = runner("jar", "-Pposthog.requireUpload=true").buildAndFail()
-
-        assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(required.output.contains("Only hog uploads JVM sources"), required.output)
     }
 
     @Test
@@ -424,7 +408,7 @@ internal class JvmSourcesUploadFunctionalTest(
 
     @Test
     fun `a missing hog skips the upload, and fails only when the upload is required`() {
-        setUpProject(posthogBlock = "cliExecutable = '/nonexistent/hog'")
+        setUpProject(posthogBlock = "hogExecutable = '/nonexistent/hog'")
 
         val skipped = runner("jar").build()
 
@@ -458,6 +442,6 @@ internal class JvmSourcesUploadFunctionalTest(
         runner("jar", "-Pposthog.skip=true").build()
 
         assertNull(jarEntry("posthog-meta.properties"))
-        assertEquals(1, cliLog.readLines().size)
+        assertEquals(1, hogLog.readLines().size)
     }
 }
