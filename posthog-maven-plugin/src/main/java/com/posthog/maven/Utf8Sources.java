@@ -17,9 +17,9 @@ import java.util.List;
 import java.util.stream.Stream;
 
 /**
- * Copies source roots with UTF-8 text. posthog-cli reads every source file as UTF-8 and skips a
- * file it cannot decode, so a project whose Java sources use another encoding would upload
- * without them.
+ * Copies source roots with UTF-8 text. hog reads every source file as UTF-8 and skips, with a
+ * warning, a file it cannot decode, so a project whose Java sources use another encoding would
+ * upload without them.
  */
 final class Utf8Sources {
     private Utf8Sources() {}

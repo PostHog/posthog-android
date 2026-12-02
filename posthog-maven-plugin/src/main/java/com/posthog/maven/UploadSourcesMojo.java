@@ -32,9 +32,9 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
  * startup, sends the first id on every exception frame, and sends the release id with every
  * exception.
  *
- * <p>Runs {@code posthog-cli jvm upload} after compilation, so the upload includes the sources that
- * annotation processors generate. The file goes into the classes directory, never into {@code
- * src}, so every build carries the id of the sources it compiled.
+ * <p>Runs {@code hog error-tracking process --kind jvm} after compilation, so the upload includes the
+ * sources that annotation processors generate. The file goes into the classes directory, never into
+ * {@code src}, so every build carries the id of the sources it compiled.
  *
  * <p>Unless {@code requireUpload} is set, only a CI build of an application module uploads, and a
  * problem with the upload never fails the build.
@@ -43,14 +43,21 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
 public class UploadSourcesMojo extends AbstractMojo {
     static final String META_PROPERTIES_FILE = "posthog-meta.properties";
 
+    private static final int EXIT_USAGE = 2;
+
     private static final String KOTLIN_MAVEN_PLUGIN = "org.jetbrains.kotlin:kotlin-maven-plugin";
     private static final String COMPILER_PLUGIN = "org.apache.maven.plugins:maven-compiler-plugin";
 
-    private static final String INSTALL_HINT =
-            ". Install it (npm install -g @posthog/cli) or set posthog.cliExecutable.";
-    private static final String UPDATE_HINT =
-            ". Update it (npm install -g @posthog/cli@latest or brew upgrade posthog-cli) or set"
-                    + " posthog.cliExecutable.";
+    private static final String UNIX_INSTALL_HINT =
+            " Install hog (curl -fsSL https://releases.posthog.com/hog/install.sh | sh, brew install"
+                    + " posthog/tap/hog, or npm install -g hog) or set posthog.cliExecutable.";
+    private static final String WINDOWS_INSTALL_HINT =
+            " Install hog (irm https://releases.posthog.com/hog/install.ps1 | iex, or npm install -g"
+                    + " hog) or set posthog.cliExecutable.";
+    private static final String UPDATE_HINT = " Update hog with `hog upgrade`.";
+    private static final String CREDENTIALS_HINT =
+            " Set HOG_PERSONAL_API_KEY and HOG_PROJECT_ID, set posthog.dotenvFile, or run hog auth"
+                    + " login.";
 
     @Parameter(defaultValue = "${project}", readonly = true, required = true)
     MavenProject project;
@@ -67,7 +74,7 @@ public class UploadSourcesMojo extends AbstractMojo {
 
     /**
      * Makes the upload required. By default only a CI build of an application module uploads, so
-     * local builds do not upload work in progress or need the network. When posthog-cli or PostHog
+     * local builds do not upload work in progress or need the network. When hog or PostHog
      * credentials are missing, or the upload fails, the plugin warns and the build goes on without
      * an id. With this set, every build uploads, also outside CI, and each of those problems fails
      * the build. Set it in the build that deploys the application, for example in a Dockerfile,
@@ -77,16 +84,17 @@ public class UploadSourcesMojo extends AbstractMojo {
     boolean requireUpload;
 
     /**
-     * Path to posthog-cli. When unset, the plugin looks in {@code ~/.posthog/posthog-cli}, then on
-     * PATH, then in common install locations.
+     * Path to hog. When unset, or set to {@code hog}, the plugin looks on PATH, then in common
+     * install locations, then in the project's {@code node_modules/.bin}.
      */
     @Parameter(property = "posthog.cliExecutable")
     String cliExecutable;
 
     /**
-     * A dotenv file posthog-cli reads its credentials from ({@code POSTHOG_CLI_HOST}, {@code
-     * POSTHOG_CLI_PROJECT_ID}, {@code POSTHOG_CLI_API_KEY}). Without one, posthog-cli reads the
-     * environment and the credentials saved by {@code posthog-cli login}.
+     * A dotenv file hog reads its credentials from ({@code HOG_PERSONAL_API_KEY}, {@code
+     * HOG_PROJECT_ID}, {@code HOG_HOST}), passed to hog as {@code HOG_DOTENV_FILE}. Without one,
+     * hog reads the environment, the CI job's OIDC token, and the login saved by {@code hog auth
+     * login}.
      */
     @Parameter(property = "posthog.dotenvFile")
     File dotenvFile;
@@ -96,7 +104,7 @@ public class UploadSourcesMojo extends AbstractMojo {
     String releaseName;
 
     /**
-     * The version of that release. When unset, posthog-cli uses the current git commit, from the
+     * The version of that release. When unset, hog uses the current git commit, from the
      * repository or from the CI environment, so every deployed commit is its own release. A
      * project version such as {@code 0.0.1-SNAPSHOT} often stays the same across deploys. A build
      * with no git commit and no version has no release, so its exceptions report none.
@@ -122,7 +130,8 @@ public class UploadSourcesMojo extends AbstractMojo {
     @Override
     public void execute() throws MojoExecutionException {
         // A file left by an earlier build would point this build's exceptions at that build's
-        // sources, so it goes first, and a skipped or failed run leaves no id behind.
+        // sources. hog removes it whenever it runs, and this covers the builds that never start
+        // hog.
         deleteStaleMetaProperties();
 
         if (skip) {
@@ -152,9 +161,10 @@ public class UploadSourcesMojo extends AbstractMojo {
         }
 
         boolean isWindows = PostHogCli.isWindows();
+        String installHint = isWindows ? WINDOWS_INSTALL_HINT : UNIX_INSTALL_HINT;
         String configured = configuredExecutable();
         if (configured != null && isPath(configured) && !isInstalledAt(configured, isWindows)) {
-            skipOrFail("posthog-cli was not found at " + configured + INSTALL_HINT, null);
+            skipOrFail("hog was not found at " + configured + "." + installHint, null);
             return;
         }
         String executable =
@@ -162,36 +172,38 @@ public class UploadSourcesMojo extends AbstractMojo {
                         configured,
                         System.getenv(),
                         new File(System.getProperty("user.home")),
-                        isWindows);
+                        project.getBasedir(),
+                        isWindows,
+                        null,
+                        null);
         if (executable == null) {
-            skipOrFail("posthog-cli was not found" + INSTALL_HINT, null);
+            skipOrFail("hog was not found." + installHint, null);
             return;
         }
 
         roots = utf8Roots(roots);
-        List<String> args = cliArguments(roots);
+        List<String> args = hogArguments(roots);
         if (PostHogCli.runsThroughCmd(executable, isWindows)) {
             List<String> values = new ArrayList<>(args);
             values.add(0, executable);
             String unsafe = PostHogCli.firstUnsafeForCmd(values);
             if (unsafe == null && PostHogCli.cmdSplitsPath(executable, args)) {
                 skipOrFail(
-                        "posthog-cli ("
+                        "hog ("
                                 + executable
                                 + ") runs through cmd, which cannot start a path with spaces"
                                 + " together with an argument with spaces. Set"
-                                + " posthog.cliExecutable to posthog-cli.exe, which runs directly.",
+                                + " posthog.cliExecutable to hog.exe, which runs directly.",
                         null);
                 return;
             }
             if (unsafe != null) {
                 skipOrFail(
-                        "posthog-cli ("
+                        "hog ("
                                 + executable
                                 + ") runs through cmd, which would not pass this value unchanged: "
                                 + unsafe
-                                + ". Set posthog.cliExecutable to posthog-cli.exe, which runs"
-                                + " directly.",
+                                + ". Set posthog.cliExecutable to hog.exe, which runs directly.",
                         null);
                 return;
             }
@@ -199,44 +211,40 @@ public class UploadSourcesMojo extends AbstractMojo {
 
         Process process;
         try {
-            // A posthog-cli from before `jvm upload` exits with an error on the unknown
-            // subcommand, which would fail the build even when the upload is optional.
-            String problem = jvmUploadProblem(executable, isWindows);
-            if (problem != null) {
-                skipOrFail(problem, null);
-                return;
-            }
             process = start(executable, args, isWindows);
         } catch (IOException e) {
-            skipOrFail("Could not run posthog-cli (" + executable + ")" + INSTALL_HINT, e);
+            skipOrFail("Could not run hog (" + executable + ")." + installHint, e);
             return;
         }
         int exitCode;
         try {
             exitCode = waitFor(process);
         } catch (IOException e) {
-            deleteStaleMetaProperties();
-            skipOrFail("Could not read the posthog-cli output.", e);
+            skipOrFail("Could not read the hog output.", e);
+            return;
+        }
+        if (exitCode == PostHogCli.EXIT_NEEDS_PERSON) {
+            skipOrFail(
+                    "hog found no PostHog credentials, or needs a person to act first, as its"
+                            + " output above says."
+                            + CREDENTIALS_HINT,
+                    null);
+            return;
+        }
+        if (exitCode == EXIT_USAGE) {
+            // A hog from before JVM source uploads rejects --kind jvm and --meta-out as a usage
+            // error.
+            skipOrFail("hog exited with code " + exitCode + "." + UPDATE_HINT, null);
             return;
         }
         if (exitCode != 0) {
-            // posthog-cli writes the file only after a successful upload, but an id from a failed
-            // run must never ship.
-            deleteStaleMetaProperties();
-            skipOrFail("posthog-cli exited with code " + exitCode + ".", null);
+            skipOrFail("hog exited with code " + exitCode + ".", null);
             return;
         }
 
         File written = new File(classesDirectory(), META_PROPERTIES_FILE);
         if (!written.isFile()) {
-            if (requireUpload) {
-                throw new MojoExecutionException(
-                        "posthog-cli exited successfully but did not write " + written);
-            }
-            // posthog-cli skips the upload when it finds no credentials, and logs why.
-            getLog().warn(
-                    "The PostHog source upload was skipped, so exceptions from this build show no"
-                            + " source code. Set posthog.requireUpload to fail the build instead.");
+            skipOrFail("hog exited successfully but did not write " + written + ".", null);
         }
     }
 
@@ -310,26 +318,19 @@ public class UploadSourcesMojo extends AbstractMojo {
         return false;
     }
 
-    List<String> cliArguments(List<File> roots) {
+    List<String> hogArguments(List<File> roots) {
         List<String> args = new ArrayList<>();
-        // A global option, so it goes before the subcommand.
-        if (dotenvFile != null) {
-            args.add("--dotenv-file");
-            args.add(dotenvFile.getAbsolutePath());
-        }
-        args.add("jvm");
-        args.add("upload");
+        args.add("error-tracking");
+        args.add("process");
         for (File root : roots) {
-            args.add("--source");
             args.add(root.getAbsolutePath());
         }
+        args.add("--kind");
+        args.add("jvm");
         // process-resources has already copied the resources, so the file goes straight into the
         // classes directory that the jar, war and Spring Boot archive are built from.
         args.add("--meta-out");
         args.add(classesDirectory().getAbsolutePath());
-        if (!requireUpload) {
-            args.add("--skip-without-credentials");
-        }
         if (isNotBlank(releaseName)) {
             args.add("--release-name");
             args.add(releaseName);
@@ -338,6 +339,9 @@ public class UploadSourcesMojo extends AbstractMojo {
             args.add("--release-version");
             args.add(releaseVersion);
         }
+        // hog prints JSON when its output is a pipe. Text keeps the build log readable.
+        args.add("-o");
+        args.add("text");
         return args;
     }
 
@@ -507,49 +511,6 @@ public class UploadSourcesMojo extends AbstractMojo {
                         + " no source code. Set posthog.requireUpload to fail the build instead.");
     }
 
-    /**
-     * Why this posthog-cli cannot run {@code jvm upload} with every option the plugin passes, or
-     * null when it can. It asks for the command's help, which needs no credentials and sends
-     * nothing to PostHog.
-     */
-    private String jvmUploadProblem(String executable, boolean isWindows)
-            throws IOException, MojoExecutionException {
-        Process process = start(executable, Arrays.asList("jvm", "upload", "--help"), isWindows);
-        StringBuilder help = new StringBuilder();
-        try (BufferedReader reader =
-                new BufferedReader(
-                        new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                help.append(line).append('\n');
-            }
-            int exitCode = process.waitFor();
-            String output = help.toString();
-            getLog().debug("posthog-cli jvm upload --help exited with " + exitCode + ":\n" + output);
-            if (exitCode == 0 && output.contains("--skip-without-credentials")) {
-                return null;
-            }
-            // How clap rejects a subcommand or an option it does not know.
-            if (exitCode == 0
-                    || output.contains("unrecognized subcommand")
-                    || output.contains("unexpected argument")) {
-                return "posthog-cli (" + executable + ") is too old: it has no jvm upload command"
-                        + UPDATE_HINT;
-            }
-            String firstLine = output.trim().split("\n", 2)[0];
-            return "Could not run posthog-cli ("
-                    + executable
-                    + "): it exited with code "
-                    + exitCode
-                    + (firstLine.isEmpty() ? "" : ": " + firstLine)
-                    + INSTALL_HINT;
-        } catch (InterruptedException e) {
-            process.destroy();
-            Thread.currentThread().interrupt();
-            throw new MojoExecutionException("Interrupted while waiting for posthog-cli", e);
-        }
-    }
-
     private Process start(String executable, List<String> args, boolean isWindows)
             throws IOException {
         List<String> command = PostHogCli.commandLine(executable, args, isWindows);
@@ -557,11 +518,13 @@ public class UploadSourcesMojo extends AbstractMojo {
 
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
         if (project.getBasedir() != null) {
-            // posthog-cli reads the release's git details from the repository of the first source
-            // root, which a standard build keeps inside the same repository as this directory.
+            // hog reads the release's git details and posthog.json from this directory.
             builder.directory(project.getBasedir());
         }
         Map<String, String> environment = builder.environment();
+        if (dotenvFile != null) {
+            environment.put(PostHogCli.DOTENV_FILE_VARIABLE, dotenvFile.getAbsolutePath());
+        }
         String path =
                 PostHogCli.launcherPath(
                         executable,
@@ -581,7 +544,7 @@ public class UploadSourcesMojo extends AbstractMojo {
                         new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                getLog().info("[posthog-cli] " + line);
+                getLog().info("[hog] " + line);
             }
             return process.waitFor();
         } catch (IOException e) {
@@ -590,7 +553,7 @@ public class UploadSourcesMojo extends AbstractMojo {
         } catch (InterruptedException e) {
             process.destroy();
             Thread.currentThread().interrupt();
-            throw new MojoExecutionException("Interrupted while waiting for posthog-cli", e);
+            throw new MojoExecutionException("Interrupted while waiting for hog", e);
         }
     }
 

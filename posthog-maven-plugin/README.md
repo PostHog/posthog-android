@@ -2,13 +2,13 @@
 
 Uploads your application's Java and Kotlin sources to PostHog, so error tracking shows the source code around each frame of the exceptions your app captures.
 
-On each CI build, the `upload-sources` goal runs [`posthog-cli`](https://github.com/PostHog/posthog/tree/master/cli) `jvm upload`. The CLI bundles the sources, uploads them under an id derived from their content, and writes that id and the id of the build's release into `posthog-meta.properties` in the classes directory, so it is packaged with your classes. At startup, [`posthog-server`](../posthog-server) reads the file. It sends the first id on every exception frame, and PostHog looks up the uploaded sources by it. It sends the release id with every exception, and PostHog reports that release.
+On each CI build, the `upload-sources` goal runs [`hog`](https://github.com/PostHog/posthog/tree/master/hog), PostHog's command line, as `hog error-tracking process --kind jvm`. hog bundles the sources, uploads them under an id derived from their content, and writes that id and the id of the build's release into `posthog-meta.properties` in the classes directory, so it is packaged with your classes. At startup, [`posthog-server`](../posthog-server) reads the file. It sends the first id on every exception frame, and PostHog looks up the uploaded sources by it. It sends the release id with every exception, and PostHog reports that release.
 
 A build of unchanged code reuses the existing upload and sends no source files, also in a new release. Changed code gets a new id and a new upload. The goal rewrites or deletes the file on every build, so it always matches the code that was compiled and the release it belongs to.
 
 ## Requirements
 
-- [`posthog-cli`](https://github.com/PostHog/posthog/tree/master/cli) with the `jvm upload` command, installed with `npm install -g @posthog/cli`, `brew install posthog/tap/posthog-cli`, or the install script.
+- [`hog`](https://github.com/PostHog/posthog/tree/master/hog) in a release that uploads JVM sources. Install it with `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, `brew install posthog/tap/hog` or `npm install -g hog`, or on Windows with `irm https://releases.posthog.com/hog/install.ps1 | iex`. Update an older hog with `hog upgrade`.
 - `posthog-server` with `posthog-meta.properties` support, and no `releaseIdentifier` set in code (an explicit value wins over the file).
 - A personal API key with error tracking write access, for the upload.
 
@@ -35,23 +35,23 @@ A build of unchanged code reuses the existing upload and sends no source files, 
 
 The goal binds to the `process-classes` phase. It runs after compilation, so the upload includes the sources that annotation processors such as MapStruct generate, and `mvn package` uploads before it packages. A command that stops before that phase uploads nothing: run `mvn package jib:build` or `mvn process-classes jib:build`, not `mvn compile jib:build`.
 
-`posthog-cli` reads sources as UTF-8. When `project.build.sourceEncoding` or the compiler's `encoding` names another encoding, the plugin uploads UTF-8 copies of the Java sources from `target/posthog/utf8-sources`.
+hog reads sources as UTF-8, and skips a file that isn't UTF-8 with a warning. When `project.build.sourceEncoding` or the compiler's `encoding` names another encoding, the plugin uploads UTF-8 copies of the Java sources from `target/posthog/utf8-sources`.
 
 ### Releases
 
-Each build belongs to a release, and its exceptions are attributed to it. The release name defaults to the artifact id, and the version defaults to the current git commit: `posthog-cli` reads it from the repository, or from the CI environment on GitHub Actions. So every deployed commit is its own release, even when the project version stays at `0.0.1-SNAPSHOT`. A build with no git commit, such as a Docker build that copies only the sources, has no release unless you set `releaseVersion`. Its exceptions still show source code.
+Each build belongs to a release, and its exceptions are attributed to it. The release name defaults to the artifact id, and the version defaults to the current git commit: hog reads it from the repository, or from the CI environment on GitHub Actions. So every deployed commit is its own release, even when the project version stays at `0.0.1-SNAPSHOT`. A build with no git commit, such as a Docker build that copies only the sources, has no release unless you set `releaseVersion`. Its exceptions still show source code.
 
 Every build that uploads creates its release, also a build of a pull request. To keep your releases to what you deploy, pass `-Dposthog.skip=true` in CI jobs that don't deploy.
 
 ### Credentials
 
-`posthog-cli` reads them from the environment, from a dotenv file, or from `posthog-cli login`:
+hog reads them from the environment, from a dotenv file, from the CI job's OIDC token, or from `hog auth login`. See [hog's credentials](https://github.com/PostHog/posthog/tree/master/hog#credentials) for the OIDC setup, which needs no stored key.
 
-- `POSTHOG_CLI_HOST`: your PostHog app host, for example `https://us.posthog.com`
-- `POSTHOG_CLI_PROJECT_ID`: your project id
-- `POSTHOG_CLI_API_KEY`: a personal API key with error tracking write access
+- `HOG_HOST`: your PostHog app host, for example `https://us.posthog.com`
+- `HOG_PROJECT_ID`: your project id
+- `HOG_PERSONAL_API_KEY`: a personal API key with error tracking write access
 
-To use a dotenv file, set `<dotenvFile>.env</dotenvFile>` or pass `-Dposthog.dotenvFile=.env`.
+To use a dotenv file, set `<dotenvFile>.env</dotenvFile>` or pass `-Dposthog.dotenvFile=.env`. The plugin passes it to hog as `HOG_DOTENV_FILE`.
 
 ### When it uploads
 
@@ -67,7 +67,7 @@ In a multi-module build, a module that another module of the build depends on is
 </configuration>
 ```
 
-When the upload can't run, the plugin warns and the build continues. That happens when `posthog-cli` is missing or too old to have `jvm upload`, the credentials are missing, or the upload fails, for example because PostHog can't be reached. That build ships no id, so its exceptions show no source code. Every build also deletes the `posthog-meta.properties` an earlier build left behind, so the app never reports an id that belongs to other code.
+When the upload can't run, the plugin warns and the build continues. That happens when hog is missing or too old to upload JVM sources, the credentials are missing, or the upload fails, for example because PostHog can't be reached. That build ships no id, so its exceptions show no source code. Every build also deletes the `posthog-meta.properties` an earlier build left behind, and hog writes a new one only after a successful upload, so the app never reports an id that belongs to other code.
 
 ### Requiring the upload
 
@@ -81,14 +81,14 @@ Set it in the application module, not in a parent POM that library modules share
 |---|---|---|---|
 | `skip` | `posthog.skip` | `false` | Skip the upload. |
 | `requireUpload` | `posthog.requireUpload` | `false` | Upload from every build, also outside CI and in library modules, and fail the build when the upload can't run. |
-| `cliExecutable` | `posthog.cliExecutable` | found automatically | Path to `posthog-cli`, relative to the project directory. Without it, the plugin checks `~/.posthog/posthog-cli`, then `PATH`, then Homebrew, `~/.cargo/bin`, `~/.local/bin` and nvm. On Windows, it runs `posthog-cli.exe` from `PATH`, or the binary of the npm package behind `posthog-cli.cmd`. |
-| `dotenvFile` | `posthog.dotenvFile` | none | A dotenv file `posthog-cli` reads credentials from. |
+| `cliExecutable` | `posthog.cliExecutable` | found automatically | Path to `hog`, relative to the project directory. Without it, the plugin checks `PATH`, then `~/.local/bin`, nvm, `/usr/local/bin` and `/opt/homebrew/bin`, then `node_modules/.bin` in the project directory and its parent, as the PostHog Android Gradle plugin does. On Windows, it checks `PATH` as cmd does, then `~/.local/bin/hog.exe`, and runs the binary of the npm package behind `hog.cmd`. |
+| `dotenvFile` | `posthog.dotenvFile` | none | A dotenv file hog reads credentials from. |
 | `releaseName` | `posthog.releaseName` | `${project.artifactId}` | The release the build belongs to. |
 | `releaseVersion` | `posthog.releaseVersion` | the git commit | The version of that release. Set it to `${project.version}` if you bump the project version on every release. |
 | `sourceRoots` | none | the project's compile source roots, plus the `<sourceDirs>` of `kotlin-maven-plugin` | The directories to upload. Setting it replaces the default. |
 | `additionalSourceRoots` | none | none | More directories to upload with `sourceRoots`, such as those of other modules. |
 
-The plugin uploads only `.java` and `.kt` files from these directories.
+hog uploads only `.java` and `.kt` files from these directories. It keys each file by the package it declares, and skips hidden folders, `node_modules`, test source sets such as `src/test`, `build`, `target` and `out` folders next to a build file or `src` folder, and files over 1 MiB.
 
 ## What it doesn't cover yet
 

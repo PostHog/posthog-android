@@ -3,80 +3,183 @@ package com.posthog.maven;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
-/** Finds posthog-cli and builds the command line that runs it. */
+/**
+ * Finds hog, PostHog's command line, and builds the command line that runs it. It looks for hog in
+ * the same places and order as the PostHog Android Gradle plugin.
+ */
 final class PostHogCli {
-    static final String DEFAULT_EXECUTABLE = "posthog-cli";
+    static final String EXECUTABLE = "hog";
+
+    static final String DOTENV_FILE_VARIABLE = "HOG_DOTENV_FILE";
+
+    /** hog's exit code when a person has to act first, such as logging in. */
+    static final int EXIT_NEEDS_PERSON = 3;
 
     private static final String CMD_UNSAFE_CHARACTERS = "&|<>^%!\"\r\n";
+    private static final String WINDOWS_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD";
+    private static final List<String> NPM_PLATFORM_PACKAGES =
+            Arrays.asList("@posthog/hog-windows-x64", "@posthog/hog-windows-arm64");
 
     private PostHogCli() {}
 
     /**
-     * Returns the posthog-cli to run, or null when none is installed. A configured path is used
-     * verbatim. On Windows, an npm shim counts only when the native binary it starts is found.
-     * Otherwise this checks {@code ~/.posthog/posthog-cli} first, the override location PostHog's
-     * Xcode build script also checks first, then PATH, then the common install locations
-     * (Homebrew, the installer script's {@code ~/.cargo/bin}, nvm) that a build launched from an
-     * IDE may not have on PATH.
+     * Returns the hog to run, or null when none is installed. A configured value other than a bare
+     * {@code hog} is used verbatim.
+     *
+     * <p>Outside Windows, this checks PATH, then where the install script, npm under nvm and
+     * Homebrew put hog, which a build launched from an IDE may not have on PATH, and last the npm
+     * launcher in {@code node_modules/.bin} of {@code workingDirectory} or its parent, when node is
+     * installed to run it. On Windows, it checks PATH as cmd does, then where the install script
+     * puts {@code hog.exe}.
+     *
+     * <p>{@code installLocations} and {@code nodeLocations} replace the default locations when they
+     * are not null.
      */
     static String resolve(
-            String configured, Map<String, String> environment, File home, boolean isWindows) {
+            String configured,
+            Map<String, String> environment,
+            File home,
+            File workingDirectory,
+            boolean isWindows,
+            List<File> installLocations,
+            List<File> nodeLocations) {
         if (configured != null && !configured.trim().isEmpty()) {
-            return configured.trim();
+            String trimmed = configured.trim();
+            if (!trimmed.equals(EXECUTABLE)) {
+                return trimmed;
+            }
         }
 
         if (isWindows) {
-            File exe = findOnPath(DEFAULT_EXECUTABLE + ".exe", environment, true);
-            if (exe != null) {
-                return exe.getAbsolutePath();
+            String onPath = findOnWindowsPath(environment);
+            if (onPath != null) {
+                return onPath;
             }
-            File shim = findOnPath(DEFAULT_EXECUTABLE + ".cmd", environment, true);
-            if (shim == null) {
-                return null;
-            }
-            // The npm shim only starts the native binary that the package installed. Running that
-            // binary directly keeps the arguments away from cmd, which would run a `&` in a path
-            // or a release version as a second command. Without the binary there is nothing to
-            // run: cmd would look up a bare name in the project directory before PATH, and could
-            // run a posthog-cli there instead of the installed one.
-            File npmExe = npmInstalledExe(shim);
-            return npmExe != null ? npmExe.getAbsolutePath() : null;
+            List<File> locations =
+                    installLocations != null ? installLocations : windowsInstallLocations(home);
+            File installed = firstRunnable(locations, true);
+            return installed != null ? installed.getAbsolutePath() : null;
         }
 
-        File installed = new File(home, ".posthog/" + DEFAULT_EXECUTABLE);
-        if (isRunnable(installed)) {
-            return installed.getAbsolutePath();
-        }
-
-        File onPath = findOnPath(DEFAULT_EXECUTABLE, environment, false);
+        File onPath = findOnPath(EXECUTABLE, environment, false);
         if (onPath != null) {
             return onPath.getAbsolutePath();
         }
 
-        List<File> knownLocations =
-                new ArrayList<>(
-                        Arrays.asList(
-                                new File("/opt/homebrew/bin/" + DEFAULT_EXECUTABLE),
-                                new File("/usr/local/bin/" + DEFAULT_EXECUTABLE),
-                                new File(home, ".cargo/bin/" + DEFAULT_EXECUTABLE),
-                                new File(home, ".local/bin/" + DEFAULT_EXECUTABLE)));
-        knownLocations.addAll(nvmBinaries(home, DEFAULT_EXECUTABLE));
-        for (File candidate : knownLocations) {
-            if (isRunnable(candidate)) {
-                return candidate.getAbsolutePath();
-            }
+        List<File> locations =
+                installLocations != null ? installLocations : unixInstallLocations(home);
+        File installed = firstRunnable(locations, false);
+        if (installed != null) {
+            return installed.getAbsolutePath();
         }
 
+        List<File> projectDirectories = new ArrayList<>();
+        if (workingDirectory != null) {
+            projectDirectories.add(workingDirectory);
+            if (workingDirectory.getParentFile() != null) {
+                projectDirectories.add(workingDirectory.getParentFile());
+            }
+        }
+        for (File directory : projectDirectories) {
+            File launcher = new File(directory, "node_modules/.bin/" + EXECUTABLE);
+            if (isRunnable(launcher, false)
+                    && resolveNode(environment, home, false, nodeLocations) != null) {
+                return launcher.getAbsolutePath();
+            }
+        }
         return null;
     }
 
     /**
-     * On Windows a bare name may be the npm posthog-cli.cmd shim, which only cmd can find and run.
-     * An .exe runs directly, which also keeps cmd from mangling a quoted path with spaces.
+     * Finds hog the way cmd does, trying each PATHEXT extension in each PATH folder. A native
+     * {@code hog.exe} runs directly. Any other hit, such as the npm {@code hog.cmd} shim, gives way
+     * to the {@code hog.exe} of the npm platform package next to it, so the arguments never pass
+     * through cmd. Without one, the shim runs through cmd.
+     */
+    private static String findOnWindowsPath(Map<String, String> environment) {
+        String path = variable(environment, "PATH", true);
+        if (path == null) {
+            return null;
+        }
+        String pathExt = variable(environment, "PATHEXT", true);
+        List<String> extensions = new ArrayList<>();
+        for (String extension : (pathExt != null ? pathExt : WINDOWS_DEFAULT_PATHEXT).split(";")) {
+            if (!extension.trim().isEmpty()) {
+                extensions.add(extension.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+
+        for (String directory : pathEntries(path, true)) {
+            for (String extension : extensions) {
+                File launcher = new File(directory, EXECUTABLE + extension);
+                if (!isRunnable(launcher, true)) {
+                    continue;
+                }
+                if (extension.equals(".exe")) {
+                    return launcher.getAbsolutePath();
+                }
+                File npmExe = npmInstalledExe(launcher);
+                return npmExe != null ? npmExe.getAbsolutePath() : launcher.getAbsolutePath();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The {@code hog.exe} of the npm platform package that the {@code hog.cmd} shim starts, which
+     * has {@code hog-worker.exe} next to it. A global install puts the shim in the npm prefix, next
+     * to {@code node_modules}. A project install puts it in {@code node_modules/.bin}. The platform
+     * package sits next to the {@code hog} package, or inside it.
+     */
+    static File npmInstalledExe(File shim) {
+        File shimDirectory = shim.getAbsoluteFile().getParentFile();
+        List<File> nodeModules = new ArrayList<>();
+        nodeModules.add(new File(shimDirectory, "node_modules"));
+        if (shimDirectory.getParentFile() != null) {
+            nodeModules.add(shimDirectory.getParentFile());
+        }
+
+        for (File modules : nodeModules) {
+            for (String platformPackage : NPM_PLATFORM_PACKAGES) {
+                String binary = platformPackage + "/bin/" + EXECUTABLE + ".exe";
+                for (File candidate :
+                        Arrays.asList(
+                                new File(modules, binary),
+                                new File(modules, EXECUTABLE + "/node_modules/" + binary))) {
+                    if (candidate.isFile()) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    // install.ps1 puts hog.exe here and adds the folder to the user PATH, which a build started
+    // before the install does not see.
+    private static List<File> windowsInstallLocations(File home) {
+        return Collections.singletonList(new File(home, ".local/bin/" + EXECUTABLE + ".exe"));
+    }
+
+    private static List<File> unixInstallLocations(File home) {
+        List<File> locations = new ArrayList<>();
+        locations.add(new File(home, ".local/bin/" + EXECUTABLE));
+        locations.addAll(nvmBinaries(home, EXECUTABLE));
+        locations.add(new File("/usr/local/bin/" + EXECUTABLE));
+        locations.add(new File("/opt/homebrew/bin/" + EXECUTABLE));
+        return locations;
+    }
+
+    /**
+     * On Windows a path that is not an .exe is a launcher such as the npm {@code hog.cmd} shim,
+     * which only cmd can run. An .exe runs directly, which also keeps cmd from mangling a quoted
+     * path with spaces.
      */
     static List<String> commandLine(String executable, List<String> args, boolean isWindows) {
         List<String> command = new ArrayList<>();
@@ -90,7 +193,7 @@ final class PostHogCli {
     }
 
     static boolean runsThroughCmd(String executable, boolean isWindows) {
-        return isWindows && !executable.toLowerCase().endsWith(".exe");
+        return isWindows && !executable.toLowerCase(Locale.ROOT).endsWith(".exe");
     }
 
     /**
@@ -129,10 +232,10 @@ final class PostHogCli {
     }
 
     /**
-     * The PATH for the CLI process, with the CLI's directory and node's directory first when PATH
-     * lacks them. An npm install of posthog-cli is a {@code #!/usr/bin/env node} launcher, and a
-     * build started from an IDE may have neither the launcher's directory nor node on its PATH.
-     * Returns null when the PATH needs no change.
+     * The PATH for the hog process, with hog's directory and node's directory first when PATH lacks
+     * them. An npm install of hog is a {@code #!/usr/bin/env node} launcher, and a build started
+     * from an IDE may have neither the launcher's directory nor node on its PATH. Returns null when
+     * the PATH needs no change.
      */
     static String launcherPath(
             String executable,
@@ -140,7 +243,7 @@ final class PostHogCli {
             File home,
             boolean isWindows,
             List<File> knownNodeLocations) {
-        String path = pathValue(environment, isWindows);
+        String path = variable(environment, "PATH", isWindows);
         List<String> onPath =
                 path == null ? new ArrayList<>() : Arrays.asList(path.split(File.pathSeparator));
         List<String> missing = new ArrayList<>();
@@ -156,6 +259,7 @@ final class PostHogCli {
         if (missing.isEmpty()) {
             return null;
         }
+
         List<String> entries = new ArrayList<>(new LinkedHashSet<>(missing));
         if (path != null && !path.isEmpty()) {
             entries.add(path);
@@ -173,45 +277,20 @@ final class PostHogCli {
         if (onPath != null || isWindows) {
             return onPath;
         }
+
         List<File> candidates = knownLocations;
         if (candidates == null) {
             candidates = new ArrayList<>(nvmBinaries(home, "node"));
-            candidates.add(new File("/opt/homebrew/bin/node"));
             candidates.add(new File("/usr/local/bin/node"));
+            candidates.add(new File("/opt/homebrew/bin/node"));
             candidates.add(new File(home, ".local/bin/node"));
         }
-        for (File candidate : candidates) {
-            if (isRunnable(candidate)) {
-                return candidate.getAbsoluteFile();
-            }
-        }
-        return null;
-    }
-
-    /**
-     * The native binary of the npm package, which npm installs into
-     * {@code node_modules/@posthog/cli/node_modules/.bin_real}. A global install puts the shim in
-     * the npm prefix, next to {@code node_modules}. A project install puts it in {@code
-     * node_modules/.bin}.
-     */
-    static File npmInstalledExe(File shim) {
-        File shimDirectory = shim.getAbsoluteFile().getParentFile();
-        String binary = "@posthog/cli/node_modules/.bin_real/" + DEFAULT_EXECUTABLE + ".exe";
-        List<File> candidates = new ArrayList<>();
-        candidates.add(new File(shimDirectory, "node_modules/" + binary));
-        if (shimDirectory.getParentFile() != null) {
-            candidates.add(new File(shimDirectory.getParentFile(), binary));
-        }
-        for (File candidate : candidates) {
-            if (candidate.isFile()) {
-                return candidate;
-            }
-        }
-        return null;
+        File node = firstRunnable(candidates, false);
+        return node != null ? node.getAbsoluteFile() : null;
     }
 
     static boolean isWindows() {
-        return System.getProperty("os.name", "").toLowerCase().contains("win");
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     }
 
     /** The PATH key of {@code environment}. Windows spells it Path, and is case-insensitive. */
@@ -224,39 +303,60 @@ final class PostHogCli {
         return "PATH";
     }
 
-    private static String pathValue(Map<String, String> environment, boolean isWindows) {
-        return environment.get(pathKey(environment, isWindows));
+    // Windows variable names are case-insensitive, and Java keeps whichever case the system used.
+    private static String variable(Map<String, String> environment, String name, boolean isWindows) {
+        for (Map.Entry<String, String> entry : environment.entrySet()) {
+            if (isWindows ? entry.getKey().equalsIgnoreCase(name) : entry.getKey().equals(name)) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 
-    private static File findOnPath(String name, Map<String, String> environment, boolean isWindows) {
-        String path = pathValue(environment, isWindows);
-        if (path == null) {
-            return null;
-        }
+    private static List<String> pathEntries(String path, boolean isWindows) {
+        List<String> entries = new ArrayList<>();
         for (String dir : path.split(File.pathSeparator)) {
             // Windows allows a quoted PATH entry, such as "C:\Program Files\nodejs".
             if (isWindows && dir.length() >= 2 && dir.startsWith("\"") && dir.endsWith("\"")) {
                 dir = dir.substring(1, dir.length() - 1);
             }
-            if (dir.isEmpty()) {
-                continue;
+            if (!dir.isEmpty()) {
+                entries.add(dir);
             }
+        }
+        return entries;
+    }
+
+    private static File findOnPath(String name, Map<String, String> environment, boolean isWindows) {
+        String path = variable(environment, "PATH", isWindows);
+        if (path == null) {
+            return null;
+        }
+        for (String dir : pathEntries(path, isWindows)) {
             File candidate = new File(dir, name);
-            if (isRunnable(candidate)) {
+            if (isRunnable(candidate, isWindows)) {
                 return candidate;
             }
         }
         return null;
     }
 
-    private static boolean isRunnable(File file) {
-        return file.isFile() && file.canExecute();
+    private static File firstRunnable(List<File> candidates, boolean isWindows) {
+        for (File candidate : candidates) {
+            if (isRunnable(candidate, isWindows)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isRunnable(File file, boolean isWindows) {
+        return file.isFile() && (isWindows || file.canExecute());
     }
 
     /**
      * {@code bin/<name>} of each node version that nvm installed, in {@code ~/.nvm} and in
-     * Homebrew's nvm, newest version first. npm installs global packages such as posthog-cli
-     * there too.
+     * Homebrew's nvm, newest version first. npm installs global packages such as hog there too.
      */
     static List<File> nvmBinaries(File home, String name) {
         List<File> roots = new ArrayList<>();
@@ -267,6 +367,7 @@ final class PostHogCli {
                 roots.add(new File(cellar, "versions/node"));
             }
         }
+
         List<File> binaries = new ArrayList<>();
         for (File root : roots) {
             File[] versions = root.listFiles();
