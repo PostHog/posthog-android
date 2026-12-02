@@ -366,6 +366,58 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
+    public void posthogCliNeverRunsTheUpload() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        File posthogCli =
+                executable(
+                        new File(temp.getRoot(), "bin/posthog-cli"),
+                        fakeHogScript(0, true, "posthog-cli 0.18.10"));
+        mojo.hogExecutable = posthogCli.getAbsolutePath();
+
+        mojo.execute();
+
+        assertFalse(argsFile.exists());
+        assertFalse(metaProperties().exists());
+
+        String message = requiredUploadFailure().getMessage();
+        assertTrue(message, message.contains("posthog-cli can't upload JVM sources. Install hog"));
+        assertFalse(argsFile.exists());
+    }
+
+    @Test
+    public void aHogOlderThanTheMinimumNeverRunsTheUpload() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        File oldHog = executable(new File(temp.getRoot(), "old/hog"), fakeHogScript(0, true, "1.0.1"));
+        mojo.hogExecutable = oldHog.getAbsolutePath();
+
+        mojo.execute();
+
+        assertFalse(argsFile.exists());
+        assertFalse(metaProperties().exists());
+
+        String message = requiredUploadFailure().getMessage();
+        assertTrue(message, message.contains("hog 1.0.1 is too old to upload JVM sources"));
+        assertTrue(message, message.contains("hog upgrade"));
+        assertFalse(argsFile.exists());
+    }
+
+    @Test
+    public void versionsAreComparedNumericallyWithoutTheirPrereleaseSuffix() {
+        for (String newEnough :
+                Arrays.asList(Hog.MIN_HOG_VERSION, "1.1.1", "1.10.0", "2.0.0-rc.1", "hog 1.1.0")) {
+            assertEquals(newEnough, null, Hog.versionProblem(newEnough));
+        }
+
+        for (String tooOld : Arrays.asList("1.0.9", "0.99.0", "1.1", "garbage", "")) {
+            String problem = Hog.versionProblem(tooOld);
+            assertNotNull(tooOld, problem);
+            assertTrue(problem, problem.contains("Run `hog upgrade` to get " + Hog.MIN_HOG_VERSION));
+        }
+    }
+
+    @Test
     public void aUsageErrorPointsAtHogUpgrade() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
@@ -580,9 +632,9 @@ public class UploadSourcesMojoTest {
     }
 
     /**
-     * A shell script standing in for hog. It records its arguments one per line and
-     * HOG_DOTENV_FILE, writes posthog-meta.properties into the --meta-out directory when asked to,
-     * and exits with the given code.
+     * A shell script standing in for hog. It answers --version with {@code version}. Otherwise it
+     * records its arguments one per line and HOG_DOTENV_FILE, writes posthog-meta.properties into
+     * the --meta-out directory when asked to, and exits with the given code.
      */
     private File fakeHog(int exitCode, boolean writeMetaProperties) throws IOException {
         return executable(
@@ -591,7 +643,14 @@ public class UploadSourcesMojoTest {
     }
 
     private String fakeHogScript(int exitCode, boolean writeMetaProperties) {
+        return fakeHogScript(exitCode, writeMetaProperties, Hog.MIN_HOG_VERSION);
+    }
+
+    private String fakeHogScript(int exitCode, boolean writeMetaProperties, String version) {
         return "#!/bin/sh\n"
+                        + "if [ \"$1\" = '--version' ]; then echo '"
+                        + version
+                        + "'; exit 0; fi\n"
                         + "printf '%s\\n' \"$@\" > '"
                         + argsFile.getAbsolutePath()
                         + "'\n"

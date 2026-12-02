@@ -13,6 +13,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.execution.ProjectDependencyGraph;
 import org.apache.maven.model.Plugin;
@@ -47,11 +48,11 @@ public class UploadSourcesMojo extends AbstractMojo {
     private static final String COMPILER_PLUGIN = "org.apache.maven.plugins:maven-compiler-plugin";
 
     private static final String UNIX_INSTALL_HINT =
-            " Install hog (curl -fsSL https://releases.posthog.com/hog/install.sh | sh, brew install"
-                    + " posthog/tap/hog, or npm install -g hog) or set posthog.hogExecutable.";
+            " Install hog: curl -fsSL https://releases.posthog.com/hog/install.sh | sh, brew install"
+                    + " posthog/tap/hog, or npm install -g hog. Or set posthog.hogExecutable.";
     private static final String WINDOWS_INSTALL_HINT =
-            " Install hog (irm https://releases.posthog.com/hog/install.ps1 | iex, or npm install -g"
-                    + " hog) or set posthog.hogExecutable.";
+            " Install hog: irm https://releases.posthog.com/hog/install.ps1 | iex, or npm install -g"
+                    + " hog. Or set posthog.hogExecutable.";
 
     @Parameter(defaultValue = "${project}", readonly = true, required = true)
     MavenProject project;
@@ -169,6 +170,18 @@ public class UploadSourcesMojo extends AbstractMojo {
             return;
         }
 
+        String versionProblem;
+        try {
+            versionProblem = versionProblem(executable, isWindows, installHint);
+        } catch (IOException e) {
+            skipOrFail("Could not run hog (" + executable + ")." + installHint, e);
+            return;
+        }
+        if (versionProblem != null) {
+            skipOrFail(versionProblem);
+            return;
+        }
+
         roots = utf8Roots(roots);
         List<String> args = hogArguments(roots);
         if (Hog.runsThroughCmd(executable, isWindows)) {
@@ -199,7 +212,7 @@ public class UploadSourcesMojo extends AbstractMojo {
         }
         int exitCode;
         try {
-            exitCode = waitFor(process);
+            exitCode = waitFor(process, line -> getLog().info("[hog] " + line));
         } catch (IOException e) {
             skipOrFail("Could not read the hog output.", e);
             return;
@@ -521,13 +534,41 @@ public class UploadSourcesMojo extends AbstractMojo {
         return builder.start();
     }
 
-    private int waitFor(Process process) throws IOException, MojoExecutionException {
+    /**
+     * Why this executable can't upload JVM sources, or null when it is a new enough hog. It runs
+     * {@code --version}, which needs no credentials and sends nothing to PostHog.
+     */
+    private String versionProblem(String executable, boolean isWindows, String installHint)
+            throws IOException, MojoExecutionException {
+        List<String> output = new ArrayList<>();
+        int exitCode =
+                waitFor(start(executable, Collections.singletonList("--version"), isWindows), output::add);
+        String firstLine = output.isEmpty() ? "" : output.get(0).trim();
+        getLog().debug(executable + " --version exited with " + exitCode + ": " + firstLine);
+
+        if (firstLine.startsWith("posthog-cli")) {
+            return "posthog-cli can't upload JVM sources." + installHint;
+        }
+        if (exitCode != 0) {
+            return "Could not run hog ("
+                    + executable
+                    + "): --version exited with code "
+                    + exitCode
+                    + (firstLine.isEmpty() ? "" : ": " + firstLine)
+                    + "."
+                    + installHint;
+        }
+        return Hog.versionProblem(firstLine);
+    }
+
+    private int waitFor(Process process, Consumer<String> onLine)
+            throws IOException, MojoExecutionException {
         try (BufferedReader reader =
                 new BufferedReader(
                         new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                getLog().info("[hog] " + line);
+                onLine.accept(line);
             }
             return process.waitFor();
         } catch (IOException e) {

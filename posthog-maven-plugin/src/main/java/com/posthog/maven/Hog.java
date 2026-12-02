@@ -8,6 +8,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Finds hog, PostHog's command line, and builds the command line that runs it. It looks for hog in
@@ -17,6 +19,11 @@ final class Hog {
     static final String EXECUTABLE = "hog";
 
     static final String DOTENV_FILE_VARIABLE = "HOG_DOTENV_FILE";
+
+    // The first hog release with `hog error-tracking bundle`.
+    static final String MIN_HOG_VERSION = "1.1.0";
+
+    private static final Pattern VERSION = Pattern.compile("^(?:hog )?v?(\\d+)\\.(\\d+)\\.(\\d+)");
 
     static final int EXIT_USAGE = 2;
     /** hog's exit code when a person has to act first, such as logging in. */
@@ -295,6 +302,31 @@ final class Hog {
 
     static boolean isWindows() {
         return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    }
+
+    /**
+     * Why the hog that printed {@code version} for {@code --version} is too old to upload JVM
+     * sources, or null when it is {@link #MIN_HOG_VERSION} or newer. A prerelease suffix is
+     * ignored, and a line that holds no version counts as too old.
+     */
+    static String versionProblem(String version) {
+        List<Long> found = versionNumbers(version);
+        if (found != null && compareVersions(found, versionNumbers(MIN_HOG_VERSION)) >= 0) {
+            return null;
+        }
+        return "hog "
+                + (version.isEmpty() ? "with no version" : version)
+                + " is too old to upload JVM sources. Run `hog upgrade` to get "
+                + MIN_HOG_VERSION
+                + " or newer.";
+    }
+
+    private static List<Long> versionNumbers(String version) {
+        Matcher matcher = VERSION.matcher(version.trim());
+        if (!matcher.find()) {
+            return null;
+        }
+        return versionParts(matcher.group(1) + "." + matcher.group(2) + "." + matcher.group(3));
     }
 
     static boolean isBlank(String value) {
