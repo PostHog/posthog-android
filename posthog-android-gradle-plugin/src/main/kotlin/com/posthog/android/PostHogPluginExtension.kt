@@ -25,8 +25,8 @@ public abstract class PostHogPluginExtension {
 
     /**
      * Also bundle the project source files referenced by the debug info into
-     * the native symbol upload (`posthog-cli symbol-sets upload
-     * --include-source`), so resolved crash frames show source context.
+     * the native symbol upload (`--include-source`), so resolved crash frames
+     * show source context.
      *
      * Off by default: source bundles grow the upload and ship your source
      * code to PostHog. Only takes effect together with [uploadNativeSymbols]

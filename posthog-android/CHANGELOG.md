@@ -1,5 +1,39 @@
 ## Next
 
+## 4.2.3
+
+### Patch Changes
+
+- faf1657: Fix flags from a `/flags` response being lost from memory and from the cache when session replay has a linked flag, on the first load and after `reset()`.
+
+## 4.2.2
+
+### Patch Changes
+
+- da56822: Compress request bodies and the React Native plugin's capture requests with the same internal gzip code. Requests are unchanged.
+
+## 4.2.1
+
+### Patch Changes
+
+- be8762d: Expose the SDK's gzip helper to the PostHog React Native plugin as `@PostHogInternal`, so React Native capture requests are compressed with the same code.
+
+## 4.2.0
+
+### Minor Changes
+
+- 7b59d91: Session replay now also masks all text and all images when the project setting in remote config turns them on (sessionRecording.masking.mobile.maskAllText and maskAllImages). The app config can still mask more; the project setting never turns masking off. Flutter apps get this once posthog-flutter reads the resolved masking flags.
+
+## 4.1.0
+
+### Minor Changes
+
+- ae859cb: Support session replay v2 trigger groups from remote config
+  
+  Session replay sampling now handles negative hashes like posthog-js, so a session gets the same sampling decision on mobile and web
+  
+  Session replay event triggers now match the event after the `beforeSend` hooks, like posthog-ios and posthog-js: an event a hook drops no longer starts recording, and a renamed event matches under its new name
+
 ## 4.0.3
 
 ### Patch Changes

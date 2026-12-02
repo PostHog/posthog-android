@@ -17,6 +17,7 @@ import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.work.DisableCachingByDefault
+import java.io.File
 
 @DisableCachingByDefault(because = "Uploads should not be cached")
 public abstract class PostHogUploadProguardMappingsTask : PostHogCliExecTask() {
@@ -32,8 +33,8 @@ public abstract class PostHogUploadProguardMappingsTask : PostHogCliExecTask() {
         // https://docs.gradle.org/current/userguide/incremental_build.html#sec:custom_up_to_date_logic
         outputs.upToDateWhen { true }
 
-        // Off unless a build opts in. posthog-cli then fails a content mismatch,
-        // which is the CLI default.
+        // Off unless a build opts in. The CLI then fails a content mismatch,
+        // which is its default.
         skipOnConflict.convention(false)
         force.convention(false)
     }
@@ -64,22 +65,20 @@ public abstract class PostHogUploadProguardMappingsTask : PostHogCliExecTask() {
     public abstract val releaseMode: Property<String>
 
     /**
-     * Passes `--skip-on-conflict` to `posthog-cli exp proguard upload` when
-     * set. An existing symbol set with the same map id but different content
-     * is left unchanged and the upload succeeds. Off by default, which fails
-     * that upload.
+     * Passes `--skip-on-conflict` to the upload when set. An existing symbol
+     * set with the same map id but different content is left unchanged and the
+     * upload succeeds. Off by default, which fails that upload.
      *
-     * Mutually exclusive with [force]. Requires posthog-cli >= 0.7.12.
+     * Mutually exclusive with [force]. Requires hog, or posthog-cli >= 0.7.12.
      */
     @get:Input
     public abstract val skipOnConflict: Property<Boolean>
 
     /**
-     * Passes `--force` to `posthog-cli exp proguard upload` when set, so an
-     * existing symbol set whose content has changed is overwritten. Off by
-     * default, which fails that upload.
+     * Passes `--force` to the upload when set, so an existing symbol set whose
+     * content has changed is overwritten. Off by default, which fails that upload.
      *
-     * Mutually exclusive with [skipOnConflict]. Requires posthog-cli >= 0.7.12.
+     * Mutually exclusive with [skipOnConflict]. Requires hog, or posthog-cli >= 0.7.12.
      */
     @get:Input
     public abstract val force: Property<Boolean>
@@ -117,33 +116,40 @@ public abstract class PostHogUploadProguardMappingsTask : PostHogCliExecTask() {
         // the release that carries PostHog/posthog#92401 reads POSTHOG_RELEASE_MODE on `proguard
         // upload`, and an Exec task inherits the daemon environment, so a value set for another
         // tool would leave the mapping release-independent on those versions. Pin it. Older and
-        // newer CLIs ignore the variable, so the pin can go once that range has aged out.
+        // newer CLIs ignore the variable, and hog reads only HOG_RELEASE_MODE, which applies to
+        // JavaScript alone, so the pin can go once that range has aged out.
         environment("POSTHOG_RELEASE_MODE", "symbol-set")
         super.exec()
     }
 
     override fun getArguments(args: MutableList<String>) {
-        val uuid = readMapIdFromFile(mapIdFile.get().asFile)
+        args.addAll(listOf("exp", "proguard", "upload", "--path", mappingFile().toString(), "--map-id", mapId()))
+        addReleaseAndConflictArguments(args)
+    }
+
+    override fun getHogArguments(args: MutableList<String>) {
+        // --kind reads the file as a mapping, as posthog-cli's proguard command did, instead of detecting its type.
+        args.addAll(
+            listOf("error-tracking", "upload", mappingFile().toString(), "--kind", "proguard", "--map-id", mapId()),
+        )
+        addReleaseAndConflictArguments(args)
+    }
+
+    private fun mapId(): String = readMapIdFromFile(mapIdFile.get().asFile)
+
+    private fun mappingFile(): File {
         val firstExistingFile = mappingsFiles.get().files.firstOrNull { it.exists() }
+        if (firstExistingFile != null) {
+            return firstExistingFile
+        }
+        logger.warn(
+            "None of the provided mappingFiles was found on disk. " +
+                "Upload is most likely going to be skipped",
+        )
+        return mappingsFiles.get().files.first()
+    }
 
-        val mappingFile =
-            if (firstExistingFile == null) {
-                logger.warn(
-                    "None of the provided mappingFiles was found on disk. " +
-                        "Upload is most likely going to be skipped",
-                )
-                mappingsFiles.get().files.first()
-            } else {
-                firstExistingFile
-            }
-
-        args.add("exp")
-        args.add("proguard")
-        args.add("upload")
-        args.add("--path")
-        args.add(mappingFile.toString())
-        args.add("--map-id")
-        args.add(uuid)
+    private fun addReleaseAndConflictArguments(args: MutableList<String>) {
         releaseName.orNull?.takeIf { it.isNotEmpty() }?.let {
             args.add("--release-name")
             args.add(it)
@@ -156,12 +162,12 @@ public abstract class PostHogUploadProguardMappingsTask : PostHogCliExecTask() {
             args.add("--build")
             args.add(it.toString())
         }
-        // The CLI rejects both flags together (clap conflicts_with). Fail here so the
-        // build error names the task properties instead of a parse error from the CLI.
+        // Both CLIs reject the two flags together. Fail here so the build error
+        // names the task properties instead of a usage error from the CLI.
         if (skipOnConflict.get() && force.get()) {
             error(
                 "[PostHog] skipOnConflict and force cannot both be set. " +
-                    "posthog-cli accepts only one of --skip-on-conflict and --force.",
+                    "The CLI accepts only one of --skip-on-conflict and --force.",
             )
         }
         if (skipOnConflict.get()) {

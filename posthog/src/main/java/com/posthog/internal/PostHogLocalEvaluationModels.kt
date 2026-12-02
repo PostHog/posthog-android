@@ -35,6 +35,12 @@ public class FlagDefinition(
     public val hasExperiment: Boolean? = null,
     @SerializedName("evaluation_runtime")
     public val evaluationRuntime: String? = null,
+    /**
+     * The identifier person-aggregated conditions hash: `device_id` buckets on the device ID, any
+     * other value or none on the distinct ID.
+     */
+    @SerializedName("bucketing_identifier")
+    public val bucketingIdentifier: String? = null,
 )
 
 /**
@@ -53,6 +59,28 @@ public class FlagFilters(
      */
     @SerializedName("early_exit")
     public val earlyExit: Boolean = false,
+    /**
+     * Marks an early-access feature flag: the person property `$feature_enrollment/<flag key>`
+     * decides the flag before its holdouts and release conditions.
+     */
+    @SerializedName("feature_enrollment")
+    public val featureEnrollment: Boolean = false,
+    /** The flag's experiment holdout, or null when it is absent or malformed. */
+    public val holdout: FlagHoldout? = null,
+    /** Older definitions carry the bucketing identifier here instead of on the flag. */
+    @SerializedName("bucketing_identifier")
+    public val bucketingIdentifier: String? = null,
+)
+
+/**
+ * A holdout excluding [exclusionPercentage] percent of a flag's aggregation before its conditions.
+ * A held-out identifier resolves to the variant `holdout-<id>`.
+ */
+@PostHogInternal
+public class FlagHoldout(
+    public val id: Long,
+    @SerializedName("exclusion_percentage")
+    public val exclusionPercentage: Double,
 )
 
 /**
@@ -80,7 +108,23 @@ public data class FlagProperty(
     val negation: Boolean?,
     @SerializedName("dependency_chain")
     val dependencyChain: List<String>?,
-)
+) {
+    /**
+     * The filter's `type` as sent by the server, such as `group` or `person_metadata`, which
+     * [type] does not keep apart. Null when the property was not parsed from JSON.
+     */
+    @Transient
+    public var rawType: String? = null
+        internal set
+
+    /**
+     * The filter's `group_type_index`, naming the group type a `group` filter reads. Null when the
+     * filter omits it, so it reads the group type of the flag's aggregation.
+     */
+    @Transient
+    public var groupTypeIndex: Int? = null
+        internal set
+}
 
 /**
  * Multivariate configuration for A/B testing
@@ -209,6 +253,12 @@ public enum class PropertyType {
     COHORT,
     FLAG,
     PERSON,
+
+    /**
+     * A filter type local evaluation can't evaluate, such as `person_metadata`: a value `/flags`
+     * reads from the persons table rather than from the properties the caller passes.
+     */
+    UNSUPPORTED,
     ;
 
     public companion object {
@@ -216,8 +266,10 @@ public enum class PropertyType {
             return when (value) {
                 "cohort" -> COHORT
                 "flag" -> FLAG
-                "person" -> PERSON
-                else -> PERSON
+                // Group filters are matched against the group's properties like person filters.
+                // Older definitions leave the type empty for person filters.
+                "person", "group", "" -> PERSON
+                else -> UNSUPPORTED
             }
         }
 

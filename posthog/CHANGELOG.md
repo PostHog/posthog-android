@@ -1,5 +1,65 @@
 ## Next
 
+## 7.2.4
+
+### Patch Changes
+
+- faf1657: Fix flags from a `/flags` response being lost from memory and from the cache when session replay has a linked flag, on the first load and after `reset()`.
+
+## 7.2.3
+
+### Patch Changes
+
+- 38833ba: Support device ID bucketing in local feature flag evaluation. Add `deviceId` to `PostHogEvaluateFlagsOptions`, `PostHogFeatureFlagOptions` and `PostHogFeatureFlagResultOptions`. A flag with `bucketing_identifier` set to `device_id` hashes the device ID instead of the distinct ID for the rollout and variant of its person conditions. Without an explicit device ID, a non-blank `$device_id` person property is used. Without either, every person condition whose filters match is inconclusive with `missing_context`, whatever its rollout or variants, so the flag falls back to `/flags` (or stays unresolved with `onlyEvaluateLocally`). A filter mismatch still resolves the condition locally, and a higher-precedence reason such as `unsupported_definition` is kept. Group-aggregated flags keep bucketing on the group key. An explicit device ID is sent to `/flags` as `$device_id` on fallback.
+- 38833ba: Evaluate experiment holdouts locally. A flag with a holdout now resolves to `holdout-<id>` for a held-out identifier, with the payload stored under that key, and otherwise continues with its release conditions, instead of falling back to `/flags` with `unsupported_definition`. Membership hashes `holdout-<bucketing value>` like `/flags`: the group key for a group flag, the device ID for a device-bucketed flag, otherwise the distinct ID. A device-bucketed person flag without a device ID and a holdout above 0%, 100% included, is inconclusive with `missing_context`, as is a group flag without its group key, unless the flag's definition carries a higher-precedence reason such as `unsupported_definition`. A holdout `id` written as an integral decimal such as `727.0`, as a cache provider decoding numbers as doubles stores it, is read as that id. Feature enrollment still wins over the holdout, and a holdout without an integral numeric `id` or a numeric `exclusion_percentage` counts as no holdout.
+
+## 7.2.2
+
+### Patch Changes
+
+- da56822: Compress request bodies and the React Native plugin's capture requests with the same internal gzip code. Requests are unchanged.
+
+## 7.2.1
+
+### Patch Changes
+
+- be8762d: Expose the SDK's gzip helper to the PostHog React Native plugin as `@PostHogInternal`, so React Native capture requests are compressed with the same code.
+
+## 7.2.0
+
+### Minor Changes
+
+- 7b59d91: Session replay now also masks all text and all images when the project setting in remote config turns them on (sessionRecording.masking.mobile.maskAllText and maskAllImages). The app config can still mask more; the project setting never turns masking off. Flutter apps get this once posthog-flutter reads the resolved masking flags.
+
+## 7.1.1
+
+### Patch Changes
+
+- bb13408: Local evaluation of a group flag with a holdout above 0% and no usable group key is now inconclusive with `missing_context`, so it falls back to `/flags` (or stays unresolved with `onlyEvaluateLocally`). Previously it resolved to `false`, but `/flags` buckets the holdout on the missing key and can return the holdout variant. A group flag without a holdout and without a usable key stays `false`.
+- bb13408: Local evaluation now treats a flag with a holdout above 0% as inconclusive with `unsupported_definition`, for person and group flags alike, so it falls back to `/flags` (or stays unresolved with `onlyEvaluateLocally`) and a flag that depends on it is inconclusive too. The SDK doesn't evaluate holdouts, so it could resolve such a flag locally while `/flags` returned the holdout variant. These flags are also listed in the load-time `unsupported_definition` warning. A group flag with a holdout and no usable group key keeps `missing_context`, and a 0% or malformed holdout counts as no holdout.
+- bb13408: Add `personPropertyKeysKnownAbsent` and `groupPropertyKeysKnownAbsent` to `PostHogEvaluateFlagsOptions`, `PostHogFeatureFlagOptions` and `PostHogFeatureFlagResultOptions`. Local evaluation treats a listed key as absent, even when a value is supplied: `is_not_set` and the negated operators match, and other operators do not, with no `/flags` fallback. When evaluation falls back to `/flags`, the keys are sent as `person_property_keys_known_absent` and `group_property_keys_known_absent`. A list longer than 1000 keys logs a warning and returns the unavailable result without evaluating or sending a request.
+- a1edb2b: Local flag evaluation in `posthog-server` matches a filter with an empty `type` as a person filter, like an omitted or `null` type, instead of treating it as unsupported
+
+## 7.1.0
+
+### Minor Changes
+
+- ae859cb: Support session replay v2 trigger groups from remote config
+  
+  Session replay sampling now handles negative hashes like posthog-js, so a session gets the same sampling decision on mobile and web
+  
+  Session replay event triggers now match the event after the `beforeSend` hooks, like posthog-ios and posthog-js: an event a hook drops no longer starts recording, and a renamed event matches under its new name
+
+### Patch Changes
+
+- 2a17048: Local flag evaluation in `posthog-server` treats a filter type it cannot evaluate, such as a cohort's `person_metadata` filter on first seen, as unsupported and falls back to `/flags`, instead of matching it as a person property with the same key
+
+## 7.0.4
+
+### Patch Changes
+
+- 2df862f: Local flag evaluation in `posthog-server` supports early-access feature enrollment. For a flag with `feature_enrollment`, the person property `$feature_enrollment/<flag key>` decides the flag before its release conditions: `true` or `"true"` is enrolled, any other value is opted out, and without it the flag falls back to `/flags`. Group-aggregated flags read the person's enrollment too
+
 ## 7.0.3
 
 ### Patch Changes

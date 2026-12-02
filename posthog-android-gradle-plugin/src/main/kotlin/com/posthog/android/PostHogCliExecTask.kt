@@ -7,14 +7,27 @@ package com.posthog.android
 import org.apache.tools.ant.taskdefs.condition.Os
 import org.gradle.api.GradleException
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Optional
 import org.gradle.work.DisableCachingByDefault
+import java.io.File
 
+/**
+ * Runs hog, PostHog's command line, or posthog-cli when hog isn't installed.
+ * Both upload the same symbol sets to the same releases.
+ */
 @DisableCachingByDefault(because = "abstract task, should not be used directly")
 public abstract class PostHogCliExecTask : Exec() {
+    /**
+     * The CLI to run. Unset, the task looks for `hog` and then `posthog-cli` on PATH, in the usual
+     * install locations, and in the project's node_modules. `hog` or `posthog-cli` looks for that
+     * CLI only. Any other value is a path, run with hog's arguments when the file is named `hog`
+     * (`hog.exe`, `hog.cmd`) and with posthog-cli's otherwise.
+     */
     @get:Input
+    @get:Optional
     public abstract val postHogExecutable: Property<String>
 
     @get:Input
@@ -25,6 +38,10 @@ public abstract class PostHogCliExecTask : Exec() {
     @get:Optional
     public abstract val postHogProjectId: Property<String>
 
+    /**
+     * A personal API key. Optional with hog, which otherwise uses the CI's OIDC login
+     * (`hog ci setup`) or the machine's `hog auth login`.
+     */
     @get:Input
     @get:Optional
     public abstract val postHogApiKey: Property<String>
@@ -33,22 +50,30 @@ public abstract class PostHogCliExecTask : Exec() {
     @get:Optional
     public abstract val postHogDotenvFile: Property<String>
 
+    // Named per class loader: projects that apply the plugin separately load their own copy of the
+    // service class, and a registration made from another copy can't be cast to this one.
+    private val buildWarnings: Provider<PostHogBuildWarnings> =
+        project.gradle.sharedServices.registerIfAbsent(
+            "postHogBuildWarnings${System.identityHashCode(PostHogBuildWarnings::class.java)}",
+            PostHogBuildWarnings::class.java,
+        ) {}
+
     init {
-        postHogExecutable.convention(POSTHOG_CLI_DEFAULT_EXECUTABLE)
+        usesService(buildWarnings)
     }
 
     override fun exec() {
-        runPostHogCli(resolvePostHogCli())
+        runCli(resolveCli())
     }
 
     // Probe against the task's environment (defaults to the process env but
     // respects a PATH configured on the task) so discovery and execution agree.
     internal fun taskEnvironment(): Map<String, String> = environment.mapValues { it.value.toString() }
 
-    /** Finds the posthog-cli to run. [isPostHogCliInstalled] tells whether the result can run. */
-    internal fun resolvePostHogCli(warnWhenMissing: Boolean = true): String =
-        resolvePostHogCliExecutable(
-            configured = postHogExecutable.get(),
+    /** Finds the CLI to run. [isPostHogCliInstalled] tells whether the result can run. */
+    internal fun resolveCli(warnWhenMissing: Boolean = true): ResolvedPostHogCli =
+        resolvePostHogCli(
+            configured = postHogExecutable.orNull,
             logger = logger,
             environment = taskEnvironment(),
             // Upload task registrations set workingDir(project.rootDir), which is android/
@@ -57,90 +82,116 @@ public abstract class PostHogCliExecTask : Exec() {
             warnWhenMissing = warnWhenMissing,
         )
 
-    /** Runs [resolved] with the arguments from [getArguments] and the credentials of this task. */
-    internal fun runPostHogCli(resolved: String) {
-        shimPath(resolved, taskEnvironment())?.let { (pathKey, pathValue) -> environment(pathKey, pathValue) }
+    /** Why cmd would not run [resolved] with this task's arguments as given, or null. */
+    internal fun cmdProblemWithArguments(resolved: ResolvedPostHogCli): String? =
+        cmdProblem(resolved.executable, cliArguments(resolved.cli))
 
+    /** Runs [resolved] with this task's arguments and credentials. */
+    internal fun runCli(resolved: ResolvedPostHogCli) {
+        val configured = postHogExecutable.orNull
+        val taskEnvironment = taskEnvironment()
+        if (resolved.executable != configured && File(resolved.executable).isAbsolute) {
+            // npm installs both CLIs as node shims; prepend the discovered
+            // bin dir so the shim's `env node` resolves alongside it.
+            val executables = listOfNotNull(resolved.executable, resolveNodeExecutable(taskEnvironment))
+            val (pathKey, pathValue) = prependExecutableDirectoriesToPath(executables, taskEnvironment)
+            environment(pathKey, pathValue)
+        }
+
+        if (resolved.cli == PostHogCli.POSTHOG_CLI) {
+            buildWarnings.get().warnOnce(logger, postHogCliDeprecationWarning(taskEnvironment))
+        }
         val commandLine =
-            postHogCliCommandLine(resolved, computeCommandLineArgs()).also {
+            postHogCliCommandLine(resolved.executable, cliArguments(resolved.cli)).also {
                 logger.info("cli command line: $it")
             }
         executable = commandLine.first()
         args(commandLine.drop(1))
 
-        // Setup environment variables for authentication etc
-        postHogHost.orNull?.let {
-            environment("POSTHOG_CLI_HOST", it)
-        }
-        postHogProjectId.orNull?.let {
-            environment("POSTHOG_CLI_PROJECT_ID", it)
-        }
-        postHogApiKey.orNull?.let {
-            environment("POSTHOG_CLI_API_KEY", it)
-        }
-        postHogDotenvFile.orNull?.let {
-            environment("POSTHOG_CLI_DOTENV_FILE", it)
+        val cliEnvironment =
+            postHogCliEnvironment(
+                cli = resolved.cli,
+                host = postHogHost.orNull,
+                projectId = postHogProjectId.orNull,
+                apiKey = postHogApiKey.orNull,
+                dotenvFile = postHogDotenvFile.orNull,
+            )
+        cliEnvironment.forEach { (name, value) -> environment(name, value) }
+
+        if (resolved.cli == PostHogCli.HOG) {
+            val legacy = mapLegacyHogVariables(taskEnvironment, workingDir, cliEnvironment)
+            legacy.variables.forEach { (name, value) -> environment(name, value) }
+            legacy.warnings.forEach { buildWarnings.get().warnOnce(logger, it) }
+
+            val hogEnvironment = taskEnvironment + cliEnvironment + legacy.variables
+            val hostVariable = PostHogCli.HOG.hostVariable
+            (legacy.variables[hostVariable] ?: cliEnvironment[hostVariable])?.let {
+                environment(hostVariable, hogHost(it, hogEnvironment, workingDir))
+            }
+
+            hogOidcHint(hogEnvironment, workingDir)?.let { buildWarnings.get().warnOnce(logger, it) }
+
+            execHog()
+            return
         }
 
         super.exec()
     }
 
-    /**
-     * Runs [resolved] with [args] in the environment [runPostHogCli] uses, and returns its exit code
-     * and output. For questions to the CLI, such as `--help`, that need no credentials and send
-     * nothing to PostHog. Throws an [java.io.IOException] when the CLI cannot start.
-     */
-    internal fun queryPostHogCli(
-        resolved: String,
-        args: List<String>,
-    ): PostHogCliOutput {
-        val environment = taskEnvironment().toMutableMap()
-        shimPath(resolved, environment)?.let { (pathKey, pathValue) -> environment[pathKey] = pathValue }
-        val process =
-            ProcessBuilder(postHogCliCommandLine(resolved, args))
-                .directory(workingDir)
-                .redirectErrorStream(true)
-                .apply {
-                    environment().clear()
-                    environment().putAll(environment)
-                }.start()
-        val output = process.inputStream.bufferedReader().use { it.readText() }
-        return PostHogCliOutput(process.waitFor(), output)
-    }
-
-    // npm installs posthog-cli as a node shim, so the PATH gets the discovered bin dir prepended,
-    // and the shim's `env node` resolves alongside it.
-    private fun shimPath(
-        resolved: String,
-        taskEnvironment: Map<String, String>,
-    ): Pair<String, String>? {
-        if (resolved == postHogExecutable.get()) {
-            return null
-        }
-        val executables = listOfNotNull(resolved, resolveNodeExecutable(taskEnvironment))
-        return prependExecutableDirectoriesToPath(executables, taskEnvironment)
-    }
-
-    /** Why cmd would not run [resolved] with this task's arguments as given, or null. */
-    internal fun cmdProblemWithArguments(resolved: String): String? = cmdProblem(resolved, computeCommandLineArgs())
-
-    protected abstract fun getArguments(args: MutableList<String>)
-
-    /** Computes the full list of arguments for the task */
-    private fun computeCommandLineArgs(): List<String> {
+    private fun cliArguments(cli: PostHogCli): List<String> {
         val args = mutableListOf<String>()
-        getArguments(args)
+        when (cli) {
+            PostHogCli.HOG -> {
+                getHogArguments(args)
+                // hog prints JSON when stdout is a pipe, as it is under Gradle, or when an agent
+                // runs the build. Text keeps the build log the same wherever the build runs.
+                args.addAll(listOf("-o", "text"))
+            }
+            PostHogCli.POSTHOG_CLI -> getArguments(args)
+        }
         return args
     }
+
+    /** Runs hog, and points a run that has no login at the command that keeps posthog-cli's login. */
+    private fun execHog() {
+        val ignoreExitValue = isIgnoreExitValue
+        isIgnoreExitValue = true
+        try {
+            super.exec()
+        } finally {
+            isIgnoreExitValue = ignoreExitValue
+        }
+
+        val result = executionResult.get()
+        if (ignoreExitValue) {
+            return
+        }
+        if (result.exitValue == HOG_EXIT_NEEDS_PERSON) {
+            throw GradleException("[PostHog] hog finished with exit value $HOG_EXIT_NEEDS_PERSON. $HOG_LOGIN_HINT")
+        }
+        result.assertNormalExitValue()
+    }
+
+    /** Arguments for posthog-cli. */
+    protected abstract fun getArguments(args: MutableList<String>)
+
+    /** Arguments for hog. */
+    protected abstract fun getHogArguments(args: MutableList<String>)
 }
+
+/** hog's exit code when a person has to act first, such as logging in. */
+internal const val HOG_EXIT_NEEDS_PERSON: Int = 3
+
+internal const val HOG_LOGIN_HINT =
+    "To log in, run `hog auth migrate` when posthog-cli is logged in on this machine, or `hog auth login`."
 
 internal fun postHogCliCommandLine(
     executable: String,
     args: List<String>,
     isWindows: Boolean = Os.isFamily(Os.FAMILY_WINDOWS),
 ): List<String> {
-    // On Windows a bare name may be the npm posthog-cli.cmd shim, which only cmd can find and
-    // run. An .exe runs directly, which also keeps cmd from mangling a quoted path with spaces.
+    // On Windows a bare name may be an npm .cmd shim, which only cmd can find and run.
+    // An .exe runs directly, which also keeps cmd from mangling a quoted path with spaces.
     if (runsThroughCmd(executable, isWindows)) {
         cmdProblem(executable, args, isWindows)?.let { throw GradleException("[PostHog] $it $CMD_UNSAFE_HINT") }
         return listOf("cmd", "/c", executable) + args
@@ -149,11 +200,5 @@ internal fun postHogCliCommandLine(
 }
 
 internal const val CMD_UNSAFE_HINT: String =
-    "Install posthog-cli with npm (npm install -g @posthog/cli) or the PostHog installer, so that " +
-        "posthog-cli.exe runs directly, or set the posthog-cli path to posthog-cli.exe."
-
-/** What a question to the CLI returned. */
-internal data class PostHogCliOutput(
-    val exitCode: Int,
-    val output: String,
-)
+    "Install hog with irm https://releases.posthog.com/hog/install.ps1 | iex, so that hog.exe runs " +
+        "directly, or set the CLI path to hog.exe."

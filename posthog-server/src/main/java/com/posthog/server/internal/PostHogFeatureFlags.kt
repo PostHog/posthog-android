@@ -119,6 +119,16 @@ internal class PostHogFeatureFlags(
         groups: Map<String, String>?,
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
+    ): FeatureFlagResult? = getFeatureFlagResult(key, distinctId, groups, personProperties, groupProperties, knownAbsent = null)
+
+    internal fun getFeatureFlagResult(
+        key: String,
+        distinctId: String?,
+        groups: Map<String, String>?,
+        personProperties: Map<String, Any?>?,
+        groupProperties: Map<String, Map<String, Any?>>?,
+        knownAbsent: KnownAbsentPropertyKeys?,
+        deviceId: String? = null,
     ): FeatureFlagResult? {
         if (distinctId == null) {
             return null
@@ -130,6 +140,8 @@ internal class PostHogFeatureFlags(
                 groups,
                 personProperties,
                 groupProperties,
+                knownAbsent,
+                deviceId,
             ) ?: return null
 
         if (flag.failed == true) return null
@@ -182,9 +194,11 @@ internal class PostHogFeatureFlags(
         groups: Map<String, String>?,
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
+        knownAbsent: KnownAbsentPropertyKeys?,
+        deviceId: String?,
     ): FeatureFlag? {
         val cachedFlags =
-            getFeatureFlagsFromCache(distinctId, groups, personProperties, groupProperties)
+            getFeatureFlagsFromCache(distinctId, groups, personProperties, groupProperties, knownAbsent, deviceId)
         if (cachedFlags != null) {
             config.logger.log("Feature flags cache hit for distinctId: $distinctId")
             val flag = cachedFlags[key]
@@ -214,6 +228,8 @@ internal class PostHogFeatureFlags(
                             personProperties = props,
                             groups = groups,
                             groupProperties = groupProperties,
+                            knownAbsent = knownAbsent,
+                            deviceId = deviceId,
                         )
 
                     val flag = buildFeatureFlagFromResult(key, result, flagDef)
@@ -237,6 +253,8 @@ internal class PostHogFeatureFlags(
             groups,
             personProperties,
             groupProperties,
+            knownAbsent = knownAbsent,
+            deviceId = deviceId,
         ).flags?.get(key)
     }
 
@@ -245,6 +263,8 @@ internal class PostHogFeatureFlags(
         groups: Map<String, String>?,
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
+        knownAbsent: KnownAbsentPropertyKeys? = null,
+        deviceId: String? = null,
     ): Map<String, FeatureFlag>? {
         val cacheKey =
             FeatureFlagCacheKey(
@@ -252,6 +272,8 @@ internal class PostHogFeatureFlags(
                 groups = groups,
                 personProperties = personProperties,
                 groupProperties = groupProperties,
+                knownAbsent = knownAbsent,
+                deviceId = deviceId,
             )
 
         return cache.get(cacheKey)
@@ -306,6 +328,8 @@ internal class PostHogFeatureFlags(
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
         flagKeys: List<String>?,
+        knownAbsent: KnownAbsentPropertyKeys? = null,
+        deviceId: String? = null,
     ): LocalEvaluationOutcome? {
         if (!localEvaluation) {
             return null
@@ -343,6 +367,8 @@ internal class PostHogFeatureFlags(
                         personProperties = props,
                         groups = groups,
                         groupProperties = groupProperties,
+                        knownAbsent = knownAbsent,
+                        deviceId = deviceId,
                     )
 
                 localFlags[key] = buildFeatureFlagFromResult(key, result, flagDef)
@@ -391,6 +417,8 @@ internal class PostHogFeatureFlags(
         disableGeoip: Boolean = false,
         bypassCache: Boolean = false,
         onResponse: ((PostHogFlagsResponse) -> Unit)? = null,
+        knownAbsent: KnownAbsentPropertyKeys? = null,
+        deviceId: String? = null,
     ): FeatureFlagCacheEntry {
         // A refresh replaces the cache; an in-flight response may only populate its original cache.
         val responseCache = cache
@@ -402,6 +430,8 @@ internal class PostHogFeatureFlags(
                 groupProperties = groupProperties,
                 flagKeys = flagKeys,
                 disableGeoip = disableGeoip,
+                knownAbsent = knownAbsent,
+                deviceId = deviceId,
             )
 
         if (!bypassCache) {
@@ -417,12 +447,14 @@ internal class PostHogFeatureFlags(
                 api.flags(
                     distinctId,
                     anonymousId = null,
-                    deviceId = null,
+                    deviceId = deviceId,
                     groups = groups,
                     personProperties = personProperties,
                     groupProperties = groupProperties,
                     flagKeys = flagKeys,
                     disableGeoip = disableGeoip,
+                    personPropertyKeysKnownAbsent = knownAbsent?.person,
+                    groupPropertyKeysKnownAbsent = knownAbsent?.groups,
                 )
             val entry =
                 responseCache.put(
@@ -860,8 +892,8 @@ internal class PostHogFeatureFlags(
         unresolvable[PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION]?.let { keys ->
             config.logger.logWarning(
                 "PostHog: You are using local evaluation but ${keys.size} flag(s) use something local evaluation " +
-                    "does not support, such as a static cohort, an unknown operator, a malformed value, or a missing " +
-                    "or circular flag dependency " +
+                    "does not support, such as a static cohort, an unknown operator, a malformed value, " +
+                    "or a missing or circular flag dependency " +
                     "(reason: ${PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION.value}): ${keys.joinToString(", ")}. " +
                     "Evaluating these flags makes a /flags request when evaluation reaches that part, or leaves them " +
                     "unresolved with local-only evaluation. To evaluate them locally, change these flags in PostHog " +
@@ -988,57 +1020,28 @@ internal class PostHogFeatureFlags(
         groups: Map<String, String>?,
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
+        knownAbsent: KnownAbsentPropertyKeys?,
+        deviceId: String?,
     ): Any? {
         val flags = snapshot.flagsByKey ?: return null
         val flag = flags[key] ?: return null
 
-        if (!flag.active) {
-            return false
-        }
-
-        // Check if this is a group-based flag
-        val aggregationGroupIndex = flag.filters.aggregationGroupTypeIndex
-
-        val (evaluationId, evaluationProperties) =
-            if (aggregationGroupIndex != null) {
-                // Group-based flag - evaluate at group level
-                val groupTypeName = snapshot.groupTypeMapping?.get(aggregationGroupIndex.toString())
-
-                if (groupTypeName == null) {
-                    config.logger.log("Unknown group type index $aggregationGroupIndex for flag '$key'")
-                    throw InconclusiveMatchException(
-                        "Flag has unknown group type index",
-                        // Experience continuity outranks every other reason, as in the load-time warning.
-                        if (flag.ensureExperienceContinuity) {
-                            PostHogUnresolvedFlagReason.EXPERIENCE_CONTINUITY
-                        } else {
-                            PostHogUnresolvedFlagReason.UNSUPPORTED_DEFINITION
-                        },
-                    )
-                }
-
-                val groupKey = groups?.get(groupTypeName)
-                if (groupKey == null) {
-                    // Group not provided - flag is off, don't failover to API
-                    config.logger.log("Can't compute group flag '$key' without group '$groupTypeName'")
-                    return false
-                }
-
-                // Use group's key and properties for evaluation
-                Pair(groupKey, groupProperties?.get(groupTypeName))
-            } else {
-                // Person-based flag - use person's ID and properties
-                Pair(distinctId, personProperties)
-            }
-
-        val evaluationCache = mutableMapOf<String, Any?>()
-        return snapshot.evaluator.matchFeatureFlagProperties(
+        return snapshot.evaluator.computeFlag(
             flag = flag,
-            distinctId = evaluationId,
-            properties = evaluationProperties ?: EMPTY_PROPERTIES,
+            context =
+                FlagEvaluationContext(
+                    distinctId = distinctId,
+                    groups = groups,
+                    personProperties = personProperties ?: EMPTY_PROPERTIES,
+                    groupProperties = groupProperties,
+                    knownAbsent = knownAbsent,
+                    groupTypeMapping = snapshot.groupTypeMapping,
+                    // Like the flags service, an explicit device ID wins over the `$device_id` person property.
+                    deviceId = deviceId ?: (personProperties?.get("\$device_id") as? String)?.takeIf { it.isNotBlank() },
+                ),
             cohortProperties = snapshot.cohorts ?: EMPTY_COHORT_PROPERTIES,
             flagsByKey = flags,
-            evaluationCache = evaluationCache,
+            evaluationCache = mutableMapOf(),
         )
     }
 
@@ -1125,11 +1128,13 @@ internal class PostHogFeatureFlags(
         groupProperties: Map<String, Map<String, Any?>>?,
     ): Long? = getCacheEntry(distinctId, groups, personProperties, groupProperties)?.evaluatedAt
 
-    private fun getCacheEntry(
+    internal fun getCacheEntry(
         distinctId: String?,
         groups: Map<String, String>?,
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
+        knownAbsent: KnownAbsentPropertyKeys? = null,
+        deviceId: String? = null,
     ): FeatureFlagCacheEntry? {
         if (distinctId == null) {
             return null
@@ -1140,6 +1145,8 @@ internal class PostHogFeatureFlags(
                 groups = groups,
                 personProperties = personProperties,
                 groupProperties = groupProperties,
+                knownAbsent = knownAbsent,
+                deviceId = deviceId,
             )
         return cache.getEntry(cacheKey)
     }
@@ -1165,19 +1172,7 @@ internal class PostHogFeatureFlags(
         groups: Map<String, String>?,
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
-    ): FeatureFlag? {
-        if (distinctId == null) {
-            return null
-        }
-        val cacheKey =
-            FeatureFlagCacheKey(
-                distinctId = distinctId,
-                groups = groups,
-                personProperties = personProperties,
-                groupProperties = groupProperties,
-            )
-        return cache.getEntry(cacheKey)?.flags?.get(key)
-    }
+    ): FeatureFlag? = getCacheEntry(distinctId, groups, personProperties, groupProperties)?.flags?.get(key)
 
     /**
      * Resolve every flag for the given identity in a single pass, returning the rich envelope used
@@ -1195,6 +1190,8 @@ internal class PostHogFeatureFlags(
         flagKeys: List<String>?,
         onlyEvaluateLocally: Boolean,
         disableGeoip: Boolean,
+        knownAbsent: KnownAbsentPropertyKeys? = null,
+        deviceId: String? = null,
     ): EvaluateFlagsResult {
         if (flagKeys?.isEmpty() == true) {
             return EMPTY_EVALUATE_FLAGS_RESULT
@@ -1213,6 +1210,8 @@ internal class PostHogFeatureFlags(
                 groupProperties = groupProperties,
                 flagKeys = flagKeys,
                 disableGeoip = disableGeoip,
+                knownAbsent = knownAbsent,
+                deviceId = deviceId,
             )
         // Without definitions there is nothing to evaluate locally, so an existing entry ends the
         // call. This keeps the cached-failure backoff, and caps the blocking `/local_evaluation`
@@ -1243,6 +1242,8 @@ internal class PostHogFeatureFlags(
                 personProperties,
                 groupProperties,
                 flagKeys,
+                knownAbsent,
+                deviceId,
             )
 
         val localFlags = local?.flags ?: EMPTY_FLAGS
@@ -1291,6 +1292,8 @@ internal class PostHogFeatureFlags(
                     disableGeoip,
                     missingDefinitionKeys,
                     local?.needsRemote == true,
+                    knownAbsent,
+                    deviceId,
                 )
             } else {
                 cache.getEntry(cacheKey)
@@ -1301,6 +1304,8 @@ internal class PostHogFeatureFlags(
                         groupProperties,
                         flagKeys,
                         disableGeoip,
+                        knownAbsent = knownAbsent,
+                        deviceId = deviceId,
                     )
             }
 
@@ -1352,6 +1357,8 @@ internal class PostHogFeatureFlags(
         disableGeoip: Boolean,
         missingDefinitionKeys: Set<String>,
         localNeedsRemote: Boolean,
+        knownAbsent: KnownAbsentPropertyKeys?,
+        deviceId: String?,
     ): FeatureFlagCacheEntry? {
         while (true) {
             val plan = planMissingFlagProbe(missingDefinitionKeys)
@@ -1383,6 +1390,8 @@ internal class PostHogFeatureFlags(
                         disableGeoip,
                         bypassCache = bypassCache,
                         onResponse = { response = it },
+                        knownAbsent = knownAbsent,
+                        deviceId = deviceId,
                     )
                 }
             } finally {
@@ -1503,20 +1512,24 @@ internal class PostHogFeatureFlags(
         groups: Map<String, String>?,
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
+    ): String? = getFeatureFlagError(key, distinctId, groups, personProperties, groupProperties, knownAbsent = null)
+
+    internal fun getFeatureFlagError(
+        key: String,
+        distinctId: String?,
+        groups: Map<String, String>?,
+        personProperties: Map<String, Any?>?,
+        groupProperties: Map<String, Map<String, Any?>>?,
+        knownAbsent: KnownAbsentPropertyKeys?,
+        deviceId: String? = null,
     ): String? {
         if (distinctId == null) {
             return null
         }
 
-        val cacheKey =
-            FeatureFlagCacheKey(
-                distinctId = distinctId,
-                groups = groups,
-                personProperties = personProperties,
-                groupProperties = groupProperties,
-            )
-
-        val entry = cache.getEntry(cacheKey) ?: return FeatureFlagError.UNKNOWN_ERROR
+        val entry =
+            getCacheEntry(distinctId, groups, personProperties, groupProperties, knownAbsent, deviceId)
+                ?: return FeatureFlagError.UNKNOWN_ERROR
 
         // If request failed entirely (flags is null), return the cached error
         if (entry.flags == null) {

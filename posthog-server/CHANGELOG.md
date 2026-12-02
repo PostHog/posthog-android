@@ -1,5 +1,48 @@
 ## Next
 
+## 2.29.1
+
+### Patch Changes
+
+- aea816b: Keep flag dependency evaluation linear for dependency chains deeper than 100. A flag result computed while the depth limit or the evaluation budget cut off a dependency below it is remembered with the depth it was reached at, until a flag cut off below it is cached. A value is kept per depth and reused only at that depth. A failure is kept at the shallowest depth that failed and reused there or deeper, where it stays conservatively inconclusive and defers to the server. So a shorter path, or a path that can now finish within the limit, evaluates the flag again instead of reading a result that holds only on the other path, and a chain reached from different depths isn't walked again on every reference. Caching unrelated flags doesn't discard these results. Cycles are still never cached.
+
+## 2.29.0
+
+### Minor Changes
+
+- 38833ba: Support device ID bucketing in local feature flag evaluation. Add `deviceId` to `PostHogEvaluateFlagsOptions`, `PostHogFeatureFlagOptions` and `PostHogFeatureFlagResultOptions`. A flag with `bucketing_identifier` set to `device_id` hashes the device ID instead of the distinct ID for the rollout and variant of its person conditions. Without an explicit device ID, a non-blank `$device_id` person property is used. Without either, every person condition whose filters match is inconclusive with `missing_context`, whatever its rollout or variants, so the flag falls back to `/flags` (or stays unresolved with `onlyEvaluateLocally`). A filter mismatch still resolves the condition locally, and a higher-precedence reason such as `unsupported_definition` is kept. Group-aggregated flags keep bucketing on the group key. An explicit device ID is sent to `/flags` as `$device_id` on fallback.
+
+### Patch Changes
+
+- 38833ba: A flag dependency now evaluates only the flag it references, as the flags service does. An earlier flag in its `dependency_chain` no longer decides the comparison, so dependents of an early-access flag resolve locally even when a flag its skipped release conditions depend on is off or can't be evaluated locally. A missing definition anywhere in the chain is still `unsupported_definition`. A dependency cut off by the depth limit or a malformed cycle no longer stays unresolved for a shallower reference in the same evaluation, a cycle back to the flag being evaluated can't re-enter it, and one evaluation computes at most 10,000 dependencies before the rest are `unresolved_dependency`.
+- 38833ba: Evaluate experiment holdouts locally. A flag with a holdout now resolves to `holdout-<id>` for a held-out identifier, with the payload stored under that key, and otherwise continues with its release conditions, instead of falling back to `/flags` with `unsupported_definition`. Membership hashes `holdout-<bucketing value>` like `/flags`: the group key for a group flag, the device ID for a device-bucketed flag, otherwise the distinct ID. A device-bucketed person flag without a device ID and a holdout above 0%, 100% included, is inconclusive with `missing_context`, as is a group flag without its group key, unless the flag's definition carries a higher-precedence reason such as `unsupported_definition`. A holdout `id` written as an integral decimal such as `727.0`, as a cache provider decoding numbers as doubles stores it, is read as that id. Feature enrollment still wins over the holdout, and a holdout without an integral numeric `id` or a numeric `exclusion_percentage` counts as no holdout.
+
+## 2.28.0
+
+### Minor Changes
+
+- bb13408: Add `personPropertyKeysKnownAbsent` and `groupPropertyKeysKnownAbsent` to `PostHogEvaluateFlagsOptions`, `PostHogFeatureFlagOptions` and `PostHogFeatureFlagResultOptions`. Local evaluation treats a listed key as absent, even when a value is supplied: `is_not_set` and the negated operators match, and other operators do not, with no `/flags` fallback. When evaluation falls back to `/flags`, the keys are sent as `person_property_keys_known_absent` and `group_property_keys_known_absent`. A list longer than 1000 keys logs a warning and returns the unavailable result without evaluating or sending a request.
+
+### Patch Changes
+
+- bb13408: Local evaluation now treats an empty group key like a missing group, as `/flags` does: a condition aggregated on that group type does not match, and a flag whose conditions all depend on it is `false` with no `/flags` fallback, whether evaluated directly or as a dependency. Previously an empty key was used as the bucketing identifier.
+- bb13408: Local evaluation now evaluates a flag dependency like a standalone flag, with its own aggregation, properties, known-absent keys and bucketing identifier. A group-aggregated dependency reads its group's key and properties and is `false` when that group isn't passed, matching `/flags`. This also fixes local results for flag dependencies across aggregations without known-absent keys.
+- bb13408: Local evaluation of a group flag with a holdout above 0% and no usable group key is now inconclusive with `missing_context`, so it falls back to `/flags` (or stays unresolved with `onlyEvaluateLocally`). Previously it resolved to `false`, but `/flags` buckets the holdout on the missing key and can return the holdout variant. A group flag without a holdout and without a usable key stays `false`.
+- bb13408: Local evaluation now treats a flag with a holdout above 0% as inconclusive with `unsupported_definition`, for person and group flags alike, so it falls back to `/flags` (or stays unresolved with `onlyEvaluateLocally`) and a flag that depends on it is inconclusive too. The SDK doesn't evaluate holdouts, so it could resolve such a flag locally while `/flags` returned the holdout variant. These flags are also listed in the load-time `unsupported_definition` warning. A group flag with a holdout and no usable group key keeps `missing_context`, and a 0% or malformed holdout counts as no holdout.
+- a1edb2b: Local flag evaluation in `posthog-server` matches a filter with an empty `type` as a person filter, like an omitted or `null` type, instead of treating it as unsupported
+
+## 2.27.1
+
+### Patch Changes
+
+- 2a17048: Local flag evaluation in `posthog-server` treats a filter type it cannot evaluate, such as a cohort's `person_metadata` filter on first seen, as unsupported and falls back to `/flags`, instead of matching it as a person property with the same key
+
+## 2.27.0
+
+### Minor Changes
+
+- 2df862f: Local flag evaluation in `posthog-server` supports early-access feature enrollment. For a flag with `feature_enrollment`, the person property `$feature_enrollment/<flag key>` decides the flag before its release conditions: `true` or `"true"` is enrolled, any other value is opted out, and without it the flag falls back to `/flags`. Group-aggregated flags read the person's enrollment too
+
 ## 2.26.1
 
 ### Patch Changes

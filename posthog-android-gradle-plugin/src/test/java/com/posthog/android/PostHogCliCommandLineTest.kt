@@ -8,28 +8,28 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 internal class PostHogCliCommandLineTest {
-    private val args = listOf("exp", "proguard", "upload", "--path", "mapping.txt")
+    private val args = listOf("error-tracking", "upload", "mapping.txt", "--kind", "proguard")
 
     @Test
     fun `runs the CLI directly outside Windows`() {
         assertEquals(
-            listOf("/usr/local/bin/posthog-cli") + args,
-            postHogCliCommandLine("/usr/local/bin/posthog-cli", args, isWindows = false),
+            listOf("/usr/local/bin/hog") + args,
+            postHogCliCommandLine("/usr/local/bin/hog", args, isWindows = false),
         )
     }
 
     @Test
     fun `runs a bare CLI name through cmd on Windows`() {
-        // cmd resolves posthog-cli to posthog-cli.exe or the npm posthog-cli.cmd shim
+        // cmd resolves hog to hog.exe or the npm hog.cmd shim
         assertEquals(
-            listOf("cmd", "/c", "posthog-cli") + args,
-            postHogCliCommandLine("posthog-cli", args, isWindows = true),
+            listOf("cmd", "/c", "hog") + args,
+            postHogCliCommandLine("hog", args, isWindows = true),
         )
     }
 
     @Test
     fun `runs an exe directly on Windows`() {
-        val exe = "C:\\Program Files\\PostHog\\posthog-cli.EXE"
+        val exe = "C:\\Program Files\\PostHog\\hog.EXE"
         assertEquals(
             listOf(exe) + args,
             postHogCliCommandLine(exe, args, isWindows = true),
@@ -42,39 +42,41 @@ internal class PostHogCliCommandLineTest {
             assertEquals(unsafe, firstUnsafeForCmd(listOf("--release-version", unsafe)))
             val error =
                 assertFailsWith<GradleException> {
-                    postHogCliCommandLine("posthog-cli", listOf("--release-version", unsafe), isWindows = true)
+                    postHogCliCommandLine("hog", listOf("--release-version", unsafe), isWindows = true)
                 }
-            assertTrue(error.message!!.contains("posthog-cli.exe"), error.message)
+            assertTrue(error.message!!.contains("hog.exe"), error.message)
         }
         assertNull(firstUnsafeForCmd(listOf("C:\\My Projects\\app (1)\\src", "1.2.3+build.4", "1.0(5)")))
         // An exe runs without cmd, so the same value reaches it unchanged.
         assertEquals(
-            listOf("C:\\posthog-cli.exe", "--release-version", "v1&whoami"),
-            postHogCliCommandLine("C:\\posthog-cli.exe", listOf("--release-version", "v1&whoami"), isWindows = true),
+            listOf("C:\\hog.exe", "--release-version", "v1&whoami"),
+            postHogCliCommandLine("C:\\hog.exe", listOf("--release-version", "v1&whoami"), isWindows = true),
         )
     }
 
     @Test
     fun `refuses a cmd executable path that cmd would run or expand`() {
-        val unsafeExecutable = "C:\\work\\R&D\\posthog-cli.cmd"
+        val unsafeExecutable = "C:\\work\\R&D\\hog.cmd"
         val error =
             assertFailsWith<GradleException> {
-                postHogCliCommandLine(unsafeExecutable, listOf("jvm", "upload", "--help"), isWindows = true)
+                postHogCliCommandLine(unsafeExecutable, args, isWindows = true)
             }
         assertTrue(error.message!!.contains(unsafeExecutable), error.message)
-        assertTrue(error.message!!.contains("posthog-cli.exe"), error.message)
+        assertTrue(error.message!!.contains("hog.exe"), error.message)
     }
 
     @Test
     fun `refuses a cmd executable path with a space next to an argument with a space`() {
-        val spaced = "C:\\Users\\Jane Doe\\npm\\posthog-cli.cmd"
+        val spaced = "C:\\Users\\Jane Doe\\npm\\hog.cmd"
+        val spacedArgs = listOf("error-tracking", "process", "C:\\Users\\Jane Doe\\src")
+
         assertFailsWith<GradleException> {
-            postHogCliCommandLine(spaced, listOf("--source", "C:\\Users\\Jane Doe\\src"), isWindows = true)
+            postHogCliCommandLine(spaced, spacedArgs, isWindows = true)
         }
         assertEquals(
-            listOf("cmd", "/c", spaced, "jvm", "upload", "--help"),
-            postHogCliCommandLine(spaced, listOf("jvm", "upload", "--help"), isWindows = true),
+            listOf("cmd", "/c", spaced) + args,
+            postHogCliCommandLine(spaced, args, isWindows = true),
         )
-        assertNull(cmdProblem(spaced, listOf("--source", "C:\\Users\\Jane Doe\\src"), isWindows = false))
+        assertNull(cmdProblem(spaced, spacedArgs, isWindows = false))
     }
 }

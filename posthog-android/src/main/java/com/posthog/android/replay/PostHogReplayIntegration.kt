@@ -86,6 +86,7 @@ import com.posthog.android.replay.internal.isAliveAndAttachedToWindow
 import com.posthog.android.replay.internal.resolveScreenshotScale
 import com.posthog.android.replay.internal.scaledScreenshotDimension
 import com.posthog.android.replay.internal.twoStageCopySize
+import com.posthog.internal.PostHogRemoteConfig
 import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.internal.replay.PostHogSessionReplayHandler
@@ -119,6 +120,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
@@ -253,6 +255,17 @@ public class PostHogReplayIntegration(
     @Volatile
     private var startedWithAutomaticDisabled: Boolean = false
 
+    // Set by the app's explicit stop request so no automatic path (remote config, flags, session change,
+    // event trigger) restarts the recorder behind its back; cleared by its next start request. An internal
+    // stop() (e.g. session cleared) doesn't set it, so a later automatic start can still resume.
+    @Volatile
+    private var explicitlyStopped: Boolean = false
+
+    // Set by the app's start request while config.sessionReplay is false, even one the core gates refuse.
+    // Until then trigger groups evaluate nothing. Only uninstall() clears it; an explicit stop holds it.
+    @Volatile
+    private var replayRequested: Boolean = false
+
     // Event triggers for session recording
     private val eventTriggersLock = Any()
 
@@ -280,6 +293,10 @@ public class PostHogReplayIntegration(
     private var hasPassedMinimumDuration: Boolean = false
     private var cachedMinimumDurationMs: Long? = null
 
+    // Set by a wrapper SDK that evaluates trigger groups itself; wins over the remote config minimum.
+    @Volatile
+    private var minimumDurationOverrideMs: Long? = null
+
     // True while recording optimistically off the disk-cached session-replay flag and the first
     // live remote config is still pending. Snapshots are buffered (not persisted) until the server
     // confirms or rejects the flag. Always read/written under [bufferingLock].
@@ -291,10 +308,24 @@ public class PostHogReplayIntegration(
     // resolution act on the wrong window. Always read/written under [bufferingLock].
     private var bufferingGeneration: Int = 0
 
+    // Masking when the buffered snapshots were captured. Guarded by [bufferingLock].
+    private var armedMaskAllText: Boolean = false
+    private var armedMaskAllImages: Boolean = false
+
+    private val remoteMaskAllTextLogged = AtomicBoolean(false)
+    private val remoteMaskAllImagesLogged = AtomicBoolean(false)
+
+    // Bumped when masking gets stricter than the armed flags. A frame enqueues outside the commit lock,
+    // so the queue discards one collected under an older generation that reaches it after the drop.
+    private val maskingGeneration = AtomicInteger(0)
+    private val captureMasking = ThreadLocal<ReplayCaptureMasking?>()
+
     private val replayBufferDelegate =
         object : PostHogReplayBufferDelegate {
             override val isBuffering: Boolean
                 get() = this@PostHogReplayIntegration.isBuffering
+
+            override fun shouldBufferSnapshot(): Boolean = this@PostHogReplayIntegration.shouldBufferSnapshot()
 
             override val isActive: Boolean
                 get() = this@PostHogReplayIntegration.isSessionReplayActive
@@ -302,6 +333,16 @@ public class PostHogReplayIntegration(
             override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {
                 this@PostHogReplayIntegration.onReplayBufferSnapshot(replayQueue)
             }
+
+            override fun willBufferSnapshot() {
+                lowerArmedMaskingForBufferedSnapshot()
+            }
+
+            override fun currentCaptureMaskingGeneration(): Int? = captureMasking.get()?.generation
+
+            override fun isMaskingGenerationStale(generation: Int): Boolean = generation != currentMaskingGeneration()
+
+            override fun currentMaskingGeneration(): Int = this@PostHogReplayIntegration.currentMaskingGeneration()
         }
 
     internal fun onDrawCallback(drawState: WindowDrawState) {
@@ -479,6 +520,9 @@ public class PostHogReplayIntegration(
     ) {
         try {
             if (!isNativeSdk) return
+            // Before the snapshot generation, so a drop for a mask flag that turned on resets it
+            // ahead of this capture instead of discarding it.
+            currentMaskingGeneration()
             val generation =
                 synchronized(decorViews) {
                     if (!isActive()) return
@@ -579,15 +623,17 @@ public class PostHogReplayIntegration(
         }
         val timestamp = config.dateProvider.currentTimeMillis()
         val colorMode = config.sessionReplayConfig.screenshotColorMode
-        val maskAllTextInputs = config.sessionReplayConfig.maskAllTextInputs
-        val maskAllImages = config.sessionReplayConfig.maskAllImages
+        // Before the flags: a drop flips them before it bumps the generation.
+        val capturedMaskingGeneration = maskingGeneration.get()
+        val maskAllTextInputs = maskAllTextInputsInEffect
+        val maskAllImages = maskAllImagesInEffect
         val scene = mutableListOf<RRWireframe>()
         val sceneMasks = IdentityHashMap<View, List<Rect>>()
         val unmaskedWindows = mutableListOf<Window>()
 
         fun maskingSettingsChanged(): Boolean =
-            config.sessionReplayConfig.maskAllTextInputs != maskAllTextInputs ||
-                config.sessionReplayConfig.maskAllImages != maskAllImages
+            maskAllTextInputsInEffect != maskAllTextInputs ||
+                maskAllImagesInEffect != maskAllImages
 
         fun restoreDirty(layer: SceneLayer) {
             synchronized(decorViews) {
@@ -789,7 +835,7 @@ public class PostHogReplayIntegration(
                 metadata.keyboardEvent?.let { result.add(it) }
                 result
             }
-        captureSnapshotEvents(postHog, events, sessionId)
+        captureSnapshotEvents(postHog, events, sessionId, ReplayCaptureMasking(capturedMaskingGeneration, maskAllTextInputs, maskAllImages))
         return true
     }
 
@@ -1043,10 +1089,7 @@ public class PostHogReplayIntegration(
         updateCachedMinimumDuration()
 
         // Buffer snapshots until the first live remote config resolves, unless it already has.
-        synchronized(bufferingLock) {
-            awaitingFirstRemoteConfig = shouldAwaitFirstRemoteConfig()
-            bufferingGeneration++
-        }
+        armFirstRemoteConfigGate()
 
         // workaround for react native that is started after the window is added
         // Curtains.rootViews should be empty for normal apps yet
@@ -1069,6 +1112,8 @@ public class PostHogReplayIntegration(
         try {
             stopRecording()
             this.postHog = null
+            // Uninstalled (opt-out), no $screen event reaches replay, so the remembered screen goes stale.
+            config.remoteConfigHolder?.forgetSessionRecordingScreen()
 
             // Clear buffer delegate
             replayQueue?.bufferDelegate = null
@@ -1103,6 +1148,8 @@ public class PostHogReplayIntegration(
                 synchronized(pixelCopyBitmapBuffer) {
                     synchronized(decorViews) {
                         startedWithAutomaticDisabled = false
+                        explicitlyStopped = false
+                        replayRequested = false
                         isSessionReplayActive = false
                         snapshotGeneration++
                         pixelCopyBitmapBuffer.close()
@@ -1111,6 +1158,29 @@ public class PostHogReplayIntegration(
             } catch (e: Throwable) {
                 config.logger.log("Session Replay screenshot buffer cleanup failed: $e.")
             }
+        }
+    }
+
+    /**
+     * Overrides the minimum duration the replay buffer holds snapshots for, for first-party PostHog
+     * wrapper SDKs that evaluate trigger groups themselves. Not for app use.
+     *
+     * [milliseconds] 0 means no minimum, and null clears the override so the remote config decides
+     * again. Negative values are ignored. Takes effect at once: a lower value releases held snapshots,
+     * a higher one never recalls snapshots already released. The override survives session rotation.
+     */
+    @PostHogInternalReplayApi
+    public fun setSessionReplayMinimumDuration(milliseconds: Long?) {
+        try {
+            if (milliseconds != null && milliseconds < 0) {
+                config.logger.log("[Session Replay] Minimum duration must be non-negative, got $milliseconds. Ignoring.")
+                return
+            }
+            minimumDurationOverrideMs = milliseconds
+            updateCachedMinimumDuration()
+            releaseHeldBufferIfDue()
+        } catch (e: Throwable) {
+            config.logger.log("[Session Replay] setSessionReplayMinimumDuration failed: $e.")
         }
     }
 
@@ -1227,11 +1297,19 @@ public class PostHogReplayIntegration(
         val sessionId = PostHogSessionManager.getActiveSessionId()?.toString() ?: return false
         val view = viewRef.get() ?: return false
         val window = windowRef.get() ?: return false
+        // Before the snapshot generation, so a drop for a mask flag that turned on resets it
+        // ahead of this capture instead of discarding it.
+        currentMaskingGeneration()
         val (status, generation) =
             synchronized(decorViews) {
                 if (!isActive() || replaySessionId != sessionId) return false
                 (decorViews[view] ?: return false) to snapshotGeneration
             }
+        // After the snapshot generation: a stale stamp alongside a current generation could
+        // commit, and then discard, the keyframe forced by a masking drop.
+        val capturedMaskingGeneration = maskingGeneration.get()
+        val maskAllTextInputs = maskAllTextInputsInEffect
+        val maskAllImages = maskAllImagesInEffect
 
         // Check view is still alive to avoid native crashes
         if (!view.isAlive()) return false
@@ -1247,7 +1325,8 @@ public class PostHogReplayIntegration(
         val events =
             synchronized(decorViews) {
                 if (!isActive() || snapshotGeneration != generation || decorViews[view] !== status ||
-                    PostHogSessionManager.peekSessionId()?.toString() != sessionId
+                    PostHogSessionManager.peekSessionId()?.toString() != sessionId ||
+                    maskAllTextInputsInEffect != maskAllTextInputs || maskAllImagesInEffect != maskAllImages
                 ) {
                     return false
                 }
@@ -1256,26 +1335,34 @@ public class PostHogReplayIntegration(
 
         // Commit above is the producer boundary. Do not invoke SDK/user callbacks under its lock.
         // A rotation after commit must not relabel this frame during core enrichment.
-        captureSnapshotEvents(postHog, events, sessionId)
+        captureSnapshotEvents(postHog, events, sessionId, ReplayCaptureMasking(capturedMaskingGeneration, maskAllTextInputs, maskAllImages))
         return true
     }
 
+    // PostHog.capture hands a $snapshot to the replay queue on this thread, so the queue reads
+    // the stamp from the thread-local.
     private fun captureSnapshotEvents(
         postHog: PostHogInterface,
         events: List<RREvent>,
         sessionId: String,
+        masking: ReplayCaptureMasking,
     ) {
         if (events.isNotEmpty()) {
-            postHog.capture(
-                PostHogEventName.SNAPSHOT.event,
-                properties =
-                    mapOf(
-                        "\$snapshot_data" to events,
-                        "\$snapshot_source" to "mobile",
-                        "\$session_id" to sessionId,
-                        "\$window_id" to sessionId,
-                    ),
-            )
+            captureMasking.set(masking)
+            try {
+                postHog.capture(
+                    PostHogEventName.SNAPSHOT.event,
+                    properties =
+                        mapOf(
+                            "\$snapshot_data" to events,
+                            "\$snapshot_source" to "mobile",
+                            "\$session_id" to sessionId,
+                            "\$window_id" to sessionId,
+                        ),
+                )
+            } finally {
+                captureMasking.remove()
+            }
         }
     }
 
@@ -1452,14 +1539,66 @@ public class PostHogReplayIntegration(
         return (parent as? ViewGroup)?.isInLayout == true
     }
 
+    /**
+     * The text masking flag in effect now: the local maskAllTextInputs OR the project's
+     * maskAllText from remote config. For first-party wrapper SDKs only.
+     */
+    @PostHogInternalReplayApi
+    public fun resolvedMaskAllTextInputs(): Boolean {
+        // A wrapper captures with what this returns, so a flag that turned on drops the buffer first.
+        currentMaskingGeneration()
+        return maskAllTextInputsInEffect
+    }
+
+    /**
+     * The image masking flag in effect now: the local maskAllImages OR the project's
+     * maskAllImages from remote config. For first-party wrapper SDKs only.
+     */
+    @PostHogInternalReplayApi
+    public fun resolvedMaskAllImages(): Boolean {
+        currentMaskingGeneration()
+        return maskAllImagesInEffect
+    }
+
+    private val maskAllTextInputsInEffect: Boolean
+        get() =
+            config.sessionReplayConfig.maskAllTextInputs ||
+                remoteMaskTurnedOn(
+                    config.remoteConfigHolder?.isSessionRecordingMaskAllTextEnabled() == true,
+                    remoteMaskAllTextLogged,
+                    "maskAllTextInputs",
+                )
+
+    private val maskAllImagesInEffect: Boolean
+        get() =
+            config.sessionReplayConfig.maskAllImages ||
+                remoteMaskTurnedOn(
+                    config.remoteConfigHolder?.isSessionRecordingMaskAllImagesEnabled() == true,
+                    remoteMaskAllImagesLogged,
+                    "maskAllImages",
+                )
+
+    private fun remoteMaskTurnedOn(
+        remote: Boolean,
+        logged: AtomicBoolean,
+        flag: String,
+    ): Boolean {
+        if (remote && !logged.get() && logged.compareAndSet(false, true)) {
+            config.logger.log(
+                "[Session Replay] The project setting turns on $flag, which is off in the app config. Masking stays on.",
+            )
+        }
+        return remote
+    }
+
     private fun View.isTextInputSensitive(ancestorUnmasked: Boolean = false): Boolean {
         if (ancestorUnmasked || isUnmasked()) return false
-        return isNoCapture(config.sessionReplayConfig.maskAllTextInputs)
+        return isNoCapture(maskAllTextInputsInEffect)
     }
 
     private fun View.isAnyInputSensitive(ancestorUnmasked: Boolean = false): Boolean {
         if (ancestorUnmasked || isUnmasked()) return false
-        return isNoCapture(config.sessionReplayConfig.maskAllTextInputs) || config.sessionReplayConfig.maskAllImages
+        return isNoCapture(maskAllTextInputsInEffect) || maskAllImagesInEffect
     }
 
     private fun TextView.shouldMaskTextView(ancestorUnmasked: Boolean = false): Boolean {
@@ -1874,6 +2013,8 @@ public class PostHogReplayIntegration(
                     val semanticsNodes = semanticsOwner.getAllSemanticsNodes(false)
                     val unmaskedLayouts = mutableSetOf<LayoutInfo>()
 
+                    val maskAllTextInputs = maskAllTextInputsInEffect
+                    val maskAllImages = maskAllImagesInEffect
                     semanticsNodes.forEach { node ->
                         val hasText = node.config.contains(SemanticsProperties.Text)
                         val hasEditableText = node.config.contains(SemanticsProperties.EditableText)
@@ -1901,24 +2042,24 @@ public class PostHogReplayIntegration(
                             else -> {
                                 when {
                                     (hasText || hasEditableText) &&
-                                        (config.sessionReplayConfig.maskAllTextInputs || hasPassword) -> {
+                                        (maskAllTextInputs || hasPassword) -> {
                                         maskableWidgets.add(node.maskBounds())
                                     }
 
-                                    hasImage && config.sessionReplayConfig.maskAllImages && !node.isScrim(view.rootView) -> {
+                                    hasImage && maskAllImages && !node.isScrim(view.rootView) -> {
                                         maskableWidgets.add(node.maskBounds())
                                     }
 
                                     // clearAndSetSemantics hides what the node draws, so assume it is sensitive.
                                     node.config.isClearingSemantics &&
-                                        (config.sessionReplayConfig.maskAllTextInputs || config.sessionReplayConfig.maskAllImages) -> {
+                                        (maskAllTextInputs || maskAllImages) -> {
                                         maskableWidgets.add(node.maskBounds())
                                     }
                                 }
                             }
                         }
                     }
-                    if (config.sessionReplayConfig.maskAllImages) {
+                    if (maskAllImages) {
                         collectComposeImageRects(
                             semanticsOwner.unmergedRootSemanticsNode.layoutInfo,
                             unmaskedLayouts,
@@ -2903,7 +3044,7 @@ public class PostHogReplayIntegration(
 
     private fun ImageView.shouldMaskImage(ancestorUnmasked: Boolean = false): Boolean {
         if (ancestorUnmasked || isUnmasked()) return false
-        return isNoCapture(config.sessionReplayConfig.maskAllImages) && drawable?.shouldMaskDrawable() == true
+        return isNoCapture(maskAllImagesInEffect) && drawable?.shouldMaskDrawable() == true
     }
 
     private fun Spinner.shouldMaskSpinner(ancestorUnmasked: Boolean = false): Boolean {
@@ -2954,14 +3095,31 @@ public class PostHogReplayIntegration(
         // defer it, so the intent must be recorded before checking that gate.
         if (!config.sessionReplay) {
             startedWithAutomaticDisabled = true
+            replayRequested = true
         }
+        explicitlyStopped = false
 
         startRecording(resumeCurrent)
     }
 
+    // The request itself must lift the stop even when startSessionReplay is refused by a gate
+    // before it ever reaches start() — otherwise later automatic starts stay blocked.
+    override fun onStartRequested() {
+        explicitlyStopped = false
+        replayRequested = true
+        // A screen captured while stopped, or trigger groups loaded while stopped: that check is still due.
+        checkTriggerGroupsScreenOnNewSession(PostHogSessionManager.peekSessionId()?.toString(), includeUnevaluatedScreen = true)
+    }
+
+    override fun onStopRequested() {
+        explicitlyStopped = true
+    }
+
     // config.sessionReplay controls automatic starts; a recording the app started explicitly
-    // while it was off must survive them.
-    private fun isAutomaticStartPermitted(): Boolean = config.sessionReplay || startedWithAutomaticDisabled
+    // while it was off must survive them. An explicit stop blocks them until the next start request.
+    private fun isAutomaticStartPermitted(): Boolean = !explicitlyStopped && (config.sessionReplay || startedWithAutomaticDisabled)
+
+    private fun isTriggerGroupsEvaluationPermitted(): Boolean = !explicitlyStopped && (config.sessionReplay || replayRequested)
 
     private fun startRecording(resumeCurrent: Boolean) {
         // Event triggers may change while an automatic start is queued on main.
@@ -2970,6 +3128,20 @@ public class PostHogReplayIntegration(
             config.logger.log(
                 "[Session Replay] Event triggers configured. Integration will not start until any of these events are captured: $triggers",
             )
+            return
+        }
+
+        checkTriggerGroupsScreenOnNewSession(postHog?.getSessionId()?.toString())
+        if (shouldWaitForTriggerGroups()) {
+            config.logger.log(
+                "[Session Replay] Trigger groups configured. Integration will not start until one activates for the current session.",
+            )
+            return
+        }
+
+        // Explicit starts land here too, so the group sampling decision must hold for them as well.
+        if (!isPermittedByTriggerGroups()) {
+            config.logger.log("[Session Replay] Trigger groups decided against the current session. Skipping start.")
             return
         }
 
@@ -2993,6 +3165,10 @@ public class PostHogReplayIntegration(
                 }
             }
         if (!claimed) return
+
+        // A stop can outlast a drop of the minimum duration, and pending trigger groups leave no
+        // minimum to compare against, so only the buffer itself can tell whether a window is still held.
+        releaseHeldBufferIfDue()
 
         if (isNativeSdk) {
             mainHandler.handler.post { requestSceneCapture() }
@@ -3089,13 +3265,30 @@ public class PostHogReplayIntegration(
             )
         props["\$sdk_debug_replay_linked_flag_trigger_status"] = linkedFlagStatus
 
+        var triggerGroupConditions = emptyList<String>()
+        config.remoteConfigHolder?.let { remoteConfig ->
+            if (remoteConfig.hasSessionRecordingTriggerGroups()) {
+                // Read-only like above: getSessionId() can rotate an idle session mid-snapshot.
+                PostHogSessionManager.peekSessionId()?.toString()?.let { sessionId ->
+                    val groupProps = remoteConfig.sessionRecordingTriggerGroupsDebugProperties(sessionId)
+                    props.putAll(groupProps - PENDING_TRIGGER_CONDITIONS)
+                    // Not installed, no group can activate: same rule as the trigger statuses above.
+                    if (postHog != null) {
+                        // Present only while no group records yet and at least one can still activate.
+                        @Suppress("UNCHECKED_CAST")
+                        triggerGroupConditions = groupProps[PENDING_TRIGGER_CONDITIONS] as? List<String> ?: emptyList()
+                    }
+                }
+            }
+        }
+
         val pendingConditions =
             listOfNotNull(
                 "event_trigger".takeIf { eventTriggerStatus == "trigger_pending" },
                 "linked_flag".takeIf { linkedFlagStatus == "trigger_pending" },
-            )
+            ) + triggerGroupConditions
         if (pendingConditions.isNotEmpty()) {
-            props["\$sdk_debug_replay_pending_trigger_conditions"] = pendingConditions
+            props[PENDING_TRIGGER_CONDITIONS] = pendingConditions
         }
 
         props["\$sdk_debug_replay_capture_mode"] = "screenshot"
@@ -3125,7 +3318,16 @@ public class PostHogReplayIntegration(
     ) {
         val postHog = this.postHog ?: return
 
-        val currentSessionId = postHog.getSessionId()?.toString() ?: return
+        val sessionId = postHog.getSessionId()?.toString()
+        val remoteConfig = config.remoteConfigHolder
+        // Before the gates below: the screen the app is on does not depend on what records.
+        remoteConfig?.rememberSessionRecordingScreen(sessionId, event, properties)
+        val currentSessionId = sessionId ?: return
+
+        if (remoteConfig?.hasSessionRecordingTriggerGroups() == true) {
+            onTriggerGroupsEvent(remoteConfig, currentSessionId, event, properties)
+            return
+        }
 
         val triggers = config.remoteConfigHolder?.getEventTriggers()
 
@@ -3159,6 +3361,45 @@ public class PostHogReplayIntegration(
         }
     }
 
+    private fun onTriggerGroupsEvent(
+        remoteConfig: PostHogRemoteConfig,
+        currentSessionId: String,
+        event: String,
+        properties: Map<String, Any>?,
+    ) {
+        // A match while stopped, or before replay is on or started, would leave the group activated, and a
+        // later start would not wait for one.
+        if (!isTriggerGroupsEvaluationPermitted()) return
+        val newlyActivated = remoteConfig.onSessionRecordingTriggerEvent(currentSessionId, event, properties)
+        if (!newlyActivated) return
+
+        updateCachedMinimumDuration()
+        if (!isRecordingPermittedForCurrentSession()) {
+            config.logger.log(
+                "[Session Replay] Trigger group activated by event: $event, but recording is not permitted for session $currentSessionId.",
+            )
+            return
+        }
+        config.logger.log("[Session Replay] Trigger group activated by event: $event. Starting replay for session $currentSessionId.")
+        // Do not call start(): only an explicit request may establish manual-start provenance.
+        // The start also releases a window the group's lower minimum no longer holds.
+        startRecording(resumeCurrent = true)
+    }
+
+    override fun onFeatureFlagsLoaded() {
+        if (postHog == null) return
+        // Only trigger groups depend on flags.
+        if (config.remoteConfigHolder?.hasSessionRecordingTriggerGroups() != true) return
+
+        // A flags reload can activate or deactivate a flag-leg group, which moves the minimum and
+        // the gates, and never reaches onRemoteConfig.
+        updateCachedMinimumDuration()
+        reevaluateRecordingState()
+        if (isRecordingPermittedForCurrentSession()) {
+            releaseHeldBufferIfDue()
+        }
+    }
+
     /**
      * Called when the session ID changes. Stops recording if event triggers are configured
      * and the new session hasn't been activated yet, or re-initialises recording so the
@@ -3175,10 +3416,28 @@ public class PostHogReplayIntegration(
         resetSessionStateIfNeeded(currentSessionId)
 
         val remoteConfig = config.remoteConfigHolder
+        // Before the minimum and the gates below: both read the activation of the new session.
+        // The $screen event that changed the session brings its own screen, the last seen one was left.
+        if (PostHogSessionManager.isScreenCaptureInFlight()) {
+            currentSessionId?.let { remoteConfig?.skipSessionRecordingScreenCheck(it) }
+        } else {
+            checkTriggerGroupsScreenOnNewSession(currentSessionId)
+        }
+        updateCachedMinimumDuration()
+
         val triggers = remoteConfig?.getEventTriggers()
 
         val activatedSession = synchronized(eventTriggersLock) { triggerActivatedSessionId }
 
+        if (remoteConfig?.hasSessionRecordingTriggerGroups() == true) {
+            if (currentSessionId != null && remoteConfig.hasPendingSessionRecordingTriggerGroups(currentSessionId)) {
+                if (isSessionReplayActive) {
+                    config.logger.log("[Session Replay] Session changed. Stopping until a trigger group activates.")
+                    stopRecording()
+                }
+                return
+            }
+        }
         if (!triggers.isNullOrEmpty() && activatedSession != currentSessionId) {
             if (isSessionReplayActive) {
                 config.logger.log("[Session Replay] Session changed. Stopping until trigger is matched.")
@@ -3211,6 +3470,12 @@ public class PostHogReplayIntegration(
                 if (isSessionReplayActive) stopRecording()
                 return@post
             }
+            if (remoteConfig.hasSessionRecordingTriggerGroups()) {
+                if (!remoteConfig.isSessionRecordingPermittedByTriggerGroups(currentSessionId)) {
+                    if (isSessionReplayActive) stopRecording()
+                    return@post
+                }
+            }
             if (remoteConfig.makeSamplingDecision(currentSessionId).not()) {
                 if (isSessionReplayActive) stopRecording()
                 return@post
@@ -3229,6 +3494,36 @@ public class PostHogReplayIntegration(
         val currentSessionId = postHog.getSessionId()?.toString() ?: return false
         val state = eventTriggerState(currentSessionId)
         return state.configured && !state.activated
+    }
+
+    // Runs where recording is decided for a session, so the screen the app is already on counts for a
+    // session without a $screen event. A stopped recorder activates nothing until the app starts it again.
+    private fun checkTriggerGroupsScreenOnNewSession(
+        sessionId: String?,
+        includeUnevaluatedScreen: Boolean = false,
+    ) {
+        val remoteConfig = config.remoteConfigHolder ?: return
+        if (sessionId == null || !isTriggerGroupsEvaluationPermitted() || !remoteConfig.hasSessionRecordingTriggerGroups()) return
+        if (remoteConfig.checkSessionRecordingScreenOnNewSession(sessionId, includeUnevaluatedScreen)) {
+            updateCachedMinimumDuration()
+        }
+    }
+
+    private fun shouldWaitForTriggerGroups(): Boolean {
+        val postHog = this.postHog ?: return false
+        val remoteConfig = config.remoteConfigHolder ?: return false
+        if (!remoteConfig.hasSessionRecordingTriggerGroups()) return false
+        val currentSessionId = postHog.getSessionId()?.toString() ?: return false
+        return remoteConfig.hasPendingSessionRecordingTriggerGroups(currentSessionId)
+    }
+
+    private fun isPermittedByTriggerGroups(): Boolean {
+        val remoteConfig = config.remoteConfigHolder ?: return true
+        if (!remoteConfig.hasSessionRecordingTriggerGroups()) return true
+        val currentSessionId = postHog?.getSessionId()?.toString() ?: return true
+        if (!remoteConfig.isSessionRecordingPermittedByTriggerGroups(currentSessionId)) return false
+        // The local sample rate still caps what the groups allow.
+        return remoteConfig.makeSamplingDecision(currentSessionId)
     }
 
     private data class EventTriggerState(val configured: Boolean, val activated: Boolean)
@@ -3275,6 +3570,17 @@ public class PostHogReplayIntegration(
             BufferingSnapshot(active = active, buffering = buffering, awaitingRemoteConfig = false)
         }
 
+    // Once a snapshot of the session persisted directly, the session is already sent, so a later
+    // positive minimum must not hold snapshots again: a rotation would drop that held window.
+    private fun shouldBufferSnapshot(): Boolean =
+        synchronized(bufferingLock) {
+            val snapshot = bufferingSnapshot()
+            if (!snapshot.buffering && snapshot.active) {
+                hasPassedMinimumDuration = true
+            }
+            snapshot.buffering
+        }
+
     private data class BufferingSnapshot(val active: Boolean, val buffering: Boolean, val awaitingRemoteConfig: Boolean)
 
     private fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {
@@ -3304,6 +3610,12 @@ public class PostHogReplayIntegration(
      * callback on [isActive], the first-config resolve on [isRecordingPermittedForCurrentSession].
      */
     private fun migrateBufferIfMinimumDurationMet(replayQueue: PostHogReplayQueue) {
+        // Applies a mask flag that turned on since the last read, which schedules the buffer's clear.
+        currentMaskingGeneration()
+        // The buffered window is about to be discarded, so its duration must not end buffering.
+        if (replayQueue.isBufferClearPending) {
+            return
+        }
         val minimumDurationMs = synchronized(bufferingLock) { cachedMinimumDurationMs }
 
         if (minimumDurationMs == null || minimumDurationMs <= 0) {
@@ -3352,19 +3664,31 @@ public class PostHogReplayIntegration(
             if (resolving) {
                 config.logger.log("[Session Replay] First remote config fetch failed. Falling back to the cached session replay flag.")
             }
-            resolveFirstRemoteConfig()
+            // A failed attempt can still have applied the project masking before failing.
+            val dropped = dropBufferIfMaskingGotStricter()
+            resolveFirstRemoteConfig(migrateBuffer = !dropped)
             return
         }
 
+        // The loaded trigger groups were not checked against the screen the app is on. Before the minimum
+        // and the gates below: both read the activation.
+        checkTriggerGroupsScreenOnNewSession(PostHogSessionManager.peekSessionId()?.toString(), includeUnevaluatedScreen = true)
         updateCachedMinimumDuration()
+        val dropped = dropBufferIfMaskingGotStricter()
         // Snapshot the gate state BEFORE resolveFirstRemoteConfig disarms it, so reevaluateRecordingState
         // can tell whether this callback is the first delivery. loadRemoteConfig loads /flags nested and
         // synchronously (notifyRemoteConfigLoaded=false) before this single callback fires, so the
         // session-replay flag is already fresh here — resolve the buffer against it on this delivery
         // rather than deferring to a second callback the cold-start path never produces.
         val wasFirstDelivery = synchronized(bufferingLock) { awaitingFirstRemoteConfig }
-        resolveFirstRemoteConfig()
+        resolveFirstRemoteConfig(migrateBuffer = !dropped)
         reevaluateRecordingState(isFirstDelivery = wasFirstDelivery)
+        // Only after the fresh config has decided: a reload that lowers the minimum and also excludes
+        // this session must drop the held window, not persist it. A recorder this reload resumes is
+        // still stopped here; its queued start releases the window instead.
+        if (isRecordingPermittedForCurrentSession()) {
+            releaseHeldBufferIfDue()
+        }
     }
 
     /**
@@ -3376,8 +3700,11 @@ public class PostHogReplayIntegration(
      * the fresh config sampling this session out — the capturer is stopped and the buffer dropped
      * before disarming, so an in-flight `add()` (which checks [isBuffering] and enqueues in separate
      * steps, not atomically with the disarm) can't route a stale snapshot to the persisted queue.
+     *
+     * [migrateBuffer] is false when this delivery dropped the buffer for stricter masking: that
+     * clear runs on the queue's executor, so a migrate here could persist the dropped frames first.
      */
-    private fun resolveFirstRemoteConfig() {
+    private fun resolveFirstRemoteConfig(migrateBuffer: Boolean = true) {
         val generation =
             synchronized(bufferingLock) {
                 if (!awaitingFirstRemoteConfig) {
@@ -3399,7 +3726,7 @@ public class PostHogReplayIntegration(
                         true
                     }
                 }
-            if (resolved) {
+            if (resolved && migrateBuffer) {
                 replayQueue?.let { migrateBufferIfMinimumDurationMet(it) }
             }
         } else {
@@ -3440,6 +3767,12 @@ public class PostHogReplayIntegration(
             return false
         }
         val currentSessionId = postHog?.getSessionId()?.toString() ?: return false
+        if (remoteConfig.hasSessionRecordingTriggerGroups()) {
+            // The groups only gate activation; the local sample rate still caps them.
+            if (!remoteConfig.isSessionRecordingPermittedByTriggerGroups(currentSessionId)) {
+                return false
+            }
+        }
         return remoteConfig.makeSamplingDecision(currentSessionId)
     }
 
@@ -3470,6 +3803,17 @@ public class PostHogReplayIntegration(
         }
 
         val currentSessionId = postHog.getSessionId()?.toString() ?: return
+        if (remoteConfig.hasSessionRecordingTriggerGroups()) {
+            if (remoteConfig.hasPendingSessionRecordingTriggerGroups(currentSessionId)) {
+                // A flag turning off or a config update can move an already-recording session back to pending.
+                stopIfActive("Trigger groups pending. Stopping until one activates.")
+                return
+            }
+            if (!remoteConfig.isSessionRecordingPermittedByTriggerGroups(currentSessionId)) {
+                stopIfActive("Remote config trigger groups decided against this session. Stopping.")
+                return
+            }
+        }
         if (!remoteConfig.makeSamplingDecision(currentSessionId)) {
             stopIfActive("Remote config sampled this session out. Stopping.")
             return
@@ -3513,10 +3857,119 @@ public class PostHogReplayIntegration(
     }
 
     private fun updateCachedMinimumDuration() {
-        val minimumDuration = config.remoteConfigHolder?.getRecordingMinimumDurationMs()
+        val remoteConfig = config.remoteConfigHolder
+        val override = minimumDurationOverrideMs
+        val minimumDuration =
+            if (override != null) {
+                override
+            } else if (remoteConfig?.hasSessionRecordingTriggerGroups() == true) {
+                val sessionId = PostHogSessionManager.peekSessionId()?.toString()
+                sessionId?.let { remoteConfig.getSessionRecordingTriggerGroupsMinimumDurationMs(it) }
+            } else {
+                remoteConfig?.getRecordingMinimumDurationMs()
+            }
         synchronized(bufferingLock) {
             cachedMinimumDurationMs = minimumDuration
         }
+    }
+
+    /**
+     * A lowered minimum (e.g. an event activating a group with no minimum) can release the hold with
+     * snapshots still buffered. Once isBuffering is false, add() persists directly and never reaches
+     * the buffer callback again, so the opening window would be stranded. Run the same gated check the
+     * buffer callback does for whatever is still buffered: it still waits for the first config, requires
+     * an active recording, and migrates all-or-nothing. The buffer decides, not the previous minimum:
+     * a recorder stopped by pending trigger groups has none, and the window it left is still held.
+     * Call only for a session recording is permitted for: after a start that took, or once a reload
+     * has decided.
+     */
+    private fun releaseHeldBufferIfDue() {
+        replayQueue?.recheckBuffer()
+    }
+
+    private fun armFirstRemoteConfigGate(resetMinimumDuration: Boolean = false) {
+        val maskAllText = maskAllTextInputsInEffect
+        val maskAllImages = maskAllImagesInEffect
+        synchronized(bufferingLock) {
+            if (resetMinimumDuration) {
+                hasPassedMinimumDuration = false
+            }
+            awaitingFirstRemoteConfig = shouldAwaitFirstRemoteConfig()
+            bufferingGeneration++
+            rearmMaskingLocked(maskAllText, maskAllImages)
+        }
+    }
+
+    // Bumps the generation under the same lock that raises the armed flags: a reader that finds them
+    // raised must also find the new generation, or it could migrate or persist the older frames.
+    private fun rearmMaskingLocked(
+        maskAllText: Boolean,
+        maskAllImages: Boolean,
+    ): Boolean {
+        val stricter = (maskAllText && !armedMaskAllText) || (maskAllImages && !armedMaskAllImages)
+        armedMaskAllText = maskAllText
+        armedMaskAllImages = maskAllImages
+        if (stricter) {
+            maskingGeneration.incrementAndGet()
+        }
+        return stricter
+    }
+
+    // Runs before the snapshot reaches the buffer: a later remote config that turns on masking this
+    // snapshot lacked must see it as stricter, even when local masking was turned off at runtime.
+    // Uses the flags the snapshot was captured with; one a wrapper SDK built carries none.
+    private fun lowerArmedMaskingForBufferedSnapshot() {
+        val captured = captureMasking.get()
+        val maskAllText = captured?.maskAllText ?: maskAllTextInputsInEffect
+        val maskAllImages = captured?.maskAllImages ?: maskAllImagesInEffect
+        if (maskAllText && maskAllImages) {
+            return
+        }
+        synchronized(bufferingLock) {
+            // A frame from before a drop is discarded by the queue; it must not trigger another drop.
+            if (!bufferingSnapshot().buffering || (captured != null && captured.generation != maskingGeneration.get())) {
+                return
+            }
+            if (!maskAllText) {
+                armedMaskAllText = false
+            }
+            if (!maskAllImages) {
+                armedMaskAllImages = false
+            }
+        }
+    }
+
+    /**
+     * The masking generation after applying any mask flag that turned on since the last read.
+     * The remote flags change when /config is parsed, before [onRemoteConfig] runs, so each reader
+     * of the generation applies them rather than waiting for that callback.
+     */
+    private fun currentMaskingGeneration(): Int {
+        dropBufferIfMaskingGotStricter()
+        return maskingGeneration.get()
+    }
+
+    /**
+     * Drops unsent snapshots captured under weaker masking than remote config now requires.
+     * Forces a keyframe: the dropped window may hold the only full snapshot. Returns whether it dropped.
+     */
+    private fun dropBufferIfMaskingGotStricter(): Boolean {
+        val maskAllText = maskAllTextInputsInEffect
+        val maskAllImages = maskAllImagesInEffect
+        val stricter = synchronized(bufferingLock) { rearmMaskingLocked(maskAllText, maskAllImages) }
+        if (!stricter) {
+            return false
+        }
+        config.logger.log("[Session Replay] A mask flag turned on. Dropping buffered snapshots.")
+        // The generation is already bumped, so the queue's FIFO executor either clears an older frame
+        // or sees its stale stamp and discards it. Clear before forcing the keyframe, so the clear
+        // can't run after that keyframe was buffered and discard it.
+        replayQueue?.clearBuffer()
+        clearSnapshotStates()
+        synchronized(decorViews) {
+            decorViews.keys.forEach { it.postInvalidate() }
+        }
+        return true
     }
 
     // MARK: - Buffering State
@@ -3526,15 +3979,11 @@ public class PostHogReplayIntegration(
      * as not yet passed minimum duration.
      */
     private fun resetBufferingState() {
-        synchronized(bufferingLock) {
-            hasPassedMinimumDuration = false
-            // Re-arm after reset()/identity change (PostHogRemoteConfig.clear() cleared its fetched
-            // flag); a plain session rotation keeps it disarmed since the config is still fetched.
-            awaitingFirstRemoteConfig = shouldAwaitFirstRemoteConfig()
-            // Supersede any in-flight resolveFirstRemoteConfig so it can't migrate or clear this
-            // session's buffer after we've re-armed and cleared it below.
-            bufferingGeneration++
-        }
+        // Re-arm after reset()/identity change (PostHogRemoteConfig.clear() cleared its fetched
+        // flag); a plain session rotation keeps it disarmed since the config is still fetched.
+        // Re-arming bumps the generation, which supersedes any in-flight resolveFirstRemoteConfig so
+        // it can't migrate or clear this session's buffer after we've re-armed and cleared it below.
+        armFirstRemoteConfigGate(resetMinimumDuration = true)
         // Clear any buffered events from previous session
         replayQueue?.clearBuffer()
     }
@@ -3543,6 +3992,7 @@ public class PostHogReplayIntegration(
         private const val DIM_LAYER_ID: Int = 10_000_000
         private const val DIM_BITMAP_SIZE: Int = 8
         private const val FIRST_SCENE_IMAGE_ID: Int = 10_000_001
+        private const val PENDING_TRIGGER_CONDITIONS: String = "\$sdk_debug_replay_pending_trigger_conditions"
 
         const val PH_NO_CAPTURE_LABEL: String = "ph-no-capture"
         const val PH_NO_MASK_LABEL: String = "ph-no-mask"
@@ -3562,3 +4012,10 @@ public class PostHogReplayIntegration(
         private val integrationInstalled = AtomicBoolean(false)
     }
 }
+
+/** The masking generation and flags a snapshot was captured with. */
+internal data class ReplayCaptureMasking(
+    val generation: Int,
+    val maskAllText: Boolean,
+    val maskAllImages: Boolean,
+)
