@@ -4,7 +4,9 @@ import com.posthog.android.HOG_EXIT_NEEDS_PERSON
 import com.posthog.android.HOG_INSTALL_COMMANDS
 import com.posthog.android.PostHogCli
 import com.posthog.android.PostHogCliExecTask
+import com.posthog.android.ResolvedPostHogCli
 import com.posthog.android.isPostHogCliInstalled
+import com.posthog.android.postHogCliCommandLine
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.Property
@@ -126,18 +128,29 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             }
         }
 
-        // The plugin looks for hog only, and a configured path runs as hog whatever its file name.
-        val resolved = resolveCli(warnWhenMissing = false).copy(cli = PostHogCli.HOG)
-        if (!isPostHogCliInstalled(resolved.executable, taskEnvironment())) {
+        val configured = postHogExecutable.orNull
+        val found = resolveCli(warnWhenMissing = false)
+        // Only a search tells posthog-cli apart. A configured path runs as hog unless its
+        // --version says otherwise.
+        if (found.cli == PostHogCli.POSTHOG_CLI && (configured == null || configured == found.cli.executableName)) {
+            skipOrFail(POSTHOG_CLI_PROBLEM)
+            return
+        }
+        val hog = found.copy(cli = PostHogCli.HOG)
+        if (!isPostHogCliInstalled(hog.executable, taskEnvironment())) {
             skipOrFail("[PostHog] hog was not found. Install it ($HOG_INSTALL_COMMANDS), or set posthog.hogExecutable.")
             return
         }
 
-        uploadRoots = utf8Roots(sourceRoots)
         try {
-            runCli(resolved)
+            hogVersionProblem(hogVersion(hog))?.let {
+                skipOrFail(it)
+                return
+            }
+            uploadRoots = utf8Roots(sourceRoots)
+            runCli(hog)
         } catch (e: Exception) {
-            skipOrFail("[PostHog] Could not run hog (${resolved.executable}): ${e.message?.removePrefix("[PostHog] ")}")
+            skipOrFail("[PostHog] Could not run hog (${hog.executable}): ${e.message?.removePrefix("[PostHog] ")}")
             return
         }
         exitProblem(executionResult.get().exitValue)?.let {
@@ -165,6 +178,23 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
     }
 
     override fun getArguments(args: MutableList<String>): Unit = error("[PostHog] Only hog uploads JVM sources")
+
+    /** The first line `hog --version` prints, in the environment the upload runs in. */
+    private fun hogVersion(hog: ResolvedPostHogCli): String {
+        val taskEnvironment = taskEnvironment()
+        val probeEnvironment = taskEnvironment + listOfNotNull(cliPath(hog, taskEnvironment))
+        val process =
+            ProcessBuilder(postHogCliCommandLine(hog.executable, listOf("--version")))
+                .directory(workingDir)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .apply {
+                    environment().clear()
+                    environment().putAll(probeEnvironment)
+                }.start()
+        val output = process.inputStream.bufferedReader().use { it.readText() }
+        process.waitFor()
+        return output.trim().lineSequence().firstOrNull().orEmpty()
+    }
 
     /** Why hog's [exitValue] means the upload did not happen, or null when it did. */
     private fun exitProblem(exitValue: Int): String? =
@@ -209,6 +239,34 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         const val POSTHOG_META_PROPERTIES_FILE: String = "posthog-meta.properties"
 
         private const val HOG_EXIT_USAGE = 2
+
+        // The first hog release with `hog error-tracking bundle`.
+        internal const val MIN_HOG_VERSION: String = "1.1.0"
+
+        private val POSTHOG_CLI_PROBLEM =
+            "[PostHog] posthog-cli can't upload JVM sources. Install hog: $HOG_INSTALL_COMMANDS."
+
+        private val SEMVER = Regex("""^v?(\d+)\.(\d+)\.(\d+)""")
+
+        /**
+         * Why the hog that printed [version] for `--version` cannot upload JVM sources, or null when
+         * it can. A prerelease suffix is ignored, and a version that doesn't parse counts as too old.
+         */
+        internal fun hogVersionProblem(version: String): String? {
+            if (version.startsWith(PostHogCli.POSTHOG_CLI.executableName)) {
+                return POSTHOG_CLI_PROBLEM
+            }
+            val found = SEMVER.find(version)?.destructured?.toList()?.map { it.toInt() }
+            val minimum = SEMVER.find(MIN_HOG_VERSION)!!.destructured.toList().map { it.toInt() }
+            val newEnough =
+                found != null &&
+                    found.zip(minimum).firstOrNull { (a, b) -> a != b }.let { it == null || it.first > it.second }
+            if (newEnough) {
+                return null
+            }
+            return "[PostHog] hog ${version.ifEmpty { "(no version)" }} is too old to upload JVM sources. " +
+                "Run `hog upgrade` to get $MIN_HOG_VERSION or newer."
+        }
 
         private const val CREDENTIALS_HINT =
             "Set HOG_PERSONAL_API_KEY and HOG_PROJECT_ID, log the CI job in with `hog ci setup`, or run `hog auth login`."

@@ -15,7 +15,7 @@ A build of unchanged code reuses the existing upload and sends no source files, 
 
 ### Requirements
 
-- [`hog`](https://github.com/PostHog/posthog/tree/master/hog), in a release with JVM source uploads, installed with `npm install --save-dev hog`, `brew install posthog/tap/hog`, `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, or on Windows `irm https://releases.posthog.com/hog/install.ps1 | iex`. In GitHub Actions, the `PostHog/setup-hog` action installs it.
+- [`hog`](https://github.com/PostHog/posthog/tree/master/hog) 1.1.0 or newer, installed with `npm install --save-dev hog`, `brew install posthog/tap/hog`, `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, or on Windows `irm https://releases.posthog.com/hog/install.ps1 | iex`. In GitHub Actions, the `PostHog/setup-hog` action installs it. The task checks `hog --version` before the upload, and skips the upload with an older hog, or with `posthog-cli`, which can't upload JVM sources. Run `hog upgrade` to update hog.
 - `posthog-server` with `posthog-meta.properties` support, and no `releaseIdentifier` set in code (an explicit value wins over the file).
 - PostHog credentials with error tracking write access, for the upload. See [Credentials](#credentials).
 - Gradle 8.12 or newer, with the `java` plugin or a plugin that applies it, such as `org.jetbrains.kotlin.jvm` or `org.springframework.boot`.
@@ -73,7 +73,7 @@ By default, only a CI build uploads. A build counts as CI when the `CI` environm
 
 A project that applies `java-library` is a library, and it skips the upload, unless it also applies a plugin that packages an application, such as `application`, `org.springframework.boot`, `war` or Shadow. The SDK reads the first `posthog-meta.properties` on the classpath, so a library's file could replace the application's. Apply the plugin in the application module, and add the library's source directories to its `additionalSourceDirs`.
 
-When the upload can't run, the task warns and the build continues. That happens when hog is missing or too old to upload JVM sources, when hog finds no credentials, or when the upload fails, for example because PostHog can't be reached. That build ships no id, so its exceptions show no source code. Every build also deletes the `posthog-meta.properties` an earlier build left behind, so the app never reports an id that belongs to other code.
+When the upload can't run, the task warns and the build continues. That happens when hog is missing or older than 1.1.0, when the build finds only `posthog-cli`, when hog finds no credentials, or when the upload fails, for example because PostHog can't be reached. That build ships no id, so its exceptions show no source code. Every build also deletes the `posthog-meta.properties` an earlier build left behind, so the app never reports an id that belongs to other code.
 
 ### Requiring the upload
 

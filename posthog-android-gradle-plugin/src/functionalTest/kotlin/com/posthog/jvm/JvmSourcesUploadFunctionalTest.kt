@@ -73,17 +73,19 @@ internal class JvmSourcesUploadFunctionalTest(
      * Writes the build. With [exitCode] 0 the fake hog writes posthog-meta.properties into the
      * --meta-out directory, as an upload does. With any other code it writes nothing and exits
      * with it, as hog does when an upload fails (1), when it does not know the command (2), or
-     * when it finds no credentials (3).
+     * when it finds no credentials (3). It prints [version] for `--version` without logging.
      */
     private fun setUpProject(
         plugins: String = "id 'java'",
         posthogBlock: String = "",
         exitCode: Int = 0,
+        version: String = "1.1.0",
     ) {
         fakeHog.parentFile.mkdirs()
         fakeHog.writeText(
             """
             |#!/bin/sh
+            |if [ "${'$'}1" = '--version' ]; then echo '$version'; exit 0; fi
             |echo "$@" >> '${hogLog.absolutePath}'
             |meta=''
             |prev=''
@@ -387,6 +389,81 @@ internal class JvmSourcesUploadFunctionalTest(
         val result = runner("jar", "-Pposthog.hogExecutable=   ", pathPrefix = bin).build()
 
         assertEquals(TaskOutcome.SUCCESS, result.task(":uploadPostHogJvmSources")?.outcome)
+        assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties"))
+    }
+
+    @Test
+    fun `posthog-cli skips the upload with a hint to install hog, and fails only when the upload is required`() {
+        setUpProject()
+        val bin = File(root, "bin").apply { mkdirs() }
+        File(bin, "posthog-cli").apply {
+            writeText("#!/bin/sh\necho \"$@\" >> '${hogLog.absolutePath}'\n")
+            setExecutable(true)
+        }
+        File(root, "build.gradle").writeText(
+            File(root, "build.gradle").readText().replace(Regex("hogExecutable = '.*'"), "hogExecutable = 'posthog-cli'"),
+        )
+
+        val skipped = runner("jar", pathPrefix = bin).build()
+
+        assertEquals(TaskOutcome.SUCCESS, skipped.task(":uploadPostHogJvmSources")?.outcome)
+        assertTrue(skipped.output.contains("posthog-cli can't upload JVM sources. Install hog: npm install --save-dev hog"), skipped.output)
+        assertFalse(hogLog.exists())
+        assertNull(jarEntry("posthog-meta.properties"))
+
+        val required = runner("jar", "-Pposthog.requireUpload=true", pathPrefix = bin).buildAndFail()
+
+        assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
+        assertTrue(required.output.contains("posthog-cli can't upload JVM sources"), required.output)
+    }
+
+    @Test
+    fun `a configured path that turns out to be posthog-cli skips the upload`() {
+        setUpProject(version = "posthog-cli 0.18.10")
+
+        val skipped = runner("jar").build()
+
+        assertTrue(skipped.output.contains("posthog-cli can't upload JVM sources. Install hog:"), skipped.output)
+        assertFalse(hogLog.exists())
+        assertNull(jarEntry("posthog-meta.properties"))
+    }
+
+    @Test
+    fun `a hog older than the minimum skips the upload with a hint to upgrade, and fails only when the upload is required`() {
+        setUpProject(version = "1.0.9")
+
+        val skipped = runner("jar").build()
+
+        assertEquals(TaskOutcome.SUCCESS, skipped.task(":uploadPostHogJvmSources")?.outcome)
+        assertTrue(
+            skipped.output.contains("hog 1.0.9 is too old to upload JVM sources. Run `hog upgrade` to get 1.1.0 or newer."),
+            skipped.output,
+        )
+        assertFalse(hogLog.exists())
+        assertNull(jarEntry("posthog-meta.properties"))
+
+        val required = runner("jar", "-Pposthog.requireUpload=true").buildAndFail()
+
+        assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
+        assertTrue(required.output.contains("hog 1.0.9 is too old"), required.output)
+    }
+
+    @Test
+    fun `a version that does not parse counts as too old`() {
+        setUpProject(version = "dev build")
+
+        val skipped = runner("jar").build()
+
+        assertTrue(skipped.output.contains("hog dev build is too old to upload JVM sources"), skipped.output)
+        assertFalse(hogLog.exists())
+    }
+
+    @Test
+    fun `a newer hog uploads, also a prerelease`() {
+        setUpProject(version = "1.10.0-beta.1")
+
+        runner("jar").build()
+
         assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties"))
     }
 

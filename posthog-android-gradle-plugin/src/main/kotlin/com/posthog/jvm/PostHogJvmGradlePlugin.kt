@@ -1,6 +1,5 @@
 package com.posthog.jvm
 
-import com.posthog.android.PostHogCli
 import com.posthog.android.resolvePostHogDotenvFile
 import org.gradle.api.Plugin
 import org.gradle.api.Project
@@ -74,8 +73,7 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
                         extension.hogExecutable
                             .map { it.trim() }
                             .filter { it.isNotEmpty() }
-                            .map { resolveAgainst(projectDir, it) }
-                            .orElse(PostHogCli.HOG.executableName),
+                            .map { resolveAgainst(projectDir, it) },
                     )
                     resolvePostHogDotenvFile(project)?.let { postHogDotenvFile.set(it) }
                 }

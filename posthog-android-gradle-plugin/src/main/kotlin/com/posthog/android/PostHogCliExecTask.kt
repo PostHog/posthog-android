@@ -82,17 +82,24 @@ public abstract class PostHogCliExecTask : Exec() {
             warnWhenMissing = warnWhenMissing,
         )
 
+    /** The PATH entry that [resolved] needs on top of the task's environment, or null. */
+    internal fun cliPath(
+        resolved: ResolvedPostHogCli,
+        taskEnvironment: Map<String, String>,
+    ): Pair<String, String>? {
+        if (resolved.executable == postHogExecutable.orNull || !File(resolved.executable).isAbsolute) {
+            return null
+        }
+        // npm installs both CLIs as node shims; prepend the discovered
+        // bin dir so the shim's `env node` resolves alongside it.
+        val executables = listOfNotNull(resolved.executable, resolveNodeExecutable(taskEnvironment))
+        return prependExecutableDirectoriesToPath(executables, taskEnvironment)
+    }
+
     /** Runs [resolved] with this task's arguments and credentials. */
     internal fun runCli(resolved: ResolvedPostHogCli) {
-        val configured = postHogExecutable.orNull
         val taskEnvironment = taskEnvironment()
-        if (resolved.executable != configured && File(resolved.executable).isAbsolute) {
-            // npm installs both CLIs as node shims; prepend the discovered
-            // bin dir so the shim's `env node` resolves alongside it.
-            val executables = listOfNotNull(resolved.executable, resolveNodeExecutable(taskEnvironment))
-            val (pathKey, pathValue) = prependExecutableDirectoriesToPath(executables, taskEnvironment)
-            environment(pathKey, pathValue)
-        }
+        cliPath(resolved, taskEnvironment)?.let { (pathKey, pathValue) -> environment(pathKey, pathValue) }
 
         if (resolved.cli == PostHogCli.POSTHOG_CLI) {
             buildWarnings.get().warnOnce(logger, postHogCliDeprecationWarning(taskEnvironment))
