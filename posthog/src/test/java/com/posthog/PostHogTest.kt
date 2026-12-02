@@ -50,6 +50,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.collections.get
@@ -9036,5 +9037,90 @@ internal class PostHogTest {
         assertEquals(start, (props["\$sdk_debug_session_start"] as Number).toLong())
 
         sut.close()
+    }
+
+    private fun heldFlagsServer(
+        hold: AtomicBoolean,
+        arrived: CountDownLatch,
+        release: CountDownLatch,
+    ): MockWebServer {
+        val heldBody = File("src/test/resources/json/basic-flags-recording-bool-linked-enabled.json").readText()
+        val laterBody = """{"featureFlags":{"other-flag":true}}"""
+        return httpServers.create().apply {
+            dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse =
+                        if (request.path?.startsWith("/flags") == true) {
+                            if (hold.compareAndSet(true, false)) {
+                                arrived.countDown()
+                                release.await(10, TimeUnit.SECONDS)
+                                MockResponse().setBody(heldBody)
+                            } else {
+                                MockResponse().setBody(laterBody)
+                            }
+                        } else {
+                            MockResponse().setBody("")
+                        }
+                }
+            start()
+        }
+    }
+
+    @Test
+    fun `a flags response in flight at reset is neither served nor persisted for the new identity`() {
+        val hold = AtomicBoolean(true)
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val http = heldFlagsServer(hold, arrived, release)
+        val prefs = PostHogMemoryPreferences()
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, cachePreferences = prefs)
+
+        sut.reloadFeatureFlags()
+        assertTrue(arrived.await(5, TimeUnit.SECONDS))
+        sut.reset()
+        release.countDown()
+        remoteConfigExecutor.awaitExecution()
+
+        assertNull(sut.getFeatureFlag("session-replay-flag", null))
+        assertNull(prefs.getValue(FEATURE_FLAGS))
+    }
+
+    @Test
+    fun `the reload reset requests after a stale flags response loads the new identity's flags`() {
+        val hold = AtomicBoolean(false)
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val http = heldFlagsServer(hold, arrived, release)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, reloadFeatureFlags = true)
+        remoteConfigExecutor.awaitExecution()
+
+        hold.set(true)
+        sut.reloadFeatureFlags()
+        assertTrue(arrived.await(5, TimeUnit.SECONDS))
+        sut.reset()
+        release.countDown()
+        remoteConfigExecutor.awaitExecution()
+
+        assertNull(sut.getFeatureFlag("session-replay-flag", null))
+        assertEquals(true, sut.getFeatureFlag("other-flag", null))
+    }
+
+    @Test
+    fun `a flags reload requested before reset is not sent after it`() {
+        val hold = AtomicBoolean(true)
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val http = heldFlagsServer(hold, arrived, release)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false)
+
+        sut.reloadFeatureFlags()
+        assertTrue(arrived.await(5, TimeUnit.SECONDS))
+        sut.reloadFeatureFlags()
+        sut.reset()
+        release.countDown()
+        remoteConfigExecutor.awaitExecution()
+
+        assertEquals(1, http.requestCount)
+        assertNull(sut.getFeatureFlag("other-flag", null))
     }
 }
