@@ -134,7 +134,32 @@ internal class SurveyTranslationsTest {
         // Translated intro screen fields; untranslated description falls back to original
         assertEquals("Bienvenue!", display.appearance?.introScreenHeader)
         assertEquals("Commencer", display.appearance?.introScreenButtonText)
+        assertEquals("Passer", display.appearance?.skipButtonText)
         assertEquals("Two quick questions.", display.appearance?.introScreenDescription)
+    }
+
+    @Test
+    fun `skip button text decodes from appearance and translations`() {
+        val survey = decodeSurvey(SURVEY_WITH_TRANSLATIONS_JSON)
+
+        assertEquals("Skip", survey.appearance?.skipButtonText)
+        assertEquals("Passer", survey.translations?.get("fr")?.skipButtonText)
+        assertNull(survey.translations?.get("pt")?.skipButtonText)
+    }
+
+    @Test
+    fun `untranslated skip button text falls back to the appearance value`() {
+        val survey = decodeSurvey(SURVEY_WITH_TRANSLATIONS_JSON)
+        val resolved = resolveSurveyTranslations(survey, "pt")
+
+        val display =
+            PostHogDisplaySurvey.toDisplaySurvey(
+                survey,
+                surveyTranslation = resolved.survey,
+                questionTranslations = resolved.questions,
+            )
+
+        assertEquals("Skip", display.appearance?.skipButtonText)
     }
 
     @Test
@@ -194,6 +219,7 @@ internal class SurveyTranslationsTest {
                 "introScreenHeader": "Welcome!",
                 "introScreenDescription": "Two quick questions.",
                 "introScreenButtonText": "Get started",
+                "skipButtonText": "Skip",
                 "borderColor": "#000"
               },
               "translations": {
@@ -201,7 +227,8 @@ internal class SurveyTranslationsTest {
                   "name": "Bonjour",
                   "thankYouMessageHeader": "Merci!",
                   "introScreenHeader": "Bienvenue!",
-                  "introScreenButtonText": "Commencer"
+                  "introScreenButtonText": "Commencer",
+                  "skipButtonText": "Passer"
                 },
                 "pt": {
                   "thankYouMessageHeader": "Obrigado"

@@ -14,4 +14,5 @@ public data class SurveyTranslation(
     val introScreenHeader: String? = null,
     val introScreenDescription: String? = null,
     val introScreenButtonText: String? = null,
+    val skipButtonText: String? = null,
 )

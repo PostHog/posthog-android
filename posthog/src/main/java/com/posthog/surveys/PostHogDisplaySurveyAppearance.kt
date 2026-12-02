@@ -29,6 +29,7 @@ package com.posthog.surveys
  * @property introScreenDescription Optional description text for the intro screen
  * @property introScreenDescriptionContentType Optional content type for the intro screen description
  * @property introScreenButtonText Optional custom text for the button that advances past the intro screen
+ * @property skipButtonText Optional custom text for the skip button shown on optional questions
  */
 public data class PostHogDisplaySurveyAppearance(
     val fontFamily: String? = null,
@@ -55,6 +56,7 @@ public data class PostHogDisplaySurveyAppearance(
     val introScreenDescription: String? = null,
     val introScreenDescriptionContentType: PostHogDisplaySurveyTextContentType? = null,
     val introScreenButtonText: String? = null,
+    val skipButtonText: String? = null,
 ) {
     internal companion object {
         /**
@@ -62,7 +64,7 @@ public data class PostHogDisplaySurveyAppearance(
          *
          * @param appearance The SurveyAppearance object to convert.
          * @param translation Optional resolved survey-level translation. When present,
-         *   overrides the `thankYouMessage*` and `introScreen*` text fields; field-level fallback applies.
+         *   overrides the `thankYouMessage*`, `introScreen*` and `skipButtonText` text fields; field-level fallback applies.
          */
         internal fun fromSurveyAppearance(
             appearance: SurveyAppearance,
@@ -106,6 +108,7 @@ public data class PostHogDisplaySurveyAppearance(
                 introScreenDescription = translation?.introScreenDescription ?: appearance.introScreenDescription,
                 introScreenDescriptionContentType = introContentType,
                 introScreenButtonText = translation?.introScreenButtonText ?: appearance.introScreenButtonText,
+                skipButtonText = translation?.skipButtonText ?: appearance.skipButtonText,
             )
         }
     }

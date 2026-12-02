@@ -51,6 +51,15 @@ internal class SurveyAppearanceResolveTest {
     }
 
     @Test
+    fun `skip button text defaults to Skip unless configured`() {
+        listOf(null, "", "  ").forEach { text ->
+            assertEquals("Skip", PostHogDisplaySurveyAppearance(skipButtonText = text).resolve().skipButtonText)
+        }
+
+        assertEquals("Passer", PostHogDisplaySurveyAppearance(skipButtonText = "Passer").resolve().skipButtonText)
+    }
+
+    @Test
     fun `font family keeps the host font unless a specific family is configured`() {
         listOf(null, "", "  ", "inherit", "INHERIT", "system-ui", "System-UI", "\"\"", ", serif").forEach { font ->
             assertNull(surveyFontFamilyName(font), "font=$font")

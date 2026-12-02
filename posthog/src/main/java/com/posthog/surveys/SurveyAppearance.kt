@@ -35,4 +35,5 @@ public data class SurveyAppearance(
     val introScreenDescription: String? = null,
     val introScreenDescriptionContentType: SurveyTextContentType? = null,
     val introScreenButtonText: String? = null,
+    val skipButtonText: String? = null,
 )
