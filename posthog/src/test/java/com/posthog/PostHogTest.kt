@@ -5853,6 +5853,61 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `v2 flag leg loaded while opted out sends its feature flag called event after optIn`() {
+        val http = linkedFlagFlagsServer()
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(SESSION_REPLAY, v2FlagLegRecording("session-replay-flag"))
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                optOut = true,
+                integration = PostHogSessionReplayHandlerFake(true),
+                cachePreferences = cachePreferences,
+                beforeSend = { event ->
+                    if (event.event == "\$feature_flag_called") flagCalled.add(event)
+                    event
+                },
+            )
+
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.awaitExecution()
+        assertTrue(flagCalled.isEmpty())
+
+        sut.optIn()
+        sut.getFeatureFlag("session-replay-flag")
+
+        assertEquals(1, flagCalled.count { it.properties?.get("\$feature_flag") == "session-replay-flag" })
+    }
+
+    @Test
+    fun `feature flag read while opted out sends its feature flag called event on the read after optIn`() {
+        val http = linkedFlagFlagsServer()
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                optOut = true,
+                beforeSend = { event ->
+                    if (event.event == "\$feature_flag_called") flagCalled.add(event)
+                    event
+                },
+            )
+
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.awaitExecution()
+        sut.getFeatureFlag("session-replay-flag")
+        assertTrue(flagCalled.isEmpty())
+
+        sut.optIn()
+        sut.getFeatureFlag("session-replay-flag")
+
+        assertEquals(1, flagCalled.count { it.properties?.get("\$feature_flag") == "session-replay-flag" })
+    }
+
+    @Test
     fun `v1 linkedFlag next to v2 groups sends no feature flag called event for the linkedFlag`() {
         val events =
             featureFlagCalledEventsAfterReloads(
