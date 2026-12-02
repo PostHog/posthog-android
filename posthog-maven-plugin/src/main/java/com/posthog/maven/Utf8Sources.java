@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Stream;
@@ -20,6 +21,23 @@ import java.util.stream.Stream;
  * upload without them.
  */
 final class Utf8Sources {
+    // The folders hog skips when it walks a source root, so the copies hold only what hog would
+    // read from the original tree. A copy keeps no build files, so hog can't apply these rules to
+    // it.
+    private static final List<String> BUILD_OUTPUT_FOLDERS = Arrays.asList("build", "target", "out");
+    private static final List<String> MODULE_MARKERS =
+            Arrays.asList(
+                    "src",
+                    "pom.xml",
+                    "build.gradle",
+                    "build.gradle.kts",
+                    "settings.gradle",
+                    "settings.gradle.kts",
+                    "build.sbt",
+                    "build.xml");
+    private static final List<String> TEST_SOURCE_SETS =
+            Arrays.asList("test", "androidTest", "testFixtures", "integrationTest");
+
     private Utf8Sources() {}
 
     static boolean isUtf8(Charset encoding) {
@@ -57,8 +75,7 @@ final class Utf8Sources {
                             // A root such as the project directory holds the build directory, and
                             // with it these copies.
                             boolean buildOutput = dir.equals(build) && !root.startsWith(build);
-                            boolean hidden = dir.getFileName().toString().startsWith(".");
-                            return buildOutput || hidden || dir.equals(output)
+                            return buildOutput || dir.equals(output) || skippedByHog(dir)
                                     ? FileVisitResult.SKIP_SUBTREE
                                     : FileVisitResult.CONTINUE;
                         }
@@ -85,6 +102,25 @@ final class Utf8Sources {
             copies.add(copyRoot.toFile());
         }
         return copies;
+    }
+
+    private static boolean skippedByHog(Path dir) {
+        String name = dir.getFileName().toString();
+        Path parent = dir.getParent();
+        if (name.startsWith(".") || name.equals("node_modules")) {
+            return true;
+        }
+        if (BUILD_OUTPUT_FOLDERS.contains(name)) {
+            for (String marker : MODULE_MARKERS) {
+                if (Files.exists(parent.resolve(marker))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return parent.getFileName() != null
+                && parent.getFileName().toString().equals("src")
+                && TEST_SOURCE_SETS.contains(name);
     }
 
     // new String replaces a byte the encoding cannot map with U+FFFD, as javac would report it,

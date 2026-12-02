@@ -702,6 +702,35 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
+    public void utf8CopiesLeaveOutWhatHogWouldSkipInTheOriginalTree() throws Exception {
+        File module = temp.newFolder("billing");
+        Files.write(new File(module, "pom.xml").toPath(), "<project/>".getBytes(StandardCharsets.UTF_8));
+        for (String path :
+                Arrays.asList(
+                        "src/main/java/com/acme/App.java",
+                        "target/generated-sources/com/acme/X.java",
+                        "src/test/java/com/acme/AppTest.java",
+                        "node_modules/pkg/Y.java")) {
+            File file = new File(module, path);
+            assertTrue(file.getParentFile().mkdirs());
+            Files.write(file.toPath(), "package com.acme;\n".getBytes(StandardCharsets.ISO_8859_1));
+        }
+
+        File copy =
+                Utf8Sources.copy(
+                                Collections.singletonList(module),
+                                StandardCharsets.ISO_8859_1,
+                                new File(basedir, "target/posthog/utf8-sources"),
+                                new File(basedir, "target"))
+                        .get(0);
+
+        assertTrue(new File(copy, "src/main/java/com/acme/App.java").isFile());
+        assertFalse(new File(copy, "target").exists());
+        assertFalse(new File(copy, "src/test").exists());
+        assertFalse(new File(copy, "node_modules").exists());
+    }
+
+    @Test
     public void additionalSourceRootsAddToTheDefaultRoots() throws Exception {
         assumeUnix();
         File java = sourceRoot("src/main/java");
