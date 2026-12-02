@@ -48,6 +48,8 @@ internal class PostHogStatelessTest {
         fun isEnabledPublic(): Boolean = isEnabled()
 
         fun setMockQueue(queue: PostHogQueueInterface<PostHogEvent>) {
+            // setup() started a real queue with a repeating flush timer, and teardown stops only the mock.
+            this.queue?.stop()
             this.queue = queue
         }
 
