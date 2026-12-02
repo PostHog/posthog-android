@@ -4,28 +4,28 @@ import org.junit.Test
 import kotlin.test.assertEquals
 
 internal class PostHogCliCommandLineTest {
-    private val args = listOf("exp", "proguard", "upload", "--path", "mapping.txt")
+    private val args = listOf("error-tracking", "upload", "mapping.txt", "--kind", "proguard")
 
     @Test
     fun `runs the CLI directly outside Windows`() {
         assertEquals(
-            listOf("/usr/local/bin/posthog-cli") + args,
-            postHogCliCommandLine("/usr/local/bin/posthog-cli", args, isWindows = false),
+            listOf("/usr/local/bin/hog") + args,
+            postHogCliCommandLine("/usr/local/bin/hog", args, isWindows = false),
         )
     }
 
     @Test
     fun `runs a bare CLI name through cmd on Windows`() {
-        // cmd resolves posthog-cli to posthog-cli.exe or the npm posthog-cli.cmd shim
+        // cmd resolves hog to hog.exe or the npm hog.cmd shim
         assertEquals(
-            listOf("cmd", "/c", "posthog-cli") + args,
-            postHogCliCommandLine("posthog-cli", args, isWindows = true),
+            listOf("cmd", "/c", "hog") + args,
+            postHogCliCommandLine("hog", args, isWindows = true),
         )
     }
 
     @Test
     fun `runs an exe directly on Windows`() {
-        val exe = "C:\\Program Files\\PostHog\\posthog-cli.EXE"
+        val exe = "C:\\Program Files\\PostHog\\hog.EXE"
         assertEquals(
             listOf(exe) + args,
             postHogCliCommandLine(exe, args, isWindows = true),

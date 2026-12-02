@@ -79,6 +79,8 @@ import com.posthog.internal.replay.RRWireframe
 import curtains.Curtains
 import curtains.DispatchState
 import curtains.OnRootViewsChangedListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
@@ -88,6 +90,8 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.never
+import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import org.robolectric.ParameterizedRobolectricTestRunner
 import org.robolectric.ParameterizedRobolectricTestRunner.Parameters
@@ -1211,6 +1215,258 @@ internal class PostHogReplayIntegrationTest {
         }
     }
 
+    private fun requestStop(sut: PostHogReplayIntegration) {
+        // as PostHog.stopSessionReplay() does
+        sut.onStopRequested()
+        sut.stop()
+    }
+
+    @Test
+    fun `under React Native a remote config refresh does not restart a recorder JS stopped`() {
+        PostHogSessionManager.isReactNative = true
+
+        for (automaticReplay in listOf(false, true)) {
+            val sessionId = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionId)
+            val sut = getSut(configWithSampling(flagActive = true, samplingPasses = true, sessionReplay = automaticReplay))
+            val postHog = mock<PostHogInterface>()
+            whenever(postHog.getSessionId()).thenReturn(sessionId)
+            sut.install(postHog)
+
+            try {
+                sut.start(resumeCurrent = true)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertTrue(sut.isActive(), "setup; automaticReplay=$automaticReplay")
+
+                // JS found the session no longer eligible and stopped the recorder.
+                requestStop(sut)
+                sut.onRemoteConfig()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertFalse(sut.isActive(), "native refresh overrode the JS stop; automaticReplay=$automaticReplay")
+
+                // Only the JS layer's next start resumes it.
+                sut.start(resumeCurrent = true)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertTrue(sut.isActive(), "JS start; automaticReplay=$automaticReplay")
+            } finally {
+                sut.uninstall()
+            }
+        }
+    }
+
+    @Test
+    fun `under React Native a start request lets a later remote config resume a JS stopped recorder`() {
+        PostHogSessionManager.isReactNative = true
+
+        val sessionId = UUID.randomUUID()
+        PostHogSessionManager.setSessionId(sessionId)
+        val sut = getSut(configWithSampling(flagActive = true, samplingPasses = true))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(sessionId)
+        sut.install(postHog)
+
+        try {
+            sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive())
+
+            // JS found the session no longer eligible and stopped the recorder.
+            requestStop(sut)
+            sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(sut.isActive(), "the JS stop must hold until JS asks again")
+
+            // JS asks to start; the request itself lifts the stop even if the gates refuse right now.
+            sut.onStartRequested()
+            sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive(), "the later automatic start must go through after the JS request")
+        } finally {
+            sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `under React Native an uninstall clears the JS stop so a reinstall can start automatically`() {
+        PostHogSessionManager.isReactNative = true
+
+        val sessionId = UUID.randomUUID()
+        PostHogSessionManager.setSessionId(sessionId)
+        val sut = getSut(configWithSampling(flagActive = true, samplingPasses = true))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(sessionId)
+        sut.install(postHog)
+
+        try {
+            sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            requestStop(sut)
+            assertFalse(sut.isActive())
+
+            // A fresh install (e.g. the JS SDK re-initialized) starts without the old JS stop.
+            sut.uninstall()
+            sut.install(postHog)
+            sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive(), "the stop latch must not outlive the installation")
+        } finally {
+            sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `under React Native a stop re-applied after a reinstall holds every automatic start until JS asks again`() {
+        PostHogSessionManager.isReactNative = true
+
+        val sessionId = UUID.randomUUID()
+        PostHogSessionManager.setSessionId(sessionId)
+        val sut = getSut(configWithSampling(flagActive = true, samplingPasses = true))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+
+        try {
+            sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            requestStop(sut)
+
+            // optOut uninstalls and optIn reinstalls; the SDK then repeats the stop request JS had made,
+            // on a recorder that never started in this installation.
+            sut.uninstall()
+            sut.install(postHog)
+            sut.onStopRequested()
+
+            sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(sut.isActive(), "a remote config refresh overrode the re-applied JS stop")
+
+            sut.onEvent("purchase", emptyMap())
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(sut.isActive(), "a captured event overrode the re-applied JS stop")
+
+            PostHogSessionManager.setSessionId(UUID.randomUUID())
+            sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(sut.isActive(), "a session change overrode the re-applied JS stop")
+
+            // JS asks to start; from then on automatic starts go through again.
+            sut.onStartRequested()
+            sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive(), "the later automatic start must go through after the JS request")
+        } finally {
+            sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `a remote config refresh does not restart a recorder the app stopped`() {
+        val sessionId = UUID.randomUUID()
+        PostHogSessionManager.setSessionId(sessionId)
+        val sut = getSut(configWithSampling(flagActive = true, samplingPasses = true))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(sessionId)
+        sut.install(postHog)
+
+        try {
+            sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            requestStop(sut)
+
+            sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(sut.isActive(), "a refresh overrode the app's stop")
+
+            // Only the app's next start request lifts the stop.
+            sut.onStartRequested()
+            sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive())
+        } finally {
+            sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `a trigger group event does not restart a recorder the app stopped`() {
+        val sut = getSut(triggerGroupsEventConfig(permitted = true, localSamplingPasses = true))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+
+        try {
+            PostHogSessionManager.startSession()
+            sut.onEvent("checkout_started", mapOf("plan" to "pro"))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive(), "setup")
+            requestStop(sut)
+
+            sut.onEvent("checkout_started", mapOf("plan" to "pro"))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(sut.isActive(), "same session")
+
+            PostHogSessionManager.setSessionId(UUID.randomUUID())
+            sut.onSessionIdChanged()
+            sut.onEvent("checkout_started", mapOf("plan" to "pro"))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(sut.isActive(), "new session")
+        } finally {
+            sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `trigger group events are not matched while replay is explicitly stopped`() {
+        val config = triggerGroupsEventConfig(permitted = true, localSamplingPasses = true)
+        val remoteConfig = config.remoteConfigHolder!!
+        val sut = getSut(config)
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+        try {
+            PostHogSessionManager.startSession()
+            requestStop(sut)
+
+            sut.onEvent("checkout_started", mapOf("plan" to "pro"))
+            shadowOf(Looper.getMainLooper()).idle()
+            verify(remoteConfig, never()).onSessionRecordingTriggerEvent(any(), any(), any())
+            assertFalse(sut.isActive())
+
+            sut.onStartRequested()
+            sut.onEvent("checkout_started", mapOf("plan" to "pro"))
+            shadowOf(Looper.getMainLooper()).idle()
+            verify(remoteConfig).onSessionRecordingTriggerEvent(any(), any(), any())
+            assertTrue(sut.isActive())
+        } finally {
+            sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `an internal stop lets a remote config refresh resume`() {
+        val sessionId = UUID.randomUUID()
+        PostHogSessionManager.setSessionId(sessionId)
+        val sut = getSut(configWithSampling(flagActive = true, samplingPasses = true))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(sessionId)
+        sut.install(postHog)
+
+        try {
+            sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            sut.stop()
+            assertFalse(sut.isActive())
+
+            sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive())
+        } finally {
+            sut.uninstall()
+        }
+    }
+
     @Test
     @LooperMode(LooperMode.Mode.PAUSED)
     fun `queued session rotation respects newly loaded event triggers`() {
@@ -1926,6 +2182,7 @@ internal class PostHogReplayIntegrationTest {
         preloadFeatureFlags: Boolean = true,
         integrationContext: Context = mock<Context>(),
         captureExecutor: ExecutorService? = null,
+        beforeBufferMigrate: (() -> Unit)? = null,
     ): RealQueueFixture {
         val remoteConfig =
             mock<PostHogRemoteConfig> {
@@ -1949,7 +2206,7 @@ internal class PostHogReplayIntegrationTest {
                 EndpointSpec.snapshot(config, PostHogApi(config), storagePrefix),
                 executor,
             )
-        val replayQueue = PostHogReplayQueue(config, innerQueue, storagePrefix, executor)
+        val replayQueue = PostHogReplayQueue(config, innerQueue, storagePrefix, executor, beforeBufferMigrate)
         config.replayQueueHolder = replayQueue
         val sut = PostHogReplayIntegration(integrationContext, config, MainHandler(), captureExecutor ?: createReplayExecutor())
         return RealQueueFixture(sut, replayQueue, innerQueue, config, remoteConfig)
@@ -1965,6 +2222,622 @@ internal class PostHogReplayIntegrationTest {
                 error("Timed out waiting for condition")
             }
             Thread.sleep(10)
+        }
+    }
+
+    private fun durationHoldFixture(minimum: java.util.concurrent.atomic.AtomicLong): Pair<RealQueueFixture, PostHogInterface> {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true)
+        whenever(fx.remoteConfig.hasSessionRecordingTriggerGroups()).thenReturn(true)
+        whenever(fx.remoteConfig.hasPendingSessionRecordingTriggerGroups(any())).thenReturn(false)
+        whenever(fx.remoteConfig.isSessionRecordingPermittedByTriggerGroups(any())).thenReturn(true)
+        whenever(fx.remoteConfig.getSessionRecordingTriggerGroupsMinimumDurationMs(any()))
+            .thenAnswer { minimum.get() }
+        whenever(fx.remoteConfig.onSessionRecordingTriggerEvent(any(), any(), any())).thenReturn(true)
+        val session = UUID.randomUUID()
+        PostHogSessionManager.setSessionId(session)
+        val client = mock<PostHogInterface>()
+        whenever(client.getSessionId()).thenReturn(session)
+        return fx to client
+    }
+
+    @Test
+    fun `event releasing duration hold migrates opening buffer`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val (fx, client) = durationHoldFixture(minimum)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+
+            minimum.set(0)
+            fx.sut.onEvent("purchase", emptyMap())
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("later_incremental"))
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 3 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `event releasing duration hold after a stop migrates opening buffer when it resumes recording`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val (fx, client) = durationHoldFixture(minimum)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+
+            // The release must not run while the recorder is still stopped: the event resumes it first.
+            fx.sut.stop()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(fx.sut.isActive())
+
+            minimum.set(0)
+            fx.sut.onEvent("purchase", emptyMap())
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(fx.sut.isActive())
+            fx.replayQueue.add(createTestEvent("later_incremental"))
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 3 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `event releasing duration hold for a session it may not record leaves the opening buffer unpersisted`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val (fx, client) = durationHoldFixture(minimum)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            fx.sut.stop()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            minimum.set(0)
+            whenever(fx.remoteConfig.isSessionRecordingPermittedByTriggerGroups(any())).thenReturn(false)
+            fx.sut.onEvent("purchase", emptyMap())
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+
+            assertFalse(fx.sut.isActive())
+            assertEquals(0, fx.replayQueue.depth)
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `event keeping a positive duration hold leaves the opening buffer held`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val (fx, client) = durationHoldFixture(minimum)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+
+            minimum.set(20_000)
+            fx.sut.onEvent("purchase", emptyMap())
+            awaitReplayExecutors()
+
+            assertEquals(2, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `config reload lowering the minimum and excluding the session does not persist the held buffer`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val (fx, client) = durationHoldFixture(minimum)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+
+            minimum.set(0)
+            whenever(fx.remoteConfig.isSessionRecordingPermittedByTriggerGroups(any())).thenReturn(false)
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.depth)
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `config reload lowering the minimum for a still permitted session migrates the held buffer`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val (fx, client) = durationHoldFixture(minimum)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+
+            minimum.set(0)
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `flags reload lowering the minimum for a still permitted session migrates the held buffer`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val (fx, client) = durationHoldFixture(minimum)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+
+            // e.g. a flag-leg group with no minimum activates on identify
+            minimum.set(0)
+            fx.sut.onFeatureFlagsLoaded()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    private fun remoteMinimumFixture(remoteMinimumMs: Long): Pair<RealQueueFixture, PostHogInterface> {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = remoteMinimumMs)
+        val session = UUID.randomUUID()
+        PostHogSessionManager.setSessionId(session)
+        val client = mock<PostHogInterface>()
+        whenever(client.getSessionId()).thenReturn(session)
+        return fx to client
+    }
+
+    private fun startRecordingOpeningWindow(fx: RealQueueFixture) {
+        fx.sut.start(resumeCurrent = true)
+        shadowOf(Looper.getMainLooper()).idle()
+        fx.replayQueue.add(createTestEvent("opening_meta"))
+        fx.replayQueue.add(createTestEvent("opening_full"))
+        awaitReplayExecutors()
+    }
+
+    @Test
+    @OptIn(PostHogInternalReplayApi::class)
+    fun `minimum duration override above the remote minimum holds the buffer until the override elapses`() {
+        val (fx, client) = remoteMinimumFixture(50)
+        fx.sut.install(client)
+        try {
+            fx.sut.setSessionReplayMinimumDuration(400)
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            Thread.sleep(150)
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+
+            Thread.sleep(300)
+            fx.replayQueue.add(createTestEvent("later_incremental"))
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 3 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    @OptIn(PostHogInternalReplayApi::class)
+    fun `lowering the minimum duration override releases the held buffer`() {
+        val (fx, client) = remoteMinimumFixture(30_000)
+        fx.sut.install(client)
+        try {
+            startRecordingOpeningWindow(fx)
+            assertEquals(2, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+
+            fx.sut.setSessionReplayMinimumDuration(0)
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    @OptIn(PostHogInternalReplayApi::class)
+    fun `a zero minimum duration override holds nothing despite a remote minimum`() {
+        val (fx, client) = remoteMinimumFixture(30_000)
+        fx.sut.install(client)
+        try {
+            fx.sut.setSessionReplayMinimumDuration(0)
+            startRecordingOpeningWindow(fx)
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    @OptIn(PostHogInternalReplayApi::class)
+    fun `clearing the minimum duration override goes back to the remote minimum`() {
+        val (fx, client) = remoteMinimumFixture(50)
+        fx.sut.install(client)
+        try {
+            fx.sut.setSessionReplayMinimumDuration(10_000)
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            Thread.sleep(150)
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+
+            fx.sut.setSessionReplayMinimumDuration(null)
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    @OptIn(PostHogInternalReplayApi::class)
+    fun `raising the minimum duration override does not hold snapshots again once released`() {
+        val (fx, client) = remoteMinimumFixture(30_000)
+        fx.sut.install(client)
+        try {
+            startRecordingOpeningWindow(fx)
+            fx.sut.setSessionReplayMinimumDuration(0)
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+
+            fx.sut.setSessionReplayMinimumDuration(60_000)
+            fx.replayQueue.add(createTestEvent("later_incremental"))
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 3 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    @OptIn(PostHogInternalReplayApi::class)
+    fun `raising the minimum duration after snapshots persisted directly does not hold snapshots again`() {
+        val (fx, client) = remoteMinimumFixture(0)
+        fx.sut.install(client)
+        try {
+            startRecordingOpeningWindow(fx)
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+
+            fx.sut.setSessionReplayMinimumDuration(5000)
+            fx.replayQueue.add(createTestEvent("later_incremental"))
+            awaitReplayExecutors()
+            assertEquals(0, fx.replayQueue.bufferDepth)
+            assertEquals(3, fx.replayQueue.depth)
+
+            val rotated = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(rotated)
+            whenever(client.getSessionId()).thenReturn(rotated)
+            fx.sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+            assertEquals(3, fx.replayQueue.depth)
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    @OptIn(PostHogInternalReplayApi::class)
+    fun `a negative minimum duration override is ignored`() {
+        val (fx, client) = remoteMinimumFixture(30_000)
+        fx.sut.install(client)
+        try {
+            fx.sut.setSessionReplayMinimumDuration(0)
+            fx.sut.setSessionReplayMinimumDuration(-1)
+            startRecordingOpeningWindow(fx)
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    @OptIn(PostHogInternalReplayApi::class)
+    fun `the minimum duration override survives a session rotation`() {
+        val (fx, client) = remoteMinimumFixture(30_000)
+        fx.sut.install(client)
+        try {
+            fx.sut.setSessionReplayMinimumDuration(0)
+            val rotated = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(rotated)
+            whenever(client.getSessionId()).thenReturn(rotated)
+            fx.sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            startRecordingOpeningWindow(fx)
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    @OptIn(PostHogInternalReplayApi::class)
+    fun `clearing the minimum duration override keeps native trigger groups deciding the minimum`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val (fx, client) = durationHoldFixture(minimum)
+        fx.sut.install(client)
+        try {
+            startRecordingOpeningWindow(fx)
+
+            fx.sut.setSessionReplayMinimumDuration(null)
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+
+            minimum.set(0)
+            fx.sut.onEvent("purchase", emptyMap())
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("later_incremental"))
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 3 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    // A flag turning off can leave every group pending: nothing is activated, so there is no minimum either.
+    private fun stubPendingTriggerGroups(
+        fx: RealQueueFixture,
+        minimum: java.util.concurrent.atomic.AtomicLong,
+        pending: AtomicBoolean,
+    ) {
+        whenever(fx.remoteConfig.hasPendingSessionRecordingTriggerGroups(any())).thenAnswer { pending.get() }
+        whenever(fx.remoteConfig.isSessionRecordingPermittedByTriggerGroups(any())).thenAnswer { !pending.get() }
+        whenever(fx.remoteConfig.getSessionRecordingTriggerGroupsMinimumDurationMs(any()))
+            .thenAnswer { if (pending.get()) null else minimum.get() }
+    }
+
+    @Test
+    fun `flags reload activating a pending trigger group resumes and migrates the opening buffer`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val pending = AtomicBoolean(false)
+        val (fx, client) = durationHoldFixture(minimum)
+        stubPendingTriggerGroups(fx, minimum, pending)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+
+            pending.set(true)
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(fx.sut.isActive())
+
+            // the flag of a group with no minimum turns on; no remote config follows
+            minimum.set(0)
+            pending.set(false)
+            fx.sut.onFeatureFlagsLoaded()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(fx.sut.isActive())
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `event releasing duration hold after trigger groups went pending migrates opening buffer`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val pending = AtomicBoolean(false)
+        val (fx, client) = durationHoldFixture(minimum)
+        stubPendingTriggerGroups(fx, minimum, pending)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+
+            // The pending state stops the recorder and erases the 30s minimum the window is held under.
+            pending.set(true)
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+            assertFalse(fx.sut.isActive())
+            assertEquals(2, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+
+            minimum.set(0)
+            pending.set(false)
+            fx.sut.onEvent("purchase", emptyMap())
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(fx.sut.isActive())
+            fx.replayQueue.add(createTestEvent("later_incremental"))
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 3 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `config reload resuming after trigger groups went pending migrates opening buffer`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val pending = AtomicBoolean(false)
+        val (fx, client) = durationHoldFixture(minimum)
+        stubPendingTriggerGroups(fx, minimum, pending)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+
+            pending.set(true)
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+            assertFalse(fx.sut.isActive())
+            assertEquals(2, fx.replayQueue.bufferDepth)
+
+            // The reload only queues the resume on main, so the recorder is still stopped when it returns.
+            minimum.set(0)
+            pending.set(false)
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(fx.sut.isActive())
+            fx.replayQueue.add(createTestEvent("later_incremental"))
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 3 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `config reload resuming with a positive minimum after trigger groups went pending keeps the opening buffer held`() {
+        val minimum = java.util.concurrent.atomic.AtomicLong(30_000)
+        val pending = AtomicBoolean(false)
+        val (fx, client) = durationHoldFixture(minimum)
+        stubPendingTriggerGroups(fx, minimum, pending)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+
+            pending.set(true)
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+
+            minimum.set(20_000)
+            pending.set(false)
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+
+            assertTrue(fx.sut.isActive())
+            assertEquals(2, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `explicit start after the minimum dropped while stopped migrates opening buffer`() {
+        val fx =
+            createIntegrationWithRealQueue(
+                flagActive = true,
+                hasFetched = true,
+                minimumDurationMs = 30_000,
+                sessionReplay = false,
+            )
+        val session = UUID.randomUUID()
+        PostHogSessionManager.setSessionId(session)
+        val client = mock<PostHogInterface>()
+        whenever(client.getSessionId()).thenReturn(session)
+        fx.sut.install(client)
+        try {
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            fx.replayQueue.add(createTestEvent("opening_meta"))
+            fx.replayQueue.add(createTestEvent("opening_full"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+
+            // Automatic replay is off, so the reload may neither resume the stopped recorder nor release its window.
+            fx.sut.stop()
+            whenever(fx.remoteConfig.getRecordingMinimumDurationMs()).thenReturn(0L)
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+            assertFalse(fx.sut.isActive())
+            assertEquals(2, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+
+            fx.sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(fx.sut.isActive())
+            fx.replayQueue.add(createTestEvent("later_incremental"))
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 3 }
+        } finally {
+            fx.sut.uninstall()
+            PostHogSessionManager.endSession()
         }
     }
 
@@ -2106,6 +2979,625 @@ internal class PostHogReplayIntegrationTest {
             assertFalse(fx.sut.isActive())
         } finally {
             fx.sut.uninstall()
+        }
+    }
+
+    private fun triggerGroupsConfig(
+        pending: AtomicBoolean,
+        permitted: AtomicBoolean,
+    ): PostHogAndroidConfig {
+        // The v1 sampling decision passes, so only the trigger group decision can refuse the start.
+        val config = configWithSampling(flagActive = true, samplingPasses = true)
+        val remoteConfig = config.remoteConfigHolder!!
+        whenever(remoteConfig.hasSessionRecordingTriggerGroups()).thenReturn(true)
+        whenever(remoteConfig.hasPendingSessionRecordingTriggerGroups(any())).thenAnswer { pending.get() }
+        whenever(remoteConfig.isSessionRecordingPermittedByTriggerGroups(any())).thenAnswer { permitted.get() }
+        return config
+    }
+
+    @Test
+    fun `explicit start respects a trigger group that sampled the session out`() {
+        val sut = getSut(triggerGroupsConfig(pending = AtomicBoolean(false), permitted = AtomicBoolean(false)))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+        try {
+            PostHogSessionManager.startSession()
+            sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse(sut.isActive())
+        } finally {
+            sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `onRemoteConfig stops active recording when trigger groups become pending`() {
+        val pending = AtomicBoolean(false)
+        val permitted = AtomicBoolean(true)
+        val sut = getSut(triggerGroupsConfig(pending, permitted))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+        try {
+            PostHogSessionManager.startSession()
+            sut.start(resumeCurrent = true)
+            assertTrue(sut.isActive())
+
+            // e.g. a flag-only group's flag reloads as false, or a config update adds an unmatched event
+            pending.set(true)
+            permitted.set(false)
+            sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse(sut.isActive())
+        } finally {
+            sut.uninstall()
+        }
+    }
+
+    // A real remote config, so the rotation runs through the real trigger group evaluation.
+    private fun cachedTriggerGroupConfig(conditions: Map<String, Any?>): PostHogAndroidConfig =
+        cachedTriggerGroupsConfig(listOf(mapOf("id" to "g1", "name" to "g1", "sampleRate" to 1.0, "conditions" to conditions)))
+
+    private fun cachedTriggerGroupsConfig(groups: List<Map<String, Any?>>): PostHogAndroidConfig {
+        val preferences = PostHogMemoryPreferences()
+        preferences.setValue("sessionReplay", mapOf("endpoint" to "/s/", "version" to 2, "triggerGroups" to groups))
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, host = "http://localhost").apply {
+                cachePreferences = preferences
+                sessionReplay = true
+            }
+        config.remoteConfigHolder = PostHogRemoteConfig(config, PostHogApi(config), createReplayExecutor())
+        return config
+    }
+
+    private val checkoutScreenGroup = mapOf("urls" to listOf(mapOf("url" to "checkout", "matching" to "regex")))
+
+    private fun withCachedTriggerGroup(
+        conditions: Map<String, Any?>,
+        test: (PostHogReplayIntegration) -> Unit,
+    ) = withInstalledSut(cachedTriggerGroupConfig(conditions), test)
+
+    private fun withInstalledSut(
+        config: PostHogAndroidConfig,
+        test: (PostHogReplayIntegration) -> Unit,
+    ) {
+        val sut = getSut(config)
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+        try {
+            PostHogSessionManager.startSession()
+            test(sut)
+        } finally {
+            sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    private fun rotateSession(sut: PostHogReplayIntegration) {
+        PostHogSessionManager.setSessionId(UUID.randomUUID())
+        sut.onSessionIdChanged()
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun captureEvent(
+        sut: PostHogReplayIntegration,
+        event: String,
+        properties: Map<String, Any> = emptyMap(),
+    ) {
+        sut.onEvent(event, properties)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun captureScreen(
+        sut: PostHogReplayIntegration,
+        name: String,
+    ) = captureEvent(sut, "\$screen", mapOf("\$screen_name" to name))
+
+    @Test
+    fun `a session rotation leaves an event trigger group pending until a matching event`() {
+        withCachedTriggerGroup(mapOf("events" to listOf(mapOf("name" to "purchase")))) { sut ->
+            captureEvent(sut, "purchase")
+            assertTrue(sut.isActive(), "session A")
+
+            rotateSession(sut)
+            assertFalse(sut.isActive(), "session B after the rotation")
+
+            captureEvent(sut, "other")
+            assertFalse(sut.isActive(), "session B after an event that does not match")
+
+            captureEvent(sut, "purchase")
+            assertTrue(sut.isActive(), "session B after the matching event")
+        }
+    }
+
+    @Test
+    fun `a session rotation on a matching screen records the new session without a new event`() {
+        withCachedTriggerGroup(checkoutScreenGroup) { sut ->
+            captureScreen(sut, "/checkout")
+            assertTrue(sut.isActive(), "session A")
+
+            rotateSession(sut)
+            assertTrue(sut.isActive(), "session B")
+        }
+    }
+
+    @Test
+    fun `a session rotation on a screen that does not match stays pending`() {
+        withCachedTriggerGroup(checkoutScreenGroup) { sut ->
+            captureScreen(sut, "/checkout")
+            captureScreen(sut, "/home")
+            assertTrue(sut.isActive(), "session A")
+
+            rotateSession(sut)
+            assertFalse(sut.isActive(), "session B after the rotation")
+
+            captureScreen(sut, "/checkout")
+            assertTrue(sut.isActive(), "session B after the matching screen")
+        }
+    }
+
+    @Test
+    fun `v2 with no usable trigger group records nothing`() {
+        withInstalledSut(cachedTriggerGroupsConfig(listOf(mapOf("id" to "", "sampleRate" to 0)))) { sut ->
+            sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(sut.isActive(), "after the config")
+
+            captureScreen(sut, "/checkout")
+            requestStart(sut)
+            assertFalse(sut.isActive(), "after an explicit start")
+        }
+    }
+
+    @Test
+    fun `an event of a new session before the session change records on the screen the app is on`() {
+        withCachedTriggerGroup(checkoutScreenGroup) { sut ->
+            captureScreen(sut, "/checkout")
+            assertTrue(sut.isActive(), "session A")
+
+            PostHogSessionManager.setSessionId(UUID.randomUUID())
+            captureEvent(sut, "other")
+            sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertTrue(sut.isActive(), "session B")
+        }
+    }
+
+    @Test
+    fun `a screen seen before an uninstall is not checked after the next install`() {
+        val sut = getSut(cachedTriggerGroupConfig(checkoutScreenGroup))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+        try {
+            PostHogSessionManager.startSession()
+            captureScreen(sut, "/checkout")
+            assertTrue(sut.isActive(), "before the uninstall")
+
+            // as optOut() does; the $screen events captured while opted out never reach replay
+            sut.uninstall()
+            sut.install(postHog)
+            PostHogSessionManager.endSession()
+            PostHogSessionManager.startSession()
+            sut.onSessionIdChanged()
+            requestStart(sut)
+            assertFalse(sut.isActive(), "after the next install")
+
+            captureScreen(sut, "/checkout")
+            assertTrue(sut.isActive(), "after the next matching screen")
+        } finally {
+            sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    // A full SDK with a cached group that waits for a purchase event.
+    private fun withPurchaseGroupSdk(
+        optedOut: Boolean = false,
+        sessionReplay: Boolean = false,
+        test: (PostHog, PostHogReplayIntegration, PostHogAndroidConfig) -> Unit,
+    ) {
+        val preferences = PostHogMemoryPreferences()
+        preferences.setValue(
+            "sessionReplay",
+            mapOf(
+                "endpoint" to "/s/",
+                "version" to 2,
+                "triggerGroups" to
+                    listOf(
+                        mapOf(
+                            "id" to "g1",
+                            "name" to "g1",
+                            "sampleRate" to 1.0,
+                            "conditions" to mapOf("events" to listOf(mapOf("name" to "purchase"))),
+                        ),
+                    ),
+            ),
+        )
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                cachePreferences = preferences
+                preloadFeatureFlags = false
+                this.sessionReplay = sessionReplay
+                optOut = optedOut
+            }
+        val sut = getSut(config)
+        config.addIntegration(sut)
+        val core = PostHog.with(config) as PostHog
+        try {
+            idleMain()
+            test(core, sut, config)
+        } finally {
+            core.close()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    private fun idleMain() = shadowOf(Looper.getMainLooper()).idle()
+
+    private fun PostHog.capturePurchase() {
+        capture("purchase")
+        idleMain()
+    }
+
+    private fun PostHog.startReplay() {
+        startSessionReplay(resumeCurrent = true)
+        idleMain()
+    }
+
+    private fun PostHogAndroidConfig.purchaseGroupPending(): Boolean =
+        PostHogSessionManager.peekSessionId()?.toString()?.let {
+            remoteConfigHolder?.hasPendingSessionRecordingTriggerGroups(it)
+        } == true
+
+    @Test
+    fun `after opt-in a started replay records once a trigger group event comes`() {
+        withPurchaseGroupSdk(optedOut = true) { core, sut, _ ->
+            core.optIn()
+            idleMain()
+
+            core.startReplay()
+            core.capturePurchase()
+            assertTrue(sut.isActive())
+        }
+    }
+
+    @Test
+    fun `a started replay records once a trigger group event comes when the app never opted out`() {
+        withPurchaseGroupSdk { core, sut, _ ->
+            core.startReplay()
+            core.capturePurchase()
+            assertTrue(sut.isActive())
+        }
+    }
+
+    @Test
+    fun `with automatic replay off an event before the start does not activate a trigger group`() {
+        withPurchaseGroupSdk { core, sut, config ->
+            core.capturePurchase()
+            assertTrue(config.purchaseGroupPending(), "after an event before the start")
+
+            core.startReplay()
+            assertFalse(sut.isActive(), "after the start")
+            assertTrue(config.purchaseGroupPending(), "after the start")
+
+            core.capturePurchase()
+            assertTrue(sut.isActive(), "after an event after the start")
+        }
+    }
+
+    @Test
+    fun `with automatic replay on an event before any manual call activates a trigger group`() {
+        withPurchaseGroupSdk(sessionReplay = true) { core, sut, _ ->
+            core.capturePurchase()
+            assertTrue(sut.isActive())
+        }
+    }
+
+    private fun requestStart(sut: PostHogReplayIntegration) {
+        // as PostHog.startSessionReplay(resumeCurrent = true) does
+        sut.onStartRequested()
+        sut.start(resumeCurrent = true)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun `a screen event is remembered while no trigger group is configured`() {
+        val config = configWithSampling(flagActive = true, samplingPasses = true)
+        withInstalledSut(config) { sut ->
+            val sessionId = PostHogSessionManager.peekSessionId().toString()
+            val properties = mapOf("\$screen_name" to "/checkout")
+            sut.onEvent("\$screen", properties)
+
+            verify(config.remoteConfigHolder!!).rememberSessionRecordingScreen(sessionId, "\$screen", properties)
+        }
+    }
+
+    @Test
+    fun `a screen captured while replay is stopped is the screen the next session is checked against`() {
+        withCachedTriggerGroup(checkoutScreenGroup) { sut ->
+            captureScreen(sut, "/checkout")
+            assertTrue(sut.isActive(), "session A")
+
+            requestStop(sut)
+            captureScreen(sut, "/home")
+            rotateSession(sut)
+            requestStart(sut)
+
+            assertFalse(sut.isActive(), "session B")
+        }
+    }
+
+    @Test
+    fun `an explicit start checks the screen for a session that changed while replay was stopped`() {
+        withCachedTriggerGroup(checkoutScreenGroup) { sut ->
+            captureScreen(sut, "/checkout")
+            assertTrue(sut.isActive(), "session A")
+
+            requestStop(sut)
+            rotateSession(sut)
+            assertFalse(sut.isActive(), "session B while stopped")
+
+            requestStart(sut)
+            assertTrue(sut.isActive(), "session B after the start")
+        }
+    }
+
+    @Test
+    fun `an explicit start checks a matching screen captured while replay was stopped`() {
+        withCachedTriggerGroup(checkoutScreenGroup) { sut ->
+            captureScreen(sut, "/home")
+            requestStop(sut)
+            captureScreen(sut, "/checkout")
+            assertFalse(sut.isActive(), "stopped")
+
+            requestStart(sut)
+            assertTrue(sut.isActive(), "after the start")
+        }
+    }
+
+    @Test
+    fun `an explicit start stays pending on a screen captured while stopped that does not match`() {
+        withCachedTriggerGroup(checkoutScreenGroup) { sut ->
+            requestStop(sut)
+            captureScreen(sut, "/home")
+
+            requestStart(sut)
+            assertFalse(sut.isActive())
+        }
+    }
+
+    @Test
+    fun `an explicit start does not check a screen again that was evaluated live`() {
+        val proPlanOnly = mapOf("properties" to listOf(mapOf("key" to "plan", "type" to "person", "value" to "pro")))
+        val config = cachedTriggerGroupConfig(checkoutScreenGroup + proPlanOnly)
+        withInstalledSut(config) { sut ->
+            captureScreen(sut, "/checkout")
+            assertFalse(sut.isActive(), "person filter not matched")
+
+            config.remoteConfigHolder!!.setPersonPropertiesForFlags(mapOf("plan" to "pro"))
+            requestStop(sut)
+            requestStart(sut)
+            assertFalse(sut.isActive(), "after the start")
+
+            captureScreen(sut, "/checkout")
+            assertTrue(sut.isActive(), "after the next screen event")
+        }
+    }
+
+    private fun screenGroupJson(
+        id: String,
+        pattern: String,
+    ) = """{"id":"$id","name":"$id","sampleRate":1.0,"conditions":{"urls":[{"url":"$pattern","matching":"regex"}]}}"""
+
+    // Loads a /config response with the given trigger groups and delivers it to the integration.
+    private fun loadTriggerGroups(
+        http: MockWebServer,
+        config: PostHogAndroidConfig,
+        sut: PostHogReplayIntegration,
+        vararg groups: String,
+    ) {
+        val sessionRecording = """{"endpoint":"/s/","version":2,"triggerGroups":[${groups.joinToString(",")}]}"""
+        http.enqueue(MockResponse().setBody("""{"hasFeatureFlags":false,"sessionRecording":$sessionRecording}"""))
+        config.remoteConfigHolder!!.loadRemoteConfig("distinct-id", anonymousId = null, groups = null)
+        awaitReplayExecutors()
+        sut.onRemoteConfig()
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun withLiveRemoteConfig(
+        cachedGroups: List<Map<String, Any?>>? = null,
+        test: (MockWebServer, PostHogAndroidConfig, PostHogReplayIntegration) -> Unit,
+    ) {
+        val http = MockWebServer()
+        http.start()
+        try {
+            val preferences = PostHogMemoryPreferences()
+            cachedGroups?.let {
+                preferences.setValue("sessionReplay", mapOf("endpoint" to "/s/", "version" to 2, "triggerGroups" to it))
+            }
+            val config =
+                PostHogAndroidConfig(PROJECT_TOKEN, host = http.url("/").toString()).apply {
+                    cachePreferences = preferences
+                    sessionReplay = true
+                }
+            config.remoteConfigHolder = PostHogRemoteConfig(config, PostHogApi(config), createReplayExecutor())
+            withInstalledSut(config) { sut -> test(http, config, sut) }
+        } finally {
+            http.shutdown()
+        }
+    }
+
+    @Test
+    fun `a matching screen before the first trigger group config records once the config arrives`() {
+        withLiveRemoteConfig { http, config, sut ->
+            captureScreen(sut, "/checkout")
+            assertFalse(sut.isActive(), "before the config")
+
+            loadTriggerGroups(http, config, sut, screenGroupJson("g1", "checkout"))
+            assertTrue(sut.isActive(), "after the config")
+        }
+    }
+
+    @Test
+    fun `a screen that does not match stays pending after the trigger group config arrives`() {
+        withLiveRemoteConfig { http, config, sut ->
+            captureScreen(sut, "/home")
+
+            loadTriggerGroups(http, config, sut, screenGroupJson("g1", "checkout"))
+            assertFalse(sut.isActive(), "after the config")
+
+            captureScreen(sut, "/checkout")
+            assertTrue(sut.isActive(), "after the matching screen")
+        }
+    }
+
+    @Test
+    fun `a config reload that adds a matching trigger group records without a new event`() {
+        val homeGroup =
+            mapOf(
+                "id" to "g1",
+                "name" to "g1",
+                "sampleRate" to 1.0,
+                "conditions" to mapOf("urls" to listOf(mapOf("url" to "home", "matching" to "regex"))),
+            )
+        withLiveRemoteConfig(cachedGroups = listOf(homeGroup)) { http, config, sut ->
+            captureScreen(sut, "/checkout")
+            assertFalse(sut.isActive(), "evaluated live, no group matches")
+
+            loadTriggerGroups(http, config, sut, screenGroupJson("g1", "home"), screenGroupJson("g2", "checkout"))
+            assertTrue(sut.isActive(), "after the reload")
+        }
+    }
+
+    @Test
+    fun `a trigger group load while replay is stopped activates nothing until the next start`() {
+        val homeGroup =
+            mapOf(
+                "id" to "g1",
+                "name" to "g1",
+                "sampleRate" to 1.0,
+                "conditions" to mapOf("urls" to listOf(mapOf("url" to "home", "matching" to "regex"))),
+            )
+        withLiveRemoteConfig(cachedGroups = listOf(homeGroup)) { http, config, sut ->
+            val sessionId = PostHogSessionManager.peekSessionId().toString()
+            captureScreen(sut, "/checkout")
+            requestStop(sut)
+
+            loadTriggerGroups(http, config, sut, screenGroupJson("g1", "home"), screenGroupJson("g2", "checkout"))
+            assertFalse(config.remoteConfigHolder!!.isSessionRecordingPermittedByTriggerGroups(sessionId), "while stopped")
+            assertFalse(sut.isActive(), "while stopped")
+
+            requestStart(sut)
+            assertTrue(sut.isActive(), "after the start")
+        }
+    }
+
+    private fun rotateSessionByScreenEvent(
+        sut: PostHogReplayIntegration,
+        name: String,
+    ) {
+        PostHogSessionManager.withScreenCaptureInFlight { rotateSession(sut) }
+        captureScreen(sut, name)
+    }
+
+    @Test
+    fun `a screen event that rotates the session is not checked against the screen the app left`() {
+        withCachedTriggerGroup(checkoutScreenGroup) { sut ->
+            captureScreen(sut, "/checkout")
+            assertTrue(sut.isActive(), "session A")
+
+            rotateSessionByScreenEvent(sut, "/home")
+            assertFalse(sut.isActive(), "session B")
+
+            // a later decision point must not fall back to the screen the app left
+            requestStart(sut)
+            assertFalse(sut.isActive(), "session B after a start")
+        }
+    }
+
+    @Test
+    fun `a screen event that rotates the session activates on its own screen`() {
+        withCachedTriggerGroup(checkoutScreenGroup) { sut ->
+            captureScreen(sut, "/home")
+            assertFalse(sut.isActive(), "session A")
+
+            rotateSessionByScreenEvent(sut, "/checkout")
+            assertTrue(sut.isActive(), "session B")
+        }
+    }
+
+    // An event-leg group that samples the session in (group rate 1.0); the local sample rate
+    // must still cap it, exactly as makeSamplingDecision does under v2.
+    private fun triggerGroupsEventConfig(
+        permitted: Boolean,
+        localSamplingPasses: Boolean,
+    ): PostHogAndroidConfig {
+        val config = configWithSampling(flagActive = true, samplingPasses = localSamplingPasses)
+        val remoteConfig = config.remoteConfigHolder!!
+        whenever(remoteConfig.hasSessionRecordingTriggerGroups()).thenReturn(true)
+        whenever(remoteConfig.hasPendingSessionRecordingTriggerGroups(any())).thenReturn(false)
+        whenever(remoteConfig.isSessionRecordingPermittedByTriggerGroups(any())).thenReturn(permitted)
+        whenever(remoteConfig.onSessionRecordingTriggerEvent(any(), any(), any())).thenReturn(true)
+        return config
+    }
+
+    @Test
+    fun `trigger group event does not start recording when the local sample rate refuses the session`() {
+        val sut = getSut(triggerGroupsEventConfig(permitted = true, localSamplingPasses = false))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+        try {
+            PostHogSessionManager.startSession()
+            sut.onEvent("checkout_started", mapOf("plan" to "pro"))
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse(sut.isActive())
+        } finally {
+            sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `trigger group event starts recording when the local sample rate permits the session`() {
+        val sut = getSut(triggerGroupsEventConfig(permitted = true, localSamplingPasses = true))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+        try {
+            PostHogSessionManager.startSession()
+            sut.onEvent("checkout_started", mapOf("plan" to "pro"))
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertTrue(sut.isActive())
+        } finally {
+            sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `explicit start respects the local sample rate under trigger groups`() {
+        val sut = getSut(triggerGroupsEventConfig(permitted = true, localSamplingPasses = false))
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+        try {
+            PostHogSessionManager.startSession()
+            sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse(sut.isActive())
+        } finally {
+            sut.uninstall()
+            PostHogSessionManager.endSession()
         }
     }
 
@@ -2302,6 +3794,633 @@ internal class PostHogReplayIntegrationTest {
         }
     }
 
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `resolved masking flags are local OR server`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true)
+        for (local in listOf(true, false)) {
+            for (server in listOf(true, false)) {
+                fx.config.sessionReplayConfig.maskAllTextInputs = local
+                fx.config.sessionReplayConfig.maskAllImages = local
+                whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(server)
+                whenever(fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(server)
+
+                assertEquals(local || server, fx.sut.resolvedMaskAllTextInputs(), "text local=$local server=$server")
+                assertEquals(local || server, fx.sut.resolvedMaskAllImages(), "images local=$local server=$server")
+            }
+        }
+    }
+
+    private class MessagesLogger : PostHogLogger {
+        val messages = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+        override fun log(message: String) {
+            messages.add(message)
+        }
+
+        override fun isEnabled(): Boolean = true
+    }
+
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `server masking is logged once per flag when local is off`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true)
+        val logger = MessagesLogger()
+        fx.config.logger = logger
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        fx.config.sessionReplayConfig.maskAllImages = false
+        whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+        whenever(fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+
+        repeat(3) {
+            fx.sut.resolvedMaskAllTextInputs()
+            fx.sut.resolvedMaskAllImages()
+        }
+
+        val notices = logger.messages.filter { it.startsWith("[Session Replay] The project setting turns on") }
+        assertEquals(
+            listOf(
+                "[Session Replay] The project setting turns on maskAllTextInputs, which is off in the app config. Masking stays on.",
+                "[Session Replay] The project setting turns on maskAllImages, which is off in the app config. Masking stays on.",
+            ),
+            notices,
+        )
+    }
+
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `server masking is not logged when local is on`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true)
+        val logger = MessagesLogger()
+        fx.config.logger = logger
+        whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+        whenever(fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+
+        assertTrue(fx.sut.resolvedMaskAllTextInputs())
+        assertTrue(fx.sut.resolvedMaskAllImages())
+
+        assertTrue(logger.messages.none { it.startsWith("[Session Replay] The project setting turns on") })
+    }
+
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `a migrate racing a masking drop does not persist the dropped snapshots`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        fx.config.logger =
+            object : PostHogLogger {
+                override fun log(message: String) {
+                    if (Thread.currentThread().name == "dropper" &&
+                        message.startsWith("[Session Replay] A mask flag turned on")
+                    ) {
+                        entered.countDown()
+                        release.await(5, TimeUnit.SECONDS)
+                    }
+                }
+
+                override fun isEnabled(): Boolean = true
+            }
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        try {
+            bufferTwoSnapshots(fx)
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            val dropper = Thread({ fx.sut.resolvedMaskAllTextInputs() }, "dropper")
+            dropper.start()
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+
+            // The migrate runs while the dropping thread is still inside the drop.
+            fx.replayQueue.migrateBufferToQueue()
+            awaitReplayExecutors()
+            val persistedDuringDrop = fx.replayQueue.depth
+
+            release.countDown()
+            dropper.join(5000)
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertEquals(0, persistedDuringDrop, "unmasked buffered frames reached the replay queue mid-drop")
+        } finally {
+            release.countDown()
+            fx.sut.uninstall()
+        }
+    }
+
+    private fun addStamped(
+        fx: RealQueueFixture,
+        masking: ReplayCaptureMasking,
+        name: String,
+    ) {
+        val local = ReflectionHelpers.getField<ThreadLocal<ReplayCaptureMasking?>>(fx.sut, "captureMasking")
+        local.set(masking)
+        try {
+            fx.replayQueue.add(createTestEvent(name))
+        } finally {
+            local.remove()
+        }
+    }
+
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `a stale in-flight snapshot does not re-lower the armed masking and drop masked snapshots again`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = 60_000L)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val logger = MessagesLogger()
+        fx.config.logger = logger
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        try {
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            assertTrue(fx.sut.resolvedMaskAllTextInputs())
+            awaitReplayExecutors()
+            val gen = ReflectionHelpers.getField<AtomicInteger>(fx.sut, "maskingGeneration").get()
+            addStamped(fx, ReplayCaptureMasking(gen, maskAllText = true, maskAllImages = true), "masked_A")
+            awaitReplayExecutors()
+            assertEquals(1, fx.replayQueue.bufferDepth, "masked frame buffered")
+
+            // Collected under generation 0 with text unmasked, enqueued after the drop: the queue discards it.
+            addStamped(fx, ReplayCaptureMasking(gen - 1, maskAllText = false, maskAllImages = true), "stale_S")
+            awaitReplayExecutors()
+            assertEquals(1, fx.replayQueue.bufferDepth, "stale frame not discarded")
+
+            fx.sut.resolvedMaskAllTextInputs()
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            val drops = logger.messages.count { it.startsWith("[Session Replay] A mask flag turned on") }
+            assertEquals(1, drops, "drops")
+            assertEquals(1, fx.replayQueue.bufferDepth, "already-masked frame was discarded by a second drop")
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `a session rotation that first applies remote masking discards snapshots captured under the weaker masking`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = null)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        shadowOf(Looper.getMainLooper()).idle()
+        awaitReplayExecutors()
+        try {
+            // /config parsed with masking on; no reader has run yet.
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            PostHogSessionManager.startSession()
+            fx.sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+            val before = fx.replayQueue.depth
+
+            // A frame committed before the flip (generation 0, text unmasked) reaches the queue now.
+            addStamped(fx, ReplayCaptureMasking(0, maskAllText = false, maskAllImages = true), "stale_S")
+            awaitReplayExecutors()
+
+            assertEquals(before, fx.replayQueue.depth, "unmasked frame captured before remote masking reached the replay queue")
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    private fun bufferTwoSnapshots(fx: RealQueueFixture) {
+        fx.replayQueue.add(createTestEvent("snapshot_1"))
+        Thread.sleep(5)
+        fx.replayQueue.add(createTestEvent("snapshot_2"))
+        awaitReplayExecutors()
+        assertEquals(2, fx.replayQueue.bufferDepth)
+    }
+
+    @Test
+    fun `first remote config that turns masking on drops the buffered frames`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        try {
+            bufferTwoSnapshots(fx)
+
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            fx.sut.onRemoteConfig()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `runtime local maskAllTextInputs toggle from true to false while buffering drops on stricter remote config`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false)
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        try {
+            fx.config.sessionReplayConfig.maskAllTextInputs = false
+            bufferTwoSnapshots(fx)
+
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            fx.sut.onRemoteConfig()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `runtime local maskAllImages toggle from true to false while buffering drops on stricter remote config`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false)
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        try {
+            fx.config.sessionReplayConfig.maskAllImages = false
+            bufferTwoSnapshots(fx)
+
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+            fx.sut.onRemoteConfig()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `runtime local text toggle while buffering keeps the buffer when remote config turns on only image masking`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false)
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        try {
+            fx.config.sessionReplayConfig.maskAllTextInputs = false
+            bufferTwoSnapshots(fx)
+
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+            fx.sut.onRemoteConfig()
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `first remote config where server masking is already in the cache keeps the buffer`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false)
+        fx.config.sessionReplayConfig.maskAllImages = false
+        whenever(fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        try {
+            bufferTwoSnapshots(fx)
+
+            fx.sut.onRemoteConfig()
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `first remote config with local masking off and no server masking migrates the buffer`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        fx.config.sessionReplayConfig.maskAllImages = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        try {
+            bufferTwoSnapshots(fx)
+
+            fx.sut.onRemoteConfig()
+
+            awaitCondition { fx.replayQueue.bufferDepth == 0 && fx.replayQueue.depth == 2 }
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `later remote config that turns masking on drops the minimum duration buffer`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = 60_000L)
+        fx.config.sessionReplayConfig.maskAllImages = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        try {
+            bufferTwoSnapshots(fx)
+
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+            assertTrue(fx.sut.isActive())
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `failed remote config fetch with unchanged masking keeps the buffer`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = 60_000L)
+        fx.config.sessionReplayConfig.maskAllImages = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        try {
+            bufferTwoSnapshots(fx)
+
+            fx.sut.onRemoteConfig(loaded = false)
+            awaitReplayExecutors()
+
+            assertEquals(2, fx.replayQueue.bufferDepth)
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `failed first remote config that applied stricter masking drops the buffer`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false)
+        fx.config.sessionReplayConfig.maskAllImages = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        try {
+            bufferTwoSnapshots(fx)
+
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+            fx.sut.onRemoteConfig(loaded = false)
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `masking drop on the first remote config is not undone by a migrate while the queue executor is busy`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        val release = CountDownLatch(1)
+        try {
+            bufferTwoSnapshots(fx)
+            val queueExecutor = ReflectionHelpers.getField<ExecutorService>(fx.replayQueue, "executor")
+            val integrationExecutor = ReflectionHelpers.getField<ExecutorService>(fx.sut, "injectedExecutor")
+            val queueBusy = CountDownLatch(1)
+            queueExecutor.execute {
+                queueBusy.countDown()
+                release.await(2, TimeUnit.SECONDS)
+            }
+            assertTrue(queueBusy.await(2, TimeUnit.SECONDS))
+
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            fx.sut.onRemoteConfig()
+            integrationExecutor.submit {}.get(2, TimeUnit.SECONDS)
+            release.countDown()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.depth)
+            assertEquals(0, fx.replayQueue.bufferDepth)
+        } finally {
+            release.countDown()
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `in-flight migrate that passed the pending check does not persist frames a masking drop discards`() {
+        val hookEntered = CountDownLatch(1)
+        val hookRelease = CountDownLatch(1)
+        val releaseQueue = CountDownLatch(1)
+        val fx =
+            createIntegrationWithRealQueue(flagActive = true, hasFetched = false) {
+                hookEntered.countDown()
+                hookRelease.await(5, TimeUnit.SECONDS)
+            }
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        try {
+            bufferTwoSnapshots(fx)
+            val queueExecutor = ReflectionHelpers.getField<ExecutorService>(fx.replayQueue, "executor")
+            val integrationExecutor = ReflectionHelpers.getField<ExecutorService>(fx.sut, "injectedExecutor")
+            val migrator = Thread { fx.replayQueue.migrateBufferToQueue() }
+            migrator.start()
+            assertTrue(hookEntered.await(2, TimeUnit.SECONDS))
+            val queueBusy = CountDownLatch(1)
+            queueExecutor.execute {
+                queueBusy.countDown()
+                releaseQueue.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(queueBusy.await(2, TimeUnit.SECONDS))
+
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            fx.sut.onRemoteConfig()
+            integrationExecutor.submit {}.get(2, TimeUnit.SECONDS)
+            assertTrue(fx.replayQueue.isBufferClearPending)
+
+            hookRelease.countDown()
+            migrator.join(5000)
+            releaseQueue.countDown()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth, "old-mask frames reached the persisted queue")
+        } finally {
+            hookRelease.countDown()
+            releaseQueue.countDown()
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `masking drop is not undone by a buffered add queued ahead of the clear`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = false, minimumDurationMs = 1L)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        val releaseFirst = CountDownLatch(1)
+        val releaseSecond = CountDownLatch(1)
+        try {
+            bufferTwoSnapshots(fx)
+            val queueExecutor = ReflectionHelpers.getField<ExecutorService>(fx.replayQueue, "executor")
+            val integrationExecutor = ReflectionHelpers.getField<ExecutorService>(fx.sut, "injectedExecutor")
+            val queueBusy = CountDownLatch(1)
+            queueExecutor.execute {
+                queueBusy.countDown()
+                releaseFirst.await(2, TimeUnit.SECONDS)
+            }
+            assertTrue(queueBusy.await(2, TimeUnit.SECONDS))
+            fx.replayQueue.add(createTestEvent("snapshot_3"))
+            val bufferedAddRan = CountDownLatch(1)
+            queueExecutor.execute {
+                bufferedAddRan.countDown()
+                releaseSecond.await(2, TimeUnit.SECONDS)
+            }
+
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            fx.sut.onRemoteConfig()
+            assertTrue(fx.sut.isActive())
+            releaseFirst.countDown()
+            assertTrue(bufferedAddRan.await(2, TimeUnit.SECONDS))
+            // A migrate that reaches the inner queue blocks on the queue executor, so wait for
+            // either it moving frames or the integration executor draining.
+            val integrationDrained = integrationExecutor.submit {}
+            awaitCondition { integrationDrained.isDone || fx.replayQueue.depth > 0 }
+            releaseSecond.countDown()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.depth)
+            assertEquals(0, fx.replayQueue.bufferDepth)
+        } finally {
+            releaseFirst.countDown()
+            releaseSecond.countDown()
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `a later remote config with masking still on keeps newly buffered frames`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = 60_000L)
+        fx.config.sessionReplayConfig.maskAllImages = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        try {
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+            fx.sut.onRemoteConfig()
+            awaitReplayExecutors()
+            bufferTwoSnapshots(fx)
+
+            fx.sut.onRemoteConfig()
+            awaitReplayExecutors()
+
+            assertEquals(2, fx.replayQueue.bufferDepth)
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `a session rotation that re-arms with masking on is not dropped by the next remote config`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = 60_000L)
+        fx.config.sessionReplayConfig.maskAllImages = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        try {
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+            PostHogSessionManager.startSession()
+            fx.sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+            bufferTwoSnapshots(fx)
+
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+
+            assertEquals(2, fx.replayQueue.bufferDepth)
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `masking turned on by a config parse drops the buffer before the next migrate`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = 10L)
+        fx.config.sessionReplayConfig.maskAllTextInputs = false
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        try {
+            fx.replayQueue.add(createTestEvent("snapshot_1"))
+            awaitReplayExecutors()
+            Thread.sleep(30)
+            assertEquals(1, fx.replayQueue.bufferDepth)
+
+            // /config has been parsed but /flags has not returned, so onRemoteConfig has not run.
+            whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+            fx.replayQueue.add(createTestEvent("snapshot_2"))
+            // Twice: the add schedules the clear behind the first wait.
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.depth, "unmasked buffered frames reached the replay queue")
+            assertEquals(0, fx.replayQueue.bufferDepth)
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `a frame captured unmasked is dropped when remote masking turns on before it is buffered`() {
+        val fx = createIntegrationWithRealQueue(flagActive = true, hasFetched = true, minimumDurationMs = 60_000L)
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        try {
+            fx.config.sessionReplayConfig.maskAllTextInputs = false
+            val captureMasking = ReflectionHelpers.getField<ThreadLocal<ReplayCaptureMasking?>>(fx.sut, "captureMasking")
+            val generation = ReflectionHelpers.getField<AtomicInteger>(fx.sut, "maskingGeneration").get()
+            captureMasking.set(ReplayCaptureMasking(generation, maskAllText = false, maskAllImages = true))
+            try {
+                whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
+                fx.replayQueue.add(createTestEvent("snapshot_1"))
+            } finally {
+                captureMasking.remove()
+            }
+            awaitReplayExecutors()
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.bufferDepth, "unmasked frame stayed in the buffer")
+            assertEquals(0, fx.replayQueue.depth)
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
     @Test
     fun `first remote config flag on with min duration already met migrates immediately`() {
         val fx =
@@ -2456,6 +4575,39 @@ internal class PostHogReplayIntegrationTest {
             assertEquals(0, fx.replayQueue.bufferDepth)
             assertEquals(0, fx.replayQueue.depth)
             assertFalse(fx.sut.isActive())
+        } finally {
+            fx.sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `first remote config drops the buffer when trigger groups permit but the local sample rate refuses`() {
+        val fx =
+            createIntegrationWithRealQueue(
+                flagActive = true,
+                hasFetched = false,
+                samplingPasses = false,
+            )
+        whenever(fx.remoteConfig.hasSessionRecordingTriggerGroups()).thenReturn(true)
+        whenever(fx.remoteConfig.isSessionRecordingPermittedByTriggerGroups(any())).thenReturn(true)
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenReturn(UUID.randomUUID())
+        fx.sut.install(postHog)
+        fx.sut.start(resumeCurrent = true)
+        try {
+            fx.replayQueue.add(createTestEvent("snapshot_1"))
+            fx.replayQueue.add(createTestEvent("snapshot_2"))
+            awaitReplayExecutors()
+            assertEquals(2, fx.replayQueue.bufferDepth)
+
+            // The groups allow this session, but the local sample rate still caps them: the opening
+            // window must be discarded, not migrated to the persisted (and sent) queue.
+            fx.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            awaitReplayExecutors()
+
+            assertEquals(0, fx.replayQueue.bufferDepth)
+            assertEquals(0, fx.replayQueue.depth)
         } finally {
             fx.sut.uninstall()
         }
@@ -2925,11 +5077,14 @@ internal class PostHogReplayIntegrationTest {
     private fun screenshotFixture(
         enableMaskAlignmentVerification: Boolean = true,
         captureTouches: Boolean = true,
+        minimumDurationMs: Long? = null,
+        onCapture: ((Map<String, Any>?) -> Unit)? = null,
     ): Pair<RealQueueFixture, PostHogFake> {
         val fx =
             createIntegrationWithRealQueue(
                 flagActive = true,
                 hasFetched = true,
+                minimumDurationMs = minimumDurationMs,
                 integrationContext = ApplicationProvider.getApplicationContext(),
                 // These fixtures invoke capture explicitly. Automatic scheduling is covered
                 // separately using real root/layout/draw notifications and a queued executor.
@@ -2942,6 +5097,20 @@ internal class PostHogReplayIntegrationTest {
         fx.sut.install(
             object : PostHogInterface by fake {
                 override fun getSessionId(): UUID? = PostHogSessionManager.getActiveSessionId()
+
+                override fun capture(
+                    event: String,
+                    distinctId: String?,
+                    properties: Map<String, Any>?,
+                    userProperties: Map<String, Any>?,
+                    userPropertiesSetOnce: Map<String, Any>?,
+                    groups: Map<String, String>?,
+                    timestamp: Date?,
+                    options: Map<String, Any?>?,
+                ) {
+                    fake.capture(event, distinctId, properties, userProperties, userPropertiesSetOnce, groups, timestamp, options)
+                    onCapture?.invoke(properties)
+                }
             },
         )
         fx.sut.start(resumeCurrent = true)
@@ -5090,6 +7259,31 @@ internal class PostHogReplayIntegrationTest {
             }
 
         @Test
+        fun `remote masking turning on during capture discards the scene and allows retry`() =
+            withDialog { h, fx, fake, status ->
+                fx.config.sessionReplayConfig.maskAllTextInputs = false
+                val remoteMaskAllText = AtomicBoolean(false)
+                whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenAnswer { remoteMaskAllText.get() }
+                RecordingShadowPixelCopy.onRequest = {
+                    it.eraseColor(Color.RED)
+                    remoteMaskAllText.set(true)
+                }
+                assertFalse(capture(h, fx, status))
+                assertEquals(0, fake.captures)
+                assertNull(ReflectionHelpers.getField<Any?>(fx.sut, "lastScene"))
+                assertTrue(capture(h, fx, status))
+                assertEquals(1, fake.captures)
+            }
+
+        @Test
+        fun `enabling remote text masking invalidates cached scene layers`() =
+            assertMaskingSettingInvalidatesCache(maskImages = false, remote = true)
+
+        @Test
+        fun `enabling remote image masking invalidates cached scene layers`() =
+            assertMaskingSettingInvalidatesCache(maskImages = true, remote = true)
+
+        @Test
         fun `enabling text masking invalidates cached scene layers`() = assertMaskingSettingInvalidatesCache(maskImages = false)
 
         @Test
@@ -5175,6 +7369,7 @@ internal class PostHogReplayIntegrationTest {
         private fun assertMaskingSettingInvalidatesCache(
             maskImages: Boolean,
             marker: Boolean = false,
+            remote: Boolean = false,
         ) = withDialog { h, fx, fake, status ->
             val source = Bitmap.createBitmap(20, 20, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
 
@@ -5254,6 +7449,10 @@ internal class PostHogReplayIntegrationTest {
                         activityView.tag = "ph-no-capture"
                         dialogView.tag = "ph-no-capture"
                     }
+                } else if (remote && maskImages) {
+                    whenever(fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+                } else if (remote) {
+                    whenever(fx.remoteConfig.isSessionRecordingMaskAllTextEnabled()).thenReturn(true)
                 } else if (maskImages) {
                     fx.config.sessionReplayConfig.maskAllImages = true
                 } else {
@@ -5413,8 +7612,17 @@ internal class PostHogReplayIntegrationTest {
     )
 
     // A capturable window with a masked child, so the walks produce a rect to compare.
-    private fun screenshotCaptureHarness(enableMaskAlignmentVerification: Boolean = true): ScreenshotCaptureHarness {
-        val (fx, fake) = screenshotFixture(enableMaskAlignmentVerification)
+    private fun screenshotCaptureHarness(
+        enableMaskAlignmentVerification: Boolean = true,
+        minimumDurationMs: Long? = null,
+        onCapture: ((Map<String, Any>?) -> Unit)? = null,
+    ): ScreenshotCaptureHarness {
+        val (fx, fake) =
+            screenshotFixture(
+                enableMaskAlignmentVerification,
+                minimumDurationMs = minimumDurationMs,
+                onCapture = onCapture,
+            )
         val activity = createActivity()
         shadowOf(Looper.getMainLooper()).idle()
         val child = TextView(activity).apply { tag = "ph-no-capture" }
@@ -5428,6 +7636,101 @@ internal class PostHogReplayIntegrationTest {
         val status = ViewTreeSnapshotStatus(mock<NextDrawListener>())
         fx.sut.decorViews[hookLayout] = status
         return ScreenshotCaptureHarness(fx, fake, hookLayout, status, child, activity.window)
+    }
+
+    // Arms local image masking off, so a server flag that turns it on is stricter.
+    private fun armImageMaskingOff(h: ScreenshotCaptureHarness) {
+        h.fx.config.sessionReplayConfig.maskAllImages = false
+        h.fx.sut.onRemoteConfig()
+        awaitReplayExecutors()
+    }
+
+    private fun turnOnServerImageMasking(h: ScreenshotCaptureHarness) {
+        whenever(h.fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+        h.fx.sut.onRemoteConfig()
+    }
+
+    private fun snapshotEvent(properties: Map<String, Any>?): PostHogEvent =
+        PostHogEvent(event = "\$snapshot", distinctId = "test-user", properties = properties?.toMutableMap(), uuid = UUID.randomUUID())
+
+    @Test
+    @Config(sdk = [26], shadows = [RecordingShadowPixelCopy::class])
+    fun `a frame collected before a masking drop and enqueued after it is discarded`() {
+        for (minimumDurationMs in listOf(60_000L, null)) {
+            var dropDuringCapture = false
+            lateinit var h: ScreenshotCaptureHarness
+            h =
+                screenshotCaptureHarness(minimumDurationMs = minimumDurationMs) { properties ->
+                    // Same thread as PostHog.capture handing the frame to the replay queue.
+                    if (dropDuringCapture) {
+                        dropDuringCapture = false
+                        turnOnServerImageMasking(h)
+                    }
+                    h.fx.replayQueue.add(snapshotEvent(properties))
+                }
+            RecordingShadowPixelCopy.reset()
+            try {
+                armImageMaskingOff(h)
+                dropDuringCapture = true
+
+                assertTrue(h.fx.sut.generateSnapshot(WeakReference(h.hookLayout), WeakReference(h.window)))
+                awaitReplayExecutors()
+
+                assertEquals(0, h.fx.replayQueue.bufferDepth, "buffered, minimumDurationMs=$minimumDurationMs")
+                assertEquals(0, h.fx.replayQueue.depth, "direct, minimumDurationMs=$minimumDurationMs")
+
+                assertTrue(h.fx.sut.generateSnapshot(WeakReference(h.hookLayout), WeakReference(h.window)))
+                awaitReplayExecutors()
+
+                val kept = if (minimumDurationMs != null) h.fx.replayQueue.bufferDepth else h.fx.replayQueue.depth
+                assertEquals(1, kept, "frame stamped after the drop, minimumDurationMs=$minimumDurationMs")
+            } finally {
+                h.fx.sut.uninstall()
+                RecordingShadowPixelCopy.reset()
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [26], shadows = [RecordingShadowPixelCopy::class])
+    fun `the first capture after a masking drop emits meta and full snapshot`() {
+        val h = screenshotCaptureHarness()
+        RecordingShadowPixelCopy.reset()
+        try {
+            armImageMaskingOff(h)
+            assertTrue(h.fx.sut.generateSnapshot(WeakReference(h.hookLayout), WeakReference(h.window)))
+            assertTrue(h.status.sentFullSnapshot)
+
+            turnOnServerImageMasking(h)
+            awaitReplayExecutors()
+
+            assertTrue(h.fx.sut.generateSnapshot(WeakReference(h.hookLayout), WeakReference(h.window)))
+            val events = h.fake.properties!!["\$snapshot_data"] as List<*>
+            assertTrue(events[0] is RRMetaEvent)
+            assertTrue(events[1] is RRFullSnapshotEvent)
+        } finally {
+            h.fx.sut.uninstall()
+            RecordingShadowPixelCopy.reset()
+        }
+    }
+
+    @Test
+    @Config(sdk = [26], shadows = [RecordingShadowPixelCopy::class])
+    fun `masking turning on during a bridge screenshot discards the frame`() {
+        val h = screenshotCaptureHarness()
+        RecordingShadowPixelCopy.reset()
+        try {
+            armImageMaskingOff(h)
+            RecordingShadowPixelCopy.onRequest = {
+                whenever(h.fx.remoteConfig.isSessionRecordingMaskAllImagesEnabled()).thenReturn(true)
+            }
+
+            assertFalse(h.fx.sut.generateSnapshot(WeakReference(h.hookLayout), WeakReference(h.window)))
+            assertEquals(0, h.fake.captures)
+        } finally {
+            h.fx.sut.uninstall()
+            RecordingShadowPixelCopy.reset()
+        }
     }
 
     private fun captureDialog(h: ScreenshotCaptureHarness): RRWireframe? =
@@ -6494,6 +8797,90 @@ internal class PostHogReplayIntegrationTest {
         val props = sut.debugProperties()
         assertEquals("trigger_disabled", props["\$sdk_debug_replay_linked_flag_trigger_status"])
         assertEquals("trigger_disabled", props["\$sdk_debug_replay_event_trigger_status"])
+        assertFalse(props.containsKey("\$sdk_debug_replay_pending_trigger_conditions"))
+    }
+
+    @Test
+    fun `debugProperties appends pending trigger group conditions to the pending conditions`() {
+        val config = configWithSampling(flagActive = true, samplingPasses = true)
+        val remoteConfig = config.remoteConfigHolder!!
+        whenever(remoteConfig.sessionReplayLinkedFlagSnapshot()).thenReturn(
+            PostHogRemoteConfig.SessionReplayLinkedFlagSnapshot(configured = true, activated = false),
+        )
+        whenever(remoteConfig.hasSessionRecordingTriggerGroups()).thenReturn(true)
+        whenever(remoteConfig.sessionRecordingTriggerGroupsDebugProperties(any())).thenReturn(
+            mapOf(
+                "\$sdk_debug_replay_trigger_groups_count" to 1,
+                "\$sdk_debug_replay_pending_trigger_conditions" to listOf("trigger group \"Purchases\": event condition not matched"),
+            ),
+        )
+        val sut = getSut(config)
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+        try {
+            PostHogSessionManager.startSession()
+            assertEquals(
+                listOf("linked_flag", "trigger group \"Purchases\": event condition not matched"),
+                sut.debugProperties()["\$sdk_debug_replay_pending_trigger_conditions"],
+            )
+        } finally {
+            sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `debugProperties names pending trigger groups as a pending condition until one records or replay is uninstalled`() {
+        val pending = AtomicBoolean(true)
+        val remoteConfig =
+            mock<PostHogRemoteConfig> {
+                on { hasSessionRecordingTriggerGroups() } doReturn true
+                on { sessionReplayLinkedFlagSnapshot() } doReturn
+                    PostHogRemoteConfig.SessionReplayLinkedFlagSnapshot(configured = false, activated = false)
+                on { hasRemoteConfigFetched() } doReturn true
+            }
+        // the remote config lists the pending group conditions only while no group records yet
+        whenever(remoteConfig.sessionRecordingTriggerGroupsDebugProperties(any())).thenAnswer {
+            mapOf(
+                "\$sdk_debug_replay_remote_trigger_matching_config" to "v2_trigger_groups",
+                "\$sdk_debug_replay_trigger_groups_count" to 1,
+            ) +
+                if (pending.get()) {
+                    mapOf(
+                        "\$sdk_debug_replay_pending_trigger_conditions" to
+                            listOf("trigger group \"Purchases\": event condition not matched"),
+                    )
+                } else {
+                    emptyMap()
+                }
+        }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN).apply {
+                remoteConfigHolder = remoteConfig
+            }
+        val sut = getSut(config)
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+        sut.install(postHog)
+        PostHogSessionManager.startSession()
+
+        var props = sut.debugProperties()
+        assertEquals("v2_trigger_groups", props["\$sdk_debug_replay_remote_trigger_matching_config"])
+        assertEquals("trigger_disabled", props["\$sdk_debug_replay_event_trigger_status"])
+        assertEquals("trigger_disabled", props["\$sdk_debug_replay_linked_flag_trigger_status"])
+        assertEquals(
+            listOf("trigger group \"Purchases\": event condition not matched"),
+            props["\$sdk_debug_replay_pending_trigger_conditions"],
+        )
+
+        // a group now records, or every group is ruled out
+        pending.set(false)
+        assertFalse(sut.debugProperties().containsKey("\$sdk_debug_replay_pending_trigger_conditions"))
+
+        pending.set(true)
+        sut.uninstall()
+        props = sut.debugProperties()
         assertFalse(props.containsKey("\$sdk_debug_replay_pending_trigger_conditions"))
     }
 

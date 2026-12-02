@@ -14,6 +14,12 @@ internal interface PostHogReplayBufferDelegate {
     val isBuffering: Boolean
 
     /**
+     * Decides where `queue.add()` routes a snapshot: true buffers it, false persists it directly.
+     * A direct write counts as the session passing its minimum duration.
+     */
+    fun shouldBufferSnapshot(): Boolean = isBuffering
+
+    /**
      * Whether session recording is currently active. The queue drops snapshots routed to the
      * persisted queue while this is false, so a snapshot captured just before recording stopped
      * (e.g. a fresh remote config rejecting the cached flag) cannot leak to the network.
@@ -27,4 +33,28 @@ internal interface PostHogReplayBufferDelegate {
      * the minimum duration has been met.
      */
     fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue)
+
+    /**
+     * Called on the `add()` caller's thread before a snapshot is routed to the buffer, so the
+     * delegate can record the masking that snapshot was captured under.
+     */
+    fun willBufferSnapshot() {}
+
+    /**
+     * The masking generation the snapshot being added on the current thread was collected under,
+     * or null when it carries none (e.g. a snapshot a wrapper SDK built). Read on the `add()` caller's thread.
+     */
+    fun currentCaptureMaskingGeneration(): Int? = null
+
+    /**
+     * Whether stricter masking dropped the buffer after a snapshot collected under [generation]
+     * was taken, so the queue must discard it.
+     */
+    fun isMaskingGenerationStale(generation: Int): Boolean = false
+
+    /**
+     * The masking generation now, or null when the delegate has none. It moves each time a mask
+     * flag turns on, so a buffer labelled with an older value must not migrate.
+     */
+    fun currentMaskingGeneration(): Int? = null
 }

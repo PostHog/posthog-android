@@ -18,8 +18,8 @@ import org.gradle.work.DisableCachingByDefault
 
 /**
  * Uploads the variant's native (`.so`) debug symbols to PostHog via
- * `posthog-cli symbol-sets upload`, so native crash stack frames can be
- * symbolicated server-side.
+ * `hog error-tracking upload`, or `posthog-cli symbol-sets upload` without hog,
+ * so native crash stack frames can be symbolicated server-side.
  *
  * The upload reads the *merged* native libs intermediates — the unstripped
  * libraries as built, before AGP strips them for packaging. The CLI scans the
@@ -72,16 +72,29 @@ public abstract class PostHogUploadNativeSymbolsTask : PostHogCliExecTask() {
     public abstract val build: Property<Int>
 
     override fun getArguments(args: MutableList<String>) {
+        failOnConflictingOptions()
+        args.addAll(listOf("symbol-sets", "upload", "--directory", nativeLibsDirectory.get().asFile.toString()))
+        addUploadArguments(args)
+    }
+
+    override fun getHogArguments(args: MutableList<String>) {
+        failOnConflictingOptions()
+        // --kind elf uploads only the native libraries, as posthog-cli's symbol-sets command did,
+        // so another file in the folder can't be detected as a different artifact type.
+        args.addAll(listOf("error-tracking", "upload", nativeLibsDirectory.get().asFile.toString(), "--kind", "elf"))
+        addUploadArguments(args)
+    }
+
+    private fun failOnConflictingOptions() {
         if (skipOnConflict.get() && force.get()) {
             error(
                 "[PostHog] skipOnConflict and force cannot both be set. " +
-                    "posthog-cli accepts only one of --skip-on-conflict and --force.",
+                    "The CLI accepts only one of --skip-on-conflict and --force.",
             )
         }
-        args.add("symbol-sets")
-        args.add("upload")
-        args.add("--directory")
-        args.add(nativeLibsDirectory.get().asFile.toString())
+    }
+
+    private fun addUploadArguments(args: MutableList<String>) {
         if (includeSource.orNull == true) {
             args.add("--include-source")
         }

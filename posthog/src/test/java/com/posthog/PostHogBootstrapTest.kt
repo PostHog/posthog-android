@@ -557,6 +557,43 @@ internal class PostHogBootstrapTest {
         http.shutdown()
     }
 
+    @Test
+    fun `linked flag exposure after a flags response reports bootstrap not used`() {
+        val prefs = PostHogMemoryPreferences()
+        prefs.setValue(
+            com.posthog.internal.PostHogPreferences.SESSION_REPLAY,
+            mapOf("endpoint" to "/b/", "linkedFlag" to "4535-funnel-bar-viz"),
+        )
+        val flags = File("src/test/resources/json/basic-flags-v2-no-errors.json").readText()
+        val http = mockHttp(response = MockResponse().setBody(flags))
+        http.enqueue(MockResponse().setBody(""))
+        val sut =
+            getSut(
+                host = http.url("/").toString(),
+                bootstrap = PostHogBootstrapConfig(featureFlags = mapOf("4535-funnel-bar-viz" to "variant-old")),
+                cachePreferences = prefs,
+            )
+
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+        http.takeRequest()
+
+        val value = sut.getFeatureFlag("4535-funnel-bar-viz", sendFeatureFlagEvent = true)
+        assertEquals(true, value)
+
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val event = firstFeatureFlagCalled(http)
+        assertEquals("4535-funnel-bar-viz", event.properties?.get("\$feature_flag"))
+        assertEquals(true, event.properties?.get("\$feature_flag_response"))
+        assertEquals(4535, (event.properties?.get("\$feature_flag_id") as Number?)?.toInt())
+        assertEquals("variant-old", event.properties?.get("\$feature_flag_bootstrapped_response"))
+        assertEquals(false, event.properties?.get("\$used_bootstrap_value"))
+
+        sut.close()
+        http.shutdown()
+    }
+
     private fun firstEvent(
         http: okhttp3.mockwebserver.MockWebServer,
         event: String,
