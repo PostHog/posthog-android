@@ -2,15 +2,15 @@
 
 Uploads your application's Java and Kotlin sources to PostHog, so error tracking shows the source code around each frame of the exceptions your app captures.
 
-On each CI build, the `upload-sources` goal runs [`hog`](https://github.com/PostHog/posthog/tree/master/hog), PostHog's command line, as `hog error-tracking process --kind jvm`. hog bundles the sources, uploads them under an id derived from their content, and writes that id and the id of the build's release into `posthog-meta.properties` in the classes directory, so it is packaged with your classes. At startup, [`posthog-server`](../posthog-server) reads the file. It sends the first id on every exception frame, and PostHog looks up the uploaded sources by it. It sends the release id with every exception, and PostHog reports that release.
+On each CI build, the `upload-sources` goal runs [hog](https://github.com/PostHog/posthog/tree/master/hog), PostHog's command line, as `hog error-tracking process --kind jvm`. hog bundles the sources, uploads them under an id derived from their content, and writes that id and the id of the build's release into `posthog-meta.properties` in the classes directory, so it is packaged with your classes. At startup, [`posthog-server`](../posthog-server) reads the file. It sends the first id on every exception frame, and PostHog looks up the uploaded sources by it. It sends the release id with every exception, and PostHog reports that release.
 
 A build of unchanged code reuses the existing upload and sends no source files, also in a new release. Changed code gets a new id and a new upload. The goal rewrites or deletes the file on every build, so it always matches the code that was compiled and the release it belongs to.
 
 ## Requirements
 
-- [`hog`](https://github.com/PostHog/posthog/tree/master/hog) in a release that uploads JVM sources. Install it with `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, `brew install posthog/tap/hog` or `npm install -g hog`, or on Windows with `irm https://releases.posthog.com/hog/install.ps1 | iex`. Update an older hog with `hog upgrade`.
+- [hog](https://github.com/PostHog/posthog/tree/master/hog) in a release that uploads JVM sources. Install it with `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, `brew install posthog/tap/hog` or `npm install -g hog`, or on Windows with `irm https://releases.posthog.com/hog/install.ps1 | iex`. Update an older hog with `hog upgrade`.
 - `posthog-server` with `posthog-meta.properties` support, and no `releaseIdentifier` set in code (an explicit value wins over the file).
-- A personal API key with error tracking write access, for the upload.
+- PostHog credentials with error tracking write access, for the upload. See [Credentials](#credentials).
 
 ## Usage
 
@@ -81,7 +81,7 @@ Set it in the application module, not in a parent POM that library modules share
 |---|---|---|---|
 | `skip` | `posthog.skip` | `false` | Skip the upload. |
 | `requireUpload` | `posthog.requireUpload` | `false` | Upload from every build, also outside CI and in library modules, and fail the build when the upload can't run. |
-| `hogExecutable` | `posthog.hogExecutable` | found automatically | Path to `hog`, relative to the project directory. Without it, the plugin checks `PATH`, then `~/.local/bin`, nvm, `/usr/local/bin` and `/opt/homebrew/bin`, then `node_modules/.bin` in the project directory and its parent, as the PostHog Android Gradle plugin does. On Windows, it checks `PATH` as cmd does, then `~/.local/bin/hog.exe`, and runs the binary of the npm package behind `hog.cmd`. |
+| `hogExecutable` | `posthog.hogExecutable` | found automatically | Path to hog, relative to the project directory. Without it, the plugin checks `PATH`, then `~/.local/bin`, nvm, `/usr/local/bin` and `/opt/homebrew/bin`, then `node_modules/.bin` in the project directory and its parent, as the PostHog Android Gradle plugin does. On Windows, it checks `PATH` as cmd does, then `~/.local/bin/hog.exe`, and runs the binary of the npm package behind `hog.cmd`. |
 | `dotenvFile` | `posthog.dotenvFile` | none | A dotenv file hog reads credentials from. |
 | `releaseName` | `posthog.releaseName` | `${project.artifactId}` | The release the build belongs to. |
 | `releaseVersion` | `posthog.releaseVersion` | the git commit | The version of that release. Set it to `${project.version}` if you bump the project version on every release. |
