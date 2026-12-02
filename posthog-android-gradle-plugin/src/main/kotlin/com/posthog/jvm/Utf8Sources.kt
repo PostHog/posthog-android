@@ -6,7 +6,7 @@ import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 
 /**
- * Copies source directories with UTF-8 text. posthog-cli reads every source file as UTF-8 and skips
+ * Copies source directories with UTF-8 text. hog reads every source file as UTF-8 and skips
  * a file it cannot decode, so a project whose Java sources use another encoding would upload
  * without them.
  */

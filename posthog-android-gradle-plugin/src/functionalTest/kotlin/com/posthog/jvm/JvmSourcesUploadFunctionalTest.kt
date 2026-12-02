@@ -19,7 +19,7 @@ import kotlin.test.assertTrue
 
 /**
  * Runs `com.posthog.jvm` in a plain JVM build, the oldest supported Gradle and the current one,
- * with a shell script standing in for posthog-cli.
+ * with a shell script named hog standing in for hog.
  *
  * The build has no Android Gradle plugin on its classpath, which the plugin jar only compiles
  * against, so every test also proves that the plugin loads without it.
@@ -66,50 +66,48 @@ internal class JvmSourcesUploadFunctionalTest(
         cliFiles = File(root, "cli-files.txt")
     }
 
+    // The task runs a configured path as hog only when its file is named hog.
+    private val fakeHog: File get() = File(root, "fake-bin/hog")
+
     /**
-     * Writes the build. [cliBehavior] is "upload" (writes posthog-meta.properties into the
-     * --meta-out directory, as an upload does), "nothing" (exits 0 and writes nothing, as a run
-     * without credentials does), "fail" (writes the file, then exits with an error) or "old"
-     * (rejects the jvm subcommand, as a posthog-cli from before jvm upload does). Except for "old", the CLI answers the plugin's help probe without logging.
+     * Writes the build. With [exitCode] 0 the fake hog writes posthog-meta.properties into the
+     * --meta-out directory, as an upload does. With any other code it writes nothing and exits
+     * with it, as hog does when an upload fails (1), when it does not know the command (2), or
+     * when it finds no credentials (3).
      */
     private fun setUpProject(
         plugins: String = "id 'java'",
         posthogBlock: String = "",
-        cliBehavior: String = "upload",
+        exitCode: Int = 0,
     ) {
-        val cli = File(root, "fake-posthog-cli")
-        cli.writeText(
+        fakeHog.parentFile.mkdirs()
+        fakeHog.writeText(
             """
             |#!/bin/sh
-            |if [ '$cliBehavior' = 'old' ]; then
-            |  echo "error: unrecognized subcommand 'jvm'" >&2
-            |  exit 2
-            |fi
-            |case " $* " in *' --help '*) echo '  --skip-without-credentials'; exit 0;; esac
             |echo "$@" >> '${cliLog.absolutePath}'
             |meta=''
             |prev=''
             |for arg in "$@"; do
             |  if [ "${'$'}prev" = '--meta-out' ]; then meta="${'$'}arg"; fi
-            |  if [ "${'$'}prev" = '--source' ]; then
-            |    find "${'$'}arg" -type f | sort | while read -r file; do
-            |      echo "FILE ${'$'}file" >> '${cliFiles.absolutePath}'
-            |      cat "${'$'}file" >> '${cliFiles.absolutePath}'
-            |    done
-            |  fi
             |  prev="${'$'}arg"
             |done
-            |if [ '$cliBehavior' = 'upload' ] || [ '$cliBehavior' = 'fail' ]; then
-            |  mkdir -p "${'$'}meta"
-            |  printf 'io.posthog.proguard.mapid=fake-id\n' > "${'$'}meta/posthog-meta.properties"
+            |shift 2
+            |for arg in "$@"; do
+            |  case "${'$'}arg" in -*) break;; esac
+            |  find "${'$'}arg" -type f | sort | while read -r file; do
+            |    echo "FILE ${'$'}file" >> '${cliFiles.absolutePath}'
+            |    cat "${'$'}file" >> '${cliFiles.absolutePath}'
+            |  done
+            |done
+            |if [ $exitCode -ne 0 ]; then
+            |  echo 'error: the upload failed' >&2
+            |  exit $exitCode
             |fi
-            |if [ '$cliBehavior' = 'fail' ]; then
-            |  echo 'error: PostHog returned 503' >&2
-            |  exit 3
-            |fi
+            |mkdir -p "${'$'}meta"
+            |printf 'io.posthog.proguard.mapid=fake-id\n' > "${'$'}meta/posthog-meta.properties"
             """.trimMargin() + "\n",
         )
-        cli.setExecutable(true)
+        fakeHog.setExecutable(true)
 
         File(root, "settings.gradle").writeText("rootProject.name = 'demo-app'\n")
         File(root, "build.gradle").writeText(
@@ -129,7 +127,7 @@ internal class JvmSourcesUploadFunctionalTest(
             }
 
             posthog {
-                cliExecutable = '${cli.absolutePath}'
+                cliExecutable = '${fakeHog.absolutePath}'
                 $posthogBlock
             }
             """.trimIndent(),
@@ -174,10 +172,10 @@ internal class JvmSourcesUploadFunctionalTest(
         assertEquals(TaskOutcome.SUCCESS, first.task(":uploadPostHogJvmSources")?.outcome)
         assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties"))
         assertEquals(
-            "jvm upload --source ${File(root, "src/main/java")} " +
-                "--source ${File(root, "build/generated/sources/annotationProcessor/java/main")} " +
-                "--meta-out ${File(root, "build/generated/posthog/main")} " +
-                "--skip-without-credentials --release-name demo-app",
+            "error-tracking process ${File(root, "src/main/java")} " +
+                "${File(root, "build/generated/sources/annotationProcessor/java/main")} " +
+                "--kind jvm --meta-out ${File(root, "build/generated/posthog/main")} " +
+                "--release-name demo-app -o text",
             cliLog.readLines().single(),
         )
 
@@ -207,9 +205,9 @@ internal class JvmSourcesUploadFunctionalTest(
 
         val args = cliLog.readLines().single()
         for (dir in listOf("src/main/kotlin", "src/main/java", "shared/src/main/java")) {
-            assertTrue(args.contains("--source ${File(root, dir)} "), args)
+            assertTrue(args.contains(" ${File(root, dir)} "), args)
         }
-        assertTrue(args.endsWith("--release-name billing --release-version 1.4.0"), args)
+        assertTrue(args.endsWith("--release-name billing --release-version 1.4.0 -o text"), args)
     }
 
     @Test
@@ -276,40 +274,43 @@ internal class JvmSourcesUploadFunctionalTest(
         runner("jar").build()
 
         val copy = File(root, "build/tmp/uploadPostHogJvmSources/utf8-sources/0/com/acme/App.java")
-        assertTrue(cliLog.readText().contains("--source ${copy.parentFile.parentFile.parentFile} "), cliLog.readText())
+        assertTrue(cliLog.readText().contains(" ${copy.parentFile.parentFile.parentFile} "), cliLog.readText())
         assertTrue(cliFiles.readText(Charsets.UTF_8).contains("FILE $copy\npackage com.acme;\n\n// Précis: été\n"), cliFiles.readText())
     }
 
     @Test
-    fun `a run that uploads nothing ships no id, and fails only when the upload is required`() {
-        setUpProject(cliBehavior = "nothing")
+    fun `a run without credentials ships no id, and fails only when the upload is required`() {
+        setUpProject(exitCode = 3)
 
         val skipped = runner("jar").build()
 
-        assertTrue(skipped.output.contains("The source upload was skipped"), skipped.output)
+        assertEquals(TaskOutcome.SUCCESS, skipped.task(":uploadPostHogJvmSources")?.outcome)
+        assertTrue(skipped.output.contains("it found no PostHog credentials"), skipped.output)
         assertNull(jarEntry("posthog-meta.properties"))
 
         val required = runner("jar", "-Pposthog.requireUpload=true").buildAndFail()
 
         assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(required.output.contains("did not write"), required.output)
-        assertFalse(cliLog.readLines().last().contains("--skip-without-credentials"))
+        assertTrue(required.output.contains("it found no PostHog credentials"), required.output)
     }
 
     @Test
     fun `a failed upload ships no id, and fails the build only when the upload is required`() {
-        setUpProject(cliBehavior = "fail")
+        setUpProject()
+        runner("jar").build()
+        assertTrue(jarEntry("posthog-meta.properties") != null)
+        setUpProject(exitCode = 1)
 
         val optional = runner("jar").build()
 
         assertEquals(TaskOutcome.SUCCESS, optional.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(optional.output.contains("posthog-cli exited with code 3"), optional.output)
+        assertTrue(optional.output.contains("hog exited with code 1"), optional.output)
         assertNull(jarEntry("posthog-meta.properties"))
 
         val required = runner("jar", "-Pposthog.requireUpload=true").buildAndFail()
 
         assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(required.output.contains("posthog-cli exited with code 3"), required.output)
+        assertTrue(required.output.contains("hog exited with code 1"), required.output)
     }
 
     @Test
@@ -370,77 +371,82 @@ internal class JvmSourcesUploadFunctionalTest(
     }
 
     @Test
-    fun `a blank cliExecutable looks for posthog-cli on PATH`() {
+    fun `a blank cliExecutable looks for hog on PATH`() {
         setUpProject()
-        val bin = File(root, "bin").apply { mkdirs() }
-        File(root, "fake-posthog-cli").copyTo(File(bin, "posthog-cli")).setExecutable(true)
         File(root, "build.gradle").writeText(
             File(root, "build.gradle").readText().replace(Regex("cliExecutable = '.*'"), ""),
         )
 
-        val result = runner("jar", "-Pposthog.cliExecutable=   ", pathPrefix = bin).build()
+        val result = runner("jar", "-Pposthog.cliExecutable=   ", pathPrefix = fakeHog.parentFile).build()
 
         assertEquals(TaskOutcome.SUCCESS, result.task(":uploadPostHogJvmSources")?.outcome)
         assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties"))
     }
 
     @Test
-    fun `a CLI that cannot start skips the upload, and fails only when the upload is required`() {
+    fun `posthog-cli skips the upload with a hint to install hog, and fails only when the upload is required`() {
         setUpProject()
-        File(root, "fake-posthog-cli").writeText("#!/nonexistent/interpreter\n")
+        val postHogCli = File(root, "fake-bin/posthog-cli")
+        fakeHog.renameTo(postHogCli)
+        File(root, "build.gradle").writeText(
+            File(root, "build.gradle").readText().replace(fakeHog.absolutePath, postHogCli.absolutePath),
+        )
 
         val skipped = runner("jar").build()
 
         assertEquals(TaskOutcome.SUCCESS, skipped.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(skipped.output.contains("Could not run posthog-cli"), skipped.output)
+        assertTrue(skipped.output.contains("Only hog uploads JVM sources"), skipped.output)
+        assertTrue(skipped.output.contains("Install hog (npm install --save-dev hog"), skipped.output)
+        assertFalse(cliLog.exists())
         assertNull(jarEntry("posthog-meta.properties"))
 
         val required = runner("jar", "-Pposthog.requireUpload=true").buildAndFail()
 
         assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
+        assertTrue(required.output.contains("Only hog uploads JVM sources"), required.output)
     }
 
     @Test
-    fun `a CLI that exits with an error on the help probe is not called too old`() {
+    fun `a hog that cannot start skips the upload, and fails only when the upload is required`() {
         setUpProject()
-        File(root, "fake-posthog-cli").writeText("#!/bin/sh\necho 'env: node: No such file or directory' >&2\nexit 127\n")
-
-        val skipped = runner("jar").build()
-
-        assertTrue(skipped.output.contains("exited with code 127: env: node: No such file or directory"), skipped.output)
-        assertFalse(skipped.output.contains("too old"), skipped.output)
-    }
-
-    @Test
-    fun `a missing CLI skips the upload, and fails only when the upload is required`() {
-        setUpProject(posthogBlock = "cliExecutable = '/nonexistent/posthog-cli'")
+        fakeHog.writeText("#!/nonexistent/interpreter\n")
 
         val skipped = runner("jar").build()
 
         assertEquals(TaskOutcome.SUCCESS, skipped.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(skipped.output.contains("posthog-cli was not found"), skipped.output)
+        assertTrue(skipped.output.contains("Could not run hog"), skipped.output)
         assertNull(jarEntry("posthog-meta.properties"))
 
         val required = runner("jar", "-Pposthog.requireUpload=true").buildAndFail()
 
         assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(required.output.contains("posthog-cli was not found"), required.output)
     }
 
     @Test
-    fun `an old CLI skips the upload, and fails only when the upload is required`() {
-        setUpProject(cliBehavior = "old")
+    fun `a missing hog skips the upload, and fails only when the upload is required`() {
+        setUpProject(posthogBlock = "cliExecutable = '/nonexistent/hog'")
 
         val skipped = runner("jar").build()
 
         assertEquals(TaskOutcome.SUCCESS, skipped.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(skipped.output.contains("is too old"), skipped.output)
+        assertTrue(skipped.output.contains("hog was not found"), skipped.output)
         assertNull(jarEntry("posthog-meta.properties"))
 
         val required = runner("jar", "-Pposthog.requireUpload=true").buildAndFail()
 
         assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(required.output.contains("is too old"), required.output)
+        assertTrue(required.output.contains("hog was not found"), required.output)
+    }
+
+    @Test
+    fun `a hog without JVM uploads skips the upload with a hint to update it`() {
+        setUpProject(exitCode = 2)
+
+        val skipped = runner("jar").build()
+
+        assertEquals(TaskOutcome.SUCCESS, skipped.task(":uploadPostHogJvmSources")?.outcome)
+        assertTrue(skipped.output.contains("update it (hog upgrade)"), skipped.output)
+        assertNull(jarEntry("posthog-meta.properties"))
     }
 
     @Test

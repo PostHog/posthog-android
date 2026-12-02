@@ -1,6 +1,5 @@
 package com.posthog.jvm
 
-import com.posthog.android.POSTHOG_CLI_DEFAULT_EXECUTABLE
 import com.posthog.android.resolvePostHogDotenvFile
 import org.gradle.api.Plugin
 import org.gradle.api.Project
@@ -44,7 +43,7 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
             val compileJava = project.tasks.named(main.compileJavaTaskName, JavaCompile::class.java)
             val upload =
                 project.tasks.register(UPLOAD_TASK_NAME, PostHogUploadJvmSourcesTask::class.java) {
-                    // As the Android upload tasks do, so that a posthog-cli in the root project's
+                    // As the Android upload tasks do, so that a hog in the root project's
                     // node_modules is found from every module.
                     workingDir(project.rootDir)
                     // allJava also holds the Kotlin, Groovy and Scala directories of the source
@@ -68,10 +67,13 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
                     skip.set(extension.skip)
                     ci.set(isCiBuild(providers))
                     offline.set(project.gradle.startParameter.isOffline)
+                    // A blank value, such as -Pposthog.cliExecutable="$HOG" with the variable unset,
+                    // means no value, and the task looks for hog.
                     postHogExecutable.set(
                         extension.cliExecutable
-                            .map { resolveAgainst(projectDir, it) }
-                            .orElse(POSTHOG_CLI_DEFAULT_EXECUTABLE),
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .map { resolveAgainst(projectDir, it) },
                     )
                     resolvePostHogDotenvFile(project)?.let { postHogDotenvFile.set(it) }
                 }
@@ -142,17 +144,11 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
         projectDir: File,
         executable: String,
     ): String {
-        val trimmed = executable.trim()
-        // A blank value, such as -Pposthog.cliExecutable="$POSTHOG_CLI" with the variable unset,
-        // means no value.
-        if (trimmed.isEmpty()) {
-            return POSTHOG_CLI_DEFAULT_EXECUTABLE
+        if (!executable.contains('/') && !executable.contains('\\')) {
+            return executable
         }
-        if (!trimmed.contains('/') && !trimmed.contains('\\')) {
-            return trimmed
-        }
-        val file = File(trimmed)
-        return if (file.isAbsolute) file.path else File(projectDir, trimmed).normalize().path
+        val file = File(executable)
+        return if (file.isAbsolute) file.path else File(projectDir, executable).normalize().path
     }
 
     internal companion object {

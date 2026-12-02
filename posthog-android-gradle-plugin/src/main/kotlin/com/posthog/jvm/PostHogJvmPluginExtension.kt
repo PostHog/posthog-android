@@ -28,7 +28,7 @@ public abstract class PostHogJvmPluginExtension {
     /**
      * Makes the upload required. By default only a CI build uploads, and not offline or in a
      * `java-library` project, so local builds do not upload work in progress or need the network.
-     * When posthog-cli or PostHog credentials are missing, or the upload fails, the plugin warns
+     * When hog or PostHog credentials are missing, or the upload fails, the plugin warns
      * and the build goes on without an id. With this set, every build uploads, also outside CI,
      * and each of those problems fails the build. Set it in the build that deploys the
      * application, for example in a Dockerfile, so that it never ships a build whose exceptions
@@ -43,7 +43,7 @@ public abstract class PostHogJvmPluginExtension {
     public abstract val releaseName: Property<String>
 
     /**
-     * The version of that release. When unset, posthog-cli uses the current git commit, from the
+     * The version of that release. When unset, hog uses the current git commit, from the
      * repository or from the CI environment, so every deployed commit is its own release. A build
      * with no git commit and no version has no release, so its exceptions report none.
      * Gradle property: `posthog.releaseVersion`.
@@ -51,8 +51,9 @@ public abstract class PostHogJvmPluginExtension {
     public abstract val releaseVersion: Property<String>
 
     /**
-     * Path to posthog-cli. When unset, the plugin looks on PATH and in the common install
-     * locations. Gradle property: `posthog.cliExecutable`.
+     * Path to hog, PostHog's command line, which runs the upload. When unset, the plugin looks on
+     * PATH, in the common install locations and in the root project's node_modules. A path runs
+     * as hog only when its file is named `hog`. Gradle property: `posthog.cliExecutable`.
      */
     public abstract val cliExecutable: Property<String>
 

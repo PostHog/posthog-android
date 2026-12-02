@@ -1,9 +1,11 @@
 package com.posthog.jvm
 
 import com.posthog.android.CMD_UNSAFE_HINT
+import com.posthog.android.HOG_EXIT_NEEDS_PERSON
+import com.posthog.android.HOG_INSTALL_COMMANDS
+import com.posthog.android.HOG_LOGIN_HINT
+import com.posthog.android.PostHogCli
 import com.posthog.android.PostHogCliExecTask
-import com.posthog.android.PostHogCliOutput
-import com.posthog.android.cmdProblem
 import com.posthog.android.isPostHogCliInstalled
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
@@ -14,24 +16,24 @@ import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
-import java.io.IOException
 import java.nio.charset.Charset
 
 /**
- * Uploads the application's sources with `posthog-cli jvm upload`, and writes the id they were
- * uploaded under, and the id of the build's release, into `posthog-meta.properties` in
+ * Uploads the application's sources with `hog error-tracking process --kind jvm`, which writes the
+ * id they were uploaded under, and the id of the build's release, into `posthog-meta.properties` in
  * [outputDirectory]. The plugin adds that directory to the outputs of the `main` source set, so
  * every archive of the application carries the ids of the sources it was built from and of its
- * release. The PostHog
- * server SDK reads the file at startup, sends the first id on every exception frame, and sends the
- * release id with every exception.
+ * release. The PostHog server SDK reads the file at startup, sends the first id on every exception
+ * frame, and sends the release id with every exception.
+ *
+ * Only hog has this upload. When the build would run posthog-cli, the task skips the upload.
  */
 @DisableCachingByDefault(because = "Uploads should not be cached")
 public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
     /**
      * The directories to upload. Only Java and Kotlin files in them are uploaded.
      *
-     * Internal, so that Gradle does not hash every source file a second time: posthog-cli
+     * Internal, so that Gradle does not hash every source file a second time: hog
      * hashes them anyway, and the task runs on every build. The plugin adds a dependency on the
      * tasks that generate any of these directories.
      */
@@ -51,8 +53,7 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
 
     /**
      * The encoding of the Java sources, as `compileJava` reads them. When it is not UTF-8, the task
-     * uploads UTF-8 copies, because posthog-cli reads every file as UTF-8 and skips one it cannot
-     * decode.
+     * uploads UTF-8 copies, because hog reads every file as UTF-8 and skips one it cannot decode.
      */
     @get:Input
     @get:Optional
@@ -96,8 +97,8 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         packagesApplication.convention(false)
         // The file holds the release id, and the default release version is the git commit,
         // which is no input of this task. Without credentials the task uploads nothing, and a
-        // later build with credentials must still upload. posthog-cli checks with the server and
-        // sends no source files when they are already there, so a run of unchanged code is cheap.
+        // later build with credentials must still upload. The bundle id comes from the sources
+        // alone, and hog uploads nothing PostHog already has, so a run of unchanged code is cheap.
         outputs.upToDateWhen { false }
     }
 
@@ -106,7 +107,7 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
     override fun exec() {
         val metaProperties = outputDirectory.file(POSTHOG_META_PROPERTIES_FILE).get().asFile
         // A file left by an earlier build would point this build's exceptions at that build's
-        // sources, so it goes first, and a skipped or failed run leaves no id behind.
+        // sources. hog removes it too, but the skips below never start hog.
         if (metaProperties.exists() && !metaProperties.delete()) {
             error("[PostHog] Could not delete the stale $metaProperties")
         }
@@ -126,74 +127,47 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             }
         }
 
-        val executable = resolvePostHogCli(warnWhenMissing = false)
-        if (!isPostHogCliInstalled(executable, taskEnvironment())) {
-            skipOrFail("[PostHog] posthog-cli was not found$INSTALL_HINT")
+        val resolved = resolveCli(warnWhenMissing = false)
+        if (resolved.cli != PostHogCli.HOG) {
+            skipOrFail(
+                "[PostHog] Only hog uploads JVM sources, and this build would run posthog-cli " +
+                    "(${resolved.executable}). Install hog ($HOG_INSTALL_COMMANDS), or point " +
+                    "posthog.cliExecutable at hog.",
+            )
             return
         }
-        // The help probe runs through cmd too, so an unsafe path must stop before it.
-        val helpArguments = listOf("jvm", "upload", "--help")
-        cmdProblem(executable, helpArguments)?.let {
-            skipOrFail("[PostHog] $it $CMD_UNSAFE_HINT")
-            return
-        }
-        // A posthog-cli from before `jvm upload` exits with an error on the unknown subcommand,
-        // which would fail the build even when the upload is optional.
-        val help =
-            try {
-                queryPostHogCli(executable, helpArguments)
-            } catch (e: IOException) {
-                skipOrFail("[PostHog] Could not run posthog-cli ($executable): ${e.message}$INSTALL_HINT")
-                return
-            }
-        jvmUploadProblem(executable, help)?.let {
-            skipOrFail(it)
+        if (!isPostHogCliInstalled(resolved.executable, taskEnvironment())) {
+            skipOrFail("[PostHog] hog was not found. Install it ($HOG_INSTALL_COMMANDS), or set posthog.cliExecutable.")
             return
         }
 
         uploadRoots = sourceRootsToUpload()
-        cmdProblemWithArguments(executable)?.let {
+        cmdProblemWithArguments(resolved)?.let {
             skipOrFail("[PostHog] $it $CMD_UNSAFE_HINT")
             return
         }
 
         isIgnoreExitValue = true
         try {
-            runPostHogCli(executable)
+            runCli(resolved)
         } catch (e: Exception) {
-            skipOrFail("[PostHog] Could not run posthog-cli ($executable): ${e.message}")
+            skipOrFail("[PostHog] Could not run hog (${resolved.executable}): ${e.message}")
             return
         }
-        val exitValue = executionResult.get().exitValue
-        if (exitValue != 0) {
-            // posthog-cli writes the file only after a successful upload, but an id from a failed
-            // run must never ship.
-            metaProperties.delete()
-            skipOrFail("[PostHog] posthog-cli exited with code $exitValue.")
+        exitProblem(executionResult.get().exitValue)?.let {
+            skipOrFail(it)
             return
         }
 
         if (!metaProperties.isFile) {
-            if (requireUpload.get()) {
-                error("[PostHog] posthog-cli exited successfully but did not write $metaProperties")
-            }
-            // posthog-cli skips the upload when it finds no credentials, and logs why.
-            logger.warn("[PostHog] The source upload was skipped. $SKIPPED_WARNING")
+            skipOrFail("[PostHog] hog exited successfully but did not write $metaProperties.")
         }
     }
 
-    override fun getArguments(args: MutableList<String>) {
-        args.add("jvm")
-        args.add("upload")
-        uploadRoots.forEach {
-            args.add("--source")
-            args.add(it.absolutePath)
-        }
-        args.add("--meta-out")
-        args.add(outputDirectory.get().asFile.absolutePath)
-        if (!requireUpload.get()) {
-            args.add("--skip-without-credentials")
-        }
+    override fun getHogArguments(args: MutableList<String>) {
+        args.addAll(listOf("error-tracking", "process"))
+        uploadRoots.forEach { args.add(it.absolutePath) }
+        args.addAll(listOf("--kind", "jvm", "--meta-out", outputDirectory.get().asFile.absolutePath))
         releaseName.orNull?.takeIf { it.isNotBlank() }?.let {
             args.add("--release-name")
             args.add(it)
@@ -204,23 +178,20 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         }
     }
 
-    /** Why [help], the output of `jvm upload --help`, shows that the CLI cannot run the upload. */
-    private fun jvmUploadProblem(
-        executable: String,
-        help: PostHogCliOutput,
-    ): String? {
-        logger.debug("[PostHog] posthog-cli jvm upload --help exited with ${help.exitCode}:\n${help.output}")
-        if (help.exitCode == 0 && help.output.contains("--skip-without-credentials")) {
-            return null
+    override fun getArguments(args: MutableList<String>): Unit = error("[PostHog] Only hog uploads JVM sources")
+
+    /** Why hog's [exitValue] means the upload did not happen, or null when it did. */
+    private fun exitProblem(exitValue: Int): String? =
+        when (exitValue) {
+            0 -> null
+            HOG_EXIT_USAGE ->
+                "[PostHog] hog exited with code $HOG_EXIT_USAGE, because it did not accept the command. " +
+                    "A hog from before JVM source uploads has no such command, so update it (hog upgrade)."
+            HOG_EXIT_NEEDS_PERSON ->
+                "[PostHog] hog exited with code $HOG_EXIT_NEEDS_PERSON: it found no PostHog credentials, or " +
+                    "needs a person to log in again. $HOG_LOGIN_HINT"
+            else -> "[PostHog] hog exited with code $exitValue."
         }
-        // How clap rejects a subcommand or an option it does not know.
-        if (help.exitCode == 0 || "unrecognized subcommand" in help.output || "unexpected argument" in help.output) {
-            return "[PostHog] posthog-cli ($executable) is too old: it has no jvm upload command$UPDATE_HINT"
-        }
-        val firstLine = help.output.trim().lineSequence().firstOrNull().orEmpty()
-        return "[PostHog] Could not run posthog-cli ($executable): it exited with code ${help.exitCode}" +
-            (if (firstLine.isEmpty()) "" else ": $firstLine") + INSTALL_HINT
-    }
 
     private fun reasonToSkipOptionalUpload(): String? =
         when {
@@ -254,12 +225,7 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
     internal companion object {
         const val POSTHOG_META_PROPERTIES_FILE: String = "posthog-meta.properties"
 
-        private const val INSTALL_HINT =
-            ". Install it (npm install -g @posthog/cli) or set posthog.cliExecutable."
-
-        private const val UPDATE_HINT =
-            ". Update it (npm install -g @posthog/cli@latest or brew upgrade posthog-cli) or set " +
-                "posthog.cliExecutable."
+        private const val HOG_EXIT_USAGE = 2
 
         private const val SKIPPED_WARNING =
             "Exceptions from this build show no source code. Set posthog.requireUpload to fail " +
