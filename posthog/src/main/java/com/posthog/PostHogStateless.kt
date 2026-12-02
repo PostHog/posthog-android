@@ -710,7 +710,7 @@ public open class PostHogStateless protected constructor(
     }
 
     /**
-     * Device properties that a client SDK also keeps on a minimal `$feature_flag_called` event.
+     * Device and URL properties that a client SDK also keeps on a minimal `$feature_flag_called` event.
      * A server SDK strips them, because on a server they describe the request it handles, not its
      * own host.
      */
