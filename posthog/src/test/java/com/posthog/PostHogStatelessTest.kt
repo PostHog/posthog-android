@@ -822,7 +822,11 @@ internal class PostHogStatelessTest {
                                 "\$os_name" to "iOS",
                                 "\$os_version" to "17.0",
                                 "\$app_version" to "2.0.0",
+                                "\$os" to "iOS",
                                 "\$browser" to "Chrome",
+                                "\$browser_version" to "120",
+                                "\$viewport_width" to 390,
+                                "\$viewport_height" to 844,
                                 "\$current_url" to "https://api.example.com/api/checkout",
                                 "\$raw_user_agent" to "Mozilla/5.0 (iPhone)",
                                 "\$ip" to "203.0.113.7",
@@ -844,7 +848,11 @@ internal class PostHogStatelessTest {
         assertFalse(properties.containsKey("\$os_name"))
         assertFalse(properties.containsKey("\$os_version"))
         assertFalse(properties.containsKey("\$app_version"))
+        assertFalse(properties.containsKey("\$os"))
         assertFalse(properties.containsKey("\$browser"))
+        assertFalse(properties.containsKey("\$browser_version"))
+        assertFalse(properties.containsKey("\$viewport_width"))
+        assertFalse(properties.containsKey("\$viewport_height"))
         assertFalse(properties.containsKey("\$current_url"))
         assertEquals("Mozilla/5.0 (iPhone)", properties["\$raw_user_agent"])
         assertEquals("203.0.113.7", properties["\$ip"])
