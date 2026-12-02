@@ -1089,6 +1089,8 @@ internal class PostHogTest {
                     mapOf(
                         "\$raw_user_agent" to "Dalvik/2.1.0 (Linux; U; Android 14)",
                         "\$timezone" to "Europe/London",
+                        "\$host" to "app.example.com",
+                        "\$cookieless_extra" to "extra",
                         "\$user_agent" to "Dalvik/2.1.0 (Linux; U; Android 14)",
                         "\$locale" to "en-GB",
                     )
@@ -1116,6 +1118,8 @@ internal class PostHogTest {
         val properties = firstBatchEvent(http).properties!!
         assertEquals("Dalvik/2.1.0 (Linux; U; Android 14)", properties["\$raw_user_agent"])
         assertEquals("Europe/London", properties["\$timezone"])
+        assertEquals("app.example.com", properties["\$host"])
+        assertEquals("extra", properties["\$cookieless_extra"])
         assertFalse(properties.containsKey("\$user_agent"))
         assertFalse(properties.containsKey("\$locale"))
 
