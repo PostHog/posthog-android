@@ -968,6 +968,10 @@ internal class PostHogTest {
                 "\$groups",
                 "\$lib",
                 "\$lib_version",
+                "\$os_name",
+                "\$os_version",
+                "\$device_type",
+                "\$app_version",
             )
         assertEquals(expectedKeys, theEvent.properties!!.keys)
         assertFalse(theEvent.properties!!.containsKey("\$recording_status"))
@@ -980,6 +984,202 @@ internal class PostHogTest {
         assertEquals(2, theEvent.properties!!["\$feature_flag_version"])
         assertEquals("No matching condition set", theEvent.properties!!["\$feature_flag_reason"])
         assertEquals("171d83c3-4ac2-4bff-961d-efe3a0c3539c", theEvent.properties!!["\$feature_flag_request_id"])
+
+        sut.close()
+    }
+
+    @Test
+    fun `minimal feature flag called event keeps registered session attribution properties`() {
+        val file = File("src/test/resources/json/basic-flags-minimal-flag-called-events.json")
+        val responseFlagsApi = file.readText()
+
+        val http =
+            mockHttp(
+                response =
+                    MockResponse()
+                        .setBody(responseFlagsApi),
+            )
+        http.enqueue(
+            MockResponse()
+                .setBody(""),
+        )
+        val url = http.url("/")
+
+        val sut =
+            getSut(
+                url.toString(),
+                preloadFeatureFlags = false,
+                context = TestPostHogContext(),
+            )
+
+        // posthog-js MINIMAL_FLAG_CALLED_EVENT_CAMPAIGN_PROPERTIES plus $referring_domain
+        val attributionKeys =
+            listOf(
+                "\$referring_domain",
+                "utm_source",
+                "utm_medium",
+                "utm_campaign",
+                "utm_content",
+                "utm_term",
+                "gad_source",
+                "mc_cid",
+                "gclid",
+                "gclsrc",
+                "dclid",
+                "gbraid",
+                "wbraid",
+                "fbclid",
+                "msclkid",
+                "twclid",
+                "li_fat_id",
+                "igshid",
+                "ttclid",
+                "rdt_cid",
+                "epik",
+                "qclid",
+                "sccid",
+                "oppref",
+                "bfcid",
+                "irclid",
+                "_kx",
+            )
+        attributionKeys.forEach { sut.register(it, "value-$it") }
+        sut.register("\$referrer", "https://example.com/full/path")
+
+        sut.reloadFeatureFlags()
+
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+
+        // remove from the http queue
+        http.takeRequest()
+
+        assertFalse(sut.getFeatureFlag("IAmInactive") as Boolean)
+
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val properties = firstBatchEvent(http).properties!!
+        attributionKeys.forEach { assertEquals("value-$it", properties[it], "missing $it") }
+        assertFalse(properties.containsKey("\$referrer"))
+
+        sut.close()
+    }
+
+    @Test
+    fun `minimal feature flag called event keeps the ingestion inputs the context attaches`() {
+        val file = File("src/test/resources/json/basic-flags-minimal-flag-called-events.json")
+        val responseFlagsApi = file.readText()
+
+        val http =
+            mockHttp(
+                response =
+                    MockResponse()
+                        .setBody(responseFlagsApi),
+            )
+        http.enqueue(
+            MockResponse()
+                .setBody(""),
+        )
+        val url = http.url("/")
+
+        val context =
+            object : PostHogContext {
+                override fun getStaticContext(): Map<String, Any> = emptyMap()
+
+                override fun getDynamicContext(): Map<String, Any> =
+                    mapOf(
+                        "\$raw_user_agent" to "Dalvik/2.1.0 (Linux; U; Android 14)",
+                        "\$timezone" to "Europe/London",
+                        "\$host" to "app.example.com",
+                        "\$cookieless_extra" to "extra",
+                        "\$user_agent" to "Dalvik/2.1.0 (Linux; U; Android 14)",
+                        "\$locale" to "en-GB",
+                    )
+
+                override fun getSdkInfo(): Map<String, Any> = emptyMap()
+            }
+        val sut =
+            getSut(
+                url.toString(),
+                preloadFeatureFlags = false,
+                context = context,
+            )
+
+        sut.reloadFeatureFlags()
+
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+
+        // remove from the http queue
+        http.takeRequest()
+
+        assertFalse(sut.getFeatureFlag("IAmInactive") as Boolean)
+
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val properties = firstBatchEvent(http).properties!!
+        assertEquals("Dalvik/2.1.0 (Linux; U; Android 14)", properties["\$raw_user_agent"])
+        assertEquals("Europe/London", properties["\$timezone"])
+        assertEquals("app.example.com", properties["\$host"])
+        assertEquals("extra", properties["\$cookieless_extra"])
+        assertFalse(properties.containsKey("\$user_agent"))
+        assertFalse(properties.containsKey("\$locale"))
+
+        sut.close()
+    }
+
+    @Test
+    fun `minimal feature flag called event keeps the session device properties and current url`() {
+        val file = File("src/test/resources/json/basic-flags-minimal-flag-called-events.json")
+        val responseFlagsApi = file.readText()
+
+        val http =
+            mockHttp(
+                response =
+                    MockResponse()
+                        .setBody(responseFlagsApi),
+            )
+        http.enqueue(
+            MockResponse()
+                .setBody(""),
+        )
+        val url = http.url("/")
+
+        val sessionProperties =
+            mapOf<String, Any>(
+                "\$browser" to "Chrome",
+                "\$browser_version" to "120",
+                "\$os" to "Android",
+                "\$viewport_width" to 412,
+                "\$viewport_height" to 915,
+                "\$current_url" to "https://app.example.com/pricing",
+            )
+        val context =
+            object : PostHogContext {
+                override fun getStaticContext(): Map<String, Any> = emptyMap()
+
+                override fun getDynamicContext(): Map<String, Any> = sessionProperties
+
+                override fun getSdkInfo(): Map<String, Any> = emptyMap()
+            }
+        val sut =
+            getSut(
+                url.toString(),
+                preloadFeatureFlags = false,
+                context = context,
+            )
+
+        sut.reloadFeatureFlags()
+
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+
+        // remove from the http queue
+        http.takeRequest()
+
+        assertFalse(sut.getFeatureFlag("IAmInactive") as Boolean)
+
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val properties = firstBatchEvent(http).properties!!
+        sessionProperties.forEach { (key, value) -> assertEquals(value, properties[key], "missing $key") }
 
         sut.close()
     }
