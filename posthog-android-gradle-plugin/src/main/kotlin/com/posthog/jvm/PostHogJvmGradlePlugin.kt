@@ -83,6 +83,10 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
             // bootJar, shadowJar, war, the application distribution, test and run all take the
             // main output.
             main.output.dir(mapOf("builtBy" to upload), upload.flatMap { it.outputDirectory })
+            // Only CI builds write the file, and it holds a release id that changes with every
+            // commit. Tasks that take the runtime classpath, such as test, would otherwise miss the
+            // build cache between those builds and local ones.
+            project.normalization.runtimeClasspath.ignore(PostHogUploadJvmSourcesTask.POSTHOG_META_PROPERTIES_FILE)
 
             project.pluginManager.withPlugin("com.google.cloud.tools.jib") {
                 project.afterEvaluate { warnWhenJibLeavesOutTheMetaFile(project) }

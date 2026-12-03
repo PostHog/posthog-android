@@ -50,8 +50,10 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
     public abstract val releaseVersion: Property<String>
 
     /**
-     * The encoding of the Java sources, as `compileJava` reads them. When it is not UTF-8, the task
-     * uploads UTF-8 copies, because hog reads every file as UTF-8 and skips one it cannot decode.
+     * The encoding of the Java sources, as `compileJava` reads them, or blank when `compileJava`
+     * reads them in the default encoding of the JVM. When it is not UTF-8, the task uploads UTF-8
+     * copies, because hog reads every file as UTF-8 and shows a replacement character for each byte
+     * that is not valid UTF-8.
      */
     @get:Input
     @get:Optional
@@ -143,7 +145,8 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         }
 
         try {
-            hogVersionProblem(hogVersion(hog))?.let {
+            val (versionExitCode, versionOutput) = hogVersion(hog)
+            hogVersionProblem(versionExitCode, versionOutput)?.let {
                 skipOrFail(it)
                 return
             }
@@ -179,30 +182,34 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
 
     override fun getArguments(args: MutableList<String>): Unit = error("[PostHog] Only hog uploads JVM sources")
 
-    /** The first line `hog --version` prints, in the environment the upload runs in. */
-    private fun hogVersion(hog: ResolvedPostHogCli): String {
+    /**
+     * The exit code of `hog --version` in the environment the upload runs in, and the lines it
+     * printed to stdout and stderr.
+     */
+    private fun hogVersion(hog: ResolvedPostHogCli): Pair<Int, List<String>> {
         val taskEnvironment = taskEnvironment()
         val probeEnvironment = taskEnvironment + listOfNotNull(cliPath(hog, taskEnvironment))
         val process =
             ProcessBuilder(postHogCliCommandLine(hog.executable, listOf("--version")))
                 .directory(workingDir)
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .redirectErrorStream(true)
                 .apply {
                     environment().clear()
                     environment().putAll(probeEnvironment)
                 }.start()
-        val output = process.inputStream.bufferedReader().use { it.readText() }
-        process.waitFor()
-        return output.trim().lineSequence().firstOrNull().orEmpty()
+        val output = process.inputStream.bufferedReader().use { it.readLines() }
+        return process.waitFor() to output.map { it.trim() }.filter { it.isNotEmpty() }
     }
 
     /** Why hog's [exitValue] means the upload did not happen, or null when it did. */
     private fun exitProblem(exitValue: Int): String? =
         when (exitValue) {
             0 -> null
+            // The version check already passed, so the command exists. A value hog reads from the
+            // environment, such as HOG_RELEASE_MODE, can still be invalid.
             HOG_EXIT_USAGE ->
-                "[PostHog] hog exited with code $HOG_EXIT_USAGE, because it did not accept the command. " +
-                    "A hog from before JVM source uploads has no such command, so update it (hog upgrade)."
+                "[PostHog] hog exited with code $HOG_EXIT_USAGE, because it did not accept the command " +
+                    "or a setting. Its output above says which."
             HOG_EXIT_NEEDS_PERSON ->
                 "[PostHog] hog exited with code $HOG_EXIT_NEEDS_PERSON: it found no PostHog credentials, or " +
                     "needs a person to log in again. $CREDENTIALS_HINT"
@@ -227,8 +234,13 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
     }
 
     private fun utf8Roots(roots: List<File>): List<File> {
-        val encoding = sourceEncoding.orNull?.takeIf { it.isNotBlank() }?.let { Charset.forName(it.trim()) }
-        if (encoding == null || Utf8Sources.isUtf8(encoding)) {
+        // Without an encoding, javac reads the sources in the JVM's default encoding, which is
+        // windows-1252 on Windows before Java 18. The copies keep a file that is valid UTF-8, so
+        // sources that are UTF-8 despite that default reach hog unchanged.
+        val encoding =
+            sourceEncoding.orNull?.takeIf { it.isNotBlank() }?.let { Charset.forName(it.trim()) }
+                ?: Charset.defaultCharset()
+        if (Utf8Sources.isUtf8(encoding)) {
             return roots
         }
         logger.info("[PostHog] Uploading UTF-8 copies of the $encoding Java sources")
@@ -247,6 +259,27 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             "[PostHog] posthog-cli can't upload JVM sources. Install hog: $HOG_INSTALL_COMMANDS."
 
         private val SEMVER = Regex("""^v?(\d+)\.(\d+)\.(\d+)""")
+
+        /**
+         * Why the hog whose `--version` exited with [exitCode] and printed [output] cannot upload JVM
+         * sources, or null when it can. The output holds stderr too, where a launcher such as Node
+         * can warn before hog prints its version.
+         */
+        internal fun hogVersionProblem(
+            exitCode: Int,
+            output: List<String>,
+        ): String? {
+            val version =
+                output.firstOrNull { it.startsWith(PostHogCli.POSTHOG_CLI.executableName) || SEMVER.containsMatchIn(it) }
+            if (version != null && version.startsWith(PostHogCli.POSTHOG_CLI.executableName)) {
+                return POSTHOG_CLI_PROBLEM
+            }
+            if (exitCode != 0) {
+                return "[PostHog] Could not run hog: `hog --version` exited with code $exitCode" +
+                    (output.firstOrNull()?.let { ": $it" } ?: "") + "."
+            }
+            return hogVersionProblem(version ?: output.firstOrNull().orEmpty())
+        }
 
         /**
          * Why the hog that printed [version] for `--version` cannot upload JVM sources, or null when

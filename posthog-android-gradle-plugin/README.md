@@ -11,7 +11,7 @@ Uploads your application's Java and Kotlin sources to PostHog, so error tracking
 
 The `uploadPostHogJvmSources` task runs [`hog`](https://github.com/PostHog/posthog/tree/master/hog), PostHog's command line, as `hog error-tracking process <source folders> --kind jvm --meta-out <folder>`. hog bundles the sources, uploads them under an id derived from their content, and writes that id and the id of the build's release into `posthog-meta.properties`. The plugin adds the file to the outputs of the `main` source set, so every archive of the application carries it: `jar`, `bootJar`, `shadowJar`, `war`, and the application distribution. For a Jib image, set `jib { containerizingMode = "packaged" }`: Jib's default exploded mode copies only the classes and resources directories, and the plugin warns when it finds that mode. At startup, [`posthog-server`](../posthog-server) reads the file. It sends the first id on every exception frame, and PostHog looks up the uploaded sources by it. It sends the release id with every exception, and PostHog reports that release.
 
-A build of unchanged code reuses the existing upload and sends no source files, also in a new release. Changed code gets a new id and a new upload. The task rewrites or deletes the file on every build, so it always matches the code that was compiled and the release it belongs to.
+A build of unchanged code reuses the existing upload and sends no source files, also in a new release. Changed code gets a new id and a new upload. A generated source that holds the time of the build changes on every build, so turn that time off, as `-Amapstruct.suppressGeneratorTimestamp=true` does for MapStruct mappers. The task rewrites or deletes the file on every build, so it always matches the code that was compiled and the release it belongs to.
 
 ### Requirements
 
@@ -47,9 +47,9 @@ plugins {
 
 The upload task runs after `compileJava`, and every task that takes the `main` output runs it, such as `build`, `jar`, `bootJar`, `test` and `run`. Only a CI build uploads by default, as described in [When it uploads](#when-it-uploads).
 
-The upload includes the `main` source set and the sources that annotation processors such as MapStruct generate. hog walks each folder and keys every file by the package it declares. It leaves out hidden folders, `node_modules`, test source sets and build output folders, and skips a file over 1 MiB or one that isn't UTF-8, with a warning. When `compileJava` reads Java sources in an encoding other than UTF-8 (`options.encoding`), the plugin uploads UTF-8 copies, so non-ASCII characters show correctly. Line numbers stay the same.
+The upload includes the `main` source set and the sources that annotation processors such as MapStruct generate. hog walks each folder and keys every file by the package it declares. It leaves out hidden folders, `node_modules`, test source sets and build output folders, skips a file over 1 MiB with a warning, and shows a replacement character for each byte that isn't valid UTF-8. When `compileJava` reads Java sources in another encoding, set with `options.encoding` or the JVM's default when that is unset, the plugin uploads UTF-8 copies, so non-ASCII characters show correctly. Line numbers stay the same, and a file that is valid UTF-8 already is copied as it is.
 
-On Windows, a `hog.exe` runs directly. An npm install puts a `hog.cmd` launcher on `PATH`, which runs through `cmd`, and then the plugin refuses arguments that `cmd` would change, such as a path or release version with `&` or `%` in it, and asks you to install `hog.exe` or point `hogExecutable` at it.
+On Windows, a `hog.exe` runs directly. An npm install puts a `hog.cmd` launcher on `PATH`, which runs through `cmd`, and then the plugin refuses arguments that `cmd` would change, such as a release version with `&` and no space, or a path with `%NAME%` in it, and asks you to install `hog.exe` or point `hogExecutable` at it.
 
 ### Releases
 

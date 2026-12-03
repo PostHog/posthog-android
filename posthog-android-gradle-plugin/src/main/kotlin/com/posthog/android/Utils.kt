@@ -400,19 +400,32 @@ internal fun runsThroughCmd(
     isWindows: Boolean = Os.isFamily(Os.FAMILY_WINDOWS),
 ): Boolean = isWindows && !executable.endsWith(".exe", ignoreCase = true)
 
-// ProcessBuilder quotes an argument that holds a space, and cmd reads & | < > ^ literally inside
-// quotes. Outside quotes it runs them as operators, and it expands %VAR% and !VAR! in both places.
-// A quote in the value ends the quoting, and a line break ends the command.
-private const val CMD_UNSAFE_CHARACTERS = "&|<>^%!\"\r\n"
+// ProcessBuilder quotes a value that is empty or holds a space or a tab, and cmd reads these
+// operators literally inside quotes. Outside quotes it runs them.
+private const val CMD_OPERATORS = "&|<>^"
 
-/** The first of [values] that cmd would not pass on unchanged, or null when all are safe. */
-private fun firstUnsafeForCmd(values: List<String>): String? = values.firstOrNull { value -> value.any { it in CMD_UNSAFE_CHARACTERS } }
+// cmd expands %NAME% inside quotes too. It leaves !NAME! alone, because delayed expansion is off
+// unless cmd starts with /v:on.
+private val CMD_VARIABLE = Regex("%[^%]+%")
+
+// With a space, ProcessBuilder quotes the path, and `cmd /c` keeps those quotes only when no
+// other value is quoted and the path holds none of these characters.
+private const val CMD_UNQUOTES_PATH_WITH = "&<>()@^|"
+
+private fun isQuotedForCmd(value: String): Boolean = value.isEmpty() || value.any { it == ' ' || it == '\t' }
+
+/**
+ * Whether cmd would change [value]. A quote in the value ends the quoting, and a line break ends
+ * the command.
+ */
+private fun isUnsafeForCmd(value: String): Boolean =
+    value.any { it == '"' || it == '\r' || it == '\n' } ||
+        (!isQuotedForCmd(value) && value.any { it in CMD_OPERATORS }) ||
+        CMD_VARIABLE.containsMatchIn(value)
 
 /**
  * Why cmd would not run [executable] with [args] as given, or null when it would or when they do
- * not run through cmd. Besides the operators in [firstUnsafeForCmd], ProcessBuilder quotes a path
- * with a space and any argument that is empty or holds one. With more than two quotes on the line,
- * `cmd /c` removes the first and the last, which leaves the path unquoted.
+ * not run through cmd.
  */
 internal fun cmdProblem(
     executable: String,
@@ -422,12 +435,16 @@ internal fun cmdProblem(
     if (!runsThroughCmd(executable, isWindows)) {
         return null
     }
-    firstUnsafeForCmd(listOf(executable) + args)?.let {
+    (listOf(executable) + args).firstOrNull(::isUnsafeForCmd)?.let {
         return "$executable runs through cmd here, and cmd would not pass on \"$it\" unchanged."
     }
-    if (executable.contains(' ') && args.any { it.isEmpty() || it.contains(' ') || it.contains('\t') }) {
+    if (executable.contains(' ') && args.any(::isQuotedForCmd)) {
         return "$executable runs through cmd here, and cmd cannot start it from a path with a space " +
             "with an argument that has a space."
+    }
+    if (executable.contains(' ') && executable.any { it in CMD_UNQUOTES_PATH_WITH }) {
+        return "$executable runs through cmd here, and cmd removes the quotes from a path with a " +
+            "space and one of $CMD_UNQUOTES_PATH_WITH."
     }
     return null
 }

@@ -38,7 +38,7 @@ internal class PostHogCliCommandLineTest {
 
     @Test
     fun `refuses an argument that cmd would run or expand`() {
-        for (unsafe in listOf("v1&whoami", "C:\\work\\R&D\\src", "a|b", "a>b", "%PATH%", "!x!", "say \"hi\"", "a^b", "a\nb")) {
+        for (unsafe in listOf("v1&whoami", "C:\\work\\R&D\\src", "a|b", "a>b", "%PATH%", "C:\\a b\\%PATH%", "say \"hi\"", "a^b", "a\nb")) {
             val error =
                 assertFailsWith<GradleException> {
                     postHogCliCommandLine("hog", listOf("--release-version", unsafe), isWindows = true)
@@ -47,6 +47,11 @@ internal class PostHogCliCommandLineTest {
             assertTrue(error.message!!.contains("hog.exe"), error.message)
         }
         assertNull(cmdProblem("hog", listOf("C:\\My Projects\\app (1)\\src", "1.2.3+build.4", "1.0(5)"), isWindows = true))
+        // ProcessBuilder quotes a value with a space, and cmd passes operators inside quotes on as
+        // they are. It expands !NAME! only with delayed expansion, which is off by default.
+        assertNull(
+            cmdProblem("hog", listOf("C:\\Users\\Jane\\OneDrive - Smith & Co\\app", "v1!", "100%"), isWindows = true),
+        )
         // An exe runs without cmd, so the same value reaches it unchanged.
         assertEquals(
             listOf("C:\\hog.exe", "--release-version", "v1&whoami"),
@@ -78,5 +83,13 @@ internal class PostHogCliCommandLineTest {
             postHogCliCommandLine(spaced, args, isWindows = true),
         )
         assertNull(cmdProblem(spaced, spacedArgs, isWindows = false))
+    }
+
+    @Test
+    fun `refuses a cmd executable path with a space and a character that makes cmd drop its quotes`() {
+        assertFailsWith<GradleException> {
+            postHogCliCommandLine("C:\\Users\\Jane (Work)\\npm\\hog.cmd", args, isWindows = true)
+        }
+        assertNull(cmdProblem("C:\\Users\\Jane(Work)\\npm\\hog.cmd", args, isWindows = true))
     }
 }

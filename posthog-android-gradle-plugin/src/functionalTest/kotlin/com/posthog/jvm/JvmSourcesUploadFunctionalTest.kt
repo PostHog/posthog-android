@@ -73,19 +73,21 @@ internal class JvmSourcesUploadFunctionalTest(
      * Writes the build. With [exitCode] 0 the fake hog writes posthog-meta.properties into the
      * --meta-out directory, as an upload does. With any other code it writes nothing and exits
      * with it, as hog does when an upload fails (1), when it does not know the command (2), or
-     * when it finds no credentials (3). It prints [version] for `--version` without logging.
+     * when it finds no credentials (3). It prints [version] for `--version` without logging, and
+     * exits with [versionExitCode].
      */
     private fun setUpProject(
         plugins: String = "id 'java'",
         posthogBlock: String = "",
         exitCode: Int = 0,
         version: String = "1.1.0",
+        versionExitCode: Int = 0,
     ) {
         fakeHog.parentFile.mkdirs()
         fakeHog.writeText(
             """
             |#!/bin/sh
-            |if [ "${'$'}1" = '--version' ]; then echo '$version'; exit 0; fi
+            |if [ "${'$'}1" = '--version' ]; then echo '$version'; exit $versionExitCode; fi
             |echo "$@" >> '${hogLog.absolutePath}'
             |meta=''
             |prev=''
@@ -272,6 +274,8 @@ internal class JvmSourcesUploadFunctionalTest(
         File(root, "src/main/java/com/acme/App.java").writeBytes(
             "package com.acme;\n\n// Précis: été\npublic class App {}\n".toByteArray(Charsets.ISO_8859_1),
         )
+        // A file that is UTF-8 already, as the sources of another module can be, stays as it is.
+        File(root, "src/main/java/com/acme/Shared.java").writeText("package com.acme;\n\n// Précis: été\nclass Shared {}\n")
 
         runner("jar").build()
 
@@ -283,6 +287,8 @@ internal class JvmSourcesUploadFunctionalTest(
             hogLog.readText(),
         )
         assertTrue(hogFiles.readText(Charsets.UTF_8).contains("FILE $copy\npackage com.acme;\n\n// Précis: été\n"), hogFiles.readText())
+        val shared = File(copy.parentFile, "Shared.java")
+        assertTrue(hogFiles.readText(Charsets.UTF_8).contains("FILE $shared\npackage com.acme;\n\n// Précis: été\n"), hogFiles.readText())
     }
 
     @Test
@@ -351,18 +357,55 @@ internal class JvmSourcesUploadFunctionalTest(
     }
 
     @Test
-    fun `a java-library project skips the upload unless it packages an application`() {
+    fun `a java-library project skips the upload`() {
         setUpProject(plugins = "id 'java-library'")
 
         val library = runner("jar").build()
 
         assertTrue(library.output.contains("so it is a library"), library.output)
         assertFalse(hogLog.exists())
+    }
 
+    // Its own project directory: a build script rewritten right after a build can reuse that
+    // build's configuration cache entry.
+    @Test
+    fun `a java-library project that packages an application uploads`() {
         setUpProject(plugins = "id 'java-library'\n    id 'application'")
+
         runner("jar").build()
 
         assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties"))
+    }
+
+    @Test
+    fun `a new id alone does not make tasks that take the runtime classpath run again`() {
+        setUpProject()
+        // A stand-in for test, which takes the runtime classpath the same way.
+        File(root, "build.gradle").appendText(
+            """
+
+            abstract class ReadsClasspath extends DefaultTask {
+                @Classpath abstract ConfigurableFileCollection getClasspath()
+                @OutputFile abstract RegularFileProperty getReport()
+                @TaskAction void read() { report.get().asFile.text = 'read' }
+            }
+            tasks.register('readsClasspath', ReadsClasspath) {
+                classpath.from(sourceSets.main.runtimeClasspath)
+                report = layout.buildDirectory.file('reads-classpath.txt')
+            }
+            """.trimIndent(),
+        )
+        runner("readsClasspath").build()
+        // The next commit's build gets another release id, and so another file.
+        fakeHog.writeText(fakeHog.readText().replace("fake-id", "next-id"))
+
+        val next = runner("readsClasspath").build()
+
+        assertEquals(
+            "io.posthog.proguard.mapid=next-id\n",
+            File(root, "build/generated/posthog/main/posthog-meta.properties").readText(),
+        )
+        assertEquals(TaskOutcome.UP_TO_DATE, next.task(":readsClasspath")?.outcome)
     }
 
     @Test
@@ -459,6 +502,21 @@ internal class JvmSourcesUploadFunctionalTest(
     }
 
     @Test
+    fun `a hog that does not start is reported as such, not as too old`() {
+        // An npm launcher on a machine without node.
+        setUpProject(version = "env: node: No such file or directory", versionExitCode = 127)
+
+        val skipped = runner("jar").build()
+
+        assertTrue(
+            skipped.output.contains("`hog --version` exited with code 127: env: node: No such file or directory."),
+            skipped.output,
+        )
+        assertFalse(skipped.output.contains("too old"), skipped.output)
+        assertFalse(hogLog.exists())
+    }
+
+    @Test
     fun `a newer hog uploads, also a prerelease`() {
         setUpProject(version = "1.10.0-beta.1")
 
@@ -500,13 +558,14 @@ internal class JvmSourcesUploadFunctionalTest(
     }
 
     @Test
-    fun `a hog without JVM uploads skips the upload with a hint to update it`() {
+    fun `a command hog rejects skips the upload and points at hog's output`() {
+        // A new enough hog has the command, so exit code 2 means a setting it rejects.
         setUpProject(exitCode = 2)
 
         val skipped = runner("jar").build()
 
         assertEquals(TaskOutcome.SUCCESS, skipped.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(skipped.output.contains("update it (hog upgrade)"), skipped.output)
+        assertTrue(skipped.output.contains("did not accept the command or a setting. Its output above says which."), skipped.output)
         assertNull(jarEntry("posthog-meta.properties"))
     }
 
