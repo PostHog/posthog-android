@@ -7,6 +7,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 internal class PostHogCliResolverTest {
@@ -157,15 +158,19 @@ internal class PostHogCliResolverTest {
         val resolved = resolveOnUnix(workingDirectory = androidRoot, nodeInstallLocations = emptyList())
 
         assertEquals(ResolvedPostHogCli(PostHogCli.HOG, hog), resolved)
+        assertFalse(isPostHogCliInstalled(resolved.executable, emptyMap(), isWindows = false))
     }
 
     @Test
     fun `keeps an explicitly configured executable`() {
-        val customExecutable = temporaryFolder.newFile("custom-posthog-cli").absolutePath
+        val customExecutable = createExecutable(temporaryFolder.newFile("custom-posthog-cli")).absolutePath
+        val missingExecutable = File(temporaryFolder.root, "missing/hog").absolutePath
 
         val resolved = resolveOnUnix(configured = customExecutable)
 
         assertEquals(ResolvedPostHogCli(PostHogCli.POSTHOG_CLI, customExecutable), resolved)
+        assertTrue(isPostHogCliInstalled(customExecutable, emptyMap(), isWindows = false))
+        assertFalse(isPostHogCliInstalled(missingExecutable, emptyMap(), isWindows = false))
     }
 
     @Test
@@ -194,10 +199,16 @@ internal class PostHogCliResolverTest {
     fun `keeps the bare name for an npm shim on the Windows PATH`() {
         val pathDirectory = temporaryFolder.newFolder("npm-bin")
         createExecutable(File(pathDirectory, "hog.cmd"))
+        val environment = mapOf("Path" to pathDirectory.absolutePath)
 
-        val resolved = resolveOnWindows(mapOf("Path" to pathDirectory.absolutePath))
+        val resolved = resolveOnWindows(environment)
 
         assertEquals(ResolvedPostHogCli(PostHogCli.HOG, hog), resolved)
+        // cmd runs the npm shim by the bare name, and finds a name that has its extension as it is.
+        assertTrue(isPostHogCliInstalled(hog, environment, isWindows = true))
+        assertTrue(isPostHogCliInstalled("hog.cmd", environment, isWindows = true))
+        assertFalse(isPostHogCliInstalled("hog.exe", environment, isWindows = true))
+        assertFalse(isPostHogCliInstalled(hog, mapOf("Path" to temporaryFolder.newFolder("empty").absolutePath), isWindows = true))
     }
 
     @Test
