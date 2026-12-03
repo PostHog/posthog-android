@@ -173,6 +173,10 @@ public class UploadSourcesMojoTest {
         File kotlinFile = new File(java, "com/acme/Tax.kt");
         byte[] kotlin = "package com.acme\n// 5 \u20ac\n".getBytes(StandardCharsets.UTF_8);
         Files.write(kotlinFile.toPath(), kotlin);
+        // A module with UTF-8 sources, added to the upload of a module with another encoding.
+        File utf8File = new File(java, "com/acme/Shared.java");
+        byte[] utf8 = "package com.acme;\n// 5 \u20ac\nclass Shared {}\n".getBytes(StandardCharsets.UTF_8);
+        Files.write(utf8File.toPath(), utf8);
         mojo.project.addCompileSourceRoot(java.getAbsolutePath());
         // The compiler's own encoding wins over the project property.
         mojo.project.getProperties().setProperty("project.build.sourceEncoding", "ISO-8859-1");
@@ -197,7 +201,25 @@ public class UploadSourcesMojoTest {
                         Files.readAllBytes(new File(copy, "com/acme/Price.java").toPath()),
                         StandardCharsets.UTF_8));
         assertArrayEquals(kotlin, Files.readAllBytes(new File(copy, "com/acme/Tax.kt").toPath()));
+        assertArrayEquals(utf8, Files.readAllBytes(new File(copy, "com/acme/Shared.java").toPath()));
         assertArrayEquals(cp1252, Files.readAllBytes(javaFile.toPath()));
+    }
+
+    @Test
+    public void aFailedUtf8CopyFailsOnlyARequiredUpload() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.project.getProperties().setProperty("project.build.sourceEncoding", "ISO-8859-1");
+        // The copies go into target/posthog, which can't be a folder while a file holds its name.
+        assertTrue(new File(basedir, "target").mkdirs());
+        assertTrue(new File(basedir, "target/posthog").createNewFile());
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
+
+        mojo.execute();
+
+        assertFalse(argsFile.exists());
+        String message = requiredUploadFailure().getMessage();
+        assertTrue(message, message.contains("Could not copy the sources as UTF-8"));
     }
 
     @Test
@@ -289,13 +311,11 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
-    public void skipsALibraryThatAnotherModuleOfTheBuildDependsOn() throws Exception {
+    public void skipsALibraryThatAnotherUploadingModuleOfTheBuildDependsOn() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
         mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
-        MavenProject app = new MavenProject();
-        app.setArtifactId("demo-app");
-        mojo.dependents = Collections.singletonList(app);
+        mojo.dependents = Collections.singletonList(dependentModule("demo-app", true));
 
         mojo.execute();
 
@@ -303,6 +323,20 @@ public class UploadSourcesMojoTest {
         assertFalse(metaProperties().exists());
 
         mojo.requireUpload = true;
+        mojo.execute();
+
+        assertTrue(metaProperties().isFile());
+    }
+
+    @Test
+    public void uploadsWhenTheModulesThatDependOnItUploadNothing() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
+        // An integration test module runs the goal from a shared parent but has only test
+        // sources, and a distribution module does not run it.
+        mojo.dependents = Arrays.asList(dependentModule("demo-it", false), distributionModule());
+
         mojo.execute();
 
         assertTrue(metaProperties().isFile());
@@ -401,6 +435,20 @@ public class UploadSourcesMojoTest {
         assertTrue(message, message.contains("hog 1.0.1 is too old to upload JVM sources"));
         assertTrue(message, message.contains("hog upgrade"));
         assertFalse(argsFile.exists());
+    }
+
+    @Test
+    public void aWarningBeforeTheVersionDoesNotHideIt() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        String warned = "(node:42) [DEP0040] DeprecationWarning: a launcher warning\n" + Hog.MIN_HOG_VERSION;
+        mojo.hogExecutable =
+                executable(new File(temp.getRoot(), "warned/hog"), fakeHogScript(0, true, warned))
+                        .getAbsolutePath();
+
+        mojo.execute();
+
+        assertTrue(metaProperties().isFile());
     }
 
     @Test
@@ -610,6 +658,39 @@ public class UploadSourcesMojoTest {
         assertEquals(
                 Arrays.asList("/bin/hog", "error-tracking", "process"),
                 Hog.commandLine("/bin/hog", args, false));
+    }
+
+    // A module of the same build that runs this goal, with or without a source directory.
+    private MavenProject dependentModule(String artifactId, boolean hasSources) throws IOException {
+        File moduleDir = temp.newFolder(artifactId);
+        MavenProject module = new MavenProject();
+        module.setArtifactId(artifactId);
+        module.setFile(new File(moduleDir, "pom.xml"));
+        File sources = new File(moduleDir, "src/main/java");
+        if (hasSources) {
+            assertTrue(sources.mkdirs());
+        }
+        module.addCompileSourceRoot(sources.getAbsolutePath());
+        PluginExecution upload = new PluginExecution();
+        upload.addGoal("upload-sources");
+        Plugin plugin = new Plugin();
+        plugin.setGroupId("com.posthog");
+        plugin.setArtifactId("posthog-maven-plugin");
+        plugin.addExecution(upload);
+        Build build = new Build();
+        build.addPlugin(plugin);
+        module.getModel().setBuild(build);
+        return module;
+    }
+
+    private MavenProject distributionModule() throws IOException {
+        File moduleDir = temp.newFolder("demo-dist");
+        assertTrue(new File(moduleDir, "src/main/java").mkdirs());
+        MavenProject module = new MavenProject();
+        module.setArtifactId("demo-dist");
+        module.setFile(new File(moduleDir, "pom.xml"));
+        module.addCompileSourceRoot(new File(moduleDir, "src/main/java").getAbsolutePath());
+        return module;
     }
 
     private File sourceRoot(String relative) {

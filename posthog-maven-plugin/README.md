@@ -4,7 +4,7 @@ Uploads your application's Java and Kotlin sources to PostHog, so error tracking
 
 On each CI build, the `upload-sources` goal runs [hog](https://github.com/PostHog/posthog/tree/master/hog), PostHog's command line, as `hog error-tracking process --kind jvm`. hog bundles the sources, uploads them under an id derived from their content, and writes that id and the id of the build's release into `posthog-meta.properties` in the classes directory, so it is packaged with your classes. At startup, [`posthog-server`](../posthog-server) reads the file. It sends the first id on every exception frame, and PostHog looks up the uploaded sources by it. It sends the release id with every exception, and PostHog reports that release.
 
-A build of unchanged code reuses the existing upload and sends no source files, also in a new release. Changed code gets a new id and a new upload. The goal rewrites or deletes the file on every build, so it always matches the code that was compiled and the release it belongs to.
+A build of unchanged code reuses the existing upload and sends no source files, also in a new release. Changed code gets a new id and a new upload. A generated source that holds the time of the build changes on every build, so turn that time off, as `-Amapstruct.suppressGeneratorTimestamp=true` does for MapStruct mappers. The goal rewrites or deletes the file on every build, so it always matches the code that was compiled and the release it belongs to.
 
 ## Requirements
 
@@ -35,7 +35,7 @@ A build of unchanged code reuses the existing upload and sends no source files, 
 
 The goal binds to the `process-classes` phase. It runs after compilation, so the upload includes the sources that annotation processors such as MapStruct generate, and `mvn package` uploads before it packages. A command that stops before that phase uploads nothing: run `mvn package jib:build` or `mvn process-classes jib:build`, not `mvn compile jib:build`.
 
-hog reads sources as UTF-8, and skips a file that isn't UTF-8 with a warning. When `project.build.sourceEncoding` or the compiler's `encoding` names another encoding, the plugin uploads UTF-8 copies of the Java sources from `target/posthog/utf8-sources`.
+hog reads sources as UTF-8, and shows a replacement character for each byte that isn't valid UTF-8. When `project.build.sourceEncoding` or the compiler's `encoding` names another encoding, the plugin uploads UTF-8 copies of the Java sources from `target/posthog/utf8-sources`, so their non-ASCII characters show. A file that is valid UTF-8 already, such as one from another module, is copied as it is.
 
 ### Releases
 
@@ -51,13 +51,13 @@ hog reads them from the environment, from a dotenv file, from the CI job's OIDC 
 - `HOG_PROJECT_ID`: your project id
 - `HOG_PERSONAL_API_KEY`: a personal API key with error tracking write access
 
-To use a dotenv file, set `<dotenvFile>.env</dotenvFile>` or pass `-Dposthog.dotenvFile=.env`. The plugin passes it to hog as `HOG_DOTENV_FILE`.
+To use a dotenv file, set `<dotenvFile>.env</dotenvFile>` or pass `-Dposthog.dotenvFile=.env`. The plugin passes it to hog as `HOG_DOTENV_FILE`. A relative path resolves against the module directory, so in a multi-module build set `<dotenvFile>${maven.multiModuleProjectDirectory}/.env</dotenvFile>` for a file in the top directory.
 
 ### When it uploads
 
 By default, only a CI build uploads. A build counts as CI when the `CI` environment variable is set, as GitHub Actions, GitLab CI, CircleCI, Bitbucket Pipelines and most other services set it, or when it runs on Jenkins, Azure Pipelines, TeamCity or AWS CodeBuild. A local build skips the upload, so it doesn't upload work in progress or need the network. An offline build (`mvn -o`) skips it too.
 
-In a multi-module build, a module that another module of the build depends on is a library, and it skips the upload. The SDK reads the first `posthog-meta.properties` on the classpath, so a library's file could replace the application's. Run the goal in the application module, and add the library's source directories to its `additionalSourceRoots`:
+In a multi-module build, a module is a library when another module of the build depends on it and runs the goal too, and the library skips the upload. The SDK reads the first `posthog-meta.properties` on the classpath, so a library's file could replace the application's. A module that depends on the application and doesn't upload, such as one for integration tests or a distribution, leaves the application uploading. A library that runs the goal in a build without its application, such as `mvn -pl billing deploy` or a build of its own repository, puts its file into its jar. So run the goal only in the application module, and add the library's source directories to its `additionalSourceRoots`:
 
 ```xml
 <configuration>

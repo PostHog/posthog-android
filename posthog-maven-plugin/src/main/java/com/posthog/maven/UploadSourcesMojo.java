@@ -44,6 +44,8 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
 public class UploadSourcesMojo extends AbstractMojo {
     static final String META_PROPERTIES_FILE = "posthog-meta.properties";
 
+    private static final String PLUGIN_KEY = "com.posthog:posthog-maven-plugin";
+    private static final String GOAL = "upload-sources";
     private static final String KOTLIN_MAVEN_PLUGIN = "org.jetbrains.kotlin:kotlin-maven-plugin";
     private static final String COMPILER_PLUGIN = "org.apache.maven.plugins:maven-compiler-plugin";
 
@@ -182,7 +184,12 @@ public class UploadSourcesMojo extends AbstractMojo {
             return;
         }
 
-        roots = utf8Roots(roots);
+        try {
+            roots = utf8Roots(roots);
+        } catch (IOException e) {
+            skipOrFail("Could not copy the sources as UTF-8.", e);
+            return;
+        }
         List<String> args = hogArguments(roots);
         if (Hog.runsThroughCmd(executable, isWindows)) {
             String unsafe = Hog.firstUnsafeForCmd(executable, args);
@@ -245,26 +252,62 @@ public class UploadSourcesMojo extends AbstractMojo {
             return "Maven runs offline";
         }
         // The SDK reads the first posthog-meta.properties on the classpath, so a library's file
-        // can replace the application's.
-        List<MavenProject> dependents = dependentModules();
-        if (!dependents.isEmpty()) {
-            return dependents.get(0).getArtifactId()
-                    + " depends on this module, so it is a library. Upload its sources from the"
-                    + " application module with additionalSourceRoots";
+        // can replace the application's. A module that only depends on this one, such as one that
+        // runs integration tests or assembles a distribution, writes no file of its own, so this
+        // module stays the application.
+        for (MavenProject dependent : dependentModules()) {
+            if (uploadsOwnSources(dependent)) {
+                return dependent.getArtifactId()
+                        + " depends on this module and uploads its own sources, so this module is a"
+                        + " library. Upload its sources from "
+                        + dependent.getArtifactId()
+                        + " with additionalSourceRoots";
+            }
         }
         return null;
+    }
+
+    /**
+     * Whether {@code module} runs this goal on sources of its own. A module with pom packaging or
+     * with no source directory skips the upload, so it writes no file.
+     */
+    private static boolean uploadsOwnSources(MavenProject module) {
+        if ("pom".equals(module.getPackaging())) {
+            return false;
+        }
+        Plugin plugin = module.getPlugin(PLUGIN_KEY);
+        if (plugin == null) {
+            return false;
+        }
+        boolean runsGoal = false;
+        for (PluginExecution execution : plugin.getExecutions()) {
+            runsGoal |= execution.getGoals().contains(GOAL);
+        }
+        if (!runsGoal) {
+            return false;
+        }
+        List<File> roots = kotlinSourceDirs(module);
+        for (String root : module.getCompileSourceRoots()) {
+            roots.add(new File(root));
+        }
+        for (File root : roots) {
+            if (root.isDirectory()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     boolean isOffline() {
         return session != null && session.isOffline();
     }
 
-    /** The modules of this build that depend on this one. */
+    /** The modules of this build that depend on this one, directly or through other modules. */
     List<MavenProject> dependentModules() {
         ProjectDependencyGraph graph = session == null ? null : session.getProjectDependencyGraph();
         return graph == null
                 ? Collections.<MavenProject>emptyList()
-                : graph.getDownstreamProjects(project, false);
+                : graph.getDownstreamProjects(project, true);
     }
 
     /**
@@ -344,7 +387,7 @@ public class UploadSourcesMojo extends AbstractMojo {
             for (String root : project.getCompileSourceRoots()) {
                 defaults.add(normalized(new File(root)));
             }
-            for (File root : kotlinSourceDirs()) {
+            for (File root : kotlinSourceDirs(project)) {
                 defaults.add(normalized(root));
             }
         }
@@ -387,16 +430,16 @@ public class UploadSourcesMojo extends AbstractMojo {
      * with Java and Kotlin sources usually lists {@code src/main/kotlin} there, as the Kotlin docs
      * show, and that list never becomes a compile source root of the project.
      */
-    private List<File> kotlinSourceDirs() {
+    private static List<File> kotlinSourceDirs(MavenProject module) {
         List<File> dirs = new ArrayList<>();
-        Plugin kotlin = project.getPlugin(KOTLIN_MAVEN_PLUGIN);
+        Plugin kotlin = module.getPlugin(KOTLIN_MAVEN_PLUGIN);
         if (kotlin == null) {
             return dirs;
         }
-        addSourceDirs(kotlin.getConfiguration(), dirs);
+        addSourceDirs(kotlin.getConfiguration(), module.getBasedir(), dirs);
         for (PluginExecution execution : kotlin.getExecutions()) {
             if (execution.getGoals().contains("compile")) {
-                addSourceDirs(execution.getConfiguration(), dirs);
+                addSourceDirs(execution.getConfiguration(), module.getBasedir(), dirs);
             }
         }
         return dirs;
@@ -406,18 +449,14 @@ public class UploadSourcesMojo extends AbstractMojo {
      * Copies of the roots with UTF-8 text when the compiler reads the sources in another encoding,
      * otherwise the roots themselves.
      */
-    private List<File> utf8Roots(List<File> roots) throws MojoExecutionException {
+    private List<File> utf8Roots(List<File> roots) throws IOException {
         Charset encoding = sourceEncoding(Charset.defaultCharset());
         if (Utf8Sources.isUtf8(encoding)) {
             return roots;
         }
         File buildDirectory = new File(project.getBuild().getDirectory());
-        try {
-            return Utf8Sources.copy(
-                    roots, encoding, new File(buildDirectory, "posthog/utf8-sources"), buildDirectory);
-        } catch (IOException e) {
-            throw new MojoExecutionException("Could not copy the sources as UTF-8", e);
-        }
+        return Utf8Sources.copy(
+                roots, encoding, new File(buildDirectory, "posthog/utf8-sources"), buildDirectory);
     }
 
     /**
@@ -463,7 +502,7 @@ public class UploadSourcesMojo extends AbstractMojo {
         return child != null && !Hog.isBlank(child.getValue()) ? child.getValue().trim() : null;
     }
 
-    private void addSourceDirs(Object configuration, List<File> dirs) {
+    private static void addSourceDirs(Object configuration, File basedir, List<File> dirs) {
         if (!(configuration instanceof Xpp3Dom)) {
             return;
         }
@@ -476,7 +515,7 @@ public class UploadSourcesMojo extends AbstractMojo {
                 continue;
             }
             File dir = new File(sourceDir.getValue().trim());
-            dirs.add(dir.isAbsolute() ? dir : new File(project.getBasedir(), dir.getPath()));
+            dirs.add(dir.isAbsolute() ? dir : new File(basedir, dir.getPath()));
         }
     }
 
@@ -545,8 +584,17 @@ public class UploadSourcesMojo extends AbstractMojo {
                 waitFor(start(executable, Collections.singletonList("--version"), isWindows), output::add);
         String firstLine = output.isEmpty() ? "" : output.get(0).trim();
         getLog().debug(executable + " --version exited with " + exitCode + ": " + firstLine);
+        // The output holds stderr too, where a launcher can warn before hog prints its version,
+        // as Node does when NODE_OPTIONS holds a deprecated flag.
+        String versionLine = firstLine;
+        for (String line : output) {
+            if (line.trim().startsWith("posthog-cli") || Hog.isVersion(line)) {
+                versionLine = line.trim();
+                break;
+            }
+        }
 
-        if (firstLine.startsWith("posthog-cli")) {
+        if (versionLine.startsWith("posthog-cli")) {
             return "posthog-cli can't upload JVM sources." + installHint;
         }
         if (exitCode != 0) {
@@ -558,7 +606,7 @@ public class UploadSourcesMojo extends AbstractMojo {
                     + "."
                     + installHint;
         }
-        return Hog.versionProblem(firstLine);
+        return Hog.versionProblem(versionLine);
     }
 
     private int waitFor(Process process, Consumer<String> onLine)

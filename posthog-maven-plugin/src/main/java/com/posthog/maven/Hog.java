@@ -321,6 +321,11 @@ final class Hog {
                 + " or newer.";
     }
 
+    /** Whether {@code line} is the version that {@code hog --version} prints. */
+    static boolean isVersion(String line) {
+        return VERSION.matcher(line.trim()).find();
+    }
+
     private static List<Long> versionNumbers(String version) {
         Matcher matcher = VERSION.matcher(version.trim());
         if (!matcher.find()) {

@@ -2,6 +2,8 @@ package com.posthog.maven;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
@@ -16,9 +18,9 @@ import java.util.List;
 import java.util.stream.Stream;
 
 /**
- * Copies source roots with UTF-8 text. hog reads every source file as UTF-8 and skips, with a
- * warning, a file it cannot decode, so a project whose Java sources use another encoding would
- * upload without them.
+ * Copies source roots with UTF-8 text. hog reads every source file as UTF-8 and shows a
+ * replacement character for each byte that is not valid UTF-8, so the non-ASCII characters of a
+ * project whose Java sources use another encoding would not show.
  */
 final class Utf8Sources {
     // The folders hog skips when it walks a source root, so the copies hold only what hog would
@@ -47,8 +49,9 @@ final class Utf8Sources {
     /**
      * Copies each root into {@code <outputDirectory>/<index of the root>}, with the same relative
      * paths, and returns the copies. Java files are decoded from {@code encoding} and written as
-     * UTF-8. Kotlin files are copied unchanged, because the Kotlin compiler reads only UTF-8.
-     * Characters and line breaks stay the same, so every line keeps its number.
+     * UTF-8, unless they are valid UTF-8 already, as the sources of another module can be. Kotlin
+     * files are copied unchanged, because the Kotlin compiler reads only UTF-8. Characters and
+     * line breaks stay the same, so every line keeps its number.
      */
     static List<File> copy(
             List<File> roots, Charset encoding, File outputDirectory, File buildDirectory)
@@ -123,10 +126,17 @@ final class Utf8Sources {
                 && TEST_SOURCE_SETS.contains(name);
     }
 
-    // new String replaces a byte the encoding cannot map with U+FFFD, as javac would report it,
-    // instead of dropping the file.
+    // Text in a single-byte encoding such as windows-1252 is almost never valid UTF-8 when it holds
+    // a non-ASCII character, so a file that is valid UTF-8 is kept as it is. new String replaces a
+    // byte the encoding cannot map with U+FFFD, as javac would report it, instead of dropping the
+    // file.
     private static byte[] decode(byte[] bytes, Charset encoding) {
-        return new String(bytes, encoding).getBytes(StandardCharsets.UTF_8);
+        try {
+            StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes));
+            return bytes;
+        } catch (CharacterCodingException e) {
+            return new String(bytes, encoding).getBytes(StandardCharsets.UTF_8);
+        }
     }
 
     private static void deleteRecursively(Path path) throws IOException {
