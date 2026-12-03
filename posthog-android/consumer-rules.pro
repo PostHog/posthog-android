@@ -38,16 +38,12 @@
 -keep class com.posthog.internal.PostHogPushSubscriptionRequest { *; }
 -keep class com.posthog.internal.PostHogPushSubscriptionRequest { <init>(); }
 
-# Session Replay
--keep class com.posthog.internal.replay.** { *; }
--keep class com.posthog.internal.replay.** { <init>(); }
+# Session replay and survey models in com.posthog:posthog ship their rules in its jar (META-INF/proguard/posthog.pro).
 
 # Surveys
 # Persisted progress must remain readable after an app update with a different R8 mapping.
 -keep class com.posthog.android.surveys.SurveyProgress { *; }
 -keep class com.posthog.android.surveys.StoredSurveyResponse { *; }
--keep class com.posthog.surveys.** { *; }
--keep class com.posthog.surveys.** { <init>(); }
 
 # Prevent proguard from stripping interface information from TypeAdapter, TypeAdapterFactory,
 # JsonSerializer, JsonDeserializer instances (so they can be used in @JsonAdapter)
