@@ -5660,6 +5660,41 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `under React Native the linked flag is not reported but an app flag read still is`() {
+        PostHogSessionManager.isReactNative = true
+        try {
+            val http = linkedFlagFlagsServer()
+            val cachePreferences = PostHogMemoryPreferences()
+            cachePreferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
+            val events = CopyOnWriteArrayList<PostHogEvent>()
+            val sut =
+                getSut(
+                    http.url("/").toString(),
+                    preloadFeatureFlags = false,
+                    integration = PostHogSessionReplayHandlerFake(true),
+                    cachePreferences = cachePreferences,
+                    beforeSend = { event ->
+                        events.add(event)
+                        event
+                    },
+                )
+
+            sut.reloadFeatureFlags()
+            remoteConfigExecutor.awaitExecution()
+            assertTrue(linkedFlagCalledEvents(events.toList()).isEmpty())
+
+            assertEquals(true, sut.getFeatureFlag("session-replay-flag"))
+
+            val appRead = linkedFlagCalledEvents(events.toList())
+            assertEquals(1, appRead.size)
+            assertEquals(true, appRead.single().properties?.get("\$feature_flag_response"))
+        } finally {
+            PostHogSessionManager.isReactNative = false
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
     fun `a flags load after reset without a linked flag serves the new flags`() {
         val (sut, cachePreferences, linkedFlagCalled) =
             loadFlagsWithCachedReplayConfig(mapOf("endpoint" to "/b/"), resetFirst = true)

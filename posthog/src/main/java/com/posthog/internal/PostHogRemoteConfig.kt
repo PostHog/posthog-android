@@ -296,8 +296,13 @@ public class PostHogRemoteConfig(
         // is also a valid check but since we cannot check the value of the flag,
         // we consider session replay is active
 
+        // The host SDK reports the linked flag, so the decision stays but no exposure is made.
         val linkedFlagExposures =
-            if (flagKey != null && flagValue != null) listOf(LinkedFlagExposure(flagKey, flagValue)) else emptyList()
+            if (flagKey != null && flagValue != null && !PostHogSessionManager.isReactNative) {
+                listOf(LinkedFlagExposure(flagKey, flagValue))
+            } else {
+                emptyList()
+            }
         val flagLegExposures = triggerGroups?.let { triggerGroupFlagLegExposures(it, featureFlags) }.orEmpty()
 
         return RecordingDecision(recordingActive, linkedFlagExposures + flagLegExposures)

@@ -3958,6 +3958,69 @@ internal class PostHogRemoteConfigTest {
         }
     }
 
+    private fun v1LinkedFlagCallsAndDecision(flagsFixture: String): Pair<List<Pair<String, Any?>>, Boolean> {
+        preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
+        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
+        val http = mockHttp(response = MockResponse().setBody(File(flagsFixture).readText()))
+        val sut =
+            getSut(
+                host = http.url("/").toString(),
+                featureFlagCalledProvider = { key, value -> calls.add(key to value) },
+            )
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        val active = sut.isSessionReplayFlagActive()
+        sut.clear()
+        http.shutdown()
+        return calls.toList() to active
+    }
+
+    private fun assertV1LinkedFlagNotReportedUnderReactNative(
+        flagsFixture: String,
+        expectedActive: Boolean,
+    ) {
+        PostHogSessionManager.isReactNative = true
+        try {
+            val (calls, active) = v1LinkedFlagCallsAndDecision(flagsFixture)
+
+            assertTrue(calls.isEmpty())
+            assertEquals(expectedActive, active)
+        } finally {
+            PostHogSessionManager.isReactNative = false
+        }
+    }
+
+    @Test
+    fun `v1 linked flag true is not reported under React Native and the decision is unchanged`() {
+        assertV1LinkedFlagNotReportedUnderReactNative(enabledFlagsFixture, expectedActive = true)
+    }
+
+    @Test
+    fun `v1 linked flag false is not reported under React Native and the decision is unchanged`() {
+        assertV1LinkedFlagNotReportedUnderReactNative(
+            "src/test/resources/json/basic-flags-recording-bool-linked-disabled.json",
+            expectedActive = false,
+        )
+    }
+
+    @Test
+    fun `v1 linked flag variant is not reported under React Native and the decision is unchanged`() {
+        assertV1LinkedFlagNotReportedUnderReactNative(
+            "src/test/resources/json/basic-flags-recording-bool-linked-variant-match.json",
+            expectedActive = true,
+        )
+    }
+
+    @Test
+    fun `v1 linked flag is reported outside React Native with the same decision`() {
+        val (calls, active) = v1LinkedFlagCallsAndDecision(enabledFlagsFixture)
+
+        assertEquals(listOf<Pair<String, Any?>>("session-replay-flag" to true), calls)
+        assertTrue(active)
+    }
+
     @Test
     fun `v2 trigger group decisions do not report`() {
         preferences.setValue(SESSION_REPLAY, flagLegConfig("session-replay-flag"))
