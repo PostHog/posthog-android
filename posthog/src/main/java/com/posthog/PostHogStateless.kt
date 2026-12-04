@@ -704,8 +704,18 @@ public open class PostHogStateless protected constructor(
             return properties
         }
 
-        return properties.filterKeys { it in MINIMAL_FEATURE_FLAG_CALLED_PROPERTIES }.toMutableMap()
+        return properties
+            .filterKeys { it in MINIMAL_FEATURE_FLAG_CALLED_PROPERTIES || it in minimalFlagCalledDeviceProperties }
+            .toMutableMap()
     }
+
+    /**
+     * Device and URL properties that a client SDK also keeps on a minimal `$feature_flag_called` event.
+     * A server SDK strips them, because on a server they describe the request it handles, not its
+     * own host.
+     */
+    internal open val minimalFlagCalledDeviceProperties: Set<String>
+        get() = emptySet()
 
     /**
      * Whether the server enabled minimal `$feature_flag_called` events for this team. The client
@@ -931,9 +941,9 @@ public open class PostHogStateless protected constructor(
         private const val GROUP_IDENTIFY = "\$groupidentify"
 
         // Strict allowlist for minimal $feature_flag_called events, defined by the cross-SDK
-        // contract: everything not listed is stripped, including registered super properties, the
-        // static and dynamic context envelope, and the $feature_flag_bootstrapped_* /
-        // $used_bootstrap_value fields this SDK otherwise sets. The list follows the shared
+        // contract: everything not listed here or in minimalFlagCalledDeviceProperties is stripped,
+        // including other registered super properties, the rest of the context envelope, and the
+        // $feature_flag_bootstrapped_* / $used_bootstrap_value fields this SDK otherwise sets. The list follows the shared
         // contract, so it may include properties this SDK does not set yet (e.g. locally_evaluated,
         // set only by posthog-server).
         private val MINIMAL_FEATURE_FLAG_CALLED_PROPERTIES =
@@ -959,6 +969,43 @@ public open class PostHogStateless protected constructor(
                 "\$window_id",
                 "\$lib",
                 "\$lib_version",
+                // Ingestion reads these for GeoIP and for the cookieless distinct id and session id,
+                // so they stay whether or not the event is in cookieless mode.
+                "\$ip",
+                "\$raw_user_agent",
+                "\$host",
+                "\$timezone",
+                "\$cookieless_extra",
+                // The sessions table takes a session's initial attribution from its first event. A
+                // flag call can be that first event. The attribution keys are present only when the
+                // app registered them as super properties.
+                "\$referring_domain",
+                "utm_source",
+                "utm_medium",
+                "utm_campaign",
+                "utm_content",
+                "utm_term",
+                "gad_source",
+                "mc_cid",
+                "gclid",
+                "gclsrc",
+                "dclid",
+                "gbraid",
+                "wbraid",
+                "fbclid",
+                "msclkid",
+                "twclid",
+                "li_fat_id",
+                "igshid",
+                "ttclid",
+                "rdt_cid",
+                "epik",
+                "qclid",
+                "sccid",
+                "oppref",
+                "bfcid",
+                "irclid",
+                "_kx",
             )
 
         private val projectTokens = mutableSetOf<String>()
