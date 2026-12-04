@@ -43,6 +43,8 @@ internal class SurveySkipButtonInteractionTest(
 
     private val responses = mutableListOf<PostHogSurveyResponse>()
 
+    private val hasChoices = kind in listOf("single", "multiple")
+
     private val supportsAutoSubmit = kind in listOf("number", "emoji", "single")
 
     @Test
@@ -169,6 +171,52 @@ internal class SurveySkipButtonInteractionTest(
         compose.runOnIdle { assertEquals(listOf(emptyResponse()), responses) }
     }
 
+    @Test
+    fun `open choice with blank text keeps submit disabled while skip is shown`() {
+        if (!hasChoices) return
+        show(question(isOptional = true, hasOpenChoice = true))
+
+        compose.onNodeWithText("Other:").performClick()
+        compose.onNodeWithText("Submit").assertIsNotEnabled()
+        compose.onNodeWithText("Skip").assertIsDisplayed()
+
+        compose.onNode(hasSetTextAction()).performTextInput("   ")
+        compose.onNodeWithText("Submit").assertIsNotEnabled()
+        compose.onNodeWithText("Skip").assertIsDisplayed()
+    }
+
+    @Test
+    fun `open choice with text enables submit`() {
+        if (!hasChoices) return
+        show(question(isOptional = true, hasOpenChoice = true))
+
+        compose.onNodeWithText("Other:").performClick()
+        compose.onNode(hasSetTextAction()).performTextInput("Something else")
+
+        compose.onNodeWithText("Submit").assertIsEnabled()
+        compose.onNodeWithText("Skip").assertIsDisplayed()
+    }
+
+    @Test
+    fun `skip after selecting an empty open choice submits the empty response`() {
+        if (!hasChoices) return
+        show(question(isOptional = true, hasOpenChoice = true))
+
+        compose.onNodeWithText("Other:").performClick()
+        compose.onNodeWithText("Skip").performClick()
+
+        compose.runOnIdle { assertEquals(listOf(emptyResponse()), responses) }
+    }
+
+    @Test
+    fun `single choice with open choice and no submit button still shows a disabled submit and skip`() {
+        if (kind != "single") return
+        show(question(isOptional = true, autoSubmit = true, hasOpenChoice = true))
+
+        compose.onNodeWithText("Submit").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("Skip").assertIsDisplayed()
+    }
+
     private fun show(
         question: PostHogDisplaySurveyQuestion,
         appearance: PostHogDisplaySurveyAppearance = PostHogDisplaySurveyAppearance(),
@@ -232,6 +280,7 @@ internal class SurveySkipButtonInteractionTest(
     private fun question(
         isOptional: Boolean,
         autoSubmit: Boolean = false,
+        hasOpenChoice: Boolean = false,
     ): PostHogDisplaySurveyQuestion =
         when (kind) {
             "number", "emoji" ->
@@ -256,8 +305,17 @@ internal class SurveySkipButtonInteractionTest(
                 PostHogDisplayChoiceQuestion(
                     id = "q", question = "Question", questionDescription = null,
                     questionDescriptionContentType = PostHogDisplaySurveyTextContentType.TEXT,
-                    isOptional = isOptional, buttonText = "Submit", choices = listOf("First", "Second"),
-                    hasOpenChoice = false, shuffleOptions = false, isMultipleChoice = kind == "multiple",
+                    isOptional = isOptional, buttonText = "Submit",
+                    choices =
+                        if (hasOpenChoice) {
+                            listOf(
+                                "First",
+                                "Other",
+                            )
+                        } else {
+                            listOf("First", "Second")
+                        },
+                    hasOpenChoice = hasOpenChoice, shuffleOptions = false, isMultipleChoice = kind == "multiple",
                     skipSubmitButton = autoSubmit,
                 )
         }

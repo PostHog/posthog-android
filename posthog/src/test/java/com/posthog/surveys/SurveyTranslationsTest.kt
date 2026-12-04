@@ -163,6 +163,30 @@ internal class SurveyTranslationsTest {
     }
 
     @Test
+    fun `translated skip button text reaches the display appearance when survey appearance is null`() {
+        val survey = decodeSurvey(SURVEY_WITH_NULL_APPEARANCE_JSON)
+        val resolved = resolveSurveyTranslations(survey, "fr")
+
+        assertEquals("fr", resolved.matchedKey)
+        assertEquals("Passer", resolved.survey?.skipButtonText)
+        val display =
+            PostHogDisplaySurvey.toDisplaySurvey(
+                survey,
+                surveyTranslation = resolved.survey,
+                questionTranslations = resolved.questions,
+            )
+        assertEquals("Passer", display.appearance?.skipButtonText)
+    }
+
+    @Test
+    fun `skip button text alone counts as a translation only when it differs`() {
+        val survey = decodeSurvey(SURVEY_WITH_SKIP_ONLY_TRANSLATIONS_JSON)
+
+        assertEquals("fr", resolveSurveyTranslations(survey, "fr").matchedKey)
+        assertNull(resolveSurveyTranslations(survey, "en-GB").matchedKey)
+    }
+
+    @Test
     fun `display survey without translations renders original fields`() {
         val survey = decodeSurvey(SURVEY_WITH_TRANSLATIONS_JSON)
         val display = PostHogDisplaySurvey.toDisplaySurvey(survey)
@@ -311,6 +335,56 @@ internal class SurveyTranslationsTest {
               },
               "questions": [
                 { "type": "open", "id": "q1", "question": "Free text", "description": null }
+              ]
+            }
+            """.trimIndent()
+
+        private val SURVEY_WITH_NULL_APPEARANCE_JSON =
+            """
+            {
+              "id": "s-null-app",
+              "name": "Hello",
+              "type": "popover",
+              "description": null,
+              "feature_flag_keys": null,
+              "linked_flag_key": null,
+              "targeting_flag_key": null,
+              "internal_targeting_flag_key": null,
+              "conditions": null,
+              "current_iteration": null,
+              "current_iteration_start_date": null,
+              "start_date": null,
+              "end_date": null,
+              "schedule": null,
+              "appearance": null,
+              "translations": { "fr": { "skipButtonText": "Passer" } },
+              "questions": [
+                { "type": "open", "id": "q1", "question": "Free text", "optional": true }
+              ]
+            }
+            """.trimIndent()
+
+        private val SURVEY_WITH_SKIP_ONLY_TRANSLATIONS_JSON =
+            """
+            {
+              "id": "s-skip-only",
+              "name": "Hello",
+              "type": "popover",
+              "description": null,
+              "feature_flag_keys": null,
+              "linked_flag_key": null,
+              "targeting_flag_key": null,
+              "internal_targeting_flag_key": null,
+              "conditions": null,
+              "current_iteration": null,
+              "current_iteration_start_date": null,
+              "start_date": null,
+              "end_date": null,
+              "schedule": null,
+              "appearance": { "skipButtonText": "Skip", "borderColor": "#000" },
+              "translations": { "fr": { "skipButtonText": "Passer" }, "en-GB": { "skipButtonText": "Skip" } },
+              "questions": [
+                { "type": "open", "id": "q1", "question": "Free text", "optional": true }
               ]
             }
             """.trimIndent()
