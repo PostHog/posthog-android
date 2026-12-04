@@ -29,6 +29,7 @@ package com.posthog.surveys
  * @property introScreenDescription Optional description text for the intro screen
  * @property introScreenDescriptionContentType Optional content type for the intro screen description
  * @property introScreenButtonText Optional custom text for the button that advances past the intro screen
+ * @property skipButtonText Optional custom text for the skip button shown on optional questions
  */
 public data class PostHogDisplaySurveyAppearance(
     val fontFamily: String? = null,
@@ -55,14 +56,122 @@ public data class PostHogDisplaySurveyAppearance(
     val introScreenDescription: String? = null,
     val introScreenDescriptionContentType: PostHogDisplaySurveyTextContentType? = null,
     val introScreenButtonText: String? = null,
+    val skipButtonText: String? = null,
 ) {
+    public constructor(
+        fontFamily: String?,
+        backgroundColor: String? = null,
+        borderColor: String? = null,
+        submitButtonColor: String? = null,
+        submitButtonText: String? = null,
+        submitButtonTextColor: String? = null,
+        textColor: String? = null,
+        descriptionTextColor: String? = null,
+        ratingButtonColor: String? = null,
+        ratingButtonActiveColor: String? = null,
+        inputBackground: String? = null,
+        inputTextColor: String? = null,
+        placeholder: String? = null,
+        surveyPopupDelaySeconds: Double? = null,
+        displayThankYouMessage: Boolean = false,
+        thankYouMessageHeader: String? = null,
+        thankYouMessageDescription: String? = null,
+        thankYouMessageDescriptionContentType: PostHogDisplaySurveyTextContentType? = null,
+        thankYouMessageCloseButtonText: String? = null,
+        displayIntroScreen: Boolean = false,
+        introScreenHeader: String? = null,
+        introScreenDescription: String? = null,
+        introScreenDescriptionContentType: PostHogDisplaySurveyTextContentType? = null,
+        introScreenButtonText: String? = null,
+    ) : this(
+        fontFamily = fontFamily,
+        backgroundColor = backgroundColor,
+        borderColor = borderColor,
+        submitButtonColor = submitButtonColor,
+        submitButtonText = submitButtonText,
+        submitButtonTextColor = submitButtonTextColor,
+        textColor = textColor,
+        descriptionTextColor = descriptionTextColor,
+        ratingButtonColor = ratingButtonColor,
+        ratingButtonActiveColor = ratingButtonActiveColor,
+        inputBackground = inputBackground,
+        inputTextColor = inputTextColor,
+        placeholder = placeholder,
+        surveyPopupDelaySeconds = surveyPopupDelaySeconds,
+        displayThankYouMessage = displayThankYouMessage,
+        thankYouMessageHeader = thankYouMessageHeader,
+        thankYouMessageDescription = thankYouMessageDescription,
+        thankYouMessageDescriptionContentType = thankYouMessageDescriptionContentType,
+        thankYouMessageCloseButtonText = thankYouMessageCloseButtonText,
+        displayIntroScreen = displayIntroScreen,
+        introScreenHeader = introScreenHeader,
+        introScreenDescription = introScreenDescription,
+        introScreenDescriptionContentType = introScreenDescriptionContentType,
+        introScreenButtonText = introScreenButtonText,
+        skipButtonText = null,
+    )
+
+    public fun copy(
+        fontFamily: String? = this.fontFamily,
+        backgroundColor: String? = this.backgroundColor,
+        borderColor: String? = this.borderColor,
+        submitButtonColor: String? = this.submitButtonColor,
+        submitButtonText: String? = this.submitButtonText,
+        submitButtonTextColor: String? = this.submitButtonTextColor,
+        textColor: String? = this.textColor,
+        descriptionTextColor: String? = this.descriptionTextColor,
+        ratingButtonColor: String? = this.ratingButtonColor,
+        ratingButtonActiveColor: String? = this.ratingButtonActiveColor,
+        inputBackground: String? = this.inputBackground,
+        inputTextColor: String? = this.inputTextColor,
+        placeholder: String? = this.placeholder,
+        surveyPopupDelaySeconds: Double? = this.surveyPopupDelaySeconds,
+        displayThankYouMessage: Boolean = this.displayThankYouMessage,
+        thankYouMessageHeader: String? = this.thankYouMessageHeader,
+        thankYouMessageDescription: String? = this.thankYouMessageDescription,
+        thankYouMessageDescriptionContentType: PostHogDisplaySurveyTextContentType? = this.thankYouMessageDescriptionContentType,
+        thankYouMessageCloseButtonText: String? = this.thankYouMessageCloseButtonText,
+        displayIntroScreen: Boolean = this.displayIntroScreen,
+        introScreenHeader: String? = this.introScreenHeader,
+        introScreenDescription: String? = this.introScreenDescription,
+        introScreenDescriptionContentType: PostHogDisplaySurveyTextContentType? = this.introScreenDescriptionContentType,
+        introScreenButtonText: String? = this.introScreenButtonText,
+    ): PostHogDisplaySurveyAppearance =
+        PostHogDisplaySurveyAppearance(
+            fontFamily = fontFamily,
+            backgroundColor = backgroundColor,
+            borderColor = borderColor,
+            submitButtonColor = submitButtonColor,
+            submitButtonText = submitButtonText,
+            submitButtonTextColor = submitButtonTextColor,
+            textColor = textColor,
+            descriptionTextColor = descriptionTextColor,
+            ratingButtonColor = ratingButtonColor,
+            ratingButtonActiveColor = ratingButtonActiveColor,
+            inputBackground = inputBackground,
+            inputTextColor = inputTextColor,
+            placeholder = placeholder,
+            surveyPopupDelaySeconds = surveyPopupDelaySeconds,
+            displayThankYouMessage = displayThankYouMessage,
+            thankYouMessageHeader = thankYouMessageHeader,
+            thankYouMessageDescription = thankYouMessageDescription,
+            thankYouMessageDescriptionContentType = thankYouMessageDescriptionContentType,
+            thankYouMessageCloseButtonText = thankYouMessageCloseButtonText,
+            displayIntroScreen = displayIntroScreen,
+            introScreenHeader = introScreenHeader,
+            introScreenDescription = introScreenDescription,
+            introScreenDescriptionContentType = introScreenDescriptionContentType,
+            introScreenButtonText = introScreenButtonText,
+            skipButtonText = skipButtonText,
+        )
+
     internal companion object {
         /**
          * Creates a PostHogDisplaySurveyAppearance from a SurveyAppearance.
          *
          * @param appearance The SurveyAppearance object to convert.
          * @param translation Optional resolved survey-level translation. When present,
-         *   overrides the `thankYouMessage*` and `introScreen*` text fields; field-level fallback applies.
+         *   overrides the `thankYouMessage*`, `introScreen*` and `skipButtonText` text fields; field-level fallback applies.
          */
         internal fun fromSurveyAppearance(
             appearance: SurveyAppearance,
@@ -106,6 +215,7 @@ public data class PostHogDisplaySurveyAppearance(
                 introScreenDescription = translation?.introScreenDescription ?: appearance.introScreenDescription,
                 introScreenDescriptionContentType = introContentType,
                 introScreenButtonText = translation?.introScreenButtonText ?: appearance.introScreenButtonText,
+                skipButtonText = translation?.skipButtonText ?: appearance.skipButtonText,
             )
         }
     }

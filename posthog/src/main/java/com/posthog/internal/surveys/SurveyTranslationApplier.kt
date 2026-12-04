@@ -88,6 +88,7 @@ private fun surveyTranslationChangesAnything(
     ) {
         return true
     }
+    if (translation.skipButtonText != null && translation.skipButtonText != appearance?.skipButtonText) return true
     return false
 }
 

@@ -241,7 +241,7 @@ private fun RatingQuestionDispatch(
     onSubmit: (PostHogSurveyResponse) -> Unit,
 ) {
     var rating by rememberSaveable(question.id) { mutableStateOf<Int?>(null) }
-    val canSubmit = question.isOptional || rating != null
+    val canSubmit = rating != null
     val onRatingSelected: (Int?) -> Unit = { value ->
         rating = value
         if (question.skipSubmitButton && value != null) {
@@ -263,12 +263,16 @@ private fun RatingQuestionDispatch(
             onSelect = onRatingSelected,
         )
     }
+    val onSkip = if (question.isOptional) ({ onSubmit(PostHogSurveyResponse.Rating(null)) }) else null
     if (!question.skipSubmitButton) {
         BottomSection(
             label = question.buttonText ?: localAppearance().submitButtonText,
             enabled = canSubmit,
+            onSkip = onSkip,
             onClick = { onSubmit(PostHogSurveyResponse.Rating(rating)) },
         )
+    } else if (onSkip != null) {
+        SkipButton(onClick = onSkip)
     }
 }
 
@@ -278,13 +282,14 @@ private fun OpenTextQuestionDispatch(
     onSubmit: (PostHogSurveyResponse) -> Unit,
 ) {
     var text by rememberSaveable(question.id) { mutableStateOf("") }
-    val canSubmit = question.isOptional || text.isNotBlank()
+    val canSubmit = text.isNotBlank()
 
     QuestionHeader(question)
     OpenText(question = question, value = text, onValueChange = { text = it })
     BottomSection(
         label = question.buttonText ?: localAppearance().submitButtonText,
         enabled = canSubmit,
+        onSkip = if (question.isOptional) ({ onSubmit(PostHogSurveyResponse.Text(null)) }) else null,
         onClick = {
             val trimmed = text.trim()
             onSubmit(PostHogSurveyResponse.Text(if (trimmed.isEmpty()) null else trimmed))
@@ -318,9 +323,7 @@ private fun SingleChoiceQuestionDispatch(
     var openInput by rememberSaveable(question.id) { mutableStateOf("") }
     val openChoice = question.choices.lastOrNull()?.takeIf { question.hasOpenChoice }
     val hasOpenChoiceSelected = openChoice != null && selected == openChoice
-    val canSubmit =
-        question.isOptional ||
-            (selected != null && (!hasOpenChoiceSelected || openInput.isNotBlank()))
+    val canSubmit = selected != null && (!hasOpenChoiceSelected || openInput.isNotBlank())
 
     QuestionHeader(question)
     SingleChoice(
@@ -335,15 +338,19 @@ private fun SingleChoiceQuestionDispatch(
         openChoiceInput = openInput,
         onOpenChoiceInputChange = { openInput = it },
     )
+    val onSkip = if (question.isOptional) ({ onSubmit(PostHogSurveyResponse.SingleChoice(null)) }) else null
     if (!question.shouldAutoSubmit) {
         BottomSection(
             label = question.buttonText ?: localAppearance().submitButtonText,
             enabled = canSubmit,
+            onSkip = onSkip,
             onClick = {
                 val response = if (hasOpenChoiceSelected) openInput.trim() else selected
                 onSubmit(PostHogSurveyResponse.SingleChoice(response))
             },
         )
+    } else if (onSkip != null) {
+        SkipButton(onClick = onSkip)
     }
 }
 
@@ -356,9 +363,7 @@ private fun MultipleChoiceQuestionDispatch(
     var openInput by rememberSaveable(question.id) { mutableStateOf("") }
     val openChoice = question.choices.lastOrNull()?.takeIf { question.hasOpenChoice }
     val hasOpenChoiceSelected = openChoice != null && openChoice in selected
-    val canSubmit =
-        question.isOptional ||
-            (selected.isNotEmpty() && (!hasOpenChoiceSelected || openInput.isNotBlank()))
+    val canSubmit = selected.isNotEmpty() && (!hasOpenChoiceSelected || openInput.isNotBlank())
 
     QuestionHeader(question)
     MultipleChoice(
@@ -371,6 +376,7 @@ private fun MultipleChoiceQuestionDispatch(
     BottomSection(
         label = question.buttonText ?: localAppearance().submitButtonText,
         enabled = canSubmit,
+        onSkip = if (question.isOptional) ({ onSubmit(PostHogSurveyResponse.MultipleChoice(null)) }) else null,
         onClick = {
             val responses =
                 selected.map { value ->

@@ -43,6 +43,7 @@ internal data class ResolvedSurveyAppearance(
     val introScreenDescription: String?,
     val introScreenDescriptionContentType: PostHogDisplaySurveyTextContentType,
     val introScreenButtonText: String,
+    val skipButtonText: String,
 )
 
 internal val LocalSurveyAppearance =
@@ -75,6 +76,7 @@ private val DefaultInputBackgroundOnLight = Color(0xFFF8F8F8)
 private const val DEFAULT_THANK_YOU_HEADER = "Thank you for your feedback!"
 private const val DEFAULT_THANK_YOU_CLOSE = "Close"
 private const val DEFAULT_INTRO_BUTTON = "Get started"
+private const val DEFAULT_SKIP_BUTTON = "Skip"
 
 internal fun PostHogDisplaySurveyAppearance?.resolve(): ResolvedSurveyAppearance {
     val backgroundColor =
@@ -129,6 +131,7 @@ internal fun PostHogDisplaySurveyAppearance?.resolve(): ResolvedSurveyAppearance
         this?.introScreenDescriptionContentType ?: PostHogDisplaySurveyTextContentType.TEXT
     val introScreenButtonText =
         this?.introScreenButtonText?.takeIf { it.isNotBlank() } ?: DEFAULT_INTRO_BUTTON
+    val skipButtonText = this?.skipButtonText?.takeIf { it.isNotBlank() } ?: DEFAULT_SKIP_BUTTON
 
     return ResolvedSurveyAppearance(
         fontFamily = resolveSurveyFontFamily(this?.fontFamily),
@@ -156,6 +159,7 @@ internal fun PostHogDisplaySurveyAppearance?.resolve(): ResolvedSurveyAppearance
         introScreenDescription = introScreenDescription,
         introScreenDescriptionContentType = introScreenDescriptionContentType,
         introScreenButtonText = introScreenButtonText,
+        skipButtonText = skipButtonText,
     )
 }
 
