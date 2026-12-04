@@ -5852,6 +5852,56 @@ internal class PostHogTest {
         assertEquals(listOf<Any?>("4535-funnel-bar-viz"), flagCalled.map { it.properties?.get("\$feature_flag") })
     }
 
+    private fun reSetupFlagCalledEvents(cachedRecording: Map<String, Any?>): List<PostHogEvent> {
+        val http = mockHttp()
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(SESSION_REPLAY, cachedRecording)
+        cachePreferences.setValue(FEATURE_FLAGS, mapOf("session-replay-flag" to true))
+
+        // first setup: preload runs before remoteConfigHolder exists, so it can't reach sendFeatureFlagCalled
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, cachePreferences = cachePreferences)
+        sut.close()
+
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        val newConfig =
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+                storagePrefix = tmpDir.newFolder().absolutePath
+                preloadFeatureFlags = false
+                this.cachePreferences = cachePreferences
+                addBeforeSend { event ->
+                    if (event.event == "\$feature_flag_called") flagCalled.add(event)
+                    event
+                }
+            }
+        sut.setup(newConfig)
+
+        assertEquals(true, sut.getFeatureFlag("session-replay-flag"))
+        sut.close()
+        return flagCalled.filter { it.properties?.get("\$feature_flag") == "session-replay-flag" }
+    }
+
+    @Test
+    fun `during re-setup a v2 flag leg preload does not suppress the first app read exposure`() {
+        val events =
+            reSetupFlagCalledEvents(
+                mapOf(
+                    "endpoint" to "/b/",
+                    "version" to 2,
+                    "triggerGroups" to
+                        listOf(mapOf("id" to "g0", "sampleRate" to 1.0, "conditions" to mapOf("flag" to "session-replay-flag"))),
+                ),
+            )
+
+        assertEquals(1, events.size)
+    }
+
+    @Test
+    fun `during re-setup a v1 linked flag preload does not suppress the first app read exposure`() {
+        val events = reSetupFlagCalledEvents(mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
+
+        assertEquals(1, events.size)
+    }
+
     @Test
     fun `v2 flag leg loaded while opted out sends its feature flag called event after optIn`() {
         val http = linkedFlagFlagsServer()
