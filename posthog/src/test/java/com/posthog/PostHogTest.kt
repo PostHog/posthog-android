@@ -5860,12 +5860,66 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `under React Native the linked flag is not reported but an app flag read still is`() {
+        PostHogSessionManager.isReactNative = true
+        try {
+            val http = linkedFlagFlagsServer()
+            val cachePreferences = PostHogMemoryPreferences()
+            cachePreferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
+            val events = CopyOnWriteArrayList<PostHogEvent>()
+            val sut =
+                getSut(
+                    http.url("/").toString(),
+                    preloadFeatureFlags = false,
+                    integration = PostHogSessionReplayHandlerFake(true),
+                    cachePreferences = cachePreferences,
+                    beforeSend = { event ->
+                        events.add(event)
+                        event
+                    },
+                )
+
+            sut.reloadFeatureFlags()
+            remoteConfigExecutor.awaitExecution()
+            assertTrue(linkedFlagCalledEvents(events.toList()).isEmpty())
+
+            assertEquals(true, sut.getFeatureFlag("session-replay-flag"))
+
+            val appRead = linkedFlagCalledEvents(events.toList())
+            assertEquals(1, appRead.size)
+            assertEquals(true, appRead.single().properties?.get("\$feature_flag_response"))
+        } finally {
+            PostHogSessionManager.isReactNative = false
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
     fun `a flags load after reset without a linked flag serves the new flags`() {
         val (sut, cachePreferences, linkedFlagCalled) =
             loadFlagsWithCachedReplayConfig(mapOf("endpoint" to "/b/"), resetFirst = true)
 
         assertResponseFlagsServedAndPersisted(sut, cachePreferences)
         assertTrue(linkedFlagCalled.isEmpty())
+    }
+
+    @Test
+    fun `a first flags load with a v2 flag leg keeps the response flags in memory and on disk`() {
+        val (sut, cachePreferences, flagLegCalled) =
+            loadFlagsWithCachedReplayConfig(v2FlagLegRecording("session-replay-flag"), resetFirst = false)
+
+        assertResponseFlagsServedAndPersisted(sut, cachePreferences)
+        assertEquals(1, flagLegCalled.size)
+        assertEquals(true, flagLegCalled.single().properties?.get("\$feature_flag_response"))
+    }
+
+    @Test
+    fun `a flags load after reset with a v2 flag leg serves the new flags`() {
+        val (sut, cachePreferences, flagLegCalled) =
+            loadFlagsWithCachedReplayConfig(v2FlagLegRecording("session-replay-flag"), resetFirst = true)
+
+        assertResponseFlagsServedAndPersisted(sut, cachePreferences)
+        assertEquals(1, flagLegCalled.size)
     }
 
     @Test
@@ -5914,6 +5968,273 @@ internal class PostHogTest {
         assertEquals(0, http.requestCount - 1)
 
         sut.close()
+    }
+
+    private fun v2FlagLegRecording(vararg flags: String) =
+        mapOf(
+            "endpoint" to "/b/",
+            "version" to 2,
+            "triggerGroups" to
+                flags.mapIndexed { index, flag ->
+                    mapOf("id" to "g$index", "sampleRate" to 1.0, "conditions" to mapOf("flag" to flag))
+                },
+        )
+
+    private fun featureFlagCalledEventsAfterReloads(
+        cachedRecording: Map<String, Any?>,
+        reloads: Int = 1,
+        sendFeatureFlagEvent: Boolean = true,
+    ): List<PostHogEvent> {
+        val flagsResponse = File("src/test/resources/json/basic-flags-recording-bool-linked-enabled.json").readText()
+        val http = mockHttp(total = reloads + 3, response = MockResponse().setBody(flagsResponse))
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(SESSION_REPLAY, cachedRecording)
+
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                integration = PostHogSessionReplayHandlerFake(true),
+                sendFeatureFlagEvent = sendFeatureFlagEvent,
+                cachePreferences = cachePreferences,
+            )
+
+        val requests = mutableListOf<RecordedRequest>()
+        repeat(reloads) {
+            val loaded = CountDownLatch(1)
+            sut.reloadFeatureFlags { loaded.countDown() }
+            assertTrue(loaded.await(5, TimeUnit.SECONDS), "flags reload should complete")
+            requests.add(http.takeRequest())
+        }
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+
+        sut.startSessionReplay()
+        queueExecutor.shutdownAndAwaitTermination()
+
+        while (true) {
+            requests.add(http.takeRequest(1, TimeUnit.SECONDS) ?: break)
+        }
+        sut.close()
+
+        val events = mutableListOf<PostHogEvent>()
+        for (request in requests) {
+            events.addAll(serializer.deserialize<PostHogBatchEvent>(request.body.unGzip().reader()).batch.orEmpty())
+        }
+
+        return events.filter { it.event == "\$feature_flag_called" }
+    }
+
+    @Test
+    fun `send feature flag called for a v2 trigger group flag leg`() {
+        val events = featureFlagCalledEventsAfterReloads(v2FlagLegRecording("session-replay-flag"))
+
+        val theEvent = events.first()
+        assertEquals("session-replay-flag", theEvent.properties?.get("\$feature_flag"))
+        assertEquals(true, theEvent.properties?.get("\$feature_flag_response"))
+    }
+
+    @Test
+    fun `does not send feature flag called for a v2 flag leg if sendFeatureFlagEvent is false`() {
+        val events =
+            featureFlagCalledEventsAfterReloads(
+                v2FlagLegRecording("session-replay-flag"),
+                sendFeatureFlagEvent = false,
+            )
+
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun `v2 flag leg reported again with the same value sends no second event`() {
+        val events = featureFlagCalledEventsAfterReloads(v2FlagLegRecording("session-replay-flag"), reloads = 2)
+
+        assertEquals(1, events.count { it.properties?.get("\$feature_flag") == "session-replay-flag" })
+    }
+
+    @Test
+    fun `two v2 groups with the same flag send one feature flag called event`() {
+        val events =
+            featureFlagCalledEventsAfterReloads(v2FlagLegRecording("session-replay-flag", "session-replay-flag"))
+
+        assertEquals(1, events.count { it.properties?.get("\$feature_flag") == "session-replay-flag" })
+    }
+
+    @Test
+    fun `a reset during a v2 flag leg report stops the other legs of that pass`() {
+        val http = linkedFlagFlagsServer()
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(SESSION_REPLAY, v2FlagLegRecording("4535-funnel-bar-viz", "session-replay-flag"))
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        lateinit var sut: PostHogInterface
+        sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                integration = PostHogSessionReplayHandlerFake(true),
+                cachePreferences = cachePreferences,
+                beforeSend = { event ->
+                    if (event.event == "\$feature_flag_called") {
+                        flagCalled.add(event)
+                        if (flagCalled.size == 1) sut.reset()
+                    }
+                    event
+                },
+            )
+
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.awaitExecution()
+
+        assertEquals(listOf<Any?>("4535-funnel-bar-viz"), flagCalled.map { it.properties?.get("\$feature_flag") })
+    }
+
+    @Test
+    fun `a reset during a v2 flag leg config report stops the other legs of that pass`() {
+        val http =
+            sequencedRemoteConfigServer(
+                """{"sessionRecording": {"endpoint": "/b/", "version": 2, "triggerGroups": [""" +
+                    """{"id": "g0", "sampleRate": 1.0, "conditions": {"flag": "4535-funnel-bar-viz"}},""" +
+                    """{"id": "g1", "sampleRate": 1.0, "conditions": {"flag": "session-replay-flag"}}]}}""",
+            )
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(FEATURE_FLAGS, mapOf("4535-funnel-bar-viz" to true, "session-replay-flag" to true))
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        lateinit var sut: PostHogInterface
+        sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                integration = PostHogSessionReplayHandlerFake(true),
+                cachePreferences = cachePreferences,
+                beforeSend = { event ->
+                    if (event.event == "\$feature_flag_called" && event.properties?.get("\$feature_flag") != "cache-loader") {
+                        flagCalled.add(event)
+                        if (flagCalled.size == 1) sut.reset()
+                    }
+                    event
+                },
+            )
+        // cached flags load lazily on the first read, so the /config report has values to send
+        sut.getFeatureFlag("cache-loader")
+
+        reloadRemoteConfig(sut)
+
+        assertEquals(listOf<Any?>("4535-funnel-bar-viz"), flagCalled.map { it.properties?.get("\$feature_flag") })
+    }
+
+    private fun reSetupFlagCalledEvents(cachedRecording: Map<String, Any?>): List<PostHogEvent> {
+        val http = mockHttp()
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(SESSION_REPLAY, cachedRecording)
+        cachePreferences.setValue(FEATURE_FLAGS, mapOf("session-replay-flag" to true))
+
+        // first setup: preload runs before remoteConfigHolder exists, so it can't reach sendFeatureFlagCalled
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, cachePreferences = cachePreferences)
+        sut.close()
+
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        val newConfig =
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+                storagePrefix = tmpDir.newFolder().absolutePath
+                preloadFeatureFlags = false
+                this.cachePreferences = cachePreferences
+                addBeforeSend { event ->
+                    if (event.event == "\$feature_flag_called") flagCalled.add(event)
+                    event
+                }
+            }
+        sut.setup(newConfig)
+
+        assertEquals(true, sut.getFeatureFlag("session-replay-flag"))
+        sut.close()
+        return flagCalled.filter { it.properties?.get("\$feature_flag") == "session-replay-flag" }
+    }
+
+    @Test
+    fun `during re-setup a v2 flag leg preload does not suppress the first app read exposure`() {
+        val events =
+            reSetupFlagCalledEvents(
+                mapOf(
+                    "endpoint" to "/b/",
+                    "version" to 2,
+                    "triggerGroups" to
+                        listOf(mapOf("id" to "g0", "sampleRate" to 1.0, "conditions" to mapOf("flag" to "session-replay-flag"))),
+                ),
+            )
+
+        assertEquals(1, events.size)
+    }
+
+    @Test
+    fun `during re-setup a v1 linked flag preload does not suppress the first app read exposure`() {
+        val events = reSetupFlagCalledEvents(mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
+
+        assertEquals(1, events.size)
+    }
+
+    @Test
+    fun `v2 flag leg loaded while opted out sends its feature flag called event after optIn`() {
+        val http = linkedFlagFlagsServer()
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(SESSION_REPLAY, v2FlagLegRecording("session-replay-flag"))
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                optOut = true,
+                integration = PostHogSessionReplayHandlerFake(true),
+                cachePreferences = cachePreferences,
+                beforeSend = { event ->
+                    if (event.event == "\$feature_flag_called") flagCalled.add(event)
+                    event
+                },
+            )
+
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.awaitExecution()
+        assertTrue(flagCalled.isEmpty())
+
+        sut.optIn()
+        sut.getFeatureFlag("session-replay-flag")
+
+        assertEquals(1, flagCalled.count { it.properties?.get("\$feature_flag") == "session-replay-flag" })
+    }
+
+    @Test
+    fun `feature flag read while opted out sends its feature flag called event on the read after optIn`() {
+        val http = linkedFlagFlagsServer()
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                optOut = true,
+                beforeSend = { event ->
+                    if (event.event == "\$feature_flag_called") flagCalled.add(event)
+                    event
+                },
+            )
+
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.awaitExecution()
+        sut.getFeatureFlag("session-replay-flag")
+        assertTrue(flagCalled.isEmpty())
+
+        sut.optIn()
+        sut.getFeatureFlag("session-replay-flag")
+
+        assertEquals(1, flagCalled.count { it.properties?.get("\$feature_flag") == "session-replay-flag" })
+    }
+
+    @Test
+    fun `v1 linkedFlag next to v2 groups sends no feature flag called event for the linkedFlag`() {
+        val events =
+            featureFlagCalledEventsAfterReloads(
+                v2FlagLegRecording("4535-funnel-bar-viz") + mapOf("linkedFlag" to "session-replay-flag"),
+            )
+
+        assertTrue(events.none { it.properties?.get("\$feature_flag") == "session-replay-flag" })
+        assertTrue(events.any { it.properties?.get("\$feature_flag") == "4535-funnel-bar-viz" })
     }
 
     @Test

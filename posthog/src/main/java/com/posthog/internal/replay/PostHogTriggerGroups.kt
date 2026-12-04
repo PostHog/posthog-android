@@ -86,6 +86,11 @@ internal fun parseTriggerGroupsConfig(
     return PostHogTriggerGroupsConfig(groups)
 }
 
+internal fun PostHogTriggerGroupsConfig.flagLegKeys(): Set<String> =
+    groups.mapNotNullTo(LinkedHashSet()) { group ->
+        group.conditions.takeIf { it.hasFlagLeg }?.flag?.flag
+    }
+
 // The API can send the rate as a string, coerced like a JS number: surrounding whitespace is ignored, a blank
 // string is 0 and samples out, and one that doesn't parse (NaN) samples in like a missing rate. JSON null is 0.
 private fun parseTriggerGroupSampleRate(
