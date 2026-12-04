@@ -5852,6 +5852,40 @@ internal class PostHogTest {
         assertEquals(listOf<Any?>("4535-funnel-bar-viz"), flagCalled.map { it.properties?.get("\$feature_flag") })
     }
 
+    @Test
+    fun `a reset during a v2 flag leg config report stops the other legs of that pass`() {
+        val http =
+            sequencedRemoteConfigServer(
+                """{"sessionRecording": {"endpoint": "/b/", "version": 2, "triggerGroups": [""" +
+                    """{"id": "g0", "sampleRate": 1.0, "conditions": {"flag": "4535-funnel-bar-viz"}},""" +
+                    """{"id": "g1", "sampleRate": 1.0, "conditions": {"flag": "session-replay-flag"}}]}}""",
+            )
+        val cachePreferences = PostHogMemoryPreferences()
+        cachePreferences.setValue(FEATURE_FLAGS, mapOf("4535-funnel-bar-viz" to true, "session-replay-flag" to true))
+        val flagCalled = CopyOnWriteArrayList<PostHogEvent>()
+        lateinit var sut: PostHogInterface
+        sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                integration = PostHogSessionReplayHandlerFake(true),
+                cachePreferences = cachePreferences,
+                beforeSend = { event ->
+                    if (event.event == "\$feature_flag_called" && event.properties?.get("\$feature_flag") != "cache-loader") {
+                        flagCalled.add(event)
+                        if (flagCalled.size == 1) sut.reset()
+                    }
+                    event
+                },
+            )
+        // cached flags load lazily on the first read, so the /config report has values to send
+        sut.getFeatureFlag("cache-loader")
+
+        reloadRemoteConfig(sut)
+
+        assertEquals(listOf<Any?>("4535-funnel-bar-viz"), flagCalled.map { it.properties?.get("\$feature_flag") })
+    }
+
     private fun reSetupFlagCalledEvents(cachedRecording: Map<String, Any?>): List<PostHogEvent> {
         val http = mockHttp()
         val cachePreferences = PostHogMemoryPreferences()
