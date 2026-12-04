@@ -47,7 +47,8 @@ internal class PostHogKeepRulesTest {
             MultipleSurveyQuestion::class.java,
         )
 
-    // RREvent.data is typed Any, so Gson only sees these payloads at runtime.
+    // RREvent.data and RRPluginEvent's payload are typed Any, so Gson only sees these classes at
+    // runtime and the test can't find them. Add any new class that goes into data or payload here.
     private val serializedRoots =
         listOf(
             RRMetaEvent::class.java,
