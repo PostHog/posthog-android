@@ -13,6 +13,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.os.Binder
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.util.Base64
 import android.view.MotionEvent
 import android.view.PixelCopy
@@ -256,6 +257,40 @@ internal class PostHogReplayIntegrationTest {
             } finally {
                 fx.sut.uninstall()
             }
+        }
+    }
+
+    @Test
+    fun `password inputs stay masked with text masking off, whatever their class or flags`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val config = PostHogAndroidConfig(PROJECT_TOKEN).apply { sessionReplayConfig.maskAllTextInputs = false }
+        val sut = PostHogReplayIntegration(activity, config, MainHandler())
+
+        fun ruleFor(type: Int) =
+            with(sut) {
+                EditText(activity).apply {
+                    inputType = type
+                    setText("1234")
+                }.maskRule()
+            }
+
+        val text = InputType.TYPE_CLASS_TEXT
+        val number = InputType.TYPE_CLASS_NUMBER
+        val noSuggestions = InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        listOf(
+            text or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            text or InputType.TYPE_TEXT_VARIATION_PASSWORD or noSuggestions,
+            text or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or noSuggestions,
+            text or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            number or InputType.TYPE_NUMBER_VARIATION_PASSWORD,
+        ).forEach {
+            assertEquals(PostHogReplayIntegration.MaskRule.MASK_TEXT, ruleFor(it), "inputType 0x${it.toString(16)}")
+        }
+        listOf(
+            text or InputType.TYPE_TEXT_VARIATION_URI,
+            number,
+        ).forEach {
+            assertEquals(PostHogReplayIntegration.MaskRule.NONE, ruleFor(it), "inputType 0x${it.toString(16)}")
         }
     }
 

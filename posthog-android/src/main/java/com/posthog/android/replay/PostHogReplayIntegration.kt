@@ -188,12 +188,11 @@ public class PostHogReplayIntegration(
         val keyboardEvent: RRCustomEvent?,
     )
 
-    private val passwordInputTypes =
+    private val textPasswordVariations =
         setOf(
             InputType.TYPE_TEXT_VARIATION_PASSWORD,
             InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
             InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
-            InputType.TYPE_NUMBER_VARIATION_PASSWORD,
         )
 
     internal constructor(
@@ -1602,8 +1601,17 @@ public class PostHogReplayIntegration(
     }
 
     private fun TextView.shouldMaskTextView(ancestorUnmasked: Boolean = false): Boolean {
-        // inputType is 0-based
-        return this.isTextInputSensitive(ancestorUnmasked) || passwordInputTypes.contains(inputType - 1)
+        return this.isTextInputSensitive(ancestorUnmasked) || isPasswordInputType()
+    }
+
+    // inputType packs a class, a variation and flags, so compare the class and variation only.
+    private fun TextView.isPasswordInputType(): Boolean {
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return when (inputType and InputType.TYPE_MASK_CLASS) {
+            InputType.TYPE_CLASS_TEXT -> variation in textPasswordVariations
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
     }
 
     // poisoned = the rect list may be incomplete (a rendered view had unknowable geometry, or
