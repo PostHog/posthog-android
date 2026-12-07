@@ -1483,11 +1483,20 @@ public class PostHogReplayIntegration(
 
     internal fun Drawable.shouldMaskDrawable(): Boolean {
         return when (this) {
-            is InsetDrawable, is ColorDrawable, is VectorDrawable, is GradientDrawable, is LayerDrawable -> false
+            is ColorDrawable, is VectorDrawable, is GradientDrawable -> false
+            is InsetDrawable -> drawable?.shouldMaskDrawable() == true
+            is LayerDrawable -> hasMaskableLayer()
             // otherwise its not accessible anyway
             is BitmapDrawable -> bitmap?.isValid() == true
             else -> true
         }
+    }
+
+    private fun LayerDrawable.hasMaskableLayer(): Boolean {
+        for (index in 0 until numberOfLayers) {
+            if (getDrawable(index)?.shouldMaskDrawable() == true) return true
+        }
+        return false
     }
 
     /**

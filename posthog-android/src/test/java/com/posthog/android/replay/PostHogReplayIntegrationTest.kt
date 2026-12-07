@@ -3,6 +3,7 @@ package com.posthog.android.replay
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -10,6 +11,13 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.TransitionDrawable
 import android.os.Binder
 import android.os.Handler
 import android.os.Looper
@@ -5277,6 +5285,75 @@ internal class PostHogReplayIntegrationTest {
         with(getSut()) {
             assertFalse(drawable.shouldMaskDrawable())
         }
+    }
+
+    private fun bitmapDrawable(): BitmapDrawable {
+        val resources = ApplicationProvider.getApplicationContext<Context>().resources
+        return BitmapDrawable(resources, Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888))
+    }
+
+    @Test
+    fun `wrapper drawables that hold a bitmap are masked`() {
+        val wrappers =
+            mapOf<String, Drawable>(
+                "inset" to InsetDrawable(bitmapDrawable(), 2),
+                "layer" to LayerDrawable(arrayOf(ColorDrawable(Color.WHITE), bitmapDrawable())),
+                "transition" to TransitionDrawable(arrayOf(ColorDrawable(Color.WHITE), bitmapDrawable())),
+                "ripple" to RippleDrawable(ColorStateList.valueOf(Color.GRAY), bitmapDrawable(), null),
+                "nested" to InsetDrawable(LayerDrawable(arrayOf(InsetDrawable(bitmapDrawable(), 2))), 2),
+            )
+
+        with(getSut()) {
+            val masked = wrappers.mapValues { it.value.shouldMaskDrawable() }
+
+            assertEquals(wrappers.mapValues { true }, masked)
+        }
+    }
+
+    @Test
+    fun `wrapper drawables that hold only vectors and plain fills are not masked`() {
+        val wrappers =
+            mapOf<String, Drawable>(
+                "inset" to InsetDrawable(ColorDrawable(Color.WHITE), 2),
+                "layer" to LayerDrawable(arrayOf(ColorDrawable(Color.WHITE), GradientDrawable())),
+                "ripple" to RippleDrawable(ColorStateList.valueOf(Color.GRAY), GradientDrawable(), null),
+                "nested" to InsetDrawable(LayerDrawable(arrayOf(InsetDrawable(ColorDrawable(Color.WHITE), 2))), 2),
+                "empty layer" to LayerDrawable(arrayOf()),
+                "null bitmap" to InsetDrawable(BitmapDrawable(null, null as Bitmap?), 2),
+            )
+
+        with(getSut()) {
+            val masked = wrappers.mapValues { it.value.shouldMaskDrawable() }
+
+            assertEquals(wrappers.mapValues { false }, masked)
+        }
+    }
+
+    @Test
+    fun `an image view that shows a wrapped bitmap gets a mask rect`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val root = FrameLayout(activity)
+        val wrapped = ImageView(activity).apply { setImageDrawable(InsetDrawable(bitmapDrawable(), 2)) }
+        val crossFaded =
+            ImageView(activity).apply {
+                setImageDrawable(TransitionDrawable(arrayOf(ColorDrawable(Color.WHITE), bitmapDrawable())))
+            }
+        val fill = ImageView(activity).apply { setImageDrawable(InsetDrawable(ColorDrawable(Color.WHITE), 2)) }
+        val views = listOf(wrapped, crossFaded, fill)
+        views.forEach { root.addView(it) }
+        activity.setContentView(root)
+        shadowOf(Looper.getMainLooper()).idle()
+        makeWindowVisible(activity.window.decorView)
+        root.layout(0, 0, 100, 100)
+        views.forEach { it.layout(0, 0, 100, 20) }
+        val sut = PostHogReplayIntegration(activity, PostHogAndroidConfig(PROJECT_TOKEN), MainHandler())
+
+        val masked =
+            views.map { view ->
+                PostHogReplayIntegration.MaskWalk().also { sut.findMaskableWidgets(view, it) }.rects.isNotEmpty()
+            }
+
+        assertEquals(listOf(true, true, false), masked)
     }
 
     @Test

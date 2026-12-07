@@ -7,7 +7,12 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.TransitionDrawable
 import android.os.Looper
 import android.text.InputType
 import android.util.TypedValue
@@ -83,6 +88,36 @@ internal class PostHogReplayMaskingSnapshotsTest {
 
     @Test
     fun `dialog mask geometry stays in its own window`() = snapshot("dialog-window", "Dialog-local mask coordinates", dialog = true) { }
+
+    @Test
+    fun `wrapped raster images are masked and wrapped fills are not`() =
+        snapshot("wrapped-images", "Inset and transition bitmaps masked; gradient layer not") {
+            fun raster() = BitmapDrawable(activity.resources, imageBitmap)
+            image.setImageDrawable(InsetDrawable(raster(), 8))
+            val transition = TransitionDrawable(arrayOf(raster(), ColorDrawable(Color.WHITE)))
+            val fill =
+                LayerDrawable(
+                    arrayOf(
+                        ColorDrawable(Color.WHITE),
+                        InsetDrawable(
+                            GradientDrawable(
+                                GradientDrawable.Orientation.LEFT_RIGHT,
+                                intArrayOf(Color.rgb(75, 145, 210), Color.rgb(245, 175, 65)),
+                            ),
+                            8,
+                        ),
+                    ),
+                )
+            listOf(transition, fill).forEachIndexed { index, drawable ->
+                content.addView(
+                    ImageView(activity).apply { setImageDrawable(drawable) },
+                    FrameLayout.LayoutParams(132, 48).apply {
+                        leftMargin = 20 + index * 148
+                        topMargin = 336
+                    },
+                )
+            }
+        }
 
     private class Fixture(val activity: Activity) {
         val config = PostHogAndroidConfig(PROJECT_TOKEN)
