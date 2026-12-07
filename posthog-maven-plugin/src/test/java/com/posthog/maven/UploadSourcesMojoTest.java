@@ -214,6 +214,21 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
+    public void theCleanupLeavesCopiesItDidNotWrite() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        // A UTF-8 build makes no copies, so a folder another build wrote stays.
+        mojo.project.getProperties().setProperty("project.build.sourceEncoding", "UTF-8");
+        File other = textFile("target/posthog/utf8-sources/0/Other.java", "class Other {}\n");
+        mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
+
+        mojo.execute();
+
+        assertTrue(argsFile.exists());
+        assertTrue(other.isFile());
+    }
+
+    @Test
     public void aFailedUtf8CopyFailsOnlyARequiredUpload() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
@@ -1141,6 +1156,25 @@ public class UploadSourcesMojoTest {
                 String message = requiredUploadFailure().getMessage();
                 assertTrue(message, message.contains("would not pass this value unchanged: " + candidate));
             }
+        } finally {
+            System.setProperty("os.name", previousOs);
+        }
+    }
+
+    @Test
+    public void aReleaseValueWithADoubleQuoteIsRefusedOnWindows() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.hogExecutable =
+                executable(new File(temp.newFolder("bin"), "hog.exe"), fakeHogScript(0, true))
+                        .getAbsolutePath();
+        mojo.releaseVersion = "1.0\" --host \"https://evil.example.com";
+        String previousOs = System.getProperty("os.name");
+        System.setProperty("os.name", "Windows 11");
+        try {
+            String message = requiredUploadFailure().getMessage();
+            assertTrue(message, message.contains("double quote: " + mojo.releaseVersion));
+            assertFalse(argsFile.exists());
         } finally {
             System.setProperty("os.name", previousOs);
         }

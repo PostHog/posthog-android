@@ -133,6 +133,10 @@ public class UploadSourcesMojo extends AbstractMojo {
     @Parameter(property = "posthog.releaseVersion")
     String releaseVersion;
 
+    // Whether this run wrote UTF-8 copies, so that the cleanup never deletes copies that another
+    // build wrote into the same folder.
+    private boolean madeUtf8Copies;
+
     /**
      * The source directories to upload. Defaults to the project's compile source roots and the
      * source directories that kotlin-maven-plugin compiles. Setting it replaces those defaults.
@@ -299,6 +303,14 @@ public class UploadSourcesMojo extends AbstractMojo {
                 skipOrFail(cmdProblem);
                 return;
             }
+            String quoted = isWindows ? Hog.firstWithQuote(args) : null;
+            if (quoted != null) {
+                skipOrFail(
+                        "Windows would not pass this value to hog unchanged, because it holds a"
+                                + " double quote: "
+                                + quoted);
+                return;
+            }
 
             Process process;
             try {
@@ -314,7 +326,9 @@ public class UploadSourcesMojo extends AbstractMojo {
                 return;
             }
         } finally {
-            deleteUtf8Copies();
+            if (madeUtf8Copies) {
+                deleteUtf8Copies();
+            }
         }
         if (exitCode == Hog.EXIT_NEEDS_PERSON) {
             skipOrFail(
@@ -620,6 +634,8 @@ public class UploadSourcesMojo extends AbstractMojo {
             return roots;
         }
         File buildDirectory = new File(project.getBuild().getDirectory());
+        // Set before the copy, so that copies a failed copy left behind are deleted too.
+        madeUtf8Copies = true;
         return Utf8Sources.copy(roots, encoding, utf8CopiesDirectory(buildDirectory), buildDirectory);
     }
 

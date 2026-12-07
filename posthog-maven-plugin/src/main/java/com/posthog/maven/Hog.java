@@ -251,6 +251,21 @@ final class Hog {
     }
 
     /**
+     * The first argument that holds a double quote, or null. On Windows, Java joins the arguments
+     * into one command line and does not escape a double quote inside an argument, so hog would
+     * read such a value as more arguments, such as an extra {@code --host}. A Windows path can't
+     * hold a double quote, so only a value such as the release version can.
+     */
+    static String firstWithQuote(List<String> args) {
+        for (String arg : args) {
+            if (arg.indexOf('"') >= 0) {
+                return arg;
+            }
+        }
+        return null;
+    }
+
+    /**
      * The first of {@code executable} and {@code args} that cmd would not pass through unchanged,
      * or null when all are safe. Java quotes an argument with spaces, but cmd still reads operators such as {@code &}
      * and {@code |}, expands {@code %VAR%}, and ends the command at a line break. Parentheses are
