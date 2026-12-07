@@ -81,7 +81,7 @@ To use a dotenv file, set `<dotenvFile>.env</dotenvFile>` or pass `-Dposthog.dot
 
 ### When it uploads
 
-By default, only a CI build uploads. A build counts as CI when the `CI` environment variable is set, as GitHub Actions, GitLab CI, CircleCI, Bitbucket Pipelines and most other services set it, or when it runs on Jenkins, Azure Pipelines, TeamCity or AWS CodeBuild. A local build skips the upload, so it doesn't upload work in progress or need the network. An offline build (`mvn -o`) skips it too.
+By default, only a CI build uploads. A build counts as CI when the `CI` environment variable is set, as GitHub Actions, GitLab CI, CircleCI, Bitbucket Pipelines and most other services set it, or when it runs on Jenkins, Azure Pipelines, TeamCity or AWS CodeBuild. A local build skips the upload, so it doesn't upload work in progress or need the network. An offline build (`mvn -o`) skips it too, and fails when the upload is required.
 
 In a multi-module build, a module is a library when another module of the build depends on it and runs the goal too, and the library skips the upload. The SDK reads the first `posthog-meta.properties` on the classpath, so a library's file could replace the application's. A module that depends on the application and doesn't upload, such as one for integration tests or a distribution, leaves the application uploading. A library that runs the goal in a build without its application, such as `mvn -pl billing deploy` or a build of its own repository, puts its file into its jar. So run the goal only in the application module, and add the library's source directories to its `additionalSourceRoots`:
 
@@ -116,7 +116,7 @@ Set it in the application module, not in a parent POM that library modules share
 | `proguardMapping` | `posthog.proguardMapping` | none | The ProGuard or R8 mapping of an obfuscated build. See [Obfuscated builds](#obfuscated-builds). |
 | `proguardJar` | `posthog.proguardJar` | `${project.build.directory}/${project.build.finalName}.jar` | The jar ProGuard writes, which gets `posthog-meta.properties` when `proguardMapping` is set. |
 
-hog uploads only `.java` and `.kt` files from these directories. It keys each file by the package it declares, and skips hidden folders, `node_modules`, test source sets such as `src/test`, `build`, `target` and `out` folders next to a build file or `src` folder, and files over 1 MiB.
+hog uploads only `.java` and `.kt` files from these directories. It keys each file by the package it declares, and skips hidden folders, `node_modules`, test source sets such as `src/test`, `build`, `target` and `out` folders next to a build file or `src` folder, and files over 1 MiB. The plugin passes these folders to hog, so the `ignore` globs of `errorTracking.sources` in `posthog.json` don't apply.
 
 ## What it doesn't cover yet
 

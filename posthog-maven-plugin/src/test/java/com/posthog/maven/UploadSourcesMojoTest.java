@@ -273,6 +273,7 @@ public class UploadSourcesMojoTest {
         String message = requiredUploadFailure().getMessage();
         assertTrue(message, message.contains("found no PostHog credentials"));
         assertTrue(message, message.contains("HOG_PERSONAL_API_KEY"));
+        assertTrue(message, message.contains("hog ci setup"));
     }
 
     @Test
@@ -379,6 +380,10 @@ public class UploadSourcesMojoTest {
 
         assertFalse(argsFile.exists());
         assertFalse(metaProperties().exists());
+
+        String message = requiredUploadFailure().getMessage();
+        assertTrue(message, message.contains("Maven runs offline"));
+        assertFalse(argsFile.exists());
     }
 
     @Test
@@ -405,8 +410,25 @@ public class UploadSourcesMojoTest {
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
         mojo.hogExecutable = fakeHog(0, true).getAbsolutePath();
         // An integration test module runs the goal from a shared parent but has only test
-        // sources, and a distribution module does not run it.
-        mojo.dependents = Arrays.asList(dependentModule("demo-it", false), distributionModule());
+        // sources, and a distribution module does not run it. The others turn the goal off.
+        String pluginKey = "com.posthog:posthog-maven-plugin";
+        MavenProject skippedByConfiguration = dependentModule("demo-skip", true);
+        Xpp3Dom configuration = new Xpp3Dom("configuration");
+        Xpp3Dom skip = new Xpp3Dom("skip");
+        skip.setValue("true");
+        configuration.addChild(skip);
+        skippedByConfiguration.getPlugin(pluginKey).setConfiguration(configuration);
+        MavenProject boundToNoPhase = dependentModule("demo-phase-none", true);
+        boundToNoPhase.getPlugin(pluginKey).getExecutions().get(0).setPhase("none");
+        MavenProject skippedByProperty = dependentModule("demo-skip-property", true);
+        skippedByProperty.getProperties().setProperty("posthog.skip", "true");
+        mojo.dependents =
+                Arrays.asList(
+                        dependentModule("demo-it", false),
+                        distributionModule(),
+                        skippedByConfiguration,
+                        boundToNoPhase,
+                        skippedByProperty);
 
         mojo.execute();
 
@@ -542,7 +564,7 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
-    public void aUsageErrorPointsAtHogUpgrade() throws Exception {
+    public void aUsageErrorPointsAtHogsOutput() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
         mojo.hogExecutable = fakeHog(2, false).getAbsolutePath();
@@ -553,7 +575,8 @@ public class UploadSourcesMojoTest {
 
         String message = requiredUploadFailure().getMessage();
         assertTrue(message, message.contains("exited with code 2"));
-        assertTrue(message, message.contains("hog upgrade"));
+        assertTrue(message, message.contains("Its output above says which"));
+        assertFalse(message, message.contains("hog upgrade"));
     }
 
     @Test
@@ -726,14 +749,19 @@ public class UploadSourcesMojoTest {
         List<String> args = Arrays.asList("error-tracking", "process");
 
         assertEquals(
-                Arrays.asList("cmd", "/c", "C:\\npm\\hog.cmd", "error-tracking", "process"),
-                Hog.commandLine("C:\\npm\\hog.cmd", args, true));
+                Arrays.asList(
+                        "D:\\Windows\\System32\\cmd.exe", "/c", "C:\\npm\\hog.cmd", "error-tracking", "process"),
+                Hog.commandLine("C:\\npm\\hog.cmd", args, true, "D:\\Windows\\"));
+        assertEquals(
+                Arrays.asList(
+                        "C:\\Windows\\System32\\cmd.exe", "/c", "C:\\npm\\hog.cmd", "error-tracking", "process"),
+                Hog.commandLine("C:\\npm\\hog.cmd", args, true, null));
         assertEquals(
                 Arrays.asList("C:\\bin\\hog.exe", "error-tracking", "process"),
-                Hog.commandLine("C:\\bin\\hog.exe", args, true));
+                Hog.commandLine("C:\\bin\\hog.exe", args, true, "C:\\Windows"));
         assertEquals(
                 Arrays.asList("/bin/hog", "error-tracking", "process"),
-                Hog.commandLine("/bin/hog", args, false));
+                Hog.commandLine("/bin/hog", args, false, null));
     }
 
     // A module of the same build that runs this goal, with or without a source directory.
@@ -815,7 +843,8 @@ public class UploadSourcesMojoTest {
     private File jar(String relative, boolean withStaleMetaProperties) throws IOException {
         File file = new File(basedir, relative);
         assertTrue(file.getParentFile().isDirectory() || file.getParentFile().mkdirs());
-        try (JarOutputStream out = new JarOutputStream(new FileOutputStream(file))) {
+        try (FileOutputStream fileOut = new FileOutputStream(file);
+                JarOutputStream out = new JarOutputStream(fileOut)) {
             out.putNextEntry(new JarEntry("a/a.class"));
             out.write("obfuscated".getBytes(StandardCharsets.UTF_8));
             if (withStaleMetaProperties) {
@@ -917,6 +946,7 @@ public class UploadSourcesMojoTest {
                         "src/main/java/com/acme/App.java",
                         "target/generated-sources/com/acme/X.java",
                         "src/test/java/com/acme/AppTest.java",
+                        "src/jvmTest/java/com/acme/JvmTest.java",
                         "node_modules/pkg/Y.java")) {
             File file = new File(module, path);
             assertTrue(file.getParentFile().mkdirs());
@@ -934,7 +964,33 @@ public class UploadSourcesMojoTest {
         assertTrue(new File(copy, "src/main/java/com/acme/App.java").isFile());
         assertFalse(new File(copy, "target").exists());
         assertFalse(new File(copy, "src/test").exists());
+        assertFalse(new File(copy, "src/jvmTest").exists());
         assertFalse(new File(copy, "node_modules").exists());
+    }
+
+    @Test
+    public void utf8CopiesLeaveOutLinksAsHogDoes() throws Exception {
+        assumeUnix();
+        File outside = textFile("../secret.env", "SECRET_TOKEN=example\n");
+        File javaDir = sourceRoot("src/main/java/com/acme");
+        Files.write(new File(javaDir, "App.java").toPath(), "class App {}\n".getBytes(StandardCharsets.UTF_8));
+        Files.createSymbolicLink(new File(javaDir, "Leak.java").toPath(), outside.toPath());
+        Files.createSymbolicLink(new File(javaDir, "Leak.kt").toPath(), outside.toPath());
+        Files.createSymbolicLink(
+                new File(javaDir, "Broken.java").toPath(), new File(temp.getRoot(), "missing.java").toPath());
+
+        File copy =
+                Utf8Sources.copy(
+                                Collections.singletonList(new File(basedir, "src/main/java")),
+                                StandardCharsets.ISO_8859_1,
+                                new File(basedir, "target/posthog/utf8-sources"),
+                                new File(basedir, "target"))
+                        .get(0);
+
+        assertTrue(new File(copy, "com/acme/App.java").isFile());
+        assertFalse(new File(copy, "com/acme/Leak.java").exists());
+        assertFalse(new File(copy, "com/acme/Leak.kt").exists());
+        assertFalse(new File(copy, "com/acme/Broken.java").exists());
     }
 
     @Test
@@ -1008,6 +1064,26 @@ public class UploadSourcesMojoTest {
                 Hog.cmdSplitsPath(
                         "C:\\npm\\hog.cmd",
                         Arrays.asList("--source", "C:\\Users\\Jane Doe\\src")));
+        assertTrue(Hog.cmdUnquotesPath("C:\\Program Files (x86)\\nodejs\\hog.cmd"));
+        assertFalse(Hog.cmdUnquotesPath("C:\\Users\\Jane(Work)\\npm\\hog.cmd"));
+        assertFalse(Hog.cmdUnquotesPath(spaced));
+    }
+
+    @Test
+    public void aValueCmdWouldChangeIsRefusedBeforeHogRuns() throws Exception {
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        File unsafeShim = executable(new File(temp.newFolder("R&D"), "hog.cmd"), "@echo 1.1.0\r\n");
+        String previousOs = System.getProperty("os.name");
+        System.setProperty("os.name", "Windows 11");
+        try {
+            for (String candidate : Arrays.asList("hog&whoami", unsafeShim.getAbsolutePath())) {
+                mojo.hogExecutable = candidate;
+                String message = requiredUploadFailure().getMessage();
+                assertTrue(message, message.contains("would not pass this value unchanged: " + candidate));
+            }
+        } finally {
+            System.setProperty("os.name", previousOs);
+        }
     }
 
     @Test

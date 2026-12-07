@@ -33,6 +33,12 @@ final class Hog {
     static final int EXIT_NEEDS_PERSON = 3;
 
     private static final String CMD_UNSAFE_CHARACTERS = "&|<>^%!\"\r\n";
+
+    /**
+     * With one of these in a path with a space, {@code cmd /c} removes the quotes around the path.
+     * The other characters that do this are in {@link #CMD_UNSAFE_CHARACTERS}.
+     */
+    static final String CMD_UNQUOTES_PATH_WITH = "()@";
     private static final String WINDOWS_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD";
     private static final List<String> NPM_PLATFORM_PACKAGES =
             Arrays.asList("@posthog/hog-windows-x64", "@posthog/hog-windows-arm64");
@@ -191,12 +197,15 @@ final class Hog {
     /**
      * On Windows a path that is not an .exe is a launcher such as the npm {@code hog.cmd} shim,
      * which only cmd can run. An .exe runs directly, which also keeps cmd from mangling a quoted
-     * path with spaces.
+     * path with spaces. cmd runs from {@code systemRoot}, because Windows looks for a bare cmd in
+     * the working directory of Maven before System32, so a cmd.exe in the checkout would run.
      */
-    static List<String> commandLine(String executable, List<String> args, boolean isWindows) {
+    static List<String> commandLine(
+            String executable, List<String> args, boolean isWindows, String systemRoot) {
         List<String> command = new ArrayList<>();
         if (runsThroughCmd(executable, isWindows)) {
-            command.add("cmd");
+            String root = isBlank(systemRoot) ? "C:\\Windows" : systemRoot.trim();
+            command.add(root.replaceAll("\\\\+$", "") + "\\System32\\cmd.exe");
             command.add("/c");
         }
         command.add(executable);
@@ -219,6 +228,22 @@ final class Hog {
         }
         for (String arg : args) {
             if (arg.isEmpty() || arg.contains(" ") || arg.contains("\t")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether cmd would remove the quotes around a path with a space. Of the characters that make
+     * it do so, only those in {@link #CMD_UNQUOTES_PATH_WITH} pass {@link #firstUnsafeForCmd}.
+     */
+    static boolean cmdUnquotesPath(String executable) {
+        if (!executable.contains(" ")) {
+            return false;
+        }
+        for (int i = 0; i < executable.length(); i++) {
+            if (CMD_UNQUOTES_PATH_WITH.indexOf(executable.charAt(i)) >= 0) {
                 return true;
             }
         }
@@ -350,6 +375,11 @@ final class Hog {
 
     static boolean isBlank(String value) {
         return value == null || value.trim().isEmpty();
+    }
+
+    /** The Windows folder, as the SystemRoot variable names it, or null when it is not set. */
+    static String systemRoot(Map<String, String> environment, boolean isWindows) {
+        return variable(environment, "SystemRoot", isWindows);
     }
 
     /** The PATH key of {@code environment}. Windows spells it Path, and is case-insensitive. */

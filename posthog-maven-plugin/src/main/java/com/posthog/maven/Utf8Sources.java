@@ -37,8 +37,6 @@ final class Utf8Sources {
                     "settings.gradle.kts",
                     "build.sbt",
                     "build.xml");
-    private static final List<String> TEST_SOURCE_SETS =
-            Arrays.asList("test", "androidTest", "testFixtures", "integrationTest");
 
     private Utf8Sources() {}
 
@@ -83,12 +81,15 @@ final class Utf8Sources {
                                     : FileVisitResult.CONTINUE;
                         }
 
+                        // The walk enters no directory link, and gives a file link the
+                        // attributes of the link itself. hog leaves links out, and a copy would
+                        // turn a link to a file outside the root into a regular file.
                         @Override
                         public FileVisitResult visitFile(Path file, BasicFileAttributes attributes)
                                 throws IOException {
                             String name = file.getFileName().toString();
                             boolean java = name.endsWith(".java");
-                            if (!java && !name.endsWith(".kt")) {
+                            if (!attributes.isRegularFile() || (!java && !name.endsWith(".kt"))) {
                                 return FileVisitResult.CONTINUE;
                             }
 
@@ -123,7 +124,7 @@ final class Utf8Sources {
         }
         return parent.getFileName() != null
                 && parent.getFileName().toString().equals("src")
-                && TEST_SOURCE_SETS.contains(name);
+                && (name.equals("test") || name.equals("testFixtures") || name.endsWith("Test"));
     }
 
     // Text in a single-byte encoding such as windows-1252 is almost never valid UTF-8 when it holds

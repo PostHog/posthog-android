@@ -198,6 +198,15 @@ public class UploadSourcesMojo extends AbstractMojo {
             }
             deleteMetaPropertiesFromJar();
         }
+        if (isOffline()) {
+            if (requireUpload) {
+                throw new MojoExecutionException(
+                        "Maven runs offline, so the required PostHog source upload can't run."
+                                + " Run the build without -o.");
+            }
+            getLog().info("Skipping the PostHog source upload: Maven runs offline");
+            return;
+        }
         if (!requireUpload) {
             String reason = reasonToSkipOptionalUpload();
             if (reason != null) {
@@ -257,6 +266,13 @@ public class UploadSourcesMojo extends AbstractMojo {
             return;
         }
 
+        // The version check runs hog too, so cmd must pass its values on unchanged as well.
+        String cmdProblem =
+                cmdProblem(executable, Collections.singletonList("--version"), isWindows);
+        if (cmdProblem != null) {
+            skipOrFail(cmdProblem);
+            return;
+        }
         String versionProblem;
         try {
             versionProblem = versionProblem(executable, isWindows, installHint);
@@ -276,23 +292,10 @@ public class UploadSourcesMojo extends AbstractMojo {
             return;
         }
         List<String> args = hogArguments(roots);
-        if (Hog.runsThroughCmd(executable, isWindows)) {
-            String unsafe = Hog.firstUnsafeForCmd(executable, args);
-            String problem =
-                    unsafe != null
-                            ? "would not pass this value unchanged: " + unsafe
-                            : Hog.cmdSplitsPath(executable, args)
-                                    ? "cannot start a path with spaces with an argument with spaces"
-                                    : null;
-            if (problem != null) {
-                skipOrFail(
-                        "hog ("
-                                + executable
-                                + ") runs through cmd, which "
-                                + problem
-                                + ". Set posthog.hogExecutable to hog.exe, which runs directly.");
-                return;
-            }
+        cmdProblem = cmdProblem(executable, args, isWindows);
+        if (cmdProblem != null) {
+            skipOrFail(cmdProblem);
+            return;
         }
 
         Process process;
@@ -311,15 +314,26 @@ public class UploadSourcesMojo extends AbstractMojo {
         }
         if (exitCode == Hog.EXIT_NEEDS_PERSON) {
             skipOrFail(
-                    "hog found no PostHog credentials. Set HOG_PERSONAL_API_KEY and HOG_PROJECT_ID,"
-                            + " set posthog.dotenvFile, or run hog auth login.");
+                    "hog exited with code "
+                            + exitCode
+                            + ": it found no PostHog credentials, or needs a person to log in"
+                            + " again. Set HOG_PERSONAL_API_KEY and HOG_PROJECT_ID, set"
+                            + " posthog.dotenvFile, log the CI job in with `hog ci setup`, or run"
+                            + " `hog auth login`.");
+            return;
+        }
+        if (exitCode == Hog.EXIT_USAGE) {
+            // The version check already passed, so hog has the command. A value hog reads from
+            // the environment, such as HOG_RELEASE_MODE, can still be invalid.
+            skipOrFail(
+                    "hog exited with code "
+                            + exitCode
+                            + ", because it did not accept the command or a setting. Its output"
+                            + " above says which.");
             return;
         }
         if (exitCode != 0) {
-            // A hog from before JVM source uploads rejects --kind jvm and --meta-out as a usage
-            // error.
-            String hint = exitCode == Hog.EXIT_USAGE ? " Update hog with `hog upgrade`." : "";
-            skipOrFail("hog exited with code " + exitCode + "." + hint);
+            skipOrFail("hog exited with code " + exitCode + ".");
             return;
         }
 
@@ -343,9 +357,6 @@ public class UploadSourcesMojo extends AbstractMojo {
         if (!CiEnvironment.isCi(environment)) {
             return "this is not a CI build";
         }
-        if (isOffline()) {
-            return "Maven runs offline";
-        }
         // The SDK reads the first posthog-meta.properties on the classpath, so a library's file
         // can replace the application's. A module that only depends on this one, such as one that
         // runs integration tests or assembles a distribution, writes no file of its own, so this
@@ -364,7 +375,8 @@ public class UploadSourcesMojo extends AbstractMojo {
 
     /**
      * Whether {@code module} runs this goal on sources of its own. A module with pom packaging or
-     * with no source directory skips the upload, so it writes no file.
+     * with no source directory skips the upload, so it writes no file, and so does a module that
+     * turns the goal off.
      */
     private static boolean uploadsOwnSources(MavenProject module) {
         if ("pom".equals(module.getPackaging())) {
@@ -376,7 +388,8 @@ public class UploadSourcesMojo extends AbstractMojo {
         }
         boolean runsGoal = false;
         for (PluginExecution execution : plugin.getExecutions()) {
-            runsGoal |= execution.getGoals().contains(GOAL);
+            runsGoal |=
+                    execution.getGoals().contains(GOAL) && !isTurnedOff(module, plugin, execution);
         }
         if (!runsGoal) {
             return false;
@@ -391,6 +404,54 @@ public class UploadSourcesMojo extends AbstractMojo {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether {@code execution} uploads nothing: it is bound to the phase none, or skip is true in
+     * its configuration, else in the configuration of the plugin, else in the posthog.skip property
+     * of the module.
+     */
+    private static boolean isTurnedOff(
+            MavenProject module, Plugin plugin, PluginExecution execution) {
+        if ("none".equalsIgnoreCase(execution.getPhase())) {
+            return true;
+        }
+        String skip = childValue(execution.getConfiguration(), "skip");
+        if (skip == null) {
+            skip = childValue(plugin.getConfiguration(), "skip");
+        }
+        if (skip == null) {
+            skip = module.getProperties().getProperty("posthog.skip");
+        }
+        return skip != null && Boolean.parseBoolean(skip.trim());
+    }
+
+    /**
+     * Why cmd would not pass {@code executable} and {@code args} on unchanged, or null when it
+     * would, or when hog runs without cmd.
+     */
+    private static String cmdProblem(String executable, List<String> args, boolean isWindows) {
+        if (!Hog.runsThroughCmd(executable, isWindows)) {
+            return null;
+        }
+        String problem = null;
+        String unsafe = Hog.firstUnsafeForCmd(executable, args);
+        if (unsafe != null) {
+            problem = "would not pass this value unchanged: " + unsafe;
+        } else if (Hog.cmdSplitsPath(executable, args)) {
+            problem = "cannot start a path with spaces with an argument with spaces";
+        } else if (Hog.cmdUnquotesPath(executable)) {
+            problem =
+                    "removes the quotes from a path with a space and one of "
+                            + Hog.CMD_UNQUOTES_PATH_WITH;
+        }
+        return problem == null
+                ? null
+                : "hog ("
+                        + executable
+                        + ") runs through cmd, which "
+                        + problem
+                        + ". Set posthog.hogExecutable to hog.exe, which runs directly.";
     }
 
     boolean isOffline() {
@@ -710,7 +771,9 @@ public class UploadSourcesMojo extends AbstractMojo {
 
     private Process start(String executable, List<String> args, boolean isWindows)
             throws IOException {
-        List<String> command = Hog.commandLine(executable, args, isWindows);
+        List<String> command =
+                Hog.commandLine(
+                        executable, args, isWindows, Hog.systemRoot(this.environment, isWindows));
         getLog().debug("Running " + String.join(" ", command));
 
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
