@@ -226,16 +226,20 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             return
         }
         try {
-            uploadRoots = utf8Roots(sourceRoots)
-        } catch (e: IOException) {
-            skipOrFail("[PostHog] Could not copy the sources as UTF-8: ${e.message}")
-            return
-        }
-        try {
-            runCli(hog)
-        } catch (e: Exception) {
-            skipOrFail("[PostHog] Could not run hog (${hog.executable}): ${e.message?.removePrefix("[PostHog] ")}")
-            return
+            try {
+                uploadRoots = utf8Roots(sourceRoots)
+            } catch (e: IOException) {
+                skipOrFail("[PostHog] Could not copy the sources as UTF-8: ${e.message}")
+                return
+            }
+            try {
+                runCli(hog)
+            } catch (e: Exception) {
+                skipOrFail("[PostHog] Could not run hog (${hog.executable}): ${e.message?.removePrefix("[PostHog] ")}")
+                return
+            }
+        } finally {
+            deleteUtf8Copies()
         }
         exitProblem(executionResult.get().exitValue)?.let {
             skipOrFail(it)
@@ -348,7 +352,19 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             return roots
         }
         logger.info("[PostHog] Uploading UTF-8 copies of the $encoding Java sources")
-        return Utf8Sources.copy(roots, encoding, File(temporaryDir, "utf8-sources"), buildDirectory.get().asFile)
+        return Utf8Sources.copy(roots, encoding, utf8CopiesDirectory(), buildDirectory.get().asFile)
+    }
+
+    private fun utf8CopiesDirectory(): File = File(temporaryDir, "utf8-sources")
+
+    // The copies hold the project's sources. A CI job that archives the build directory would
+    // otherwise publish them next to the binaries.
+    private fun deleteUtf8Copies() {
+        try {
+            BuildFiles.delete(utf8CopiesDirectory().toPath())
+        } catch (e: IOException) {
+            logger.warn("[PostHog] Could not delete the UTF-8 copies of the sources: ${e.message}")
+        }
     }
 
     internal companion object {

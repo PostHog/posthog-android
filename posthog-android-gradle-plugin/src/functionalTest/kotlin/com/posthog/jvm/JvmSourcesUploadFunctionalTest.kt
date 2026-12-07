@@ -369,6 +369,7 @@ internal class JvmSourcesUploadFunctionalTest(
         assertTrue(hogFiles.readText(Charsets.UTF_8).contains("FILE $copy\npackage com.acme;\n\n// Précis: été\n"), hogFiles.readText())
         val shared = File(copy.parentFile, "Shared.java")
         assertTrue(hogFiles.readText(Charsets.UTF_8).contains("FILE $shared\npackage com.acme;\n\n// Précis: été\n"), hogFiles.readText())
+        assertFalse(File(root, "build/tmp/uploadPostHogJvmSources/utf8-sources").exists())
     }
 
     @Test
