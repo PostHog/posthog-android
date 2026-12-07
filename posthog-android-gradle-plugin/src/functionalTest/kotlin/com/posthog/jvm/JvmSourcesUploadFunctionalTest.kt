@@ -274,19 +274,23 @@ internal class JvmSourcesUploadFunctionalTest(
                 """
                 releaseName = 'billing'
                 releaseVersion = '1.4.0'
-                additionalSourceDirs.from('shared/src/main/java')
+                additionalSourceDirs.from('shared/src/main/java', 'shared/src/main/javaa')
                 """.trimIndent(),
         )
         File(root, "src/main/kotlin/com/acme").mkdirs()
         File(root, "src/main/kotlin/com/acme/Billing.kt").writeText("package com.acme\n")
         File(root, "shared/src/main/java").mkdirs()
 
-        runner("uploadPostHogJvmSources").build()
+        val result = runner("uploadPostHogJvmSources").build()
 
         val args = hogLog.readLines().single()
         for (dir in listOf("src/main/kotlin", "src/main/java", "shared/src/main/java")) {
             assertTrue(args.contains(" ${File(root, dir)} "), args)
         }
+        assertTrue(
+            result.output.contains("${File(root, "shared/src/main/javaa")} in additionalSourceDirs does not exist"),
+            result.output,
+        )
         assertTrue(args.endsWith("--release-name billing --release-version 1.4.0 -o text"), args)
     }
 
@@ -423,12 +427,17 @@ internal class JvmSourcesUploadFunctionalTest(
     }
 
     @Test
-    fun `an offline build skips the upload`() {
+    fun `an offline build skips the upload, and fails when the upload is required`() {
         setUpProject()
 
         val offline = runner("jar", "--offline").build()
 
         assertTrue(offline.output.contains("Gradle runs offline"), offline.output)
+        assertFalse(hogLog.exists())
+
+        val required = runner("jar", "--offline", "-Pposthog.requireUpload=true").buildAndFail()
+
+        assertTrue(required.output.contains("Gradle runs offline, so the required source upload can't run"), required.output)
         assertFalse(hogLog.exists())
     }
 
@@ -564,7 +573,8 @@ internal class JvmSourcesUploadFunctionalTest(
         val required = runner("jar", "-Pposthog.requireUpload=true").buildAndFail()
 
         assertEquals(TaskOutcome.FAILED, required.task(":uploadPostHogJvmSources")?.outcome)
-        assertTrue(required.output.contains("hog 1.0.9 is too old"), required.output)
+        assertTrue(required.output.contains("[PostHog] hog 1.0.9 is too old"), required.output)
+        assertFalse(required.output.contains("Could not run hog"), required.output)
     }
 
     @Test
@@ -590,6 +600,11 @@ internal class JvmSourcesUploadFunctionalTest(
         )
         assertFalse(skipped.output.contains("too old"), skipped.output)
         assertFalse(hogLog.exists())
+
+        val required = runner("jar", "-Pposthog.requireUpload=true").buildAndFail()
+
+        assertTrue(required.output.contains("[PostHog] Could not run hog: `hog --version` exited with code 127"), required.output)
+        assertFalse(required.output.contains("Could not run hog ("), required.output)
     }
 
     @Test

@@ -57,6 +57,7 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
                         compileJava.flatMap { it.options.generatedSourceOutputDirectory },
                         extension.additionalSourceDirs,
                     )
+                    additionalSourceDirectories.from(extension.additionalSourceDirs)
                     // The property is internal, so Gradle does not infer the tasks that generate
                     // any of the directories.
                     dependsOn(sourceDirectories, compileJava)

@@ -53,7 +53,8 @@ public abstract class PostHogJvmPluginExtension {
 
     /**
      * Path to hog, PostHog's command line, which runs the upload. When unset, the plugin looks on
-     * PATH, in the common install locations and in the root project's node_modules.
+     * PATH, in the common install locations and, outside Windows, in the root project's
+     * node_modules.
      * Gradle property: `posthog.hogExecutable`.
      */
     public abstract val hogExecutable: Property<String>
@@ -61,8 +62,8 @@ public abstract class PostHogJvmPluginExtension {
     /**
      * More source directories to upload with the `main` source set, for example those of the
      * other modules of a multi-module build. The SDK sends one id per application, so code from
-     * another module shows source code only when its sources are part of this upload. Only the
-     * build script sets it.
+     * another module shows source code only when its sources are part of this upload. The upload
+     * task warns about a directory that does not exist. Only the build script sets it.
      */
     public abstract val additionalSourceDirs: ConfigurableFileCollection
 

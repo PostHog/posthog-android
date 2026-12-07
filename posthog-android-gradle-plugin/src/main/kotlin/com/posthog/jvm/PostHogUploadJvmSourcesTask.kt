@@ -7,6 +7,7 @@ import com.posthog.android.PostHogCliExecTask
 import com.posthog.android.ResolvedPostHogCli
 import com.posthog.android.isPostHogCliInstalled
 import com.posthog.android.postHogCliCommandLine
+import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
@@ -17,6 +18,7 @@ import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
+import java.io.IOException
 import java.net.URI
 import java.nio.charset.Charset
 import java.nio.file.FileSystem
@@ -46,6 +48,13 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
      */
     @get:Internal
     public abstract val sourceDirectories: ConfigurableFileCollection
+
+    /**
+     * The directories of [sourceDirectories] that the build script adds with
+     * `additionalSourceDirs`. The task warns about each one that does not exist.
+     */
+    @get:Internal
+    public abstract val additionalSourceDirectories: ConfigurableFileCollection
 
     @get:OutputDirectory
     public abstract val outputDirectory: DirectoryProperty
@@ -151,11 +160,24 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             logger.info("[PostHog] Skipping the source upload: none of the source directories exist")
             return
         }
+        if (offline.get()) {
+            if (requireUpload.get()) {
+                error("[PostHog] Gradle runs offline, so the required source upload can't run. Run the build without --offline.")
+            }
+            logger.lifecycle("[PostHog] Skipping the source upload: Gradle runs offline")
+            return
+        }
         if (!requireUpload.get()) {
             reasonToSkipOptionalUpload()?.let {
                 logger.lifecycle("[PostHog] Skipping the source upload: $it. Set posthog.requireUpload to upload anyway.")
                 return
             }
+        }
+        // A directory that does not exist is usually a typo, which leaves its sources out of the
+        // upload. It only warns, because the source set of another module can name a directory it
+        // does not have, such as src/main/java in a module with only Kotlin sources.
+        additionalSourceDirectories.files.filterNot { it.isDirectory }.forEach {
+            logger.warn("[PostHog] $it in additionalSourceDirs does not exist, so no sources from it are uploaded.")
         }
 
         if (mapping != null && !mapping.isFile) {
@@ -181,13 +203,27 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             return
         }
 
-        try {
-            val (versionExitCode, versionOutput) = hogVersion(hog)
-            hogVersionProblem(versionExitCode, versionOutput, withMapping = mapping != null)?.let {
-                skipOrFail(it)
-                return
+        val versionProblem =
+            try {
+                val (versionExitCode, versionOutput) = hogVersion(hog)
+                hogVersionProblem(versionExitCode, versionOutput, withMapping = mapping != null)
+            } catch (e: IOException) {
+                "[PostHog] Could not run hog (${hog.executable}): ${e.message}"
+            } catch (e: GradleException) {
+                // postHogCliCommandLine refuses a value that cmd would change.
+                e.message
             }
+        versionProblem?.let {
+            skipOrFail(it)
+            return
+        }
+        try {
             uploadRoots = utf8Roots(sourceRoots)
+        } catch (e: IOException) {
+            skipOrFail("[PostHog] Could not copy the sources as UTF-8: ${e.message}")
+            return
+        }
+        try {
             runCli(hog)
         } catch (e: Exception) {
             skipOrFail("[PostHog] Could not run hog (${hog.executable}): ${e.message?.removePrefix("[PostHog] ")}")
@@ -248,8 +284,18 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
                     environment().clear()
                     environment().putAll(probeEnvironment)
                 }.start()
-        val output = process.inputStream.bufferedReader().use { it.readLines() }
-        return process.waitFor() to output.map { it.trim() }.filter { it.isNotEmpty() }
+        try {
+            val output = process.inputStream.bufferedReader().use { it.readLines() }
+            return process.waitFor() to output.map { it.trim() }.filter { it.isNotEmpty() }
+        } catch (e: InterruptedException) {
+            // A cancelled build can interrupt the task while it waits for hog.
+            process.destroy()
+            Thread.currentThread().interrupt()
+            throw e
+        } catch (e: IOException) {
+            process.destroy()
+            throw e
+        }
     }
 
     /** Why hog's [exitValue] means the upload did not happen, or null when it did. */
@@ -270,7 +316,6 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
     private fun reasonToSkipOptionalUpload(): String? =
         when {
             !ci.get() -> "this is not a CI build"
-            offline.get() -> "Gradle runs offline"
             javaLibrary.get() && !packagesApplication.get() ->
                 "the project applies java-library, so it is a library. Upload its sources from " +
                     "the application module with additionalSourceDirs"

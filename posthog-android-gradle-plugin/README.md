@@ -41,15 +41,15 @@ Then apply it in the module that builds the application, not in the libraries it
 // build.gradle.kts
 plugins {
     kotlin("jvm") version "2.1.21"
-    id("com.posthog.jvm") version "1.9.0"
+    id("com.posthog.jvm") version "1.10.0"
 }
 ```
 
 The upload task runs after `compileJava`, and every task that takes the `main` output runs it, such as `build`, `jar`, `bootJar`, `test` and `run`. Only a CI build uploads by default, as described in [When it uploads](#when-it-uploads).
 
-The upload includes the `main` source set and the sources that annotation processors such as MapStruct generate. hog walks each folder and keys every file by the package it declares. It leaves out hidden folders, `node_modules`, test source sets and build output folders, skips a file over 1 MiB with a warning, and shows a replacement character for each byte that isn't valid UTF-8. When `compileJava` reads Java sources in another encoding, set with `options.encoding` or the JVM's default when that is unset, the plugin uploads UTF-8 copies, so non-ASCII characters show correctly. Line numbers stay the same, and a file that is valid UTF-8 already is copied as it is.
+The upload includes the `main` source set and the sources that annotation processors such as MapStruct generate. hog walks each folder and keys every file by the package it declares. It leaves out hidden folders, `node_modules`, test source sets and build output folders, skips a file over 1 MiB with a warning, and shows a replacement character for each byte that isn't valid UTF-8. The plugin passes whole folders to hog, so a file the source set excludes is uploaded too, and the `ignore` globs of `errorTracking.sources` in `posthog.json` don't apply. When `compileJava` reads Java sources in another encoding, set with `options.encoding` or the JVM's default when that is unset, the plugin uploads UTF-8 copies, so non-ASCII characters show correctly. Line numbers stay the same, and a file that is valid UTF-8 already is copied as it is.
 
-On Windows, a `hog.exe` runs directly. An npm install puts a `hog.cmd` launcher on `PATH`, which runs through `cmd`, and then the plugin refuses arguments that `cmd` would change, such as a release version with `&` and no space, or a path with `%NAME%` in it, and asks you to install `hog.exe` or point `hogExecutable` at it.
+On Windows, a `hog.exe` runs directly. For the `hog.cmd` launcher that a global npm install puts on `PATH`, the plugin runs the `hog.exe` of the npm package behind it. Any other launcher runs through `cmd`, and then the plugin refuses arguments that `cmd` would change, such as a release version with `&` and no space, or a path with `%NAME%` in it, and asks you to install `hog.exe` or point `hogExecutable` at it. The plugin doesn't look in `node_modules` on Windows, so after `npm install --save-dev hog`, set `hogExecutable`.
 
 ### Obfuscated builds
 
@@ -85,7 +85,7 @@ To use a dotenv file, set the Gradle property `posthog.dotenvFile`, for example 
 
 ### When it uploads
 
-By default, only a CI build uploads. A build counts as CI when the `CI` environment variable is set, as GitHub Actions, GitLab CI, CircleCI, Bitbucket Pipelines and most other services set it, or when it runs on Jenkins, Azure Pipelines, TeamCity or AWS CodeBuild. A local build skips the upload, so it doesn't upload work in progress or need the network. An offline build (`--offline`) skips it too.
+By default, only a CI build uploads. A build counts as CI when the `CI` environment variable is set, as GitHub Actions, GitLab CI, CircleCI, Bitbucket Pipelines and most other services set it, or when it runs on Jenkins, Azure Pipelines, TeamCity or AWS CodeBuild. A local build skips the upload, so it doesn't upload work in progress or need the network. An offline build (`--offline`) skips it too, and fails when the upload is required.
 
 A project that applies `java-library` is a library, and it skips the upload, unless it also applies a plugin that packages an application, such as `application`, `org.springframework.boot`, `war` or Shadow. The SDK reads the first `posthog-meta.properties` on the classpath, so a library's file could replace the application's. Apply the plugin in the application module, and add the library's source directories to its `additionalSourceDirs`.
 
@@ -111,8 +111,8 @@ posthog {
 | `requireUpload` | `posthog.requireUpload` | `false` | Upload from every build, also outside CI and in a `java-library` project, and fail the build when the upload can't run. |
 | `releaseName` | `posthog.releaseName` | the project name | The release the build belongs to. |
 | `releaseVersion` | `posthog.releaseVersion` | the git commit | The version of that release. Set it to `project.version.toString()` if you bump the project version on every release. |
-| `hogExecutable` | `posthog.hogExecutable` | found automatically | Path to `hog`, relative to the project. Without it, or when it is blank, the plugin checks `PATH`, the common install locations, then the root project's `node_modules`. |
-| `additionalSourceDirs` | none, set it in the build script | none | More source directories to upload with the `main` source set. |
+| `hogExecutable` | `posthog.hogExecutable` | found automatically | Path to `hog`, relative to the project. Without it, or when it is blank, the plugin checks `PATH`, the common install locations, then, outside Windows, the root project's `node_modules`. |
+| `additionalSourceDirs` | none, set it in the build script | none | More source directories to upload with the `main` source set. The task warns about a directory that doesn't exist. |
 | `proguardTask` | none, set it in the build script | none | The task that runs ProGuard or R8 on the jar. See [Obfuscated builds](#obfuscated-builds). |
 | `proguardMapping` | none, set it in the build script | none | The mapping that task writes. |
 | `proguardJar` | none, set it in the build script | none | The jar that task writes, which gets `posthog-meta.properties`. |

@@ -19,11 +19,15 @@ internal class PostHogCliCommandLineTest {
     }
 
     @Test
-    fun `runs a bare CLI name through cmd on Windows`() {
+    fun `runs a bare CLI name through the system cmd on Windows`() {
         // cmd resolves hog to hog.exe or the npm hog.cmd shim
         assertEquals(
-            listOf("cmd", "/c", "hog") + args,
-            postHogCliCommandLine("hog", args, isWindows = true),
+            listOf("D:\\Windows\\System32\\cmd.exe", "/c", "hog") + args,
+            postHogCliCommandLine("hog", args, isWindows = true, systemRoot = "D:\\Windows"),
+        )
+        assertEquals(
+            listOf("C:\\Windows\\System32\\cmd.exe", "/c", "hog") + args,
+            postHogCliCommandLine("hog", args, isWindows = true, systemRoot = null),
         )
     }
 
@@ -79,8 +83,8 @@ internal class PostHogCliCommandLineTest {
             postHogCliCommandLine(spaced, spacedArgs, isWindows = true)
         }
         assertEquals(
-            listOf("cmd", "/c", spaced) + args,
-            postHogCliCommandLine(spaced, args, isWindows = true),
+            listOf("C:\\Windows\\System32\\cmd.exe", "/c", spaced) + args,
+            postHogCliCommandLine(spaced, args, isWindows = true, systemRoot = "C:\\Windows"),
         )
         assertNull(cmdProblem(spaced, spacedArgs, isWindows = false))
     }

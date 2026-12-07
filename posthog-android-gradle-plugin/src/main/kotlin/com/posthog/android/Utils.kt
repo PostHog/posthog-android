@@ -235,7 +235,7 @@ internal const val HOG_INSTALL_COMMANDS: String =
 /**
  * Whether [executable], as [resolvePostHogCli] returned it, can run. A path must point at a file.
  * A bare name must be on PATH, as cmd finds it on Windows, where the resolver keeps the bare name
- * of an npm `.cmd` launcher.
+ * of posthog-cli's npm `.cmd` launcher.
  */
 internal fun isPostHogCliInstalled(
     executable: String,
@@ -275,7 +275,7 @@ private fun findPostHogCli(
 ): String? {
     val launcherName = cli.executableName
     if (isWindows) {
-        return findOnWindowsPath(launcherName, environment)
+        return findOnWindowsPath(launcherName, environment)?.let { windowsLauncher(cli, it) }
             ?: (installLocations ?: windowsInstallLocations(cli, home))
                 .firstOrNull { it.isRunnableFile(isWindows = true) }
                 ?.absolutePath
@@ -315,15 +315,11 @@ private fun findPostHogCli(
 
 private const val WINDOWS_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
 
-/**
- * Finds [launcherName] the way cmd does, trying each PATHEXT extension in each PATH folder. A
- * native .exe runs directly, so its arguments never pass through cmd. Any other hit, such as an npm
- * .cmd shim, keeps the bare name, which only cmd can find and run.
- */
+/** Finds [launcherName] the way cmd does, trying each PATHEXT extension in each PATH folder. */
 private fun findOnWindowsPath(
     launcherName: String,
     environment: Map<String, String>,
-): String? {
+): File? {
     val extensions =
         (variableValue(environment, "PATHEXT") ?: WINDOWS_DEFAULT_PATHEXT)
             .split(";")
@@ -333,11 +329,48 @@ private fun findOnWindowsPath(
         for (extension in extensions) {
             val launcher = File(directory, launcherName + extension)
             if (launcher.isRunnableFile(isWindows = true)) {
-                return if (extension == ".exe") launcher.absolutePath else launcherName
+                return launcher
             }
         }
     }
     return null
+}
+
+/**
+ * What runs the [launcher] that [findOnWindowsPath] found. A native .exe runs directly, so its
+ * arguments never pass through cmd. hog's npm shim gives way to the hog.exe of the npm platform
+ * package that it starts, or else runs by its full path: cmd looks for a bare name in the working
+ * directory before PATH, so a hog.cmd in the checkout would run instead. posthog-cli's shim keeps
+ * its bare name.
+ */
+private fun windowsLauncher(
+    cli: PostHogCli,
+    launcher: File,
+): String =
+    when {
+        launcher.name.endsWith(".exe", ignoreCase = true) -> launcher.absolutePath
+        cli == PostHogCli.HOG -> (npmInstalledHogExe(launcher) ?: launcher).absolutePath
+        else -> cli.executableName
+    }
+
+private val NPM_HOG_PLATFORM_PACKAGES = listOf("@posthog/hog-windows-x64", "@posthog/hog-windows-arm64")
+
+/**
+ * The hog.exe of the npm platform package that the hog.cmd [shim] starts, which has
+ * hog-worker.exe next to it. A global install puts the shim in the npm prefix, next to
+ * node_modules. A project install puts it in node_modules/.bin. The platform package sits next to
+ * the hog package, or inside it.
+ */
+internal fun npmInstalledHogExe(shim: File): File? {
+    val shimDirectory = shim.absoluteFile.parentFile
+    val nodeModules = listOfNotNull(File(shimDirectory, "node_modules"), shimDirectory.parentFile)
+    return nodeModules
+        .flatMap { modules ->
+            NPM_HOG_PLATFORM_PACKAGES.flatMap { platformPackage ->
+                val binary = "$platformPackage/bin/hog.exe"
+                listOf(File(modules, binary), File(modules, "hog/node_modules/$binary"))
+            }
+        }.firstOrNull { it.isFile }
 }
 
 private fun windowsInstallLocations(

@@ -5,6 +5,11 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 
 /**
  * Copies source directories with UTF-8 text. hog reads every source file as UTF-8 and shows a
@@ -30,47 +35,83 @@ internal object Utf8Sources {
         buildDirectory: File,
     ): List<File> {
         outputDirectory.deleteRecursively()
-        val output = outputDirectory.absoluteFile
-        val build = buildDirectory.absoluteFile
+        // Normalized, because a root such as the project directory with /. at the end would
+        // otherwise never equal the build directory inside it.
+        val output = outputDirectory.toPath().toAbsolutePath().normalize()
+        val build = buildDirectory.toPath().toAbsolutePath().normalize()
         return roots.mapIndexed { index, directory ->
-            val root = directory.absoluteFile
-            val files =
-                root.walkTopDown()
-                    .onEnter { dir ->
-                        // A root such as the project directory holds the build directory, and with it
-                        // these copies.
-                        dir == root || !(dir == output || (dir == build && !root.startsWith(build)) || isSkippedByHog(dir))
-                    }.filter { it.isFile && (it.extension == "java" || it.extension == "kt") }
-                    .toList()
-            if (files.none { it.extension == "java" }) {
+            val root = directory.toPath().toAbsolutePath().normalize()
+            val files = sourceFiles(root, output, build)
+            if (files.none { it.isJava() }) {
                 return@mapIndexed directory
             }
 
-            val copyRoot = File(output, index.toString()).apply { mkdirs() }
+            val copyRoot = output.resolve(index.toString())
             files.forEach { file ->
-                val target = File(copyRoot, file.relativeTo(root).path)
-                target.parentFile.mkdirs()
-                if (file.extension == "java") {
-                    target.writeBytes(decode(file.readBytes(), encoding).toByteArray(Charsets.UTF_8))
+                val target = copyRoot.resolve(root.relativize(file).toString())
+                Files.createDirectories(target.parent)
+                if (file.isJava()) {
+                    Files.write(target, decode(Files.readAllBytes(file), encoding).toByteArray(Charsets.UTF_8))
                 } else {
-                    file.copyTo(target)
+                    Files.copy(file, target)
                 }
             }
-            copyRoot
+            copyRoot.toFile()
         }
     }
 
+    /**
+     * The Java and Kotlin files under [root] that hog would read. The walk enters no directory
+     * link, and gives a file link the attributes of the link itself, so links are left out, as hog
+     * leaves them out. A copy would otherwise turn a link to a file outside the root into a regular
+     * file, which hog uploads.
+     */
+    private fun sourceFiles(
+        root: Path,
+        output: Path,
+        build: Path,
+    ): List<Path> {
+        val files = mutableListOf<Path>()
+        Files.walkFileTree(
+            root,
+            object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(
+                    dir: Path,
+                    attributes: BasicFileAttributes,
+                ): FileVisitResult {
+                    // A root such as the project directory holds the build directory, and with it
+                    // these copies.
+                    val skipped = dir == output || (dir == build && !root.startsWith(build)) || isSkippedByHog(dir)
+                    return if (dir != root && skipped) FileVisitResult.SKIP_SUBTREE else FileVisitResult.CONTINUE
+                }
+
+                override fun visitFile(
+                    file: Path,
+                    attributes: BasicFileAttributes,
+                ): FileVisitResult {
+                    if (attributes.isRegularFile && (file.isJava() || file.fileName.toString().endsWith(".kt"))) {
+                        files.add(file)
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
+        return files
+    }
+
+    private fun Path.isJava(): Boolean = fileName.toString().endsWith(".java")
+
     // The folders hog skips when it walks a source directory: hidden folders, node_modules, build
     // output next to a build file or src folder, and test source sets under src.
-    private fun isSkippedByHog(dir: File): Boolean {
-        val name = dir.name
+    private fun isSkippedByHog(dir: Path): Boolean {
+        val name = dir.fileName.toString()
         if (name.startsWith(".") || name == "node_modules") {
             return true
         }
         if (name in BUILD_OUTPUT_FOLDERS) {
-            return MODULE_MARKERS.any { File(dir.parentFile, it).exists() }
+            return MODULE_MARKERS.any { Files.exists(dir.resolveSibling(it)) }
         }
-        return dir.parentFile?.name == "src" && (name == "test" || name == "testFixtures" || name.endsWith("Test"))
+        return dir.parent?.fileName?.toString() == "src" && (name == "test" || name == "testFixtures" || name.endsWith("Test"))
     }
 
     private val BUILD_OUTPUT_FOLDERS = setOf("build", "target", "out")

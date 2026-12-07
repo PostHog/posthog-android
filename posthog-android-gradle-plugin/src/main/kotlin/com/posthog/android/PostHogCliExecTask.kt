@@ -192,12 +192,16 @@ internal fun postHogCliCommandLine(
     executable: String,
     args: List<String>,
     isWindows: Boolean = Os.isFamily(Os.FAMILY_WINDOWS),
+    systemRoot: String? = System.getenv("SystemRoot"),
 ): List<String> {
     // On Windows a bare name may be an npm .cmd shim, which only cmd can find and run.
     // An .exe runs directly, which also keeps cmd from mangling a quoted path with spaces.
     if (runsThroughCmd(executable, isWindows)) {
         cmdProblem(executable, args, isWindows)?.let { throw GradleException("[PostHog] $it $CMD_UNSAFE_HINT") }
-        return listOf("cmd", "/c", executable) + args
+        // Windows looks for a bare cmd in the working directory of the build before System32, so
+        // a cmd.exe in the checkout would run instead.
+        val cmd = "${(systemRoot ?: "C:\\Windows").trimEnd('\\')}\\System32\\cmd.exe"
+        return listOf(cmd, "/c", executable) + args
     }
     return listOf(executable) + args
 }
