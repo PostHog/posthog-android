@@ -60,6 +60,12 @@ public class PostHogRemoteConfig(
     // serving the cached session-replay flag from one whose flag the server has confirmed.
     private val remoteConfigHasFetched = AtomicBoolean(false)
 
+    // Retry state for a /config request that failed (e.g. a first launch without network). Unlike
+    // [remoteConfigHasFetched], none of it is reset by clear(). All guarded by remoteConfigRetryLock.
+    private val remoteConfigRetryLock = Any()
+    private var remoteConfigLoadedSinceSetup = false
+    private var remoteConfigRetryPending = false
+
     // Track if an additional reload was requested while a request was in flight
     // This prevents dropping reload requests (e.g., from identify()) when preload is in progress
     private val pendingFeatureFlagsLock = Any()
@@ -350,6 +356,29 @@ public class PostHogRemoteConfig(
         }
     }
 
+    /**
+     * Whether /config should be requested again: the last request failed and none has succeeded
+     * since setup, for example a first launch that started without network. Claims the retry, so it
+     * returns true once per failure and a retry is never sent while another is in flight.
+     */
+    internal fun shouldRetryRemoteConfig(): Boolean {
+        synchronized(remoteConfigRetryLock) {
+            if (!remoteConfigRetryPending) {
+                return false
+            }
+            remoteConfigRetryPending = false
+            return true
+        }
+    }
+
+    private fun markRemoteConfigFailed() {
+        synchronized(remoteConfigRetryLock) {
+            if (!remoteConfigLoadedSinceSetup) {
+                remoteConfigRetryPending = true
+            }
+        }
+    }
+
     public fun loadRemoteConfig(
         distinctId: String,
         anonymousId: String?,
@@ -365,6 +394,7 @@ public class PostHogRemoteConfig(
                     onFeatureFlags = onFeatureFlags,
                     errorsLoading = true,
                 )
+                markRemoteConfigFailed()
                 if (!remoteConfigHasFetched.get()) {
                     notifyRemoteConfigResolved()
                 }
@@ -452,6 +482,10 @@ public class PostHogRemoteConfig(
 
                     // mark to notify below
                     remoteConfigHasFetched.set(true)
+                    synchronized(remoteConfigRetryLock) {
+                        remoteConfigLoadedSinceSetup = true
+                        remoteConfigRetryPending = false
+                    }
                     shouldNotifyRemoteConfigLoaded = true
                 } ?: run {
                     runOnFeatureFlagsCallbacks(
@@ -459,6 +493,7 @@ public class PostHogRemoteConfig(
                         onFeatureFlags = onFeatureFlags,
                         errorsLoading = true,
                     )
+                    markRemoteConfigFailed()
                     if (!remoteConfigHasFetched.get()) {
                         notifyRemoteConfigResolved()
                     }
@@ -474,6 +509,7 @@ public class PostHogRemoteConfig(
                     errorsLoading = true,
                 )
                 config.logger.log("Loading remote config failed: $e")
+                markRemoteConfigFailed()
                 if (!remoteConfigHasFetched.get()) {
                     notifyRemoteConfigResolved()
                 }
