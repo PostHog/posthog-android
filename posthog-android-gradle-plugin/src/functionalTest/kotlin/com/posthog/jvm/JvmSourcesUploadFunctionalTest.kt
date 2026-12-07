@@ -162,8 +162,11 @@ internal class JvmSourcesUploadFunctionalTest(
             .withArguments(*arguments, "--configuration-cache", "--stacktrace")
     }
 
-    private fun jarEntry(name: String): String? =
-        ZipFile(File(root, "build/libs/demo-app.jar")).use { jar ->
+    private fun jarEntry(
+        name: String,
+        jarName: String = "demo-app.jar",
+    ): String? =
+        ZipFile(File(root, "build/libs/$jarName")).use { jar ->
             jar.getEntry(name)?.let { entry -> jar.getInputStream(entry).bufferedReader().readText() }
         }
 
@@ -188,6 +191,79 @@ internal class JvmSourcesUploadFunctionalTest(
         assertTrue(second.output.contains("Reusing configuration cache"), second.output)
         assertEquals(TaskOutcome.SUCCESS, second.task(":uploadPostHogJvmSources")?.outcome)
         assertEquals(2, hogLog.readLines().size)
+    }
+
+    /**
+     * Writes a build whose `proguard` task stands in for ProGuard: it copies the jar to an
+     * obfuscated jar and writes a mapping.
+     */
+    private fun setUpObfuscatedProject(version: String) {
+        setUpProject(
+            posthogBlock =
+                """
+                proguardTask = 'proguard'
+                proguardMapping = layout.buildDirectory.file('proguard/mapping.txt')
+                proguardJar = layout.buildDirectory.file('libs/demo-app-obfuscated.jar')
+                """.trimIndent(),
+            version = version,
+        )
+        File(root, "build.gradle").appendText(
+            """
+
+            abstract class FakeProguard extends DefaultTask {
+                @InputFile abstract RegularFileProperty getInJar()
+                @OutputFile abstract RegularFileProperty getOutJar()
+                @OutputFile abstract RegularFileProperty getMapping()
+
+                @TaskAction
+                void obfuscate() {
+                    java.nio.file.Files.copy(inJar.get().asFile.toPath(), outJar.get().asFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    mapping.get().asFile.text = 'com.acme.App -> a.a:\n'
+                }
+            }
+
+            tasks.register('proguard', FakeProguard) {
+                inJar = tasks.named('jar').flatMap { it.archiveFile }
+                outJar = layout.buildDirectory.file('libs/demo-app-obfuscated.jar')
+                mapping = layout.buildDirectory.file('proguard/mapping.txt')
+            }
+            """.trimIndent(),
+        )
+    }
+
+    @Test
+    fun `an obfuscated build uploads the mapping after ProGuard and puts the id into the jar ProGuard wrote`() {
+        setUpObfuscatedProject(version = "1.1.1")
+
+        val tooOld = runner("proguard").build()
+
+        assertTrue(
+            tooOld.output.contains(
+                "hog 1.1.1 is too old to upload JVM sources with a ProGuard mapping. Run `hog upgrade` to get 1.2.0 or newer.",
+            ),
+            tooOld.output,
+        )
+        assertFalse(hogLog.exists())
+
+        setUpObfuscatedProject(version = "1.2.0")
+        val first = runner("proguard").build()
+
+        assertEquals(TaskOutcome.SUCCESS, first.task(":uploadPostHogJvmSources")?.outcome)
+        assertTrue(
+            hogLog.readLines().single().contains(
+                " --kind jvm --mapping ${File(root, "build/proguard/mapping.txt")} --meta-out ",
+            ),
+            hogLog.readText(),
+        )
+        assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties", "demo-app-obfuscated.jar"))
+        assertNull(jarEntry("posthog-meta.properties"))
+
+        val second = runner("proguard").build()
+
+        assertTrue(second.output.contains("Reusing configuration cache"), second.output)
+        // The upload changed the jar ProGuard wrote, so ProGuard runs again, and the upload after it.
+        assertEquals(TaskOutcome.SUCCESS, second.task(":proguard")?.outcome)
+        assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry("posthog-meta.properties", "demo-app-obfuscated.jar"))
     }
 
     @Test

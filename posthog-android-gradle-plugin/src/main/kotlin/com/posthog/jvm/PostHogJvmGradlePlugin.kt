@@ -1,12 +1,14 @@
 package com.posthog.jvm
 
 import com.posthog.android.resolvePostHogDotenvFile
+import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.provider.Provider
 import org.gradle.api.provider.ProviderFactory
 import org.gradle.api.tasks.SourceSet
 import org.gradle.api.tasks.SourceSetContainer
+import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.compile.JavaCompile
 import java.io.File
 
@@ -77,12 +79,18 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
                     )
                     resolvePostHogDotenvFile(project)?.let { postHogDotenvFile.set(it) }
                 }
-            // An extra output of the main source set, not a resource directory: the upload runs
-            // after compileJava, and a build whose compileJava reads processResources, as Spring
-            // Boot's configuration processor setup does, would otherwise have a task cycle. jar,
-            // bootJar, shadowJar, war, the application distribution, test and run all take the
-            // main output.
-            main.output.dir(mapOf("builtBy" to upload), upload.flatMap { it.outputDirectory })
+            project.afterEvaluate {
+                if (extension.proguardTask.isPresent || extension.proguardMapping.isPresent || extension.proguardJar.isPresent) {
+                    runAfterProguard(project, extension, upload)
+                } else {
+                    // An extra output of the main source set, not a resource directory: the upload
+                    // runs after compileJava, and a build whose compileJava reads processResources,
+                    // as Spring Boot's configuration processor setup does, would otherwise have a
+                    // task cycle. jar, bootJar, shadowJar, war, the application distribution, test
+                    // and run all take the main output.
+                    main.output.dir(mapOf("builtBy" to upload), upload.flatMap { it.outputDirectory })
+                }
+            }
             // Only CI builds write the file, and it holds a release id that changes with every
             // commit. Tasks that take the runtime classpath, such as test, would otherwise miss the
             // build cache between those builds and local ones.
@@ -109,6 +117,38 @@ internal abstract class PostHogJvmGradlePlugin : Plugin<Project> {
                 )
             }
         }
+    }
+
+    /**
+     * ProGuard reads the jar that the main output went into and writes a new one, with a mapping
+     * whose content goes into the bundle id. So the upload runs after ProGuard and writes the file
+     * into the new jar, and the main output stays without it: through it the jar would depend on
+     * the upload, and the upload on the jar.
+     */
+    private fun runAfterProguard(
+        project: Project,
+        extension: PostHogJvmPluginExtension,
+        upload: TaskProvider<PostHogUploadJvmSourcesTask>,
+    ) {
+        if (!extension.proguardTask.isPresent || !extension.proguardMapping.isPresent || !extension.proguardJar.isPresent) {
+            throw GradleException(
+                "[PostHog] Set proguardTask, proguardMapping and proguardJar together in the posthog block of " +
+                    "${project.path}: the task that runs ProGuard, the mapping it writes and the jar it writes.",
+            )
+        }
+        val taskName = extension.proguardTask.get()
+        val proguard =
+            try {
+                project.tasks.named(taskName)
+            } catch (e: org.gradle.api.UnknownTaskException) {
+                throw GradleException("[PostHog] proguardTask names $taskName, and ${project.path} has no such task.", e)
+            }
+        upload.configure {
+            dependsOn(proguard)
+            proguardMapping.set(extension.proguardMapping)
+            proguardJar.set(extension.proguardJar)
+        }
+        proguard.configure { finalizedBy(upload) }
     }
 
     // Most CI services set CI. The others are recognized by a variable of their own.

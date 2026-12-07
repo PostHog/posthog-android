@@ -15,7 +15,7 @@ A build of unchanged code reuses the existing upload and sends no source files, 
 
 ### Requirements
 
-- [`hog`](https://github.com/PostHog/posthog/tree/master/hog) 1.1.0 or newer, installed with `npm install --save-dev hog`, `brew install posthog/tap/hog`, `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, or on Windows `irm https://releases.posthog.com/hog/install.ps1 | iex`. In GitHub Actions, the `PostHog/setup-hog` action installs it. The task checks `hog --version` before the upload, and skips the upload with an older hog, or with `posthog-cli`, which can't upload JVM sources. Run `hog upgrade` to update hog.
+- [`hog`](https://github.com/PostHog/posthog/tree/master/hog) 1.1.0 or newer, or 1.2.0 or newer for an [obfuscated build](#obfuscated-builds), installed with `npm install --save-dev hog`, `brew install posthog/tap/hog`, `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, or on Windows `irm https://releases.posthog.com/hog/install.ps1 | iex`. In GitHub Actions, the `PostHog/setup-hog` action installs it. The task checks `hog --version` before the upload, and skips the upload with an older hog, or with `posthog-cli`, which can't upload JVM sources. Run `hog upgrade` to update hog.
 - `posthog-server` with `posthog-meta.properties` support, and no `releaseIdentifier` set in code (an explicit value wins over the file).
 - PostHog credentials with error tracking write access, for the upload. See [Credentials](#credentials).
 - Gradle 8.12 or newer, with the `java` plugin or a plugin that applies it, such as `org.jetbrains.kotlin.jvm` or `org.springframework.boot`.
@@ -50,6 +50,22 @@ The upload task runs after `compileJava`, and every task that takes the `main` o
 The upload includes the `main` source set and the sources that annotation processors such as MapStruct generate. hog walks each folder and keys every file by the package it declares. It leaves out hidden folders, `node_modules`, test source sets and build output folders, skips a file over 1 MiB with a warning, and shows a replacement character for each byte that isn't valid UTF-8. When `compileJava` reads Java sources in another encoding, set with `options.encoding` or the JVM's default when that is unset, the plugin uploads UTF-8 copies, so non-ASCII characters show correctly. Line numbers stay the same, and a file that is valid UTF-8 already is copied as it is.
 
 On Windows, a `hog.exe` runs directly. An npm install puts a `hog.cmd` launcher on `PATH`, which runs through `cmd`, and then the plugin refuses arguments that `cmd` would change, such as a release version with `&` and no space, or a path with `%NAME%` in it, and asks you to install `hog.exe` or point `hogExecutable` at it.
+
+### Obfuscated builds
+
+When ProGuard or R8 obfuscates the jar, name the task that runs it, the mapping it writes and the jar it writes. The upload then runs after that task and uploads the mapping with the sources, so PostHog deobfuscates each frame before it shows its code. ProGuard reads the jar after the upload would normally run, so the plugin writes `posthog-meta.properties` into the jar ProGuard wrote instead of the `main` output.
+
+```kotlin
+posthog {
+    proguardTask = "proguard"
+    proguardMapping = layout.buildDirectory.file("proguard/mapping.txt")
+    proguardJar = layout.buildDirectory.file("libs/app-obfuscated.jar")
+}
+```
+
+Running the ProGuard task runs the upload after it. A task that reads the obfuscated jar, such as one that copies it into a Docker image, must also run after `uploadPostHogJvmSources`, so add `dependsOn("uploadPostHogJvmSources")` to it.
+
+Keep the line numbers with `-keepattributes SourceFile,LineNumberTable`, with or without `-renamesourcefileattribute SourceFile`. Without line numbers, PostHog shows the original names but no code. The SDK's `inAppIncludes` matches the obfuscated class names, so leave it empty, which marks every frame outside the JVM and common frameworks as in-app.
 
 ### Releases
 
@@ -97,6 +113,9 @@ posthog {
 | `releaseVersion` | `posthog.releaseVersion` | the git commit | The version of that release. Set it to `project.version.toString()` if you bump the project version on every release. |
 | `hogExecutable` | `posthog.hogExecutable` | found automatically | Path to `hog`, relative to the project. Without it, or when it is blank, the plugin checks `PATH`, the common install locations, then the root project's `node_modules`. |
 | `additionalSourceDirs` | none, set it in the build script | none | More source directories to upload with the `main` source set. |
+| `proguardTask` | none, set it in the build script | none | The task that runs ProGuard or R8 on the jar. See [Obfuscated builds](#obfuscated-builds). |
+| `proguardMapping` | none, set it in the build script | none | The mapping that task writes. |
+| `proguardJar` | none, set it in the build script | none | The jar that task writes, which gets `posthog-meta.properties`. |
 
 ### What it doesn't cover yet
 

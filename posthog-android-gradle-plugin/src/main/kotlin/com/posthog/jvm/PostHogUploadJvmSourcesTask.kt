@@ -9,6 +9,7 @@ import com.posthog.android.isPostHogCliInstalled
 import com.posthog.android.postHogCliCommandLine
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Internal
@@ -16,7 +17,12 @@ import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
+import java.net.URI
 import java.nio.charset.Charset
+import java.nio.file.FileSystem
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * Uploads the application's sources with `hog error-tracking process --kind jvm`, which writes the
@@ -25,6 +31,9 @@ import java.nio.charset.Charset
  * every archive of the application carries the ids of the sources it was built from and of its
  * release. The PostHog server SDK reads the file at startup, sends the first id on every exception
  * frame, and sends the release id with every exception.
+ *
+ * For a build that ProGuard obfuscates, [proguardMapping] names the mapping. The task then runs
+ * after ProGuard, uploads the mapping with the sources, and writes the file into [proguardJar].
  */
 @DisableCachingByDefault(because = "Uploads should not be cached")
 public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
@@ -87,6 +96,18 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
     @get:Input
     public abstract val packagesApplication: Property<Boolean>
 
+    /**
+     * The mapping ProGuard wrote, for a build that obfuscates its jar. hog uploads it with the
+     * sources. Internal, as [proguardJar] is, so that a missing file reaches the task, which skips
+     * the upload unless it is required.
+     */
+    @get:Internal
+    public abstract val proguardMapping: RegularFileProperty
+
+    /** The jar ProGuard wrote, which gets `posthog-meta.properties` when [proguardMapping] is set. */
+    @get:Internal
+    public abstract val proguardJar: RegularFileProperty
+
     init {
         description = "Uploads the application's sources to PostHog, so exceptions show source code"
         requireUpload.convention(false)
@@ -113,6 +134,13 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         if (metaProperties.exists() && !metaProperties.delete()) {
             error("[PostHog] Could not delete the stale $metaProperties")
         }
+        val mapping = proguardMapping.orNull?.asFile
+        val obfuscatedJar = proguardJar.orNull?.asFile
+        if (mapping != null && obfuscatedJar != null && obfuscatedJar.isFile) {
+            // ProGuard copies the file from its input jar, which can hold one from a build before
+            // the plugin knew about ProGuard.
+            openJar(obfuscatedJar).use { Files.deleteIfExists(it.getPath(POSTHOG_META_PROPERTIES_FILE)) }
+        }
 
         if (skip.get()) {
             logger.lifecycle("[PostHog] Skipping the source upload (posthog.skip is set)")
@@ -128,6 +156,15 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
                 logger.lifecycle("[PostHog] Skipping the source upload: $it. Set posthog.requireUpload to upload anyway.")
                 return
             }
+        }
+
+        if (mapping != null && !mapping.isFile) {
+            skipOrFail("[PostHog] The ProGuard mapping $mapping does not exist. Set proguardMapping to the file printmapping names.")
+            return
+        }
+        if (obfuscatedJar != null && !obfuscatedJar.isFile) {
+            skipOrFail("[PostHog] The jar $obfuscatedJar does not exist. Set proguardJar to the jar ProGuard writes.")
+            return
         }
 
         val configured = postHogExecutable.orNull
@@ -146,7 +183,7 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
 
         try {
             val (versionExitCode, versionOutput) = hogVersion(hog)
-            hogVersionProblem(versionExitCode, versionOutput)?.let {
+            hogVersionProblem(versionExitCode, versionOutput, withMapping = mapping != null)?.let {
                 skipOrFail(it)
                 return
             }
@@ -163,13 +200,27 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
 
         if (!metaProperties.isFile) {
             skipOrFail("[PostHog] hog exited successfully but did not write $metaProperties.")
+            return
+        }
+        if (obfuscatedJar != null) {
+            try {
+                openJar(obfuscatedJar).use {
+                    Files.copy(metaProperties.toPath(), it.getPath(POSTHOG_META_PROPERTIES_FILE), StandardCopyOption.REPLACE_EXISTING)
+                }
+            } catch (e: Exception) {
+                skipOrFail("[PostHog] Could not write $POSTHOG_META_PROPERTIES_FILE into $obfuscatedJar: ${e.message}")
+                return
+            }
+            logger.lifecycle("[PostHog] Wrote $POSTHOG_META_PROPERTIES_FILE into $obfuscatedJar")
         }
     }
 
     override fun getHogArguments(args: MutableList<String>) {
         args.addAll(listOf("error-tracking", "process"))
         uploadRoots.forEach { args.add(it.absolutePath) }
-        args.addAll(listOf("--kind", "jvm", "--meta-out", outputDirectory.get().asFile.absolutePath))
+        args.addAll(listOf("--kind", "jvm"))
+        proguardMapping.orNull?.let { args.addAll(listOf("--mapping", it.asFile.absolutePath)) }
+        args.addAll(listOf("--meta-out", outputDirectory.get().asFile.absolutePath))
         releaseName.orNull?.takeIf { it.isNotBlank() }?.let {
             args.add("--release-name")
             args.add(it)
@@ -255,6 +306,13 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         // The first hog release with `hog error-tracking bundle`.
         internal const val MIN_HOG_VERSION: String = "1.1.0"
 
+        // The first hog release whose `hog error-tracking process` takes --mapping.
+        internal const val MIN_HOG_VERSION_FOR_MAPPING: String = "1.2.0"
+
+        // The zip file system writes the jar again when it closes, and only when an entry changed.
+        private fun openJar(jar: File): FileSystem =
+            FileSystems.newFileSystem(URI.create("jar:${jar.absoluteFile.toURI()}"), emptyMap<String, Any>())
+
         private val POSTHOG_CLI_PROBLEM =
             "[PostHog] posthog-cli can't upload JVM sources. Install hog: $HOG_INSTALL_COMMANDS."
 
@@ -262,12 +320,13 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
 
         /**
          * Why the hog whose `--version` exited with [exitCode] and printed [output] cannot upload JVM
-         * sources, or null when it can. The output holds stderr too, where a launcher such as Node
-         * can warn before hog prints its version.
+         * sources, with a ProGuard mapping when [withMapping] is set, or null when it can. The output
+         * holds stderr too, where a launcher such as Node can warn before hog prints its version.
          */
         internal fun hogVersionProblem(
             exitCode: Int,
             output: List<String>,
+            withMapping: Boolean = false,
         ): String? {
             val version =
                 output.firstOrNull { it.startsWith(PostHogCli.POSTHOG_CLI.executableName) || SEMVER.containsMatchIn(it) }
@@ -278,27 +337,33 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
                 return "[PostHog] Could not run hog: `hog --version` exited with code $exitCode" +
                     (output.firstOrNull()?.let { ": $it" } ?: "") + "."
             }
-            return hogVersionProblem(version ?: output.firstOrNull().orEmpty())
+            return hogVersionProblem(version ?: output.firstOrNull().orEmpty(), withMapping)
         }
 
         /**
-         * Why the hog that printed [version] for `--version` cannot upload JVM sources, or null when
-         * it can. A prerelease suffix is ignored, and a version that doesn't parse counts as too old.
+         * Why the hog that printed [version] for `--version` cannot upload JVM sources, with a
+         * ProGuard mapping when [withMapping] is set, or null when it can. A prerelease suffix is
+         * ignored, and a version that doesn't parse counts as too old.
          */
-        internal fun hogVersionProblem(version: String): String? {
+        internal fun hogVersionProblem(
+            version: String,
+            withMapping: Boolean = false,
+        ): String? {
             if (version.startsWith(PostHogCli.POSTHOG_CLI.executableName)) {
                 return POSTHOG_CLI_PROBLEM
             }
+            val required = if (withMapping) MIN_HOG_VERSION_FOR_MAPPING else MIN_HOG_VERSION
             val found = SEMVER.find(version)?.destructured?.toList()?.map { it.toInt() }
-            val minimum = SEMVER.find(MIN_HOG_VERSION)!!.destructured.toList().map { it.toInt() }
+            val minimum = SEMVER.find(required)!!.destructured.toList().map { it.toInt() }
             val newEnough =
                 found != null &&
                     found.zip(minimum).firstOrNull { (a, b) -> a != b }.let { it == null || it.first > it.second }
             if (newEnough) {
                 return null
             }
-            return "[PostHog] hog ${version.ifEmpty { "(no version)" }} is too old to upload JVM sources. " +
-                "Run `hog upgrade` to get $MIN_HOG_VERSION or newer."
+            return "[PostHog] hog ${version.ifEmpty { "(no version)" }} is too old to upload JVM sources" +
+                (if (withMapping) " with a ProGuard mapping" else "") +
+                ". Run `hog upgrade` to get $required or newer."
         }
 
         private const val CREDENTIALS_HINT =

@@ -1,6 +1,7 @@
 package com.posthog.jvm
 
 import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 
 /**
@@ -12,8 +13,8 @@ import org.gradle.api.provider.Property
  * }
  * ```
  *
- * Each value except [additionalSourceDirs] also reads a Gradle property, for example
- * `-Pposthog.requireUpload=true`, when the build script does not set it.
+ * Each value except [additionalSourceDirs] and the ProGuard values also reads a Gradle property,
+ * for example `-Pposthog.requireUpload=true`, when the build script does not set it.
  */
 public abstract class PostHogJvmPluginExtension {
     /**
@@ -64,4 +65,19 @@ public abstract class PostHogJvmPluginExtension {
      * build script sets it.
      */
     public abstract val additionalSourceDirs: ConfigurableFileCollection
+
+    /**
+     * The name of the task that runs ProGuard or R8 on the application jar, for a build that
+     * obfuscates it. Set it with [proguardMapping] and [proguardJar]. The upload then runs after
+     * that task, uploads the mapping with the sources, so PostHog deobfuscates each frame before it
+     * shows its code, and writes `posthog-meta.properties` into [proguardJar] instead of the
+     * outputs of the `main` source set. Only the build script sets it.
+     */
+    public abstract val proguardTask: Property<String>
+
+    /** The mapping [proguardTask] writes, as its `printmapping` option names it. */
+    public abstract val proguardMapping: RegularFileProperty
+
+    /** The obfuscated jar [proguardTask] writes, as its `outjars` option names it. */
+    public abstract val proguardJar: RegularFileProperty
 }
