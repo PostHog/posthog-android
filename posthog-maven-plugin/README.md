@@ -9,7 +9,7 @@ A build of unchanged code reuses the existing upload and sends no source files, 
 ## Requirements
 
 - [hog](https://github.com/PostHog/posthog/tree/master/hog) 1.1.0 or newer, or 1.2.0 or newer for an [obfuscated build](#obfuscated-builds). Before the upload, the plugin runs `hog --version`, and skips the upload with a warning when it finds posthog-cli or an older hog. Install hog with `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, `brew install posthog/tap/hog` or `npm install -g hog`, or on Windows with `irm https://releases.posthog.com/hog/install.ps1 | iex`. Update an older hog with `hog upgrade`.
-- `posthog-server` with `posthog-meta.properties` support, and no `releaseIdentifier` set in code (an explicit value wins over the file).
+- `posthog-server` 2.30.0 or newer, which reads `posthog-meta.properties`, and no `releaseIdentifier` set in code (an explicit value wins over the file).
 - PostHog credentials with error tracking write access, for the upload. See [Credentials](#credentials).
 
 ## Usage

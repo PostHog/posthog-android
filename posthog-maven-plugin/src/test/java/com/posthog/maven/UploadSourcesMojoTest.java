@@ -994,6 +994,52 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
+    public void utf8CopiesRefuseAStagingFolderBehindALink() throws Exception {
+        assumeUnix();
+        File elsewhere = textFile("../elsewhere/utf8-sources/keep.txt", "keep\n").getParentFile().getParentFile();
+        File target = new File(basedir, "target");
+        assertTrue(target.mkdirs());
+        Files.createSymbolicLink(new File(target, "posthog").toPath(), elsewhere.toPath());
+        File javaDir = sourceRoot("src/main/java");
+        Files.write(new File(javaDir, "App.java").toPath(), "class App {}\n".getBytes(StandardCharsets.UTF_8));
+
+        assertThrows(
+                IOException.class,
+                () ->
+                        Utf8Sources.copy(
+                                Collections.singletonList(javaDir),
+                                StandardCharsets.ISO_8859_1,
+                                new File(target, "posthog/utf8-sources"),
+                                target));
+
+        assertTrue(new File(elsewhere, "utf8-sources/keep.txt").isFile());
+        assertFalse(new File(elsewhere, "utf8-sources/0").exists());
+    }
+
+    @Test
+    public void utf8CopiesKeepAJavaFileTooLargeForHogUnchanged() throws Exception {
+        File javaDir = sourceRoot("src/main/java");
+        byte[] large = new byte[4 * 1024 * 1024 + 1];
+        Arrays.fill(large, (byte) ' ');
+        large[0] = (byte) 0xE9;
+        Files.write(new File(javaDir, "Large.java").toPath(), large);
+        Files.write(new File(javaDir, "Small.java").toPath(), new byte[] {(byte) 0xE9, '\n'});
+
+        File copy =
+                Utf8Sources.copy(
+                                Collections.singletonList(javaDir),
+                                StandardCharsets.ISO_8859_1,
+                                new File(basedir, "target/posthog/utf8-sources"),
+                                new File(basedir, "target"))
+                        .get(0);
+
+        assertArrayEquals(large, Files.readAllBytes(new File(copy, "Large.java").toPath()));
+        assertArrayEquals(
+                "\u00e9\n".getBytes(StandardCharsets.UTF_8),
+                Files.readAllBytes(new File(copy, "Small.java").toPath()));
+    }
+
+    @Test
     public void additionalSourceRootsAddToTheDefaultRoots() throws Exception {
         assumeUnix();
         File java = sourceRoot("src/main/java");

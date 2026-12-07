@@ -37,6 +37,11 @@ final class Utf8Sources {
                     "settings.gradle.kts",
                     "build.sbt",
                     "build.xml");
+    // hog leaves out a Java source that is larger than 1 MiB as UTF-8. No common source encoding
+    // uses more than four bytes for a character, so a file larger than four times that is too large
+    // as UTF-8 too. Such a file is copied unchanged instead of read into memory, and hog then
+    // leaves it out and reports it.
+    private static final long MAX_DECODED_FILE_BYTES = 4L * 1024 * 1024;
 
     private Utf8Sources() {}
 
@@ -54,11 +59,12 @@ final class Utf8Sources {
     static List<File> copy(
             List<File> roots, Charset encoding, File outputDirectory, File buildDirectory)
             throws IOException {
-        deleteRecursively(outputDirectory.toPath());
         // Normalized, because a root such as ${project.basedir}/. would otherwise never equal the
         // build directory inside it, and the walk would copy these copies into themselves.
         Path output = outputDirectory.toPath().toAbsolutePath().normalize();
         Path build = buildDirectory.toPath().toAbsolutePath().normalize();
+        refuseLinksBelow(build, output);
+        deleteRecursively(output);
         List<File> copies = new ArrayList<>();
         for (int index = 0; index < roots.size(); index++) {
             Path root = roots.get(index).toPath().toAbsolutePath().normalize();
@@ -95,7 +101,7 @@ final class Utf8Sources {
 
                             Path target = copyRoot.resolve(root.relativize(file).toString());
                             Files.createDirectories(target.getParent());
-                            if (java) {
+                            if (java && attributes.size() <= MAX_DECODED_FILE_BYTES) {
                                 Files.write(target, decode(Files.readAllBytes(file), encoding));
                             } else {
                                 Files.copy(file, target);
@@ -106,6 +112,23 @@ final class Utf8Sources {
             copies.add(copyRoot.toFile());
         }
         return copies;
+    }
+
+    /**
+     * Fails when a folder between the build directory and the copies is a link. Through a link,
+     * such as {@code target/posthog} that points elsewhere, the cleanup would delete, and the copy
+     * would write, a folder outside the build directory.
+     */
+    private static void refuseLinksBelow(Path build, Path output) throws IOException {
+        if (!output.startsWith(build)) {
+            return;
+        }
+        for (Path path = output; !path.equals(build); path = path.getParent()) {
+            if (Files.isSymbolicLink(path)) {
+                throw new IOException(
+                        path + " is a link, so the copies could end up outside " + build + ".");
+            }
+        }
     }
 
     private static boolean skippedByHog(Path dir) {

@@ -781,13 +781,13 @@ public class UploadSourcesMojo extends AbstractMojo {
             // hog reads the release's git details and posthog.json from this directory.
             builder.directory(project.getBasedir());
         }
-        Map<String, String> environment = builder.environment();
+        Map<String, String> childEnvironment = builder.environment();
         if (dotenvFile != null) {
-            environment.put(Hog.DOTENV_FILE_VARIABLE, dotenvFile.getAbsolutePath());
+            childEnvironment.put(Hog.DOTENV_FILE_VARIABLE, dotenvFile.getAbsolutePath());
         }
-        String path = Hog.launcherPath(executable, environment, home(), isWindows, null);
+        String path = Hog.launcherPath(executable, childEnvironment, home(), isWindows, null);
         if (path != null) {
-            environment.put(Hog.pathKey(environment, isWindows), path);
+            childEnvironment.put(Hog.pathKey(childEnvironment, isWindows), path);
         }
         return builder.start();
     }
