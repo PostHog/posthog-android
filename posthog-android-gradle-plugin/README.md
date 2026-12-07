@@ -63,7 +63,7 @@ posthog {
 }
 ```
 
-Running the ProGuard task runs the upload after it. A task that reads the obfuscated jar, such as one that copies it into a Docker image, must also run after `uploadPostHogJvmSources`, so add `dependsOn("uploadPostHogJvmSources")` to it.
+Running the ProGuard task runs the upload after it. The upload changes the jar ProGuard wrote, so Gradle runs ProGuard again on the next build, also when nothing else changed. A task that reads the obfuscated jar, such as one that copies it into a Docker image, must also run after `uploadPostHogJvmSources`, so add `dependsOn("uploadPostHogJvmSources")` to it.
 
 Keep the line numbers with `-keepattributes SourceFile,LineNumberTable`, with or without `-renamesourcefileattribute SourceFile`. Without line numbers, PostHog shows the original names but no code. The SDK's `inAppIncludes` matches the obfuscated class names, so leave it empty, which marks every frame outside the JVM and common frameworks as in-app.
 
