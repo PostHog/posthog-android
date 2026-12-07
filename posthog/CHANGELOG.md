@@ -1,5 +1,11 @@
 ## Next
 
+## 7.2.7
+
+### Patch Changes
+
+- 20a5ae1: Request the remote config again when the network comes back or the app comes to the foreground after the first request failed, so session replay starts on launches that began offline.
+
 ## 7.2.6
 
 ### Patch Changes
