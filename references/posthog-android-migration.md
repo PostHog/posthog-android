@@ -102,7 +102,8 @@ If you send events through your own reverse proxy, update it before you upgrade:
 - **Pass the headers through unchanged.** Pass `Authorization`, every `PostHog-*` header, `Content-Type`, `Content-Encoding`, and `User-Agent`. `Authorization` holds the project token, sent as `Bearer <token>`. PostHog answers `401` without `Authorization` and `400` without the others, and the events are dropped.
 - **Keep PostHog's credentials.** If your proxy strips other credentials, keep `Authorization` values that start with `Bearer phc_`, `Bearer phs_`, or `Bearer phx_`. Keep the exact `Bearer <key>` of an older key without a prefix too.
 - **Accept request bodies up to 20 MB.** AI requests are often larger than 1 MB, the default limit in nginx and ingress-nginx. A `413` from the proxy makes the SDK halve the batch until it fits. The SDK drops an event that doesn't fit on its own.
-- **Pass PostHog's response body through unchanged.** A 2xx response whose body isn't PostHog's `{"results": {...}}` drops the events instead of retrying them.
+- **Pass the response through unchanged.** Return PostHog's status code, response body, and `Retry-After` header. A 2xx response whose body isn't PostHog's `{"results": {...}}` drops the events instead of retrying them, and the SDK waits as long as `Retry-After` asks, up to 30 seconds, before it resends.
+- **Forward the client IP.** Forward it in `X-Forwarded-For`, or PostHog geolocates every event to your proxy.
 
 PostHog's managed reverse proxy already does this and needs no change.
 
