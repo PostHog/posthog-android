@@ -8,7 +8,7 @@ A build of unchanged code reuses the existing upload and sends no source files, 
 
 ## Requirements
 
-- [hog](https://github.com/PostHog/posthog/tree/master/hog) 1.1.0 or newer. Before the upload, the plugin runs `hog --version`, and skips the upload with a warning when it finds posthog-cli or an older hog. Install hog with `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, `brew install posthog/tap/hog` or `npm install -g hog`, or on Windows with `irm https://releases.posthog.com/hog/install.ps1 | iex`. Update an older hog with `hog upgrade`.
+- [hog](https://github.com/PostHog/posthog/tree/master/hog) 1.1.0 or newer, or 1.2.0 or newer for an [obfuscated build](#obfuscated-builds). Before the upload, the plugin runs `hog --version`, and skips the upload with a warning when it finds posthog-cli or an older hog. Install hog with `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, `brew install posthog/tap/hog` or `npm install -g hog`, or on Windows with `irm https://releases.posthog.com/hog/install.ps1 | iex`. Update an older hog with `hog upgrade`.
 - `posthog-server` with `posthog-meta.properties` support, and no `releaseIdentifier` set in code (an explicit value wins over the file).
 - PostHog credentials with error tracking write access, for the upload. See [Credentials](#credentials).
 
@@ -36,6 +36,32 @@ A build of unchanged code reuses the existing upload and sends no source files, 
 The goal binds to the `process-classes` phase. It runs after compilation, so the upload includes the sources that annotation processors such as MapStruct generate, and `mvn package` uploads before it packages. A command that stops before that phase uploads nothing: run `mvn package jib:build` or `mvn process-classes jib:build`, not `mvn compile jib:build`.
 
 hog reads sources as UTF-8, and shows a replacement character for each byte that isn't valid UTF-8. When `project.build.sourceEncoding` or the compiler's `encoding` names another encoding, the plugin uploads UTF-8 copies of the Java sources from `target/posthog/utf8-sources`, so their non-ASCII characters show. A file that is valid UTF-8 already, such as one from another module, is copied as it is.
+
+### Obfuscated builds
+
+When ProGuard or R8 obfuscates the jar, set `proguardMapping` to the mapping it writes with `-printmapping`. The goal uploads the mapping with the sources, so PostHog deobfuscates each frame before it shows its code. ProGuard rewrites the jar after Maven packages it, so the goal must run after ProGuard. Bind it to the `package` phase, and declare this plugin after the plugin that runs ProGuard. The goal then writes `posthog-meta.properties` into `proguardJar`, the jar ProGuard wrote, instead of the classes directory. A goal bound to an earlier phase fails the build.
+
+```xml
+<plugin>
+  <groupId>com.posthog</groupId>
+  <artifactId>posthog-maven-plugin</artifactId>
+  <version>0.1.0</version>
+  <executions>
+    <execution>
+      <phase>package</phase>
+      <goals>
+        <goal>upload-sources</goal>
+      </goals>
+      <configuration>
+        <!-- proguard-maven-plugin writes the mapping here, and replaces the project's jar unless its outjar is set. -->
+        <proguardMapping>${project.build.directory}/proguard_map.txt</proguardMapping>
+      </configuration>
+    </execution>
+  </executions>
+</plugin>
+```
+
+Keep the line numbers with `-keepattributes SourceFile,LineNumberTable`, with or without `-renamesourcefileattribute SourceFile`. Without line numbers, PostHog shows the original names but no code. The SDK's `inAppIncludes` matches the obfuscated class names, so leave it empty, which marks every frame outside the JVM and common frameworks as in-app.
 
 ### Releases
 
@@ -87,6 +113,8 @@ Set it in the application module, not in a parent POM that library modules share
 | `releaseVersion` | `posthog.releaseVersion` | the git commit | The version of that release. Set it to `${project.version}` if you bump the project version on every release. |
 | `sourceRoots` | none | the project's compile source roots, plus the `<sourceDirs>` of `kotlin-maven-plugin` | The directories to upload. Setting it replaces the default. |
 | `additionalSourceRoots` | none | none | More directories to upload with `sourceRoots`, such as those of other modules. |
+| `proguardMapping` | `posthog.proguardMapping` | none | The ProGuard or R8 mapping of an obfuscated build. See [Obfuscated builds](#obfuscated-builds). |
+| `proguardJar` | `posthog.proguardJar` | `${project.build.directory}/${project.build.finalName}.jar` | The jar ProGuard writes, which gets `posthog-meta.properties` when `proguardMapping` is set. |
 
 hog uploads only `.java` and `.kt` files from these directories. It keys each file by the package it declares, and skips hidden folders, `node_modules`, test source sets such as `src/test`, `build`, `target` and `out` folders next to a build file or `src` folder, and files over 1 MiB.
 

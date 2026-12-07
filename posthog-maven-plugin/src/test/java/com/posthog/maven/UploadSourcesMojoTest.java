@@ -4,10 +4,12 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -20,11 +22,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.apache.maven.model.Build;
 import org.apache.maven.model.Plugin;
 import org.apache.maven.model.PluginExecution;
+import org.apache.maven.plugin.MojoExecution;
 import org.apache.maven.plugin.MojoExecutionException;
+import org.apache.maven.plugin.descriptor.MojoDescriptor;
 import org.apache.maven.project.MavenProject;
 import org.codehaus.plexus.util.xml.Xpp3Dom;
 import org.junit.Assume;
@@ -285,6 +290,53 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
+    public void anObfuscatedBuildUploadsTheMappingAndWritesTheIdIntoTheJar() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.hogExecutable = fakeHog(0, true, Hog.MIN_HOG_VERSION_FOR_MAPPING).getAbsolutePath();
+        mojo.proguardMapping = textFile("target/proguard_map.txt", "com.acme.App -> a.a:\n");
+        mojo.proguardJar = jar("target/app.jar", false);
+        mojo.mojoExecution = execution("package");
+
+        mojo.execute();
+
+        List<String> args = recordedArgs();
+        assertEquals(mojo.proguardMapping.getAbsolutePath(), args.get(args.indexOf("--mapping") + 1));
+        assertEquals(
+                new File(basedir, "target/posthog/meta").getAbsolutePath(),
+                args.get(args.indexOf("--meta-out") + 1));
+        assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry(UploadSourcesMojo.META_PROPERTIES_FILE));
+        assertEquals("obfuscated", jarEntry("a/a.class"));
+        assertFalse(metaProperties().exists());
+    }
+
+    @Test
+    public void aGoalThatRunsBeforeProguardFailsTheBuild() throws Exception {
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.proguardMapping = textFile("target/proguard_map.txt", "from an earlier build\n");
+        mojo.mojoExecution = execution("process-classes");
+
+        MojoExecutionException failure = assertThrows(MojoExecutionException.class, mojo::execute);
+
+        assertTrue(failure.getMessage(), failure.getMessage().contains("<phase>package</phase>"));
+        assertFalse(argsFile.exists());
+    }
+
+    @Test
+    public void aLocalObfuscatedBuildDeletesTheStaleFileFromTheJar() throws Exception {
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.environment = Collections.singletonMap("CI", "false");
+        mojo.proguardMapping = textFile("target/proguard_map.txt", "com.acme.App -> a.a:\n");
+        mojo.proguardJar = jar("target/app.jar", true);
+        mojo.mojoExecution = execution("package");
+
+        mojo.execute();
+
+        assertNull(jarEntry(UploadSourcesMojo.META_PROPERTIES_FILE));
+        assertEquals("obfuscated", jarEntry("a/a.class"));
+    }
+
+    @Test
     public void aRequiredUploadRunsOutsideCi() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
@@ -463,6 +515,11 @@ public class UploadSourcesMojoTest {
             assertNotNull(tooOld, problem);
             assertTrue(problem, problem.contains("Run `hog upgrade` to get " + Hog.MIN_HOG_VERSION));
         }
+
+        assertNull(Hog.versionProblem(Hog.MIN_HOG_VERSION_FOR_MAPPING, true));
+        String withMapping = Hog.versionProblem("1.1.1", true);
+        assertNotNull(withMapping);
+        assertTrue(withMapping, withMapping.contains("get " + Hog.MIN_HOG_VERSION_FOR_MAPPING));
     }
 
     @Test
@@ -718,9 +775,59 @@ public class UploadSourcesMojoTest {
      * the --meta-out directory when asked to, and exits with the given code.
      */
     private File fakeHog(int exitCode, boolean writeMetaProperties) throws IOException {
+        return fakeHog(exitCode, writeMetaProperties, Hog.MIN_HOG_VERSION);
+    }
+
+    private File fakeHog(int exitCode, boolean writeMetaProperties, String version)
+            throws IOException {
         return executable(
-                new File(temp.getRoot(), "fake-hog-" + exitCode + "-" + writeMetaProperties),
-                fakeHogScript(exitCode, writeMetaProperties));
+                new File(temp.getRoot(), "fake-hog-" + exitCode + "-" + writeMetaProperties + "-" + version),
+                fakeHogScript(exitCode, writeMetaProperties, version));
+    }
+
+    private File textFile(String relative, String content) throws IOException {
+        File file = new File(basedir, relative);
+        assertTrue(file.getParentFile().isDirectory() || file.getParentFile().mkdirs());
+        Files.write(file.toPath(), content.getBytes(StandardCharsets.UTF_8));
+        return file;
+    }
+
+    /** A jar as ProGuard writes it, with one class and, when asked, a file an earlier build left. */
+    private File jar(String relative, boolean withStaleMetaProperties) throws IOException {
+        File file = new File(basedir, relative);
+        assertTrue(file.getParentFile().isDirectory() || file.getParentFile().mkdirs());
+        try (JarOutputStream out = new JarOutputStream(new FileOutputStream(file))) {
+            out.putNextEntry(new JarEntry("a/a.class"));
+            out.write("obfuscated".getBytes(StandardCharsets.UTF_8));
+            if (withStaleMetaProperties) {
+                out.putNextEntry(new JarEntry(UploadSourcesMojo.META_PROPERTIES_FILE));
+                out.write("io.posthog.proguard.mapid=stale\n".getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        return file;
+    }
+
+    private String jarEntry(String name) throws IOException {
+        try (JarFile jar = new JarFile(mojo.proguardJar)) {
+            JarEntry entry = jar.getJarEntry(name);
+            if (entry == null) {
+                return null;
+            }
+            byte[] bytes = new byte[(int) entry.getSize()];
+            try (java.io.InputStream in = jar.getInputStream(entry)) {
+                int read = 0;
+                while (read < bytes.length) {
+                    read += in.read(bytes, read, bytes.length - read);
+                }
+            }
+            return new String(bytes, StandardCharsets.UTF_8);
+        }
+    }
+
+    private static MojoExecution execution(String phase) {
+        MojoExecution execution = new MojoExecution(new MojoDescriptor());
+        execution.setLifecyclePhase(phase);
+        return execution;
     }
 
     private String fakeHogScript(int exitCode, boolean writeMetaProperties) {

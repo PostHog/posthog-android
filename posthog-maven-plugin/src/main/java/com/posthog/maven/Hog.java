@@ -23,6 +23,9 @@ final class Hog {
     // The first hog release with `hog error-tracking bundle`.
     static final String MIN_HOG_VERSION = "1.1.0";
 
+    // The first hog release whose `hog error-tracking process` takes --mapping.
+    static final String MIN_HOG_VERSION_FOR_MAPPING = "1.2.0";
+
     private static final Pattern VERSION = Pattern.compile("^(?:hog )?v?(\\d+)\\.(\\d+)\\.(\\d+)");
 
     static final int EXIT_USAGE = 2;
@@ -310,14 +313,25 @@ final class Hog {
      * ignored, and a line that holds no version counts as too old.
      */
     static String versionProblem(String version) {
+        return versionProblem(version, false);
+    }
+
+    /**
+     * As {@link #versionProblem(String)}, and with {@code withMapping}, why that hog can't upload a
+     * ProGuard mapping with the sources.
+     */
+    static String versionProblem(String version, boolean withMapping) {
+        String minimum = withMapping ? MIN_HOG_VERSION_FOR_MAPPING : MIN_HOG_VERSION;
         List<Long> found = versionNumbers(version);
-        if (found != null && compareVersions(found, versionNumbers(MIN_HOG_VERSION)) >= 0) {
+        if (found != null && compareVersions(found, versionNumbers(minimum)) >= 0) {
             return null;
         }
         return "hog "
                 + (version.isEmpty() ? "with no version" : version)
-                + " is too old to upload JVM sources. Run `hog upgrade` to get "
-                + MIN_HOG_VERSION
+                + " is too old to upload JVM sources"
+                + (withMapping ? " with a ProGuard mapping" : "")
+                + ". Run `hog upgrade` to get "
+                + minimum
                 + " or newer.";
     }
 

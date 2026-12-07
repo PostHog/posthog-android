@@ -4,8 +4,14 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.net.URI;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystem;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -19,6 +25,7 @@ import org.apache.maven.execution.ProjectDependencyGraph;
 import org.apache.maven.model.Plugin;
 import org.apache.maven.model.PluginExecution;
 import org.apache.maven.plugin.AbstractMojo;
+import org.apache.maven.plugin.MojoExecution;
 import org.apache.maven.plugin.MojoExecutionException;
 import org.apache.maven.plugins.annotations.LifecyclePhase;
 import org.apache.maven.plugins.annotations.Mojo;
@@ -39,6 +46,10 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
  *
  * <p>Unless {@code requireUpload} is set, only a CI build of an application module uploads, and a
  * problem with the upload never fails the build.
+ *
+ * <p>For a build that ProGuard obfuscates, {@code proguardMapping} names the mapping. The goal then
+ * runs in the {@code package} phase after ProGuard, uploads the mapping with the sources, and writes
+ * the file into {@code proguardJar}, the jar ProGuard wrote.
  */
 @Mojo(name = "upload-sources", defaultPhase = LifecyclePhase.PROCESS_CLASSES, threadSafe = true)
 public class UploadSourcesMojo extends AbstractMojo {
@@ -48,6 +59,16 @@ public class UploadSourcesMojo extends AbstractMojo {
     private static final String GOAL = "upload-sources";
     private static final String KOTLIN_MAVEN_PLUGIN = "org.jetbrains.kotlin:kotlin-maven-plugin";
     private static final String COMPILER_PLUGIN = "org.apache.maven.plugins:maven-compiler-plugin";
+
+    // The phases from the one ProGuard runs in to the last one before install copies the jar.
+    private static final Set<String> PHASES_AFTER_PROGUARD =
+            new LinkedHashSet<>(
+                    Arrays.asList(
+                            "package",
+                            "pre-integration-test",
+                            "integration-test",
+                            "post-integration-test",
+                            "verify"));
 
     private static final String UNIX_INSTALL_HINT =
             " Install hog: curl -fsSL https://releases.posthog.com/hog/install.sh | sh, brew install"
@@ -61,6 +82,9 @@ public class UploadSourcesMojo extends AbstractMojo {
 
     @Parameter(defaultValue = "${session}", readonly = true)
     MavenSession session;
+
+    @Parameter(defaultValue = "${mojoExecution}", readonly = true)
+    MojoExecution mojoExecution;
 
     /** The environment the build runs in. Tests replace it. */
     Map<String, String> environment = System.getenv();
@@ -124,6 +148,26 @@ public class UploadSourcesMojo extends AbstractMojo {
     @Parameter
     List<File> additionalSourceRoots;
 
+    /**
+     * The ProGuard or R8 mapping of an obfuscated build, as {@code -printmapping} writes it, such
+     * as {@code ${project.build.directory}/proguard_map.txt} from proguard-maven-plugin. hog uploads
+     * it with the sources, so PostHog deobfuscates each frame before it shows its code. The goal
+     * then writes {@code posthog-meta.properties} into {@code proguardJar}, so bind it to the
+     * {@code package} phase and declare this plugin after the plugin that runs ProGuard.
+     */
+    @Parameter(property = "posthog.proguardMapping")
+    File proguardMapping;
+
+    /**
+     * The jar ProGuard writes, which gets {@code posthog-meta.properties} when {@code
+     * proguardMapping} is set. Defaults to the project's jar, which proguard-maven-plugin replaces
+     * when its {@code outjar} is not set.
+     */
+    @Parameter(
+            property = "posthog.proguardJar",
+            defaultValue = "${project.build.directory}/${project.build.finalName}.jar")
+    File proguardJar;
+
     @Override
     public void execute() throws MojoExecutionException {
         // A file left by an earlier build would point this build's exceptions at that build's
@@ -140,6 +184,20 @@ public class UploadSourcesMojo extends AbstractMojo {
             getLog().info("Skipping the PostHog source upload: the project has pom packaging");
             return;
         }
+        if (proguardMapping != null) {
+            // Before ProGuard, the mapping is missing or from an earlier build, and ProGuard would
+            // replace the jar the file went into.
+            String phase = mojoExecution == null ? null : mojoExecution.getLifecyclePhase();
+            if (phase != null && !PHASES_AFTER_PROGUARD.contains(phase)) {
+                throw new MojoExecutionException(
+                        "posthog.proguardMapping is set, so the upload-sources goal must run after"
+                                + " ProGuard, and it runs in the "
+                                + phase
+                                + " phase. Add <phase>package</phase> to its execution, and declare"
+                                + " posthog-maven-plugin after the plugin that runs ProGuard.");
+            }
+            deleteMetaPropertiesFromJar();
+        }
         if (!requireUpload) {
             String reason = reasonToSkipOptionalUpload();
             if (reason != null) {
@@ -154,6 +212,21 @@ public class UploadSourcesMojo extends AbstractMojo {
         List<File> roots = existingSourceRoots();
         if (roots.isEmpty()) {
             getLog().info("Skipping the PostHog source upload: none of the source roots exist");
+            return;
+        }
+        if (proguardMapping != null && !proguardMapping.isFile()) {
+            skipOrFail(
+                    "The ProGuard mapping "
+                            + proguardMapping
+                            + " does not exist. Make ProGuard write it with -printmapping, and run"
+                            + " this goal after ProGuard.");
+            return;
+        }
+        if (proguardMapping != null && !proguardJar.isFile()) {
+            skipOrFail(
+                    "The jar "
+                            + proguardJar
+                            + " does not exist. Set posthog.proguardJar to the jar ProGuard writes.");
             return;
         }
 
@@ -240,6 +313,16 @@ public class UploadSourcesMojo extends AbstractMojo {
 
         if (!metaPropertiesFile().isFile()) {
             skipOrFail("hog exited successfully but did not write " + metaPropertiesFile() + ".");
+            return;
+        }
+        if (proguardMapping != null) {
+            try {
+                addMetaPropertiesToJar();
+            } catch (IOException e) {
+                skipOrFail("Could not write " + META_PROPERTIES_FILE + " into " + proguardJar + ".", e);
+                return;
+            }
+            getLog().info("Wrote " + META_PROPERTIES_FILE + " into " + proguardJar);
         }
     }
 
@@ -358,10 +441,15 @@ public class UploadSourcesMojo extends AbstractMojo {
         }
         args.add("--kind");
         args.add("jvm");
+        if (proguardMapping != null) {
+            args.add("--mapping");
+            args.add(proguardMapping.getAbsolutePath());
+        }
         // process-resources has already copied the resources, so the file goes straight into the
-        // classes directory that the jar, war and Spring Boot archive are built from.
+        // classes directory that the jar, war and Spring Boot archive are built from. After
+        // ProGuard, it goes into a directory of its own, and from there into the jar.
         args.add("--meta-out");
-        args.add(classesDirectory().getAbsolutePath());
+        args.add(metaDirectory().getAbsolutePath());
         if (!Hog.isBlank(releaseName)) {
             args.add("--release-name");
             args.add(releaseName);
@@ -520,14 +608,53 @@ public class UploadSourcesMojo extends AbstractMojo {
     }
 
     private void deleteStaleMetaProperties() throws MojoExecutionException {
-        File stale = metaPropertiesFile();
-        if (stale.exists() && !stale.delete()) {
-            throw new MojoExecutionException("Could not delete the stale " + stale);
+        // A build that sets proguardMapping writes the file elsewhere, but one before it may have
+        // written it into the classes directory.
+        for (File stale :
+                Arrays.asList(new File(classesDirectory(), META_PROPERTIES_FILE), metaPropertiesFile())) {
+            if (stale.exists() && !stale.delete()) {
+                throw new MojoExecutionException("Could not delete the stale " + stale);
+            }
         }
     }
 
     private File metaPropertiesFile() {
-        return new File(classesDirectory(), META_PROPERTIES_FILE);
+        return new File(metaDirectory(), META_PROPERTIES_FILE);
+    }
+
+    private File metaDirectory() {
+        return proguardMapping == null
+                ? classesDirectory()
+                : new File(project.getBuild().getDirectory(), "posthog/meta");
+    }
+
+    /**
+     * Deletes the file from the jar, where ProGuard copies it from the classes directory of a build
+     * before this one set {@code proguardMapping}.
+     */
+    private void deleteMetaPropertiesFromJar() throws MojoExecutionException {
+        if (!proguardJar.isFile()) {
+            return;
+        }
+        try (FileSystem jar = openJar()) {
+            Files.deleteIfExists(jar.getPath(META_PROPERTIES_FILE));
+        } catch (IOException e) {
+            throw new MojoExecutionException(
+                    "Could not delete the stale " + META_PROPERTIES_FILE + " from " + proguardJar, e);
+        }
+    }
+
+    private void addMetaPropertiesToJar() throws IOException {
+        try (FileSystem jar = openJar()) {
+            Path entry = jar.getPath(META_PROPERTIES_FILE);
+            Files.copy(metaPropertiesFile().toPath(), entry, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    // The zip file system writes the jar again when it closes, and only when an entry changed.
+    private FileSystem openJar() throws IOException {
+        URI uri = URI.create("jar:" + proguardJar.getAbsoluteFile().toURI());
+        return FileSystems.newFileSystem(uri, Collections.<String, Object>emptyMap());
     }
 
     private File classesDirectory() {
@@ -606,7 +733,7 @@ public class UploadSourcesMojo extends AbstractMojo {
                     + "."
                     + installHint;
         }
-        return Hog.versionProblem(versionLine);
+        return Hog.versionProblem(versionLine, proguardMapping != null);
     }
 
     private int waitFor(Process process, Consumer<String> onLine)
