@@ -135,6 +135,47 @@ internal class PostHogSurveysEventPayloadTest {
     }
 
     @Test
+    fun `partial responses send nothing until a question has an answer`() {
+        val delegate = RecordingSurveyDelegate()
+        val (integration, postHog) = createIntegration(delegate)
+        try {
+            integration.showSurvey(partialResponseSurvey(true))
+            val display = assertNotNull(delegate.shownSurvey)
+            assertNotNull(delegate.onSurveyShown).invoke(display)
+            val afterShown = postHog.captures
+
+            assertNotNull(assertNotNull(delegate.onSurveyResponse).invoke(display, 0, PostHogSurveyResponse.Text(null)))
+            assertEquals(afterShown, postHog.captures)
+
+            assertNotNull(assertNotNull(delegate.onSurveyResponse).invoke(display, 1, PostHogSurveyResponse.Text("Done")))
+            assertEquals(afterShown + 1, postHog.captures)
+            assertEquals("survey sent", postHog.event)
+            assertEquals(true, postHog.properties?.get("\$survey_completed"))
+        } finally {
+            integration.uninstall()
+        }
+    }
+
+    @Test
+    fun `partial responses still send the completed survey when every question is skipped`() {
+        val delegate = RecordingSurveyDelegate()
+        val (integration, postHog) = createIntegration(delegate)
+        try {
+            integration.showSurvey(partialResponseSurvey(true, endAfterFirst = true))
+            val display = assertNotNull(delegate.shownSurvey)
+            assertNotNull(delegate.onSurveyShown).invoke(display)
+            val afterShown = postHog.captures
+
+            assertNotNull(assertNotNull(delegate.onSurveyResponse).invoke(display, 0, PostHogSurveyResponse.Text(null)))
+            assertEquals(afterShown + 1, postHog.captures)
+            assertEquals("survey sent", postHog.event)
+            assertEquals(true, postHog.properties?.get("\$survey_completed"))
+        } finally {
+            integration.uninstall()
+        }
+    }
+
+    @Test
     fun `clearing storage before a restored survey is shown rejects captured answers`() {
         val preferences = PostHogMemoryPreferences()
         val delegate = RecordingSurveyDelegate()

@@ -491,7 +491,7 @@ public class PostHogSurveysIntegration(
                     if (responseContext.resetGeneration != resetGeneration) return@onSurveyResponse null
 
                     // Send completion event if survey is finished
-                    if (shouldSendResponse(originalSurvey, activeSurveyCompleted)) {
+                    if (shouldSendResponse(originalSurvey, activeSurveyCompleted, currentSurveyResponses)) {
                         surveySentEvent(responseContext, currentSurveyResponses.toMap(), nextQuestion.isSurveyCompleted, distinctId)
                     } else {
                         null
@@ -955,7 +955,8 @@ public class PostHogSurveysIntegration(
     private fun shouldSendResponse(
         survey: Survey,
         isCompleted: Boolean,
-    ): Boolean = survey.enablePartialResponses == true || isCompleted
+        responses: Map<String, PostHogSurveyResponse>,
+    ): Boolean = isCompleted || (survey.enablePartialResponses == true && surveyHasResponses(responses))
 
     // Survey Event Methods
 
