@@ -3114,14 +3114,7 @@ public class PostHog private constructor(
             return
         }
         config?.logger?.log("Remote config hasn't loaded since setup, requesting it again.")
-        val generation = featureFlagsGeneration
-        loadRemoteConfigRequest { errorsLoading ->
-            startSessionReplayOnFeatureFlagsLoaded()
-            // A failed retry has no new flags, so don't tell the app's listeners about it.
-            if (!errorsLoading) {
-                notifyFeatureFlagsListeners(errorsLoading = false, generation)
-            }
-        }
+        loadRemoteConfigRequest(internalOnFeatureFlagsLoaded())
     }
 
     @PostHogInternal

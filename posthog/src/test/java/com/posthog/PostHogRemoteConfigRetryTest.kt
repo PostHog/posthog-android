@@ -138,7 +138,7 @@ internal class PostHogRemoteConfigRetryTest {
     }
 
     @Test
-    fun `flags listeners hear about a successful retry but not a failed one`() {
+    fun `flags listeners hear about every retry outcome`() {
         configFails = true
         val sut = setup(PostHogSessionReplayHandlerFake(false))
         remoteConfigExecutor.awaitExecution()
@@ -152,7 +152,7 @@ internal class PostHogRemoteConfigRetryTest {
         sut.reloadRemoteConfigIfNotLoaded()
         remoteConfigExecutor.awaitExecution()
 
-        assertEquals(listOf(true, false), errorsLoading.toList())
+        assertEquals(listOf(true, true, false), errorsLoading.toList())
     }
 
     @Test
