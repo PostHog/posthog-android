@@ -722,8 +722,8 @@ public class PostHogSurveysIntegration(
             return null
         }
 
-        val selectedChoice = response.selectedChoice
-        var responseIndex = question.choices?.indexOf(selectedChoice ?: "") ?: -1
+        val selectedChoice = response.selectedChoice?.takeIf { it.isNotBlank() } ?: return null
+        var responseIndex = question.choices?.indexOf(selectedChoice) ?: -1
 
         // If the response is not found in the choices, it might be an open choice (always last)
         if (responseIndex == -1 && question.hasOpenChoice == true) {
@@ -1033,7 +1033,7 @@ public class PostHogSurveysIntegration(
     ): Map<String, Any> {
         val responsesProperties =
             responses.mapNotNull { (key, response) ->
-                response.toResponseValue()?.let { value ->
+                response.answerValue()?.let { value ->
                     key to value
                 }
             }.toMap()
@@ -1058,7 +1058,15 @@ public class PostHogSurveysIntegration(
     }
 
     private fun surveyHasResponses(responses: Map<String, PostHogSurveyResponse>): Boolean {
-        return responses.values.any { it.toResponseValue() != null }
+        return responses.values.any { it.answerValue() != null }
+    }
+
+    private fun PostHogSurveyResponse.answerValue(): Any? {
+        return when (val value = toResponseValue()) {
+            is String -> value.takeIf { it.isNotBlank() }
+            is List<*> -> value.takeIf { it.isNotEmpty() }
+            else -> value
+        }
     }
 
     /**

@@ -621,6 +621,36 @@ internal class PostHogSurveysEventPayloadTest {
     }
 
     @Test
+    fun `survey dismissed treats blank text and empty choices as unanswered`() {
+        val blankResponses =
+            listOf(
+                PostHogSurveyResponse.Text(""),
+                PostHogSurveyResponse.Text("   "),
+                PostHogSurveyResponse.SingleChoice(""),
+                PostHogSurveyResponse.MultipleChoice(emptyList()),
+            )
+        for (response in blankResponses) {
+            val delegate = RecordingSurveyDelegate()
+            val (integration, postHog) = createIntegration(delegate)
+            val survey = createSurvey(id = "blank-survey", name = "Blank Survey")
+
+            integration.showSurvey(survey)
+
+            val shownSurvey = assertNotNull(delegate.shownSurvey)
+            assertNotNull(delegate.onSurveyShown).invoke(shownSurvey)
+            assertNotNull(delegate.onSurveyResponse).invoke(shownSurvey, 0, response)
+            assertNotNull(delegate.onSurveyClosed).invoke(shownSurvey)
+
+            assertEquals("survey dismissed", postHog.event, "$response")
+            val properties = assertNotNull(postHog.properties)
+            assertEquals(false, properties["\$survey_partially_completed"], "$response")
+            assertNull(properties["\$survey_response"], "$response")
+            assertNull(properties["\$survey_response_question-1"], "$response")
+            integration.uninstall()
+        }
+    }
+
+    @Test
     fun `survey dismissed ignores null rating response`() {
         val delegate = RecordingSurveyDelegate()
         val (integration, postHog) = createIntegration(delegate)

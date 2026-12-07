@@ -21,6 +21,7 @@ internal class PostHogSurveysBranchingTest {
         response: PostHogSurveyResponse = PostHogSurveyResponse.Text("answer"),
         questionType: String = "open",
         currentIndex: Int = 0,
+        hasOpenChoice: Boolean = false,
     ) {
         val delegate = RecordingSurveyDelegate()
         val config =
@@ -39,6 +40,7 @@ internal class PostHogSurveysBranchingTest {
                     "choices" to listOf("Yes", "No", "Maybe"),
                     "scale" to 5,
                     "display" to "number",
+                    "hasOpenChoice" to hasOpenChoice,
                 )
             }
         val survey =
@@ -92,6 +94,23 @@ internal class PostHogSurveysBranchingTest {
         for (choice in listOf("Maybe", "unknown")) {
             assertBranch(branching, PostHogNextSurveyQuestion(1, false), PostHogSurveyResponse.SingleChoice(choice), "single_choice")
         }
+    }
+
+    @Test
+    fun `skipped single choice with an open choice falls back instead of taking the open choice branch`() {
+        val branching = mapOf("type" to "response_based", "responseValues" to mapOf("2" to "end"))
+        for (skipped in listOf(null, "", "  ")) {
+            val response = PostHogSurveyResponse.SingleChoice(skipped)
+            assertBranch(branching, PostHogNextSurveyQuestion(1, false), response, "single_choice", hasOpenChoice = true)
+            assertBranch(branching, PostHogNextSurveyQuestion(2, true), response, "single_choice", currentIndex = 2, hasOpenChoice = true)
+        }
+        assertBranch(
+            branching,
+            PostHogNextSurveyQuestion(2, true),
+            PostHogSurveyResponse.SingleChoice("Something else"),
+            "single_choice",
+            hasOpenChoice = true,
+        )
     }
 
     @Test
