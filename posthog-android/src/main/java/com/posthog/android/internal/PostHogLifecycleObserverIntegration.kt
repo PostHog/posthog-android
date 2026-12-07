@@ -61,6 +61,7 @@ internal class PostHogLifecycleObserverIntegration(
         // which drives the sampling-aware replay restart in the replay integration.
         PostHogSessionManager.touchSession()
         postHog?.startSession()
+        postHog?.reloadRemoteConfigIfNotLoaded()
 
         // A reinstall while the app is in the foreground isn't the app opening.
         if (config.captureApplicationLifecycleEvents && !isReplayingStart) {

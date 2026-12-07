@@ -519,6 +519,7 @@ public class PostHog private constructor(
                 queue.start()
                 logsQueue.start()
                 aiQueue.start()
+                config.networkStatus?.register { reloadRemoteConfigIfNotLoaded() }
 
                 // Force the persisted OPT_OUT to hydrate before this passive push trigger: the
                 // manager reads config.optOut directly, and it is otherwise resolved lazily on
@@ -3108,6 +3109,15 @@ public class PostHog private constructor(
     }
 
     @PostHogInternal
+    override fun reloadRemoteConfigIfNotLoaded() {
+        if (!isEnabled() || remoteConfig?.shouldRetryRemoteConfig() != true) {
+            return
+        }
+        config?.logger?.log("Remote config hasn't loaded since setup, requesting it again.")
+        loadRemoteConfigRequest(internalOnFeatureFlagsLoaded())
+    }
+
+    @PostHogInternal
     override fun unregisterOptionsForWrapper(key: String) {
         if (!isEnabled()) {
             return
@@ -3840,6 +3850,11 @@ public class PostHog private constructor(
         @PostHogInternal
         override fun unregisterOptionsForWrapper(key: String) {
             shared.unregisterOptionsForWrapper(key)
+        }
+
+        @PostHogInternal
+        override fun reloadRemoteConfigIfNotLoaded() {
+            shared.reloadRemoteConfigIfNotLoaded()
         }
 
         override fun isSessionActive(): Boolean {

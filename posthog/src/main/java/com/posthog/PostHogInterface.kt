@@ -732,4 +732,17 @@ public interface PostHogInterface : PostHogCoreInterface {
      */
     @PostHogInternal
     public fun unregisterOptionsForWrapper(key: String) {}
+
+    /**
+     * For the SDK's own integrations only; not for app code.
+     *
+     * Requests the remote config again if the last request failed and none has succeeded since
+     * setup. Called when the network comes back and when the app comes to the foreground, so an app
+     * whose first request failed (for example, started in the background without network) still
+     * gets session replay and the rest of the remote config.
+     *
+     * @suppress
+     */
+    @PostHogInternal
+    public fun reloadRemoteConfigIfNotLoaded() {}
 }

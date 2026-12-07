@@ -202,6 +202,19 @@ internal class PostHogLifecycleObserverIntegrationTest {
     }
 
     @Test
+    fun `onStart requests the remote config again if it hasn't loaded`() {
+        val sut = getSut()
+        val fake = createPostHogFake()
+        sut.install(fake)
+
+        sut.onStart(ProcessLifecycleOwner.get())
+
+        assertEquals(1, fake.remoteConfigReloads)
+
+        sut.uninstall()
+    }
+
+    @Test
     fun `onStop flushes even when captureApplicationLifecycleEvents is disabled`() {
         val config =
             PostHogAndroidConfig(PROJECT_TOKEN).apply {

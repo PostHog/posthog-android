@@ -13,6 +13,7 @@ public class PostHogFake : PostHogInterface, PostHogPushSubscriptionReceiver {
     public var properties: Map<String, Any>? = null
     public var captures: Int = 0
     public var flushes: Int = 0
+    public var remoteConfigReloads: Int = 0
     public var sessionReplayActive: Boolean = false
     public var startSessionReplayCalls: Int = 0
     public var stopSessionReplayCalls: Int = 0
@@ -133,6 +134,11 @@ public class PostHogFake : PostHogInterface, PostHogPushSubscriptionReceiver {
 
     override fun flush() {
         flushes++
+    }
+
+    @PostHogInternal
+    override fun reloadRemoteConfigIfNotLoaded() {
+        remoteConfigReloads++
     }
 
     override fun setPersonProperties(
