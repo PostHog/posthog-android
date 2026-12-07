@@ -323,6 +323,25 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
+    public void aMappingFromAnEarlierBuildFailsARequiredUpload() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.hogExecutable = fakeHog(0, true, Hog.MIN_HOG_VERSION_FOR_MAPPING).getAbsolutePath();
+        mojo.requireUpload = true;
+        mojo.proguardMapping = textFile("target/proguard_map.txt", "com.acme.App -> a.a:\n");
+        mojo.proguardJar = jar("target/app.jar", false);
+        mojo.mojoExecution = execution("package");
+        File compiled = textFile("target/classes/com/acme/App.class", "compiled");
+        assertTrue(mojo.proguardMapping.setLastModified(compiled.lastModified() - 60_000));
+
+        MojoExecutionException failure = assertThrows(MojoExecutionException.class, mojo::execute);
+
+        assertTrue(failure.getMessage(), failure.getMessage().contains("older than the compiled classes"));
+        assertFalse(argsFile.exists());
+        assertNull(jarEntry(UploadSourcesMojo.META_PROPERTIES_FILE));
+    }
+
+    @Test
     public void aLocalObfuscatedBuildDeletesTheStaleFileFromTheJar() throws Exception {
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
         mojo.environment = Collections.singletonMap("CI", "false");

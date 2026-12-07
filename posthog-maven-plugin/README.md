@@ -39,7 +39,7 @@ hog reads sources as UTF-8, and shows a replacement character for each byte that
 
 ### Obfuscated builds
 
-When ProGuard or R8 obfuscates the jar, set `proguardMapping` to the mapping it writes with `-printmapping`. The goal uploads the mapping with the sources, so PostHog deobfuscates each frame before it shows its code. ProGuard rewrites the jar after Maven packages it, so the goal must run after ProGuard. Bind it to the `package` phase, and declare this plugin after the plugin that runs ProGuard. The goal then writes `posthog-meta.properties` into `proguardJar`, the jar ProGuard wrote, instead of the classes directory. A goal bound to an earlier phase fails the build.
+When ProGuard or R8 obfuscates the jar, set `proguardMapping` to the mapping it writes with `-printmapping`. The goal uploads the mapping with the sources, so PostHog deobfuscates each frame before it shows its code. ProGuard rewrites the jar after Maven packages it, so the goal must run after ProGuard. Bind it to the `package` phase, and declare this plugin after the plugin that runs ProGuard. The goal then writes `posthog-meta.properties` into `proguardJar`, the jar ProGuard wrote, instead of the classes directory. A goal bound to an earlier phase fails the build. A mapping older than the compiled classes comes from an earlier build, which means the goal ran before ProGuard, so the goal skips the upload, or fails a required one.
 
 ```xml
 <plugin>

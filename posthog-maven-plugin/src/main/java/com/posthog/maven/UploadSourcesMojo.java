@@ -222,6 +222,18 @@ public class UploadSourcesMojo extends AbstractMojo {
                             + " this goal after ProGuard.");
             return;
         }
+        if (proguardMapping != null
+                && proguardMapping.lastModified() < newestClassFile(classesDirectory())) {
+            // ProGuard writes a new mapping after the compiler, so this one is from an earlier
+            // build. Its id would point this build's exceptions at the wrong names.
+            skipOrFail(
+                    "The ProGuard mapping "
+                            + proguardMapping
+                            + " is older than the compiled classes, so ProGuard hasn't run in this"
+                            + " build yet. Declare posthog-maven-plugin after the plugin that runs"
+                            + " ProGuard, in the same phase.");
+            return;
+        }
         if (proguardMapping != null && !proguardJar.isFile()) {
             skipOrFail(
                     "The jar "
@@ -318,7 +330,7 @@ public class UploadSourcesMojo extends AbstractMojo {
         if (proguardMapping != null) {
             try {
                 addMetaPropertiesToJar();
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 skipOrFail("Could not write " + META_PROPERTIES_FILE + " into " + proguardJar + ".", e);
                 return;
             }
@@ -638,7 +650,7 @@ public class UploadSourcesMojo extends AbstractMojo {
         }
         try (FileSystem jar = openJar()) {
             Files.deleteIfExists(jar.getPath(META_PROPERTIES_FILE));
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             throw new MojoExecutionException(
                     "Could not delete the stale " + META_PROPERTIES_FILE + " from " + proguardJar, e);
         }
@@ -649,6 +661,23 @@ public class UploadSourcesMojo extends AbstractMojo {
             Path entry = jar.getPath(META_PROPERTIES_FILE);
             Files.copy(metaPropertiesFile().toPath(), entry, StandardCopyOption.REPLACE_EXISTING);
         }
+    }
+
+    /** When the newest .class file under {@code directory} was written, or 0 when it has none. */
+    private static long newestClassFile(File directory) {
+        File[] children = directory.listFiles();
+        if (children == null) {
+            return 0;
+        }
+        long newest = 0;
+        for (File child : children) {
+            if (child.isDirectory()) {
+                newest = Math.max(newest, newestClassFile(child));
+            } else if (child.getName().endsWith(".class")) {
+                newest = Math.max(newest, child.lastModified());
+            }
+        }
+        return newest;
     }
 
     // The zip file system writes the jar again when it closes, and only when an entry changed.
