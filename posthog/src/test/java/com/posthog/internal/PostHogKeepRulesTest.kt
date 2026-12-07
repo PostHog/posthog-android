@@ -2,6 +2,7 @@ package com.posthog.internal
 
 import com.posthog.PROJECT_TOKEN
 import com.posthog.PostHogConfig
+import com.posthog.PostHogEvent
 import com.posthog.internal.replay.RRCustomEvent
 import com.posthog.internal.replay.RRDocumentNode
 import com.posthog.internal.replay.RRDomContentLoadedEvent
@@ -30,15 +31,20 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * R8 renames whatever posthog.pro does not keep, so every replay and survey class that Gson
- * reads or writes by reflection must have a rule there, and no rule may name anything else.
+ * R8 renames whatever posthog.pro does not keep, so every class that Gson reads or writes by
+ * reflection, starting from the roots below, must have a rule there, and no rule may name
+ * anything else. A model that no root reaches is not checked, so add new models to the roots.
  */
 internal class PostHogKeepRulesTest {
     private val gson = PostHogSerializer(PostHogConfig(PROJECT_TOKEN)).gson
 
-    // GsonSurveyQuestionAdapter picks these by the question type.
     private val deserializedRoots =
         listOf(
+            PostHogEvent::class.java,
+            PostHogFlagsResponse::class.java,
+            PostHogRemoteConfigResponse::class.java,
+            FeatureFlag::class.java,
+            // GsonSurveyQuestionAdapter picks the question classes by the question type.
             Survey::class.java,
             OpenSurveyQuestion::class.java,
             LinkSurveyQuestion::class.java,
@@ -47,10 +53,12 @@ internal class PostHogKeepRulesTest {
             MultipleSurveyQuestion::class.java,
         )
 
-    // RREvent.data and RRPluginEvent's payload are typed Any, so Gson only sees these classes at
-    // runtime and the test can't find them. Add any new class that goes into data or payload here.
     private val serializedRoots =
         listOf(
+            PostHogBatchEvent::class.java,
+            PostHogPushSubscriptionRequest::class.java,
+            // RREvent.data and RRPluginEvent's payload are typed Any, so Gson only sees these classes at
+            // runtime and the test can't find them. Add any new class that goes into data or payload here.
             RRMetaEvent::class.java,
             RRFullSnapshotEvent::class.java,
             RRIncrementalSnapshotEvent::class.java,
@@ -65,7 +73,8 @@ internal class PostHogKeepRulesTest {
             RRIncrementalMouseInteractionData::class.java,
         )
 
-    private val modelPackages = listOf("com.posthog.surveys.", "com.posthog.internal.replay.")
+    // Gson writes this HashMap subclass with its Map adapter, not by reflection. Its rule is older than this test.
+    private val keptWithoutReflection = setOf(PostHogFlagsRequest::class.java.name)
 
     @Test
     fun `keep rules list exactly the models Gson handles by reflection`() {
@@ -77,7 +86,7 @@ internal class PostHogKeepRulesTest {
             cls: Class<*>,
             instantiated: Boolean,
         ) {
-            if (!visited.add(cls) || modelPackages.none { cls.name.startsWith(it) }) return
+            if (!visited.add(cls) || !cls.name.startsWith("com.posthog.")) return
             val adapter = gson.getAdapter(cls).javaClass.name
             if (cls.isEnum) {
                 if (adapter.contains("EnumTypeAdapter")) enumsWithoutAdapter.add(cls.name)
@@ -98,7 +107,7 @@ internal class PostHogKeepRulesTest {
         serializedRoots.forEach { visit(it, instantiated = false) }
 
         assertTrue(enumsWithoutAdapter.isEmpty(), "Enums Gson reads by constant name: $enumsWithoutAdapter")
-        assertEquals(required, keptClasses())
+        assertEquals(required + keptWithoutReflection, keptClasses())
     }
 
     private fun serialized(modifiers: Int): Boolean = !Modifier.isStatic(modifiers) && !Modifier.isTransient(modifiers)
@@ -115,7 +124,7 @@ internal class PostHogKeepRulesTest {
     private fun keptClasses(): Set<String> {
         val rules =
             javaClass.classLoader.getResource("META-INF/proguard/posthog.pro")!!.readText()
-        return Regex("""^-keep class (\S+) \{""", RegexOption.MULTILINE)
+        return Regex("""^-keep class (com\.posthog\.\S+) \{""", RegexOption.MULTILINE)
             .findAll(rules)
             .map { it.groupValues[1] }
             .toSortedSet()
