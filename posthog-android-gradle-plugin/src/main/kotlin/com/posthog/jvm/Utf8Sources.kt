@@ -34,11 +34,12 @@ internal object Utf8Sources {
         outputDirectory: File,
         buildDirectory: File,
     ): List<File> {
-        outputDirectory.deleteRecursively()
         // Normalized, because a root such as the project directory with /. at the end would
         // otherwise never equal the build directory inside it.
         val output = outputDirectory.toPath().toAbsolutePath().normalize()
         val build = buildDirectory.toPath().toAbsolutePath().normalize()
+        BuildFiles.refuseLinksBelow(build, output)
+        BuildFiles.delete(output)
         return roots.mapIndexed { index, directory ->
             val root = directory.toPath().toAbsolutePath().normalize()
             val files = sourceFiles(root, output, build)
@@ -50,7 +51,7 @@ internal object Utf8Sources {
             files.forEach { file ->
                 val target = copyRoot.resolve(root.relativize(file).toString())
                 Files.createDirectories(target.parent)
-                if (file.isJava()) {
+                if (file.isJava() && Files.size(file) <= MAX_DECODED_FILE_BYTES) {
                     Files.write(target, decode(Files.readAllBytes(file), encoding).toByteArray(Charsets.UTF_8))
                 } else {
                     Files.copy(file, target)
@@ -113,6 +114,12 @@ internal object Utf8Sources {
         }
         return dir.parent?.fileName?.toString() == "src" && (name == "test" || name == "testFixtures" || name.endsWith("Test"))
     }
+
+    // hog leaves out a Java source that is larger than 1 MiB as UTF-8. No common source encoding
+    // uses more than four bytes for a character, so a file larger than four times that is too large
+    // as UTF-8 too. Such a file is copied unchanged instead of read into memory, and hog then
+    // leaves it out and reports it.
+    private const val MAX_DECODED_FILE_BYTES = 4L * 1024 * 1024
 
     private val BUILD_OUTPUT_FOLDERS = setOf("build", "target", "out")
     private val MODULE_MARKERS =

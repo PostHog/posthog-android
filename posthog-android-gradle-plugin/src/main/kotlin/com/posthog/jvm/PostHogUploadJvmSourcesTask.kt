@@ -137,11 +137,19 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
     private var uploadRoots: List<File> = emptyList()
 
     override fun exec() {
-        val metaProperties = outputDirectory.file(POSTHOG_META_PROPERTIES_FILE).get().asFile
-        // A file left by an earlier build would point this build's exceptions at that build's
-        // sources. hog removes it too, but the skips below never start hog.
-        if (metaProperties.exists() && !metaProperties.delete()) {
-            error("[PostHog] Could not delete the stale $metaProperties")
+        val output = outputDirectory.get().asFile
+        val metaProperties = File(output, POSTHOG_META_PROPERTIES_FILE)
+        // The plugin packages this whole directory with the classes, so it holds only what this
+        // task writes. A posthog-meta.properties left by an earlier build would point this build's
+        // exceptions at that build's sources. hog removes it too, but the skips below never start
+        // hog.
+        try {
+            val path = output.toPath().toAbsolutePath().normalize()
+            BuildFiles.refuseLinksBelow(buildDirectory.get().asFile.toPath().toAbsolutePath().normalize(), path)
+            BuildFiles.delete(path)
+            Files.createDirectories(path)
+        } catch (e: IOException) {
+            error("[PostHog] Could not clear $output: ${e.message}")
         }
         val mapping = proguardMapping.orNull?.asFile
         val obfuscatedJar = proguardJar.orNull?.asFile

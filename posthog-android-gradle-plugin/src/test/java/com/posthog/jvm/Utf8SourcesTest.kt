@@ -9,6 +9,7 @@ import java.io.IOException
 import java.nio.file.Files
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -88,6 +89,46 @@ internal class Utf8SourcesTest {
                 it.isFile
             }.map { it.relativeTo(copy).invariantSeparatorsPath }.toList(),
         )
+    }
+
+    @Test
+    fun `keeps a Java file too large for hog unchanged`() {
+        val large = ByteArray(4 * 1024 * 1024 + 1) { ' '.code.toByte() }.apply { this[0] = 0xE9.toByte() }
+        val root = sourceFile("app/src/main/java/Large.java", large).parentFile
+        sourceFile("app/src/main/java/Small.java", byteArrayOf(0xE9.toByte(), '\n'.code.toByte()))
+
+        val copy = copy(root).single()
+
+        assertContentEquals(large, copy.resolve("Large.java").readBytes())
+        assertEquals("\u00e9\n", copy.resolve("Small.java").readText())
+    }
+
+    @Test
+    fun `cleans up the copies without entering a link`() {
+        val outside = sourceFile("outside/keep.txt", "keep\n".toByteArray()).parentFile
+        val root = sourceFile("app/src/main/java/App.java", "class App {}\n".toByteArray()).parentFile
+        val staged = temporaryFolder.root.resolve("out/utf8-sources").apply { mkdirs() }
+        link(staged.resolve("planted"), outside)
+
+        copy(root)
+
+        assertTrue(outside.resolve("keep.txt").isFile)
+        assertFalse(staged.resolve("planted").exists())
+    }
+
+    @Test
+    fun `refuses copies behind a link below the build directory`() {
+        val elsewhere = sourceFile("elsewhere/utf8-sources/keep.txt", "keep\n".toByteArray()).parentFile.parentFile
+        val root = sourceFile("app/src/main/java/App.java", "class App {}\n".toByteArray()).parentFile
+        val build = temporaryFolder.root.resolve("build").apply { mkdirs() }
+        link(build.resolve("tmp"), elsewhere)
+
+        assertFailsWith<IOException> {
+            Utf8Sources.copy(listOf(root), Charsets.ISO_8859_1, build.resolve("tmp/utf8-sources"), build)
+        }
+
+        assertTrue(elsewhere.resolve("utf8-sources/keep.txt").isFile)
+        assertFalse(elsewhere.resolve("utf8-sources/0").exists())
     }
 
     private fun copy(vararg roots: File): List<File> =

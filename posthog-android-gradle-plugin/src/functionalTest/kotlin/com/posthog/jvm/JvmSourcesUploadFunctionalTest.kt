@@ -411,11 +411,14 @@ internal class JvmSourcesUploadFunctionalTest(
         setUpProject()
         runner("jar").build()
         assertTrue(jarEntry("posthog-meta.properties") != null)
+        // A reused workspace can hold another file in the directory that goes into the jar.
+        File(root, "build/generated/posthog/main/com/acme/Planted.class").apply { parentFile.mkdirs() }.writeText("planted")
 
         val local = runner("jar", ci = null).build()
 
         assertTrue(local.output.contains("this is not a CI build"), local.output)
         assertNull(jarEntry("posthog-meta.properties"))
+        assertNull(jarEntry("com/acme/Planted.class"))
         assertEquals(1, hogLog.readLines().size)
 
         runner("jar", ci = "false").build()
