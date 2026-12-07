@@ -16,7 +16,7 @@ A build of unchanged code reuses the existing upload and sends no source files, 
 ### Requirements
 
 - [`hog`](https://github.com/PostHog/posthog/tree/master/hog) 1.1.0 or newer, or 1.2.0 or newer for an [obfuscated build](#obfuscated-builds), installed with `npm install --save-dev hog`, `brew install posthog/tap/hog`, `curl -fsSL https://releases.posthog.com/hog/install.sh | sh`, or on Windows `irm https://releases.posthog.com/hog/install.ps1 | iex`. In GitHub Actions, the `PostHog/setup-hog` action installs it. The task checks `hog --version` before the upload, and skips the upload with an older hog, or with `posthog-cli`, which can't upload JVM sources. Run `hog upgrade` to update hog.
-- `posthog-server` with `posthog-meta.properties` support, and no `releaseIdentifier` set in code (an explicit value wins over the file).
+- `posthog-server` 2.30.0 or newer, which reads `posthog-meta.properties`, and no `releaseIdentifier` set in code (an explicit value wins over the file).
 - PostHog credentials with error tracking write access, for the upload. See [Credentials](#credentials).
 - Gradle 8.12 or newer, with the `java` plugin or a plugin that applies it, such as `org.jetbrains.kotlin.jvm` or `org.springframework.boot`.
 - Gradle running on Java 17 or newer. The application can still compile for an older Java version, for example with a toolchain or `options.release`.
