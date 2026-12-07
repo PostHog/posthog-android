@@ -127,4 +127,159 @@ internal class SurveyBinaryCompatibilityTest {
             ) as Survey
         assertEquals(survey.copy(name = "Mixed name", description = "New description"), copiedWithDefaults)
     }
+
+    private val displayAppearanceLegacyTypes: Array<Class<*>> =
+        arrayOf<Class<*>>(String::class.java) +
+            Array(12) { String::class.java } +
+            arrayOf(
+                java.lang.Double::class.java, Boolean::class.javaPrimitiveType!!, String::class.java, String::class.java,
+                PostHogDisplaySurveyTextContentType::class.java, String::class.java, Boolean::class.javaPrimitiveType!!,
+                String::class.java, String::class.java, PostHogDisplaySurveyTextContentType::class.java, String::class.java,
+            )
+
+    private val surveyAppearanceLegacyTypes: Array<Class<*>> =
+        arrayOf<Class<*>>(SurveyAppearancePosition::class.java) +
+            Array(12) { String::class.java } +
+            arrayOf<Class<*>>(
+                java.lang.Boolean::class.java, java.lang.Boolean::class.java, java.lang.Boolean::class.java,
+                String::class.java, String::class.java, SurveyTextContentType::class.java, String::class.java,
+                String::class.java, String::class.java, java.lang.Boolean::class.java, java.lang.Double::class.java,
+                SurveyAppearanceWidgetType::class.java, String::class.java, String::class.java, String::class.java,
+                java.lang.Boolean::class.java, String::class.java, String::class.java, SurveyTextContentType::class.java,
+                String::class.java,
+            )
+
+    private val translationLegacyTypes: Array<Class<*>> = Array(7) { String::class.java }
+
+    private fun defaultMarker(): Class<*> = Class.forName("kotlin.jvm.internal.DefaultConstructorMarker")
+
+    @Test
+    fun `display appearance legacy constructor and copy remain callable`() {
+        val arguments = arrayOfNulls<Any?>(24)
+        arguments[0] = "Font"
+        arguments[14] = true
+        arguments[19] = false
+        val original =
+            PostHogDisplaySurveyAppearance::class.java.getDeclaredConstructor(*displayAppearanceLegacyTypes)
+                .newInstance(*arguments)
+        assertEquals("Font", original.fontFamily)
+        assertEquals(true, original.displayThankYouMessage)
+        assertEquals(null, original.skipButtonText)
+
+        val withSkip = original.copy(skipButtonText = "Skip")
+        val copy = PostHogDisplaySurveyAppearance::class.java.getDeclaredMethod("copy", *displayAppearanceLegacyTypes)
+        val copied = copy.invoke(withSkip, *arguments) as PostHogDisplaySurveyAppearance
+        assertEquals("Skip", copied.skipButtonText)
+        assertEquals(withSkip, copied)
+
+        val defaultConstructor =
+            PostHogDisplaySurveyAppearance::class.java.getDeclaredConstructor(
+                *displayAppearanceLegacyTypes,
+                Int::class.javaPrimitiveType,
+                defaultMarker(),
+            )
+        val fontOnly =
+            arrayOfNulls<Any?>(24).apply {
+                this[0] = "Font"
+                this[14] = false
+                this[19] = false
+            }
+        val withDefaults = defaultConstructor.newInstance(*fontOnly, ((1 shl 24) - 1) xor 1, null)
+        assertEquals(PostHogDisplaySurveyAppearance(fontFamily = "Font"), withDefaults)
+
+        val defaultCopy =
+            PostHogDisplaySurveyAppearance::class.java.getDeclaredMethod(
+                "copy\$default",
+                PostHogDisplaySurveyAppearance::class.java,
+                *displayAppearanceLegacyTypes,
+                Int::class.javaPrimitiveType,
+                Any::class.java,
+            )
+        val overrides =
+            arrayOfNulls<Any?>(24).apply {
+                this[2] = "#111"
+                this[14] = false
+                this[19] = false
+            }
+        val copiedWithDefaults =
+            defaultCopy.invoke(null, withSkip, *overrides, ((1 shl 24) - 1) xor (1 shl 2), null) as PostHogDisplaySurveyAppearance
+        assertEquals(withSkip.copy(borderColor = "#111"), copiedWithDefaults)
+        assertEquals("Skip", copiedWithDefaults.skipButtonText)
+    }
+
+    @Test
+    fun `survey appearance legacy constructor and copy remain callable`() {
+        val arguments = arrayOfNulls<Any?>(33)
+        arguments[20] = "#000"
+        val original =
+            SurveyAppearance::class.java.getDeclaredConstructor(*surveyAppearanceLegacyTypes).newInstance(*arguments)
+        assertEquals("#000", original.borderColor)
+        assertEquals(null, original.skipButtonText)
+
+        val withSkip = original.copy(skipButtonText = "Skip")
+        val copy = SurveyAppearance::class.java.getDeclaredMethod("copy", *surveyAppearanceLegacyTypes)
+        val copied = copy.invoke(withSkip, *arguments) as SurveyAppearance
+        assertEquals("Skip", copied.skipButtonText)
+        assertEquals(withSkip, copied)
+
+        val defaultConstructor =
+            SurveyAppearance::class.java.getDeclaredConstructor(
+                *surveyAppearanceLegacyTypes,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                defaultMarker(),
+            )
+        val withDefaults = defaultConstructor.newInstance(*arguments, 15 shl 28, 1, null)
+        assertEquals(original, withDefaults)
+
+        val defaultCopy =
+            SurveyAppearance::class.java.getDeclaredMethod(
+                "copy\$default",
+                SurveyAppearance::class.java,
+                *surveyAppearanceLegacyTypes,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Any::class.java,
+            )
+        val overrides = arrayOfNulls<Any?>(33).apply { this[20] = "#111" }
+        val copiedWithDefaults =
+            defaultCopy.invoke(null, withSkip, *overrides, -1 xor (1 shl 20), 1, null) as SurveyAppearance
+        assertEquals(withSkip.copy(borderColor = "#111"), copiedWithDefaults)
+        assertEquals("Skip", copiedWithDefaults.skipButtonText)
+    }
+
+    @Test
+    fun `survey translation legacy constructor and copy remain callable`() {
+        val arguments = arrayOfNulls<Any?>(7)
+        arguments[0] = "Name"
+        val original = SurveyTranslation::class.java.getDeclaredConstructor(*translationLegacyTypes).newInstance(*arguments)
+        assertEquals("Name", original.name)
+        assertEquals(null, original.skipButtonText)
+
+        val withSkip = original.copy(skipButtonText = "Skip")
+        val copy = SurveyTranslation::class.java.getDeclaredMethod("copy", *translationLegacyTypes)
+        val copied = copy.invoke(withSkip, *arguments) as SurveyTranslation
+        assertEquals(withSkip, copied)
+
+        val defaultConstructor =
+            SurveyTranslation::class.java.getDeclaredConstructor(
+                *translationLegacyTypes,
+                Int::class.javaPrimitiveType,
+                defaultMarker(),
+            )
+        assertEquals(original, defaultConstructor.newInstance(*arguments, 0, null))
+
+        val defaultCopy =
+            SurveyTranslation::class.java.getDeclaredMethod(
+                "copy\$default",
+                SurveyTranslation::class.java,
+                *translationLegacyTypes,
+                Int::class.javaPrimitiveType,
+                Any::class.java,
+            )
+        val overrides = arrayOfNulls<Any?>(7).apply { this[1] = "Header" }
+        val copiedWithDefaults = defaultCopy.invoke(null, withSkip, *overrides, 127 xor (1 shl 1), null) as SurveyTranslation
+        assertEquals(withSkip.copy(thankYouMessageHeader = "Header"), copiedWithDefaults)
+        assertEquals("Skip", copiedWithDefaults.skipButtonText)
+    }
 }

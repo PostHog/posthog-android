@@ -135,6 +135,47 @@ internal class PostHogSurveysEventPayloadTest {
     }
 
     @Test
+    fun `partial responses send nothing until a question has an answer`() {
+        val delegate = RecordingSurveyDelegate()
+        val (integration, postHog) = createIntegration(delegate)
+        try {
+            integration.showSurvey(partialResponseSurvey(true))
+            val display = assertNotNull(delegate.shownSurvey)
+            assertNotNull(delegate.onSurveyShown).invoke(display)
+            val afterShown = postHog.captures
+
+            assertNotNull(assertNotNull(delegate.onSurveyResponse).invoke(display, 0, PostHogSurveyResponse.Text(null)))
+            assertEquals(afterShown, postHog.captures)
+
+            assertNotNull(assertNotNull(delegate.onSurveyResponse).invoke(display, 1, PostHogSurveyResponse.Text("Done")))
+            assertEquals(afterShown + 1, postHog.captures)
+            assertEquals("survey sent", postHog.event)
+            assertEquals(true, postHog.properties?.get("\$survey_completed"))
+        } finally {
+            integration.uninstall()
+        }
+    }
+
+    @Test
+    fun `partial responses still send the completed survey when every question is skipped`() {
+        val delegate = RecordingSurveyDelegate()
+        val (integration, postHog) = createIntegration(delegate)
+        try {
+            integration.showSurvey(partialResponseSurvey(true, endAfterFirst = true))
+            val display = assertNotNull(delegate.shownSurvey)
+            assertNotNull(delegate.onSurveyShown).invoke(display)
+            val afterShown = postHog.captures
+
+            assertNotNull(assertNotNull(delegate.onSurveyResponse).invoke(display, 0, PostHogSurveyResponse.Text(null)))
+            assertEquals(afterShown + 1, postHog.captures)
+            assertEquals("survey sent", postHog.event)
+            assertEquals(true, postHog.properties?.get("\$survey_completed"))
+        } finally {
+            integration.uninstall()
+        }
+    }
+
+    @Test
     fun `clearing storage before a restored survey is shown rejects captured answers`() {
         val preferences = PostHogMemoryPreferences()
         val delegate = RecordingSurveyDelegate()
@@ -618,6 +659,36 @@ internal class PostHogSurveysEventPayloadTest {
         assertEquals(true, setProperties?.get("\$survey_dismissed/empty-dismissed-survey"))
         assertNull(properties["\$survey_response_1"])
         assertNull(properties["\$survey_response_question-1"])
+    }
+
+    @Test
+    fun `survey dismissed treats blank text and empty choices as unanswered`() {
+        val blankResponses =
+            listOf(
+                PostHogSurveyResponse.Text(""),
+                PostHogSurveyResponse.Text("   "),
+                PostHogSurveyResponse.SingleChoice(""),
+                PostHogSurveyResponse.MultipleChoice(emptyList()),
+            )
+        for (response in blankResponses) {
+            val delegate = RecordingSurveyDelegate()
+            val (integration, postHog) = createIntegration(delegate)
+            val survey = createSurvey(id = "blank-survey", name = "Blank Survey")
+
+            integration.showSurvey(survey)
+
+            val shownSurvey = assertNotNull(delegate.shownSurvey)
+            assertNotNull(delegate.onSurveyShown).invoke(shownSurvey)
+            assertNotNull(delegate.onSurveyResponse).invoke(shownSurvey, 0, response)
+            assertNotNull(delegate.onSurveyClosed).invoke(shownSurvey)
+
+            assertEquals("survey dismissed", postHog.event, "$response")
+            val properties = assertNotNull(postHog.properties)
+            assertEquals(false, properties["\$survey_partially_completed"], "$response")
+            assertNull(properties["\$survey_response"], "$response")
+            assertNull(properties["\$survey_response_question-1"], "$response")
+            integration.uninstall()
+        }
     }
 
     @Test

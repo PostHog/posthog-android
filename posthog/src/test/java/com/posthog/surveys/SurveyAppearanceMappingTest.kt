@@ -12,6 +12,7 @@ internal class SurveyAppearanceMappingTest {
         introScreenDescription: String? = null,
         introScreenDescriptionContentType: SurveyTextContentType? = null,
         introScreenButtonText: String? = null,
+        skipButtonText: String? = null,
     ): SurveyAppearance =
         SurveyAppearance(
             position = null,
@@ -39,6 +40,7 @@ internal class SurveyAppearanceMappingTest {
             introScreenDescription = introScreenDescription,
             introScreenDescriptionContentType = introScreenDescriptionContentType,
             introScreenButtonText = introScreenButtonText,
+            skipButtonText = skipButtonText,
             borderColor = "#E5E5EA",
             placeholder = null,
             shuffleQuestions = null,
@@ -81,6 +83,18 @@ internal class SurveyAppearanceMappingTest {
         assertEquals("Two quick questions.", display.introScreenDescription)
         assertEquals(PostHogDisplaySurveyTextContentType.HTML, display.introScreenDescriptionContentType)
         assertEquals("Get started", display.introScreenButtonText)
+    }
+
+    @Test
+    fun `skip button text is mapped onto the display appearance`() {
+        val display = PostHogDisplaySurveyAppearance.fromSurveyAppearance(appearance(skipButtonText = "Pass"))
+
+        assertEquals("Pass", display.skipButtonText)
+    }
+
+    @Test
+    fun `missing skip button text maps to null`() {
+        assertNull(PostHogDisplaySurveyAppearance.fromSurveyAppearance(appearance()).skipButtonText)
     }
 
     @Test

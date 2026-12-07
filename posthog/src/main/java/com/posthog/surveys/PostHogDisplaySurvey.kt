@@ -59,7 +59,7 @@ public data class PostHogDisplaySurvey(
          *
          * @param survey The Survey object to convert.
          * @param surveyTranslation Optional resolved survey-level translation. When
-         *   provided, overrides the survey `name` and `thankYouMessage*` fields.
+         *   provided, overrides the survey `name` and the `thankYouMessage*`, `introScreen*` and `skipButtonText` fields.
          * @param questionTranslations Optional per-question translations, indexed
          *   positionally against [Survey.questions]. `null` entries leave the
          *   corresponding question untranslated.
@@ -83,6 +83,8 @@ public data class PostHogDisplaySurvey(
                 appearance =
                     survey.appearance?.let {
                         PostHogDisplaySurveyAppearance.fromSurveyAppearance(it, surveyTranslation)
+                    } ?: surveyTranslation?.skipButtonText?.takeIf { it.isNotBlank() }?.let {
+                        PostHogDisplaySurveyAppearance(skipButtonText = it)
                     },
                 startDate = survey.startDate,
                 endDate = survey.endDate,
