@@ -9,7 +9,6 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.TransitionDrawable
@@ -91,26 +90,25 @@ internal class PostHogReplayMaskingSnapshotsTest {
 
     @Test
     fun `wrapped raster images are masked and wrapped fills are not`() =
-        snapshot("wrapped-images", "Inset and transition bitmaps masked; gradient layer not") {
+        snapshot("wrapped-images", "Inset and transition bitmaps masked; fill-only layer not") {
+            // Unscaled drawing keeps the baseline identical across platforms.
             fun raster() = BitmapDrawable(activity.resources, imageBitmap)
+            image.scaleType = ImageView.ScaleType.CENTER
             image.setImageDrawable(InsetDrawable(raster(), 8))
             val transition = TransitionDrawable(arrayOf(raster(), ColorDrawable(Color.WHITE)))
             val fill =
                 LayerDrawable(
                     arrayOf(
                         ColorDrawable(Color.WHITE),
-                        InsetDrawable(
-                            GradientDrawable(
-                                GradientDrawable.Orientation.LEFT_RIGHT,
-                                intArrayOf(Color.rgb(75, 145, 210), Color.rgb(245, 175, 65)),
-                            ),
-                            8,
-                        ),
+                        InsetDrawable(ColorDrawable(Color.rgb(245, 175, 65)), 8),
                     ),
                 )
             listOf(transition, fill).forEachIndexed { index, drawable ->
                 content.addView(
-                    ImageView(activity).apply { setImageDrawable(drawable) },
+                    ImageView(activity).apply {
+                        scaleType = ImageView.ScaleType.CENTER
+                        setImageDrawable(drawable)
+                    },
                     FrameLayout.LayoutParams(132, 48).apply {
                         leftMargin = 20 + index * 148
                         topMargin = 336
