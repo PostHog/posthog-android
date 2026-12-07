@@ -373,6 +373,28 @@ internal class JvmSourcesUploadFunctionalTest(
     }
 
     @Test
+    fun `the cleanup of the UTF-8 copies never reaches outside the build directory`() {
+        setUpProject()
+        File(root, "build.gradle").appendText("\ntasks.withType(JavaCompile).configureEach { options.encoding = 'ISO-8859-1' }\n")
+        val elsewhere =
+            File(
+                root,
+                "../elsewhere",
+            ).apply { File(this, "utf8-sources/keep.txt").apply { parentFile.mkdirs() }.writeText("keep") }
+        File(root, "build/tmp").mkdirs()
+        try {
+            java.nio.file.Files.createSymbolicLink(File(root, "build/tmp/uploadPostHogJvmSources").toPath(), elsewhere.toPath())
+        } catch (e: Exception) {
+            Assume.assumeNoException(e)
+        }
+
+        val result = runner("jar").build()
+
+        assertTrue(result.output.contains("Could not copy the sources as UTF-8"), result.output)
+        assertTrue(File(elsewhere, "utf8-sources/keep.txt").isFile)
+    }
+
+    @Test
     fun `a run without credentials ships no id, and fails only when the upload is required`() {
         setUpProject(exitCode = 3)
 

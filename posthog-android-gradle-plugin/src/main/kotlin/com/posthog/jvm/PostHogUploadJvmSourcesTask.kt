@@ -7,6 +7,7 @@ import com.posthog.android.PostHogCliExecTask
 import com.posthog.android.ResolvedPostHogCli
 import com.posthog.android.isPostHogCliInstalled
 import com.posthog.android.postHogCliCommandLine
+import org.apache.tools.ant.taskdefs.condition.Os
 import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
@@ -136,6 +137,10 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
 
     private var uploadRoots: List<File> = emptyList()
 
+    // Whether this run wrote UTF-8 copies, so that the cleanup never deletes copies it did not
+    // write.
+    private var madeUtf8Copies = false
+
     override fun exec() {
         val output = outputDirectory.get().asFile
         val metaProperties = File(output, POSTHOG_META_PROPERTIES_FILE)
@@ -222,6 +227,10 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
                 e.message
             }
         versionProblem?.let {
+            skipOrFail(it)
+            return
+        }
+        windowsQuoteProblem(listOf(releaseName.orNull, releaseVersion.orNull), Os.isFamily(Os.FAMILY_WINDOWS))?.let {
             skipOrFail(it)
             return
         }
@@ -352,6 +361,8 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             return roots
         }
         logger.info("[PostHog] Uploading UTF-8 copies of the $encoding Java sources")
+        // Set before the copy, so that copies a failed copy left behind are deleted too.
+        madeUtf8Copies = true
         return Utf8Sources.copy(roots, encoding, utf8CopiesDirectory(), buildDirectory.get().asFile)
     }
 
@@ -360,8 +371,13 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
     // The copies hold the project's sources. A CI job that archives the build directory would
     // otherwise publish them next to the binaries.
     private fun deleteUtf8Copies() {
+        if (!madeUtf8Copies) {
+            return
+        }
         try {
-            BuildFiles.delete(utf8CopiesDirectory().toPath())
+            val path = utf8CopiesDirectory().toPath().toAbsolutePath().normalize()
+            BuildFiles.refuseLinksBelow(buildDirectory.get().asFile.toPath().toAbsolutePath().normalize(), path)
+            BuildFiles.delete(path)
         } catch (e: IOException) {
             logger.warn("[PostHog] Could not delete the UTF-8 copies of the sources: ${e.message}")
         }
@@ -386,6 +402,24 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             "[PostHog] posthog-cli can't upload JVM sources. Install hog: $HOG_INSTALL_COMMANDS."
 
         private val SEMVER = Regex("""^v?(\d+)\.(\d+)\.(\d+)""")
+
+        /**
+         * Why Windows would not pass one of the release [values] to hog unchanged, or null. Java
+         * joins the arguments into one command line and does not escape a double quote inside an
+         * argument, so hog would read such a value as more arguments, such as an extra `--host`.
+         * A Windows path can't hold a double quote, so only these values can.
+         */
+        internal fun windowsQuoteProblem(
+            values: List<String?>,
+            isWindows: Boolean,
+        ): String? {
+            val quoted = values.firstOrNull { it != null && '"' in it } ?: return null
+            return if (isWindows) {
+                "[PostHog] Windows would not pass this value to hog unchanged, because it holds a double quote: $quoted"
+            } else {
+                null
+            }
+        }
 
         /**
          * Why the hog whose `--version` exited with [exitCode] and printed [output] cannot upload JVM
