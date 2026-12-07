@@ -1450,7 +1450,7 @@ Represents a survey that is ready to be displayed to the user. Contains all the 
 ### `PostHogDisplaySurveyAppearance`
 
 ```kotlin
-data class PostHogDisplaySurveyAppearance(val fontFamily: String? = null, val backgroundColor: String? = null, val borderColor: String? = null, val submitButtonColor: String? = null, val submitButtonText: String? = null, val submitButtonTextColor: String? = null, val textColor: String? = null, val descriptionTextColor: String? = null, val ratingButtonColor: String? = null, val ratingButtonActiveColor: String? = null, val inputBackground: String? = null, val inputTextColor: String? = null, val placeholder: String? = null, val surveyPopupDelaySeconds: Double? = null, val displayThankYouMessage: Boolean = false, val thankYouMessageHeader: String? = null, val thankYouMessageDescription: String? = null, val thankYouMessageDescriptionContentType: PostHogDisplaySurveyTextContentType? = null, val thankYouMessageCloseButtonText: String? = null, val displayIntroScreen: Boolean = false, val introScreenHeader: String? = null, val introScreenDescription: String? = null, val introScreenDescriptionContentType: PostHogDisplaySurveyTextContentType? = null, val introScreenButtonText: String? = null)
+data class PostHogDisplaySurveyAppearance(val fontFamily: String? = null, val backgroundColor: String? = null, val borderColor: String? = null, val submitButtonColor: String? = null, val submitButtonText: String? = null, val submitButtonTextColor: String? = null, val textColor: String? = null, val descriptionTextColor: String? = null, val ratingButtonColor: String? = null, val ratingButtonActiveColor: String? = null, val inputBackground: String? = null, val inputTextColor: String? = null, val placeholder: String? = null, val surveyPopupDelaySeconds: Double? = null, val displayThankYouMessage: Boolean = false, val thankYouMessageHeader: String? = null, val thankYouMessageDescription: String? = null, val thankYouMessageDescriptionContentType: PostHogDisplaySurveyTextContentType? = null, val thankYouMessageCloseButtonText: String? = null, val displayIntroScreen: Boolean = false, val introScreenHeader: String? = null, val introScreenDescription: String? = null, val introScreenDescriptionContentType: PostHogDisplaySurveyTextContentType? = null, val introScreenButtonText: String? = null, val skipButtonText: String? = null)
 ```
 
 Represents the appearance configuration for a survey.
@@ -1472,6 +1472,7 @@ Represents the appearance configuration for a survey.
 - `val placeholder: String? = null`: Optional placeholder text for input fields
 - `val ratingButtonActiveColor: String? = null`: Optional color for active/selected rating buttons as web color
 - `val ratingButtonColor: String? = null`: Optional color for rating buttons as web color
+- `val skipButtonText: String? = null`: Optional custom text for the skip button shown on optional questions
 - `val submitButtonColor: String? = null`: Optional background color for the submit button as web color
 - `val submitButtonText: String? = null`: Optional custom text for the submit button
 - `val submitButtonTextColor: String? = null`: Optional text color for the submit button as web color
@@ -2206,7 +2207,7 @@ data class Survey(val id: String, val name: String, val type: SurveyType, val qu
 ### `SurveyAppearance`
 
 ```kotlin
-data class SurveyAppearance(val position: SurveyAppearancePosition?, val fontFamily: String?, val backgroundColor: String?, val submitButtonColor: String?, val submitButtonText: String?, val submitButtonTextColor: String?, val textColor: String?, val descriptionTextColor: String?, val ratingButtonColor: String?, val ratingButtonActiveColor: String?, val ratingButtonHoverColor: String?, val inputBackground: String?, val inputTextColor: String?, val whiteLabel: Boolean?, val autoDisappear: Boolean?, val displayThankYouMessage: Boolean?, val thankYouMessageHeader: String?, val thankYouMessageDescription: String?, val thankYouMessageDescriptionContentType: SurveyTextContentType?, val thankYouMessageCloseButtonText: String?, val borderColor: String, val placeholder: String?, val shuffleQuestions: Boolean?, val surveyPopupDelaySeconds: Double?, val widgetType: SurveyAppearanceWidgetType?, val widgetSelector: String?, val widgetLabel: String?, val widgetColor: String?, val displayIntroScreen: Boolean? = null, val introScreenHeader: String? = null, val introScreenDescription: String? = null, val introScreenDescriptionContentType: SurveyTextContentType? = null, val introScreenButtonText: String? = null)
+data class SurveyAppearance(val position: SurveyAppearancePosition?, val fontFamily: String?, val backgroundColor: String?, val submitButtonColor: String?, val submitButtonText: String?, val submitButtonTextColor: String?, val textColor: String?, val descriptionTextColor: String?, val ratingButtonColor: String?, val ratingButtonActiveColor: String?, val ratingButtonHoverColor: String?, val inputBackground: String?, val inputTextColor: String?, val whiteLabel: Boolean?, val autoDisappear: Boolean?, val displayThankYouMessage: Boolean?, val thankYouMessageHeader: String?, val thankYouMessageDescription: String?, val thankYouMessageDescriptionContentType: SurveyTextContentType?, val thankYouMessageCloseButtonText: String?, val borderColor: String, val placeholder: String?, val shuffleQuestions: Boolean?, val surveyPopupDelaySeconds: Double?, val widgetType: SurveyAppearanceWidgetType?, val widgetSelector: String?, val widgetLabel: String?, val widgetColor: String?, val displayIntroScreen: Boolean? = null, val introScreenHeader: String? = null, val introScreenDescription: String? = null, val introScreenDescriptionContentType: SurveyTextContentType? = null, val introScreenButtonText: String? = null, val skipButtonText: String? = null)
 ```
 
 #### Properties
@@ -2230,6 +2231,7 @@ data class SurveyAppearance(val position: SurveyAppearancePosition?, val fontFam
 - `val ratingButtonColor: String?`
 - `val ratingButtonHoverColor: String?`
 - `val shuffleQuestions: Boolean?`
+- `val skipButtonText: String? = null`
 - `val submitButtonColor: String?`
 - `val submitButtonText: String?`
 - `val submitButtonTextColor: String?`
@@ -2500,7 +2502,7 @@ enum SurveyTextContentType : Enum<SurveyTextContentType>
 ### `SurveyTranslation`
 
 ```kotlin
-data class SurveyTranslation(val name: String? = null, val thankYouMessageHeader: String? = null, val thankYouMessageDescription: String? = null, val thankYouMessageCloseButtonText: String? = null, val introScreenHeader: String? = null, val introScreenDescription: String? = null, val introScreenButtonText: String? = null)
+data class SurveyTranslation(val name: String? = null, val thankYouMessageHeader: String? = null, val thankYouMessageDescription: String? = null, val thankYouMessageCloseButtonText: String? = null, val introScreenHeader: String? = null, val introScreenDescription: String? = null, val introScreenButtonText: String? = null, val skipButtonText: String? = null)
 ```
 
 Localized overrides for a survey, keyed by language code (e.g. "fr", "pt-BR").
@@ -2512,6 +2514,7 @@ The survey-level `description` is intentionally NOT translatable — it is only 
 - `val introScreenButtonText: String? = null`
 - `val introScreenDescription: String? = null`
 - `val introScreenHeader: String? = null`
+- `val skipButtonText: String? = null`
 - `val thankYouMessageCloseButtonText: String? = null`
 - `val thankYouMessageDescription: String? = null`
 - `val thankYouMessageHeader: String? = null`
