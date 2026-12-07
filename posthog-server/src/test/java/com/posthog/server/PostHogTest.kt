@@ -11,6 +11,8 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.spy
 import org.mockito.kotlin.verify
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -435,43 +437,88 @@ internal class PostHogTest {
 
     @Test
     fun `captureException sends the map id and the release id from posthog-meta properties`() {
-        for (withOptions in listOf(false, true)) {
-            val (mapIds, releaseId) = captureWithBuildMeta(releaseIdentifier = null, withOptions = withOptions)
-            assertEquals(listOf("built-map-id"), mapIds, "withOptions=$withOptions")
-            assertEquals("built-release-id", releaseId, "withOptions=$withOptions")
+        // The uncaught handler and most callers pass properties of their own.
+        for (properties in listOf(null, mapOf("source" to "test"))) {
+            for (withOptions in listOf(false, true)) {
+                val (mapIds, props) =
+                    captureWithBuildMeta(releaseIdentifier = null, withOptions = withOptions, properties = properties)
+                val case = "withOptions=$withOptions properties=$properties"
+                assertEquals(listOf("built-map-id"), mapIds, case)
+                assertEquals("built-release-id", props["\$release_id"], case)
+                assertEquals(properties?.get("source"), props["source"], case)
+            }
         }
     }
 
     @Test
     fun `explicit releaseIdentifier wins over posthog-meta properties`() {
-        val (mapIds, releaseId) = captureWithBuildMeta(releaseIdentifier = "release-123")
+        val (mapIds, props) = captureWithBuildMeta(releaseIdentifier = "release-123")
         assertEquals(listOf("release-123"), mapIds)
-        assertNull(releaseId)
+        assertNull(props["\$release_id"])
     }
 
     @Test
     fun `a release id passed with the exception wins over the build's`() {
         for (withOptions in listOf(false, true)) {
-            val (_, releaseId) =
+            val (_, props) =
                 captureWithBuildMeta(
                     releaseIdentifier = null,
                     withOptions = withOptions,
                     properties = mapOf("\$release_id" to "caller-release-id"),
                 )
-            assertEquals("caller-release-id", releaseId, "withOptions=$withOptions")
+            assertEquals("caller-release-id", props["\$release_id"], "withOptions=$withOptions")
+
+            val (_, requestProps) =
+                captureWithBuildMeta(
+                    releaseIdentifier = null,
+                    withOptions = withOptions,
+                    requestProperties = mapOf("\$release_id" to "request-release-id"),
+                )
+            assertEquals("request-release-id", requestProps["\$release_id"], "request context, withOptions=$withOptions")
         }
+    }
+
+    @Test
+    fun `a rejected second setup keeps the build's ids`() {
+        val (mapIds, props) = captureWithBuildMeta(releaseIdentifier = null, setUpAgainWith = "release-123")
+        assertEquals(listOf("built-map-id"), mapIds)
+        assertEquals("built-release-id", props["\$release_id"])
+    }
+
+    @Test
+    fun `setup logs the build's ids and their file once debug logging works`() {
+        val output = capturingStdout { captureWithBuildMeta(releaseIdentifier = null, debug = true) }
+        assertTrue(output.contains("posthog-meta.properties: built-map-id"), output)
+        assertTrue(output.contains("posthog-meta.properties: built-release-id"), output)
+    }
+
+    private fun capturingStdout(block: () -> Unit): String {
+        val original = System.out
+        val buffer = ByteArrayOutputStream()
+        System.setOut(PrintStream(buffer, true))
+        try {
+            block()
+        } finally {
+            System.setOut(original)
+        }
+        return buffer.toString()
     }
 
     /**
      * Captures one exception with a context class loader that serves a posthog-meta.properties
-     * holding a map id and a release id. Returns the distinct map_id values on its frames, and its
-     * `$release_id`. [withOptions] captures through the [PostHogCaptureOptions] overload.
+     * holding a map id and a release id. Returns the distinct map_id values on its frames, and the
+     * event's properties. [withOptions] captures through the [PostHogCaptureOptions] overload,
+     * [requestProperties] inside a request context, and [setUpAgainWith] after a second setup with
+     * that releaseIdentifier.
      */
     private fun captureWithBuildMeta(
         releaseIdentifier: String?,
         withOptions: Boolean = false,
         properties: Map<String, Any>? = null,
-    ): Pair<List<Any?>, Any?> {
+        requestProperties: Map<String, Any>? = null,
+        debug: Boolean = false,
+        setUpAgainWith: String? = null,
+    ): Pair<List<Any?>, Map<String, Any?>> {
         val metaDir = java.nio.file.Files.createTempDirectory("posthog-meta").toFile()
         java.io.File(metaDir, "posthog-meta.properties")
             .writeText("io.posthog.proguard.mapid=built-map-id\nio.posthog.release.id=built-release-id\n")
@@ -487,20 +534,30 @@ internal class PostHogTest {
         val previousLoader = thread.contextClassLoader
         thread.contextClassLoader = metaLoader
         try {
-            val postHog =
-                PostHog.with(
-                    PostHogConfig.builder(TEST_PROJECT_TOKEN)
-                        .host(mockServer.url("/").toString())
-                        .flushAt(1)
-                        .releaseIdentifier(releaseIdentifier)
-                        .build(),
-                )
-            if (withOptions) {
-                val options = PostHogCaptureOptions.builder()
-                properties?.let { options.properties(it) }
-                postHog.captureException(RuntimeException("boom"), "user123", options.build())
+            val config = { id: String? ->
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                    .host(mockServer.url("/").toString())
+                    .flushAt(1)
+                    .debug(debug)
+                    .releaseIdentifier(id)
+                    .build()
+            }
+            val postHog = PostHog.with(config(releaseIdentifier))
+            setUpAgainWith?.let { postHog.setup(config(it)) }
+            val capture = {
+                if (withOptions) {
+                    val options = PostHogCaptureOptions.builder()
+                    properties?.let { options.properties(it) }
+                    postHog.captureException(RuntimeException("boom"), "user123", options.build())
+                } else {
+                    postHog.captureException(RuntimeException("boom"), "user123", properties)
+                }
+            }
+            if (requestProperties != null) {
+                PostHogRequestContext.beginScope(PostHogRequestContextData(properties = requestProperties), fresh = true)
+                    .use { capture() }
             } else {
-                postHog.captureException(RuntimeException("boom"), "user123", properties)
+                capture()
             }
 
             val request = mockServer.takeRequest(5, TimeUnit.SECONDS)
@@ -512,7 +569,7 @@ internal class PostHogTest {
             val stacktrace = (exceptionList.first() as Map<*, *>)["stacktrace"] as Map<*, *>
             val frames = stacktrace["frames"] as List<*>
             assertTrue(frames.isNotEmpty())
-            return frames.map { (it as Map<*, *>)["map_id"] }.distinct() to props["\$release_id"]
+            return frames.map { (it as Map<*, *>)["map_id"] }.distinct() to props
         } finally {
             thread.contextClassLoader = previousLoader
             mockServer.shutdown()

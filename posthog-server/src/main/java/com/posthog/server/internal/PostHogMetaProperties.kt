@@ -2,6 +2,7 @@ package com.posthog.server.internal
 
 import com.posthog.internal.PostHogLogger
 import com.posthog.server.PostHog
+import java.io.StringReader
 import java.net.URL
 import java.util.Properties
 
@@ -19,8 +20,8 @@ internal data class PostHogBuildMeta(
  * Reads the ids that the build wrote into [POSTHOG_META_PROPERTIES_FILE]. Exception frames carry
  * the map id, so PostHog finds the build's symbols (a ProGuard mapping or a source bundle).
  * Exception events carry the release id as `$release_id`, so PostHog reports the release the build
- * belongs to. The posthog-maven-plugin, the `com.posthog.jvm` Gradle plugin, or
- * `posthog-cli jvm upload --meta-out` writes the file into the application's resources.
+ * belongs to. `hog error-tracking process --kind jvm --meta-out` (hog 1.1.0 or newer) writes the
+ * file into the application's resources, also when the PostHog Maven or Gradle plugin runs it.
  *
  * The context class loader comes first because application servers load each application with
  * its own loader, and the SDK's loader may be a shared parent that cannot see the file. Both ids
@@ -30,12 +31,11 @@ internal data class PostHogBuildMeta(
  */
 internal fun loadBuildMetaFromClasspath(
     logger: PostHogLogger,
-    classLoaders: List<ClassLoader?> =
-        listOf(Thread.currentThread().contextClassLoader, PostHog::class.java.classLoader),
+    classLoaders: List<ClassLoader?>? = null,
 ): PostHogBuildMeta? {
     // Keyed by location, because a child loader also lists the files of its parent.
     val found = linkedMapOf<String, PostHogBuildMeta>()
-    for (classLoader in classLoaders.filterNotNull().distinct()) {
+    for (classLoader in (classLoaders ?: defaultClassLoaders(logger)).filterNotNull().distinct()) {
         try {
             for (url in classLoader.getResources(POSTHOG_META_PROPERTIES_FILE)) {
                 val location = url.toString()
@@ -64,9 +64,25 @@ internal fun loadBuildMetaFromClasspath(
                 "apply the PostHog build plugin only in the application module.",
         )
     }
-    meta.mapId?.let { logger.log("releaseIdentifier found in $POSTHOG_META_PROPERTIES_FILE: $it") }
-    meta.releaseId?.let { logger.log("\$release_id found in $POSTHOG_META_PROPERTIES_FILE: $it") }
+    meta.mapId?.let { logger.log("releaseIdentifier found in $location: $it") }
+    meta.releaseId?.let { logger.log("\$release_id found in $location: $it") }
     return meta
+}
+
+/**
+ * The context class loader, then the SDK's own. With a SecurityManager installed, reading the
+ * context class loader needs the getClassLoader permission, so a refusal leaves that loader out
+ * instead of failing setup.
+ */
+private fun defaultClassLoaders(logger: PostHogLogger): List<ClassLoader?> {
+    val contextClassLoader =
+        try {
+            Thread.currentThread().contextClassLoader
+        } catch (e: Throwable) {
+            logger.log("Not reading $POSTHOG_META_PROPERTIES_FILE through the context class loader: $e.")
+            null
+        }
+    return listOf(contextClassLoader, PostHog::class.java.classLoader)
 }
 
 private fun readBuildMeta(
@@ -76,7 +92,10 @@ private fun readBuildMeta(
     try {
         // Without caches, so that reading a file inside a jar does not keep the jar open.
         url.openConnection().apply { useCaches = false }.getInputStream().use { stream ->
-            val properties = Properties().apply { load(stream) }
+            // Properties.load would read a UTF-8 byte order mark, which some Windows editors write,
+            // as part of the first key, and so lose that key's id.
+            val text = stream.readBytes().toString(Charsets.UTF_8).removePrefix("\uFEFF")
+            val properties = Properties().apply { load(StringReader(text)) }
             PostHogBuildMeta(
                 mapId = properties.nonBlank(POSTHOG_MAP_ID_PROPERTY),
                 releaseId = properties.nonBlank(POSTHOG_RELEASE_ID_PROPERTY),

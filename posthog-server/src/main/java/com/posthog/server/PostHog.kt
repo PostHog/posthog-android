@@ -7,6 +7,7 @@ import com.posthog.internal.FeatureFlag
 import com.posthog.internal.PostHogLogger
 import com.posthog.server.internal.EvaluationsHost
 import com.posthog.server.internal.KnownAbsentPropertyKeys
+import com.posthog.server.internal.POSTHOG_META_PROPERTIES_FILE
 import com.posthog.server.internal.PostHogFeatureFlags
 import com.posthog.server.internal.PostHogUncaughtExceptionCapture
 import com.posthog.server.internal.loadBuildMetaFromClasspath
@@ -71,6 +72,10 @@ public class PostHog : PostHogStateless(), PostHogInterface {
                     if (coreConfig.releaseIdentifier.isNullOrEmpty()) {
                         loadBuildMetaFromClasspath(MessageCollector(buildMetaMessages))
                     } else {
+                        buildMetaMessages.add(
+                            "releaseIdentifier is set, so $POSTHOG_META_PROPERTIES_FILE is not read and " +
+                                "exceptions carry no \$release_id from it.",
+                        )
                         null
                     }
                 buildMeta?.mapId?.let { coreConfig.releaseIdentifier = it }
@@ -624,10 +629,13 @@ public class PostHog : PostHogStateless(), PostHogInterface {
     }
 
     // Adds the build's release id as `$release_id`, which PostHog reports as the exception's
-    // release. A `$release_id` the caller passes wins.
+    // release. A `$release_id` the caller passes wins, also one on the request context: the core
+    // applies the request context's properties before these, so an added one would replace it.
     private fun withBuildReleaseId(properties: Map<String, Any>?): Map<String, Any>? {
         val releaseId = buildReleaseId ?: return properties
-        if (properties?.containsKey(RELEASE_ID_PROPERTY) == true) {
+        if (properties?.containsKey(RELEASE_ID_PROPERTY) == true ||
+            PostHogRequestContext.current()?.properties?.containsKey(RELEASE_ID_PROPERTY) == true
+        ) {
             return properties
         }
         return properties.orEmpty() + (RELEASE_ID_PROPERTY to releaseId)

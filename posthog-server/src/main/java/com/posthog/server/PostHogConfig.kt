@@ -205,9 +205,9 @@ public open class PostHogConfig constructor(
      * uploaded for this build: a ProGuard/R8 mapping, or the source bundle that adds source code
      * to the frames. It must match the id the symbols were uploaded under, e.g. via
      * `posthog-cli proguard upload --path "mapping.txt" --map-id "<releaseIdentifier>"`.
-     * When null, the SDK reads `posthog-meta.properties` on the classpath, which the
-     * posthog-maven-plugin, the `com.posthog.jvm` Gradle plugin and
-     * `posthog-cli jvm upload --meta-out` write. It takes the map id from
+     * When null, the SDK reads `posthog-meta.properties` on the classpath, which
+     * `hog error-tracking process --kind jvm --meta-out` (hog 1.1.0 or newer) writes at build time,
+     * also when a PostHog build plugin runs it. It takes the map id from
      * `io.posthog.proguard.mapid`, and sends the release id in `io.posthog.release.id` as
      * `$release_id` on exception events, so PostHog reports the build's release. When set, the SDK
      * reads neither. Defaults to null (no `map_id` attached when that file is absent too).
