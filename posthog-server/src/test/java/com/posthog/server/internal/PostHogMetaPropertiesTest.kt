@@ -89,6 +89,15 @@ internal class PostHogMetaPropertiesTest {
     }
 
     @Test
+    fun `ignores an id longer than 256 characters`() {
+        val loader =
+            loaderWith("io.posthog.proguard.mapid=${"m".repeat(257)}\nio.posthog.release.id=${"r".repeat(256)}\n")
+
+        assertEquals(PostHogBuildMeta(mapId = null, releaseId = "r".repeat(256)), loadBuildMetaFromClasspath(logger, listOf(loader)))
+        assertTrue(logger.messages.any { it.contains("io.posthog.proguard.mapid") && it.contains("257 characters") })
+    }
+
+    @Test
     fun `falls back to the next class loader when the first has no file`() {
         val empty = loaderWith(null)
         val withFile = loaderWith("io.posthog.proguard.mapid=fallback-id\n")

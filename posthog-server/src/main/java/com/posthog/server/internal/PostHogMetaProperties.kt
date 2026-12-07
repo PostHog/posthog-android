@@ -10,6 +10,11 @@ internal const val POSTHOG_META_PROPERTIES_FILE = "posthog-meta.properties"
 internal const val POSTHOG_MAP_ID_PROPERTY = "io.posthog.proguard.mapid"
 internal const val POSTHOG_RELEASE_ID_PROPERTY = "io.posthog.release.id"
 
+// hog writes UUIDs, which have 36 characters. Every stack frame carries the map id, so a long value
+// from a damaged or hand-written file would make each exception event much larger. A shortened id
+// would not match the upload, so a longer value is ignored instead.
+private const val MAX_ID_LENGTH = 256
+
 /** The ids the build wrote into [POSTHOG_META_PROPERTIES_FILE]. Either can be null. */
 internal data class PostHogBuildMeta(
     val mapId: String?,
@@ -97,8 +102,8 @@ private fun readBuildMeta(
             val text = stream.readBytes().toString(Charsets.UTF_8).removePrefix("\uFEFF")
             val properties = Properties().apply { load(StringReader(text)) }
             PostHogBuildMeta(
-                mapId = properties.nonBlank(POSTHOG_MAP_ID_PROPERTY),
-                releaseId = properties.nonBlank(POSTHOG_RELEASE_ID_PROPERTY),
+                mapId = properties.id(POSTHOG_MAP_ID_PROPERTY, url, logger),
+                releaseId = properties.id(POSTHOG_RELEASE_ID_PROPERTY, url, logger),
             ).takeIf { it.mapId != null || it.releaseId != null }
         }
     } catch (e: Throwable) {
@@ -106,4 +111,15 @@ private fun readBuildMeta(
         null
     }
 
-private fun Properties.nonBlank(key: String): String? = getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }
+private fun Properties.id(
+    key: String,
+    url: URL,
+    logger: PostHogLogger,
+): String? {
+    val value = getProperty(key)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (value.length > MAX_ID_LENGTH) {
+        logger.log("Ignoring $key in $url, because it has ${value.length} characters and an id has at most $MAX_ID_LENGTH.")
+        return null
+    }
+    return value
+}
