@@ -198,8 +198,11 @@ public class UploadSourcesMojoTest {
 
         mojo.execute();
 
-        File copy = new File(basedir, "target/posthog/utf8-sources/0");
-        assertEquals(copy.getAbsolutePath(), recordedArgs().get(2));
+        assertEquals(
+                new File(basedir, "target/posthog/utf8-sources/0").getAbsolutePath(),
+                recordedArgs().get(2));
+        assertFalse(new File(basedir, "target/posthog/utf8-sources").exists());
+        File copy = hogSawDir();
         assertEquals(
                 "package com.acme;\n// 5 \u20ac\nclass Price {}\n",
                 new String(
@@ -878,6 +881,11 @@ public class UploadSourcesMojoTest {
         return execution;
     }
 
+    /** A copy of the third argument hog got, when that is a folder: the first source root. */
+    private File hogSawDir() {
+        return new File(temp.getRoot(), "hog-saw");
+    }
+
     private String fakeHogScript(int exitCode, boolean writeMetaProperties) {
         return fakeHogScript(exitCode, writeMetaProperties, Hog.MIN_HOG_VERSION);
     }
@@ -893,6 +901,12 @@ public class UploadSourcesMojoTest {
                         + "printf '%s\\n' \"$HOG_DOTENV_FILE\" > '"
                         + envFile.getAbsolutePath()
                         + "'\n"
+                        // The goal deletes the UTF-8 copies after hog, so keep what hog read.
+                        + "if [ -d \"$3\" ]; then rm -rf '"
+                        + hogSawDir().getAbsolutePath()
+                        + "'; cp -R \"$3\" '"
+                        + hogSawDir().getAbsolutePath()
+                        + "'; fi\n"
                         + "meta=''\n"
                         + "prev=''\n"
                         + "for arg in \"$@\"; do\n"

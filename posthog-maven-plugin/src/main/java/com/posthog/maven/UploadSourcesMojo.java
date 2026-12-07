@@ -285,32 +285,36 @@ public class UploadSourcesMojo extends AbstractMojo {
             return;
         }
 
-        try {
-            roots = utf8Roots(roots);
-        } catch (IOException e) {
-            skipOrFail("Could not copy the sources as UTF-8.", e);
-            return;
-        }
-        List<String> args = hogArguments(roots);
-        cmdProblem = cmdProblem(executable, args, isWindows);
-        if (cmdProblem != null) {
-            skipOrFail(cmdProblem);
-            return;
-        }
-
-        Process process;
-        try {
-            process = start(executable, args, isWindows);
-        } catch (IOException e) {
-            skipOrFail("Could not run hog (" + executable + ")." + installHint, e);
-            return;
-        }
         int exitCode;
         try {
-            exitCode = waitFor(process, line -> getLog().info("[hog] " + line));
-        } catch (IOException e) {
-            skipOrFail("Could not read the hog output.", e);
-            return;
+            try {
+                roots = utf8Roots(roots);
+            } catch (IOException e) {
+                skipOrFail("Could not copy the sources as UTF-8.", e);
+                return;
+            }
+            List<String> args = hogArguments(roots);
+            cmdProblem = cmdProblem(executable, args, isWindows);
+            if (cmdProblem != null) {
+                skipOrFail(cmdProblem);
+                return;
+            }
+
+            Process process;
+            try {
+                process = start(executable, args, isWindows);
+            } catch (IOException e) {
+                skipOrFail("Could not run hog (" + executable + ")." + installHint, e);
+                return;
+            }
+            try {
+                exitCode = waitFor(process, line -> getLog().info("[hog] " + line));
+            } catch (IOException e) {
+                skipOrFail("Could not read the hog output.", e);
+                return;
+            }
+        } finally {
+            deleteUtf8Copies();
         }
         if (exitCode == Hog.EXIT_NEEDS_PERSON) {
             skipOrFail(
@@ -616,8 +620,22 @@ public class UploadSourcesMojo extends AbstractMojo {
             return roots;
         }
         File buildDirectory = new File(project.getBuild().getDirectory());
-        return Utf8Sources.copy(
-                roots, encoding, new File(buildDirectory, "posthog/utf8-sources"), buildDirectory);
+        return Utf8Sources.copy(roots, encoding, utf8CopiesDirectory(buildDirectory), buildDirectory);
+    }
+
+    private static File utf8CopiesDirectory(File buildDirectory) {
+        return new File(buildDirectory, "posthog/utf8-sources");
+    }
+
+    // The copies hold the project's sources. A CI job that archives the target directory would
+    // otherwise publish them next to the binaries.
+    private void deleteUtf8Copies() {
+        File buildDirectory = new File(project.getBuild().getDirectory());
+        try {
+            Utf8Sources.delete(utf8CopiesDirectory(buildDirectory), buildDirectory);
+        } catch (IOException e) {
+            getLog().warn("Could not delete the UTF-8 copies of the sources: " + e.getMessage());
+        }
     }
 
     /**

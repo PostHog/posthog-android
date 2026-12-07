@@ -8,14 +8,14 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
-import java.util.stream.Stream;
 
 /**
  * Copies source roots with UTF-8 text. hog reads every source file as UTF-8 and shows a
@@ -124,11 +124,31 @@ final class Utf8Sources {
             return;
         }
         for (Path path = output; !path.equals(build); path = path.getParent()) {
-            if (Files.isSymbolicLink(path)) {
+            if (isLink(path)) {
                 throw new IOException(
                         path + " is a link, so the copies could end up outside " + build + ".");
             }
         }
+    }
+
+    // On Windows, OpenJDK reports a directory junction as a directory that is also "other", not as
+    // a link, so a walk would enter it. Here a junction counts as a link.
+    private static boolean isLink(Path path) throws IOException {
+        BasicFileAttributes attributes;
+        try {
+            attributes =
+                    Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException e) {
+            return false;
+        }
+        return attributes.isSymbolicLink() || attributes.isOther();
+    }
+
+    /** Deletes the copies that {@link #copy} wrote into {@code outputDirectory}. */
+    static void delete(File outputDirectory, File buildDirectory) throws IOException {
+        Path output = outputDirectory.toPath().toAbsolutePath().normalize();
+        refuseLinksBelow(buildDirectory.toPath().toAbsolutePath().normalize(), output);
+        deleteRecursively(output);
     }
 
     private static boolean skippedByHog(Path dir) {
@@ -163,14 +183,44 @@ final class Utf8Sources {
         }
     }
 
+    /**
+     * Deletes {@code path} and everything under it. The walk deletes a link or a Windows junction
+     * itself and does not enter it.
+     */
     private static void deleteRecursively(Path path) throws IOException {
-        if (!Files.exists(path)) {
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
             return;
         }
-        try (Stream<Path> paths = Files.walk(path)) {
-            for (Path each : (Iterable<Path>) paths.sorted(Comparator.reverseOrder())::iterator) {
-                Files.delete(each);
-            }
-        }
+        Files.walkFileTree(
+                path,
+                new SimpleFileVisitor<Path>() {
+                    @Override
+                    public FileVisitResult preVisitDirectory(
+                            Path dir, BasicFileAttributes attributes) throws IOException {
+                        if (attributes.isOther()) {
+                            // A junction. Deleting it removes only the junction, not its target.
+                            Files.delete(dir);
+                            return FileVisitResult.SKIP_SUBTREE;
+                        }
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attributes)
+                            throws IOException {
+                        Files.delete(file);
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult postVisitDirectory(Path dir, IOException exc)
+                            throws IOException {
+                        if (exc != null) {
+                            throw exc;
+                        }
+                        Files.delete(dir);
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
     }
 }
