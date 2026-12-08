@@ -94,8 +94,9 @@ internal class PostHogReplayQueue internal constructor(
     override fun add(record: PostHogEvent) {
         val maskingGeneration = bufferDelegate?.currentCaptureMaskingGeneration()
         // Read on the add() caller's thread: it is marked there only.
-        val finalizingStopEpoch = bufferDelegate?.finalizingStopEpoch
-        if (isStaleStopBatch(finalizingStopEpoch)) return
+        val markingDelegate = bufferDelegate
+        val finalizingStopEpoch = markingDelegate?.finalizingStopEpoch
+        if (isStaleStopBatch(finalizingStopEpoch, markingDelegate)) return
         if (bufferDelegate?.shouldBufferSnapshot() != true) {
             if (shouldPersist() && !isMaskingStale(record, maskingGeneration)) {
                 innerQueue.add(record)
@@ -106,8 +107,8 @@ internal class PostHogReplayQueue internal constructor(
         bufferDelegate?.willBufferSnapshot()
         executor.executeSafely {
             // Checked again on the executor: a rotation's clear may have run first, and the batch
-            // would then sit in the next session's buffer.
-            if (isStaleStopBatch(finalizingStopEpoch)) return@executeSafely
+            // would then sit in the next session's buffer; an opt-out may have uninstalled replay.
+            if (isStaleStopBatch(finalizingStopEpoch, markingDelegate)) return@executeSafely
             val delegate = bufferDelegate
             if (finalizingStopEpoch != null && delegate != null) {
                 delegate.finalizingStop(finalizingStopEpoch) { addOnExecutor(record, maskingGeneration) }
@@ -117,9 +118,14 @@ internal class PostHogReplayQueue internal constructor(
         }
     }
 
-    // A stop's batch whose buffer was discarded (a session rotation) since it was sent.
-    private fun isStaleStopBatch(finalizingStopEpoch: Long?): Boolean {
-        if (finalizingStopEpoch == null || finalizingStopEpoch == bufferEpoch) return false
+    // A stop's batch whose buffer was discarded (a session rotation), or whose replay was uninstalled
+    // or opted out of, since it was sent. Without its delegate it would skip the minimum-duration hold.
+    private fun isStaleStopBatch(
+        finalizingStopEpoch: Long?,
+        markingDelegate: PostHogReplayBufferDelegate?,
+    ): Boolean {
+        if (finalizingStopEpoch == null) return false
+        if (finalizingStopEpoch == bufferEpoch && bufferDelegate === markingDelegate && !config.optOut) return false
         config.logger.log("Dropped a stopped recording's replay batch: its replay buffer was discarded.")
         return true
     }

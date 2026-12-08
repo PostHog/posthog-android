@@ -1517,6 +1517,31 @@ internal class PostHogReplayIntegrationTest {
     }
 
     @Test
+    fun `a stop's batch held by the replay queue is written nowhere after an opt-out`() {
+        // Records every write, as the upload queue would take it.
+        val persisted = RecordingQueue()
+        withTouchBatching(persisted = persisted, minimumDurationMs = 60_000) { h ->
+            val replayQueue = h.config.replayQueueHolder!!
+            val queueExecutor = ReflectionHelpers.getField<ExecutorService>(replayQueue, "executor")
+            h.touch()
+            // Hold the replay queue's executor, so the stop's batch waits to be routed.
+            val release = CountDownLatch(1)
+            queueExecutor.submit { release.await(10, TimeUnit.SECONDS) }
+            h.sut.stop()
+            h.executor.submit {}.get(10, TimeUnit.SECONDS)
+            // What optOut() does: opt out, stop replay, then uninstall the integrations.
+            h.config.optOut = true
+            h.sut.stop()
+            h.sut.uninstall()
+            release.countDown()
+            awaitReplayExecutors()
+
+            assertEquals(0, replayQueue.bufferDepth)
+            assertTrue(persisted.records.isEmpty())
+        }
+    }
+
+    @Test
     fun `a rotation while a stop's batch passes the minimum duration keeps the new session held`() {
         withTouchBatching(diskQueue = true, minimumDurationMs = 1) { h ->
             val replayQueue = h.config.replayQueueHolder!!
