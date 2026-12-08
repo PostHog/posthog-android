@@ -182,7 +182,7 @@ internal class JvmSourcesUploadFunctionalTest(
             "error-tracking process ${File(root, "src/main/java")} " +
                 "${File(root, "build/generated/sources/annotationProcessor/java/main")} " +
                 "--kind jvm --meta-out ${File(root, "build/generated/posthog/main")} " +
-                "--release-name demo-app -o text",
+                "--release-name=demo-app -o text",
             hogLog.readLines().single(),
         )
 
@@ -291,7 +291,7 @@ internal class JvmSourcesUploadFunctionalTest(
             result.output.contains("${File(root, "shared/src/main/javaa")} in additionalSourceDirs does not exist"),
             result.output,
         )
-        assertTrue(args.endsWith("--release-name billing --release-version 1.4.0 -o text"), args)
+        assertTrue(args.endsWith("--release-name=billing --release-version=1.4.0 -o text"), args)
     }
 
     @Test

@@ -22,11 +22,11 @@ internal class PostHogCliCommandLineTest {
     fun `runs a bare CLI name through the system cmd on Windows`() {
         // cmd resolves hog to hog.exe or the npm hog.cmd shim
         assertEquals(
-            listOf("D:\\Windows\\System32\\cmd.exe", "/c", "hog") + args,
+            listOf("D:\\Windows\\System32\\cmd.exe", "/d", "/v:off", "/c", "hog") + args,
             postHogCliCommandLine("hog", args, isWindows = true, systemRoot = "D:\\Windows"),
         )
         assertEquals(
-            listOf("C:\\Windows\\System32\\cmd.exe", "/c", "hog") + args,
+            listOf("C:\\Windows\\System32\\cmd.exe", "/d", "/v:off", "/c", "hog") + args,
             postHogCliCommandLine("hog", args, isWindows = true, systemRoot = null),
         )
     }
@@ -52,7 +52,7 @@ internal class PostHogCliCommandLineTest {
         }
         assertNull(cmdProblem("hog", listOf("C:\\My Projects\\app (1)\\src", "1.2.3+build.4", "1.0(5)"), isWindows = true))
         // ProcessBuilder quotes a value with a space, and cmd passes operators inside quotes on as
-        // they are. It expands !NAME! only with delayed expansion, which is off by default.
+        // they are. It expands !NAME! only with delayed expansion, which /v:off keeps off.
         assertNull(
             cmdProblem("hog", listOf("C:\\Users\\Jane\\OneDrive - Smith & Co\\app", "v1!", "100%"), isWindows = true),
         )
@@ -83,7 +83,7 @@ internal class PostHogCliCommandLineTest {
             postHogCliCommandLine(spaced, spacedArgs, isWindows = true)
         }
         assertEquals(
-            listOf("C:\\Windows\\System32\\cmd.exe", "/c", spaced) + args,
+            listOf("C:\\Windows\\System32\\cmd.exe", "/d", "/v:off", "/c", spaced) + args,
             postHogCliCommandLine(spaced, args, isWindows = true, systemRoot = "C:\\Windows"),
         )
         assertNull(cmdProblem(spaced, spacedArgs, isWindows = false))

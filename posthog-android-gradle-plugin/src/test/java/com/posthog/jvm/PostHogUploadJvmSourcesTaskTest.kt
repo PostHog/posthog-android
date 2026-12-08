@@ -6,6 +6,10 @@ import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -52,6 +56,28 @@ internal class PostHogUploadJvmSourcesTaskTest {
             PostHogUploadJvmSourcesTask.runHogVersion(listOf(hog.path, "--version"), temp.root, environment(), timeoutMillis = 10_000),
         )
     }
+
+    @Test
+    fun `opens the jar at a path with an exclamation mark, not the archive before it`() {
+        val libs = temp.newFolder("libs")
+        val outer = jar(libs.resolve("lib.jar"))
+        val inner = jar(libs.resolve("lib.jar!").apply { mkdirs() }.resolve("app.jar"))
+
+        PostHogUploadJvmSourcesTask.openJar(inner).use { Files.write(it.getPath("added.txt"), byteArrayOf(1)) }
+
+        assertEquals(listOf("a.class", "added.txt"), entries(inner))
+        assertEquals(listOf("a.class"), entries(outer))
+    }
+
+    private fun jar(file: File): File {
+        ZipOutputStream(file.outputStream()).use {
+            it.putNextEntry(ZipEntry("a.class"))
+            it.write(byteArrayOf(0))
+        }
+        return file
+    }
+
+    private fun entries(jar: File): List<String> = ZipFile(jar).use { zip -> zip.entries().toList().map { it.name }.sorted() }
 
     private fun fakeHog(script: String): File {
         assumeFalse("The fake hog is a shell script", Os.isFamily(Os.FAMILY_WINDOWS))

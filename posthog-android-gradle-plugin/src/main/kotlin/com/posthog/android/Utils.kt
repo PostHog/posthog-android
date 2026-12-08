@@ -437,8 +437,8 @@ internal fun runsThroughCmd(
 // operators literally inside quotes. Outside quotes it runs them.
 private const val CMD_OPERATORS = "&|<>^"
 
-// cmd expands %NAME% inside quotes too. It leaves !NAME! alone, because delayed expansion is off
-// unless cmd starts with /v:on.
+// cmd expands %NAME% inside quotes too. It leaves !NAME! alone, because postHogCliCommandLine
+// starts cmd with /v:off, which keeps delayed expansion off also where the registry turns it on.
 private val CMD_VARIABLE = Regex("%[^%]+%")
 
 // With a space, ProcessBuilder quotes the path, and `cmd /c` keeps those quotes only when no

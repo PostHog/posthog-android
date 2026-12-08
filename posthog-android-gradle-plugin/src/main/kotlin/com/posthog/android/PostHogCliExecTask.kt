@@ -201,7 +201,9 @@ internal fun postHogCliCommandLine(
         // Windows looks for a bare cmd in the working directory of the build before System32, so
         // a cmd.exe in the checkout would run instead.
         val cmd = "${(systemRoot ?: "C:\\Windows").trimEnd('\\')}\\System32\\cmd.exe"
-        return listOf(cmd, "/c", executable) + args
+        // /d skips the AutoRun commands in the registry. /v:off keeps !NAME! in the values as it
+        // is, also where the registry turns delayed expansion on.
+        return listOf(cmd, "/d", "/v:off", "/c", executable) + args
     }
     return listOf(executable) + args
 }

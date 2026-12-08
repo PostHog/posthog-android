@@ -20,7 +20,6 @@ import org.gradle.api.tasks.OutputDirectory
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
 import java.io.IOException
-import java.net.URI
 import java.nio.charset.Charset
 import java.nio.file.FileSystem
 import java.nio.file.FileSystems
@@ -281,14 +280,9 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         args.addAll(listOf("--kind", "jvm"))
         proguardMapping.orNull?.let { args.addAll(listOf("--mapping", it.asFile.absolutePath)) }
         args.addAll(listOf("--meta-out", outputDirectory.get().asFile.absolutePath))
-        releaseName.orNull?.takeIf { it.isNotBlank() }?.let {
-            args.add("--release-name")
-            args.add(it)
-        }
-        releaseVersion.orNull?.takeIf { it.isNotBlank() }?.let {
-            args.add("--release-version")
-            args.add(it)
-        }
+        // One token each, so hog never reads a value such as --host=... as an option of its own.
+        releaseName.orNull?.takeIf { it.isNotBlank() }?.let { args.add("--release-name=$it") }
+        releaseVersion.orNull?.takeIf { it.isNotBlank() }?.let { args.add("--release-version=$it") }
     }
 
     override fun getArguments(args: MutableList<String>): Unit = error("[PostHog] Only hog uploads JVM sources")
@@ -382,8 +376,9 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         internal const val MIN_HOG_VERSION_FOR_MAPPING: String = "1.2.0"
 
         // The zip file system writes the jar again when it closes, and only when an entry changed.
-        private fun openJar(jar: File): FileSystem =
-            FileSystems.newFileSystem(URI.create("jar:${jar.absoluteFile.toURI()}"), emptyMap<String, Any>())
+        // A jar: URI would end the archive path at the first "!/", so a path such as
+        // lib.jar!/app.jar would open lib.jar. The Path overload opens the file itself.
+        internal fun openJar(jar: File): FileSystem = FileSystems.newFileSystem(jar.toPath(), null as ClassLoader?)
 
         private val POSTHOG_CLI_PROBLEM =
             "[PostHog] posthog-cli can't upload JVM sources. Install hog: $HOG_INSTALL_COMMANDS."
