@@ -950,7 +950,6 @@ public open class PostHogStateless protected constructor(
                 "locally_evaluated",
                 "\$groups",
                 "\$process_person_profile",
-                "\$release_id",
                 // Legacy option properties, e.g. registered as super properties, so they still become options.
                 "\$cookieless_mode",
                 "\$ignore_sent_at",

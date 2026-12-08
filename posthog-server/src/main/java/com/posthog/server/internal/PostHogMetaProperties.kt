@@ -24,7 +24,7 @@ internal data class PostHogBuildMeta(
 /**
  * Reads the ids that the build wrote into [POSTHOG_META_PROPERTIES_FILE]. Exception frames carry
  * the map id, so PostHog finds the build's symbols (a ProGuard mapping or a source bundle).
- * Every event carries the release id as `$release_id`, so PostHog reports the release the build
+ * Exception events carry the release id as `$release_id`, so PostHog reports the release the build
  * belongs to. `hog error-tracking process --kind jvm --meta-out` (hog 1.1.0 or newer) writes the
  * file into the application's resources, also when the PostHog Maven or Gradle plugin runs it.
  *
@@ -57,7 +57,7 @@ internal fun loadBuildMetaFromClasspath(
         found.entries.firstOrNull() ?: run {
             logger.log(
                 "No $POSTHOG_MAP_ID_PROPERTY or $POSTHOG_RELEASE_ID_PROPERTY in $POSTHOG_META_PROPERTIES_FILE on the " +
-                    "classpath, so exception frames carry no map_id and events carry no \$release_id.",
+                    "classpath, so exceptions carry no map_id and no \$release_id.",
             )
             return null
         }

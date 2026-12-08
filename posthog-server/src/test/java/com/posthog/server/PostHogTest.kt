@@ -479,37 +479,26 @@ internal class PostHogTest {
     }
 
     @Test
-    fun `every event carries the build's release id`() {
+    fun `only exception events carry the build's release id`() {
         val events =
             eventsWithBuildMeta { postHog ->
-                postHog.capture("user123", "Save", userProperties = mapOf("plan" to "pro"))
-                postHog.identify("user123", mapOf("plan" to "pro"), mapOf("first_seen" to "today"))
+                postHog.capture("user123", "Save")
+                postHog.identify("user123", mapOf("plan" to "pro"))
                 postHog.alias("user123", "alias-1")
                 postHog.group("user123", "company", "acme", mapOf("name" to "Acme"))
-                postHog.capture("user123", "Explicit", properties = mapOf("\$release_id" to "caller-release-id"))
-                PostHogRequestContext.beginScope(
-                    PostHogRequestContextData(properties = mapOf("\$release_id" to "request-release-id")),
-                    fresh = true,
-                ).use { postHog.capture("user123", "InRequest") }
+                postHog.captureException(RuntimeException("boom"), "user123")
             }
 
         assertEquals(
             listOf(
-                "Save" to "built-release-id",
-                "\$identify" to "built-release-id",
-                "\$create_alias" to "built-release-id",
-                "\$groupidentify" to "built-release-id",
-                "Explicit" to "caller-release-id",
-                "InRequest" to "request-release-id",
+                "Save" to null,
+                "\$identify" to null,
+                "\$create_alias" to null,
+                "\$groupidentify" to null,
+                "\$exception" to "built-release-id",
             ),
             events.map { (event, props) -> event to props["\$release_id"] },
         )
-        // A release id is event context, not a person or group property.
-        for ((event, props) in events) {
-            for (key in listOf("\$set", "\$set_once", "\$group_set")) {
-                assertNull((props[key] as? Map<*, *>)?.get("\$release_id"), "$event $key")
-            }
-        }
     }
 
     @Test
