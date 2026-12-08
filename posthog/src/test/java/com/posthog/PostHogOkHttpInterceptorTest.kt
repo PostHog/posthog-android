@@ -185,7 +185,11 @@ internal class PostHogOkHttpInterceptorTest {
     @Test
     fun `network requests go to the replay handler when it batches them`() {
         val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
-        withTracingSut(tracingHeaders = null, replay = replay) { postHog ->
+        val captured = java.util.Collections.synchronizedList(mutableListOf<String>())
+        withTracingSut(tracingHeaders = null, replay = replay, beforeSend = {
+            captured.add(it.event)
+            it
+        }) { postHog ->
             postHog.startSession()
             try {
                 assertTrue(postHog.isSessionReplayActive())
@@ -201,6 +205,8 @@ internal class PostHogOkHttpInterceptorTest {
 
                 val event = replay.replayEvents.single()
                 assertEquals("rrweb/network@1", (event.data as Map<*, *>)["plugin"])
+                // Batched records are not also captured directly.
+                assertTrue("\$snapshot" !in captured)
             } finally {
                 postHog.endSession()
             }
@@ -211,6 +217,7 @@ internal class PostHogOkHttpInterceptorTest {
     private fun withTracingSut(
         tracingHeaders: List<String>?,
         replay: PostHogSessionReplayHandlerFake? = null,
+        beforeSend: PostHogBeforeSend? = null,
         block: (PostHogInterface) -> Unit,
     ) {
         val executors = TestExecutors()
@@ -222,6 +229,7 @@ internal class PostHogOkHttpInterceptorTest {
                 this.cachePreferences = PostHogMemoryPreferences()
                 this.preloadFeatureFlags = false
                 replay?.let { addIntegration(it) }
+                beforeSend?.let { addBeforeSend(it) }
             }
 
         val postHog =

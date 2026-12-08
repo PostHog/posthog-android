@@ -131,7 +131,8 @@ internal class PostHogReplayQueue internal constructor(
 
     // A delegate that reports recording inactive means a snapshot slipped through after recording
     // stopped (e.g. a fresh-false remote config); drop it rather than persist/send it. With no
-    // delegate (recording not yet wired) the queue persists as before.
+    // delegate (recording not yet wired) the queue persists as before. The delegate reports active
+    // for a batch that finalizes an explicit stop (a thread-local set around that capture).
     private fun shouldPersist(): Boolean = bufferDelegate?.isActive != false
 
     override fun flush() {
