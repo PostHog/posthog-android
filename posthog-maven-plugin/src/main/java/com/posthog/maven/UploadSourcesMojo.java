@@ -4,7 +4,6 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.net.URI;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystem;
@@ -552,13 +551,12 @@ public class UploadSourcesMojo extends AbstractMojo {
         // ProGuard, it goes into a directory of its own, and from there into the jar.
         args.add("--meta-out");
         args.add(metaDirectory().getAbsolutePath());
+        // One token each, so hog never reads a value such as --host=... as an option of its own.
         if (!Hog.isBlank(releaseName)) {
-            args.add("--release-name");
-            args.add(releaseName);
+            args.add("--release-name=" + releaseName);
         }
         if (!Hog.isBlank(releaseVersion)) {
-            args.add("--release-version");
-            args.add(releaseVersion);
+            args.add("--release-version=" + releaseVersion);
         }
         // hog prints JSON when its output is a pipe. Text keeps the build log readable.
         args.add("-o");
@@ -786,10 +784,11 @@ public class UploadSourcesMojo extends AbstractMojo {
         return newest;
     }
 
-    // The zip file system writes the jar again when it closes, and only when an entry changed.
+    // The zip file system writes the jar again when it closes, and only when an entry changed. A
+    // jar: URI would end the archive path at the first "!/", so a path such as lib.jar!/app.jar
+    // would open lib.jar. The Path overload opens the file itself.
     private FileSystem openJar() throws IOException {
-        URI uri = URI.create("jar:" + proguardJar.getAbsoluteFile().toURI());
-        return FileSystems.newFileSystem(uri, Collections.<String, Object>emptyMap());
+        return FileSystems.newFileSystem(proguardJar.toPath(), (ClassLoader) null);
     }
 
     private File classesDirectory() {

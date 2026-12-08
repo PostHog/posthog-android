@@ -94,10 +94,8 @@ public class UploadSourcesMojoTest {
                         "jvm",
                         "--meta-out",
                         classes.getAbsolutePath(),
-                        "--release-name",
-                        "demo-app",
-                        "--release-version",
-                        "1.2.3",
+                        "--release-name=demo-app",
+                        "--release-version=1.2.3",
                         "-o",
                         "text"),
                 recordedArgs());
@@ -327,6 +325,23 @@ public class UploadSourcesMojoTest {
         assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry(UploadSourcesMojo.META_PROPERTIES_FILE));
         assertEquals("obfuscated", jarEntry("a/a.class"));
         assertFalse(metaProperties().exists());
+    }
+
+    @Test
+    public void theIdGoesIntoTheJarAtAPathWithAnExclamationMark() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.hogExecutable = fakeHog(0, true, Hog.MIN_HOG_VERSION_FOR_MAPPING).getAbsolutePath();
+        mojo.proguardMapping = textFile("target/proguard_map.txt", "com.acme.App -> a.a:\n");
+        File outer = jar("target/lib.jar", false);
+        mojo.proguardJar = jar("target/lib.jar!/app.jar", false);
+        mojo.mojoExecution = execution("package");
+
+        mojo.execute();
+
+        assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry(UploadSourcesMojo.META_PROPERTIES_FILE));
+        mojo.proguardJar = outer;
+        assertNull(jarEntry(UploadSourcesMojo.META_PROPERTIES_FILE));
     }
 
     @Test
@@ -801,11 +816,23 @@ public class UploadSourcesMojoTest {
 
         assertEquals(
                 Arrays.asList(
-                        "D:\\Windows\\System32\\cmd.exe", "/c", "C:\\npm\\hog.cmd", "error-tracking", "process"),
+                        "D:\\Windows\\System32\\cmd.exe",
+                        "/d",
+                        "/v:off",
+                        "/c",
+                        "C:\\npm\\hog.cmd",
+                        "error-tracking",
+                        "process"),
                 Hog.commandLine("C:\\npm\\hog.cmd", args, true, "D:\\Windows\\"));
         assertEquals(
                 Arrays.asList(
-                        "C:\\Windows\\System32\\cmd.exe", "/c", "C:\\npm\\hog.cmd", "error-tracking", "process"),
+                        "C:\\Windows\\System32\\cmd.exe",
+                        "/d",
+                        "/v:off",
+                        "/c",
+                        "C:\\npm\\hog.cmd",
+                        "error-tracking",
+                        "process"),
                 Hog.commandLine("C:\\npm\\hog.cmd", args, true, null));
         assertEquals(
                 Arrays.asList("C:\\bin\\hog.exe", "error-tracking", "process"),
@@ -1206,7 +1233,7 @@ public class UploadSourcesMojoTest {
         System.setProperty("os.name", "Windows 11");
         try {
             String message = requiredUploadFailure().getMessage();
-            assertTrue(message, message.contains("double quote: " + mojo.releaseVersion));
+            assertTrue(message, message.contains("double quote: --release-version=" + mojo.releaseVersion));
             assertFalse(argsFile.exists());
         } finally {
             System.setProperty("os.name", previousOs);

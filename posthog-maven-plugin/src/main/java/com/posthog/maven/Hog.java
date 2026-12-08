@@ -206,6 +206,10 @@ final class Hog {
         if (runsThroughCmd(executable, isWindows)) {
             String root = isBlank(systemRoot) ? "C:\\Windows" : systemRoot.trim();
             command.add(root.replaceAll("\\\\+$", "") + "\\System32\\cmd.exe");
+            // /d skips the AutoRun commands in the registry. /v:off keeps delayed expansion off,
+            // also where the registry turns it on.
+            command.add("/d");
+            command.add("/v:off");
             command.add("/c");
         }
         command.add(executable);
