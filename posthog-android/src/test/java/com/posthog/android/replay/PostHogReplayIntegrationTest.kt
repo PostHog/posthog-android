@@ -1485,6 +1485,35 @@ internal class PostHogReplayIntegrationTest {
     }
 
     @Test
+    fun `a rotation while a stop's batch passes the minimum duration keeps the new session held`() {
+        withTouchBatching(diskQueue = true, minimumDurationMs = 1) { h ->
+            val replayQueue = h.config.replayQueueHolder!!
+            val session = PostHogSessionManager.peekSessionId().toString()
+            replayQueue.add(PostHogEvent(PostHogEventName.SNAPSHOT.event, TOUCH_DISTINCT_ID, mutableMapOf("\$session_id" to session)))
+            awaitReplayExecutors()
+            Thread.sleep(5)
+            h.touch()
+            // The stop's batch logs between checking the stopped buffer's duration and passing the
+            // hold: a startSessionReplay(resumeCurrent = false) rotation resets the hold right there.
+            h.config.logger =
+                object : PostHogLogger {
+                    override fun log(message: String) {
+                        if (message.startsWith("[Session Replay] Minimum duration met")) {
+                            ReflectionHelpers.callInstanceMethod<Unit>(h.sut, "resetBufferingState")
+                        }
+                    }
+
+                    override fun isEnabled(): Boolean = true
+                }
+            h.sut.stop()
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertFalse(ReflectionHelpers.getField<Boolean>(h.sut, "hasPassedMinimumDuration"), "the new session is still held")
+        }
+    }
+
+    @Test
     fun `a batch timer running after a stop but before the stop's send still sends the batch`() {
         val persisted = RecordingQueue()
         withTouchBatching(persisted = persisted) { h ->

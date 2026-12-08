@@ -102,11 +102,11 @@ internal class PostHogReplayQueue internal constructor(
 
         bufferDelegate?.willBufferSnapshot()
         // Read before the hop: it is marked on the add() caller's thread only.
-        val finalizingStop = bufferDelegate?.isFinalizingStop == true
+        val finalizingStopEpoch = bufferDelegate?.finalizingStopEpoch
         executor.executeSafely {
             val delegate = bufferDelegate
-            if (finalizingStop && delegate != null) {
-                delegate.finalizingStop { addOnExecutor(record, maskingGeneration) }
+            if (finalizingStopEpoch != null && delegate != null) {
+                delegate.finalizingStop(finalizingStopEpoch) { addOnExecutor(record, maskingGeneration) }
             } else {
                 addOnExecutor(record, maskingGeneration)
             }
@@ -223,6 +223,11 @@ internal class PostHogReplayQueue internal constructor(
         }
     }
 
+    /** Changes [bufferEpoch] ahead of a [clearBuffer] that the caller schedules itself. */
+    internal fun advanceBufferEpoch() {
+        bufferEpoch = nextBufferEpoch()
+    }
+
     /**
      * Discards all buffered replay events.
      *
@@ -232,8 +237,8 @@ internal class PostHogReplayQueue internal constructor(
      * executor is busy with snapshot disk IO. The executor is single-threaded and FIFO, so the clear
      * still runs before any subsequently-scheduled add()/migrate; only the caller's wait is dropped.
      */
-    internal fun clearBuffer() {
-        bufferEpoch = nextBufferEpoch()
+    internal fun clearBuffer(advanceEpoch: Boolean = true) {
+        if (advanceEpoch) advanceBufferEpoch()
         // Counted before scheduling: a migrate running on another executor must not persist
         // frames this clear is about to discard.
         pendingBufferClears.incrementAndGet()

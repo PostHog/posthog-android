@@ -324,8 +324,9 @@ public class PostHogReplayIntegration(
     private val captureMasking = ThreadLocal<ReplayCaptureMasking?>()
 
     // Set around the capture of a batch that finalizes an explicit stop(), so the replay queue (which
-    // reads [replayBufferDelegate] on this thread) persists it after recording turned off.
-    private val finalizingStopCapture = ThreadLocal<Boolean>()
+    // reads [replayBufferDelegate] on this thread) persists it after recording turned off. Holds the
+    // stopped recording's buffer epoch, so a later session's buffer is never treated as its.
+    private val finalizingStopCapture = ThreadLocal<Long>()
 
     private val replayBufferDelegate =
         object : PostHogReplayBufferDelegate {
@@ -335,12 +336,15 @@ public class PostHogReplayIntegration(
             override fun shouldBufferSnapshot(): Boolean = this@PostHogReplayIntegration.shouldBufferSnapshot()
 
             override val isActive: Boolean
-                get() = this@PostHogReplayIntegration.isSessionReplayActive || finalizingStopCapture.get() == true
+                get() = this@PostHogReplayIntegration.isSessionReplayActive || finalizingStopCapture.get() != null
 
-            override val isFinalizingStop: Boolean
-                get() = finalizingStopCapture.get() == true
+            override val finalizingStopEpoch: Long?
+                get() = finalizingStopCapture.get()
 
-            override fun finalizingStop(block: () -> Unit) {
+            override fun finalizingStop(
+                epoch: Long,
+                block: () -> Unit,
+            ) {
                 // Checked again here: the flag can turn off while the queued add() waits, and the
                 // mark would then release the buffered recording.
                 if (!isSessionReplayFlagActive()) {
@@ -348,7 +352,7 @@ public class PostHogReplayIntegration(
                     return
                 }
                 val previous = finalizingStopCapture.get()
-                finalizingStopCapture.set(true)
+                finalizingStopCapture.set(epoch)
                 try {
                     block()
                 } finally {
@@ -1220,7 +1224,7 @@ public class PostHogReplayIntegration(
         // Recording is already off, so the core would leave out the distinct_id it adds to an
         // active recording's snapshots, and the replay queue would drop the batch.
         properties["distinct_id"] = postHog.distinctId()
-        finalizingStopCapture.set(true)
+        finalizingStopCapture.set(epoch)
         try {
             postHog.capture(PostHogEventName.SNAPSHOT.event, properties = properties, timestamp = Date(events.first().timestamp))
         } finally {
@@ -3824,11 +3828,12 @@ public class PostHogReplayIntegration(
         // this stops an in-flight add() that began buffering before the flag flipped from migrating the
         // stale window into the persisted queue (the migrate path bypasses the add() routing gate).
         // A batch that finalizes an explicit stop counts as the recording's.
-        if (!isActive() && finalizingStopCapture.get() != true) {
+        val finalizingStopEpoch = finalizingStopCapture.get()
+        if (!isActive() && finalizingStopEpoch == null) {
             return
         }
 
-        migrateBufferIfMinimumDurationMet(replayQueue, finalizingStop = finalizingStopCapture.get() == true)
+        migrateBufferIfMinimumDurationMet(replayQueue, finalizingStopEpoch)
     }
 
     private fun isSessionReplayFlagActive(): Boolean = config.remoteConfigHolder?.isSessionReplayFlagActive() == true
@@ -3841,7 +3846,7 @@ public class PostHogReplayIntegration(
      */
     private fun migrateBufferIfMinimumDurationMet(
         replayQueue: PostHogReplayQueue,
-        finalizingStop: Boolean = false,
+        finalizingStopEpoch: Long? = null,
     ) {
         // Applies a mask flag that turned on since the last read, which schedules the buffer's clear.
         currentMaskingGeneration()
@@ -3852,8 +3857,8 @@ public class PostHogReplayIntegration(
         val minimumDurationMs = synchronized(bufferingLock) { cachedMinimumDurationMs }
 
         if (minimumDurationMs == null || minimumDurationMs <= 0) {
-            synchronized(bufferingLock) { hasPassedMinimumDuration = true }
-            migrateBufferToQueueOnBackgroundThread(replayQueue, finalizingStop)
+            if (!passMinimumDuration(replayQueue, finalizingStopEpoch)) return
+            migrateBufferToQueueOnBackgroundThread(replayQueue, finalizingStopEpoch)
             return
         }
 
@@ -3864,23 +3869,38 @@ public class PostHogReplayIntegration(
                 "[Session Replay] Minimum duration met. Migrating ${replayQueue.bufferDepth} buffered events to replay queue.",
             )
             // Flip state before migration so new snapshots don't keep entering the buffer during long-running migrations.
-            synchronized(bufferingLock) { hasPassedMinimumDuration = true }
-            migrateBufferToQueueOnBackgroundThread(replayQueue, finalizingStop)
+            if (!passMinimumDuration(replayQueue, finalizingStopEpoch)) return
+            migrateBufferToQueueOnBackgroundThread(replayQueue, finalizingStopEpoch)
         }
     }
+
+    // A stop's batch reaches here after its recording ended: a rotation since (which resets the hold
+    // and changes the epoch under the same lock) leaves the new session's hold alone.
+    private fun passMinimumDuration(
+        replayQueue: PostHogReplayQueue,
+        finalizingStopEpoch: Long?,
+    ): Boolean =
+        synchronized(bufferingLock) {
+            if (finalizingStopEpoch != null && replayQueue.bufferEpoch != finalizingStopEpoch) return false
+            hasPassedMinimumDuration = true
+            true
+        }
 
     // A stop's migration runs after recording is off, so it rechecks the replay flag, opt-out and
     // that its queue is still installed when it runs: a buffered window never passed the hold, so
     // it must not be released after an opt-out or uninstall.
     private fun migrateBufferToQueueOnBackgroundThread(
         replayQueue: PostHogReplayQueue,
-        finalizingStop: Boolean = false,
+        finalizingStopEpoch: Long? = null,
     ) {
         try {
             executor.submit {
                 try {
-                    if (finalizingStop &&
-                        (!isSessionReplayFlagActive() || config.optOut || this.replayQueue !== replayQueue)
+                    if (finalizingStopEpoch != null &&
+                        (
+                            !isSessionReplayFlagActive() || config.optOut || this.replayQueue !== replayQueue ||
+                                replayQueue.bufferEpoch != finalizingStopEpoch
+                        )
                     ) {
                         return@submit
                     }
@@ -4137,6 +4157,9 @@ public class PostHogReplayIntegration(
         synchronized(bufferingLock) {
             if (resetMinimumDuration) {
                 hasPassedMinimumDuration = false
+                // Under the same lock: a stop's batch that checks the epoch here can't pass the
+                // minimum duration for the new session after this reset.
+                replayQueue?.advanceBufferEpoch()
             }
             awaitingFirstRemoteConfig = shouldAwaitFirstRemoteConfig()
             bufferingGeneration++
@@ -4228,8 +4251,8 @@ public class PostHogReplayIntegration(
         // Re-arming bumps the generation, which supersedes any in-flight resolveFirstRemoteConfig so
         // it can't migrate or clear this session's buffer after we've re-armed and cleared it below.
         armFirstRemoteConfigGate(resetMinimumDuration = true)
-        // Clear any buffered events from previous session
-        replayQueue?.clearBuffer()
+        // Clear any buffered events from previous session. The gate already advanced the epoch.
+        replayQueue?.clearBuffer(advanceEpoch = false)
     }
 
     internal companion object {
