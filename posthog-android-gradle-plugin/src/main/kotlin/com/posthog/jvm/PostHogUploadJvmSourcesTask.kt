@@ -36,7 +36,7 @@ import kotlin.concurrent.thread
  * [outputDirectory]. The plugin adds that directory to the outputs of the `main` source set, so
  * every archive of the application carries the ids of the sources it was built from and of its
  * release. The PostHog server SDK reads the file at startup, sends the first id on every exception
- * frame, and sends the release id with every event.
+ * frame, and sends the release id with every exception.
  *
  * For a build that ProGuard obfuscates, [proguardMapping] names the mapping. The task then runs
  * after ProGuard, uploads the mapping with the sources, and writes the file into [proguardJar].
