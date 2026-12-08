@@ -300,7 +300,9 @@ public class PostHogReplayIntegration(
 
     // True while recording optimistically off the disk-cached session-replay flag and the first
     // live remote config is still pending. Snapshots are buffered (not persisted) until the server
-    // confirms or rejects the flag. Always read/written under [bufferingLock].
+    // confirms or rejects the flag. Written under [bufferingLock]; read under it too, except for
+    // stop()'s lock-free check whether a touch batch would be cleared with the buffered frames.
+    @Volatile
     private var awaitingFirstRemoteConfig: Boolean = false
 
     // Bumped every time the gate is (re-)armed for a new session/identity. [resolveFirstRemoteConfig]
@@ -1033,9 +1035,9 @@ public class PostHogReplayIntegration(
     // file per event. Everything below runs on [executor]; the timers only hop back onto it.
     // The replay queue decides hold, drop or upload when a batch arrives, up to 2 s after its
     // touches, so a batch is sent only while its session is still recording, or right after an
-    // explicit stop() in that same session. Touches still pending when the session changes or an
-    // internal stop (remote config, sampling, triggers) ends recording, at most the last 0.5 to 2 s,
-    // are dropped.
+    // explicit stop() in that same session while the remote replay flag is still on. Touches still
+    // pending when the session changes or an internal stop (remote config, sampling, triggers) ends
+    // recording, at most the last 0.5 to 2 s, are dropped.
     private val pendingTouches = mutableListOf<RREvent>()
     private var pendingTouchesSessionId: String? = null
     private var pendingTouchesPostHog: PostHogInterface? = null
@@ -1095,10 +1097,12 @@ public class PostHogReplayIntegration(
         pendingTouches.clear()
         pendingTouchesSessionId = null
         pendingTouchesPostHog = null
-        // The frame path's gate, or the session an explicit stop() ended. Read-only session
-        // lookup: a timer must not rotate the session.
+        // The frame path's gate, or the session an explicit stop() ended while the remote flag still
+        // allows replay. Read-only session lookup: a timer must not rotate the session.
         if (PostHogSessionManager.peekSessionId()?.toString() != sessionId) return
-        if (sessionId != stoppedSessionId) {
+        if (sessionId == stoppedSessionId) {
+            if (config.remoteConfigHolder?.isSessionReplayFlagActive() != true) return
+        } else {
             synchronized(decorViews) {
                 if (!isActive() || replaySessionId != sessionId) return
             }
@@ -3302,8 +3306,10 @@ public class PostHogReplayIntegration(
 
     override fun stop() {
         // An explicit stop sends the touches recorded before it, including the tap that called it.
-        // Only the session lock: no replay state is re-checked here.
-        val stoppedSessionId = if (isSessionReplayActive) PostHogSessionManager.peekSessionId()?.toString() else null
+        // Not while the first remote config is pending: the batch would be cleared with the buffered
+        // frames. Volatile reads and the session lock only: no lock stop()'s caller may hold.
+        val stoppedSessionId =
+            if (isSessionReplayActive && !awaitingFirstRemoteConfig) PostHogSessionManager.peekSessionId()?.toString() else null
         stopRecording(resetManualStart = true)
         stoppedSessionId?.let { submitTouchSend(stoppedSessionId = it) }
     }

@@ -1358,6 +1358,48 @@ internal class PostHogReplayIntegrationTest {
     }
 
     @Test
+    fun `stopping after the first remote config turned replay off does not send the pending touches`() {
+        withTouchBatching(awaitingFirstRemoteConfig = true) { h ->
+            h.touch()
+            val remoteConfig = h.config.remoteConfigHolder!!
+            whenever(remoteConfig.isSessionReplayFlagActive()).thenReturn(false)
+            whenever(remoteConfig.hasRemoteConfigFetched()).thenReturn(true)
+            h.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            h.sut.stop()
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
+    fun `a replay flag turned off between a stop and its send drops the pending touches`() {
+        withTouchBatching { h ->
+            h.touch()
+            val executorBusy = CountDownLatch(1)
+            h.executor.submit { executorBusy.await(2, TimeUnit.SECONDS) }
+            h.sut.stop()
+            whenever(h.config.remoteConfigHolder!!.isSessionReplayFlagActive()).thenReturn(false)
+            executorBusy.countDown()
+            awaitReplayExecutors()
+
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
+    fun `stopping while the first remote config is pending does not send the pending touches`() {
+        withTouchBatching(awaitingFirstRemoteConfig = true) { h ->
+            h.touch()
+            h.sut.stop()
+            awaitReplayExecutors()
+
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
     fun `pending touches are dropped when the first remote config turns replay off`() {
         withTouchBatching(awaitingFirstRemoteConfig = true) { h ->
             h.touch()
