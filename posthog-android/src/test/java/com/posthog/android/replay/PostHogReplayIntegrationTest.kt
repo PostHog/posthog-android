@@ -1250,6 +1250,7 @@ internal class PostHogReplayIntegrationTest {
     private fun withTouchBatching(
         awaitingFirstRemoteConfig: Boolean = false,
         persisted: RecordingQueue? = null,
+        executor: ExecutorService = createReplayExecutor(),
         block: (TouchBatchHarness) -> Unit,
     ) {
         val config = configWithSampling(flagActive = true, samplingPasses = true)
@@ -1258,7 +1259,6 @@ internal class PostHogReplayIntegrationTest {
         }
         val clock = SteppingDateProvider(1_000_000L)
         config.dateProvider = clock
-        val executor = createReplayExecutor()
         val replayQueue =
             persisted?.let { PostHogReplayQueue(config, it, tmpDir.newFolder().absolutePath, createReplayExecutor()) }
         config.replayQueueHolder = replayQueue
@@ -1439,6 +1439,22 @@ internal class PostHogReplayIntegrationTest {
 
             assertEquals(1, h.fake.captures)
             assertEquals(listOf(touch, touch + 10, touch + 20), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `a batch of several records schedules one send check`() {
+        val submits = AtomicInteger(0)
+        withTouchBatching(executor = countingReplayExecutor(submits)) { h ->
+            repeat(5) {
+                h.touch()
+                h.elapse(100)
+            }
+            submits.set(0)
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(1, submits.get(), "one batch check reaches the replay executor")
         }
     }
 

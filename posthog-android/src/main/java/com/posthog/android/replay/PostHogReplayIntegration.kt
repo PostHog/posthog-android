@@ -25,6 +25,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.view.MotionEvent
 import android.view.PixelCopy
@@ -1043,8 +1044,25 @@ public class PostHogReplayIntegration(
     private var pendingPostHog: PostHogInterface? = null
     private var pendingQueue: PostHogReplayQueue? = null
     private var pendingEpoch: Long = 0
-    private var eventSequence: Long = 0
-    private var pendingFirstSequence: Long = 0
+    private var pendingFirstUptimeMs: Long = 0
+    private var pendingDueUptimeMs: Long = 0
+
+    // The single scheduled batch check: it hops to [executor], which sends the batch when due or
+    // schedules the check again.
+    private val batchCheck =
+        Runnable {
+            try {
+                executor.submit {
+                    try {
+                        sendBatchIfDue()
+                    } catch (e: Throwable) {
+                        config.logger.log("Sending replay events failed: $e.")
+                    }
+                }
+            } catch (e: Throwable) {
+                config.logger.log("Scheduling replay events failed: $e.")
+            }
+        }
 
     // The session an explicit stop() ended, so any send of its batch finalizes it. Set in the
     // stop's lock acquisition, cleared when recording starts again. Guarded by [decorViews].
@@ -1086,14 +1104,13 @@ public class PostHogReplayIntegration(
         if (pendingEvents.isNotEmpty() && (sessionId != pendingSessionId || recordEpoch != pendingEpoch)) {
             sendPendingEvents()
         }
-        val sequence = ++eventSequence
+        val now = SystemClock.uptimeMillis()
         if (pendingEvents.isEmpty()) {
             pendingSessionId = sessionId
             pendingPostHog = postHog
             pendingQueue = queue
             pendingEpoch = recordEpoch
-            pendingFirstSequence = sequence
-            scheduleEventSend(EVENT_BATCH_MAX_DELAY_MS) { pendingFirstSequence == sequence }
+            pendingFirstUptimeMs = now
         }
         pendingEvents.addAll(events)
         // A full batch goes now: a $snapshot over the upload size limit is rejected whole.
@@ -1101,32 +1118,34 @@ public class PostHogReplayIntegration(
             sendPendingEvents()
             return
         }
-        scheduleEventSend(EVENT_BATCH_IDLE_DELAY_MS) { eventSequence == sequence }
+        pendingDueUptimeMs = min(now + EVENT_BATCH_IDLE_DELAY_MS, pendingFirstUptimeMs + EVENT_BATCH_MAX_DELAY_MS)
+        scheduleBatchCheck()
     }
 
-    // [isDue] runs on [executor], so a timer for a batch that was already sent, or a record that
-    // was followed by another, does nothing.
-    private fun scheduleEventSend(
-        delayMs: Long,
-        isDue: () -> Boolean,
-    ) {
-        mainHandler.handler.postDelayed({
-            submitEventSend { pendingEvents.isNotEmpty() && isDue() }
-        }, delayMs)
+    // Replaces any scheduled check, so at most one is pending.
+    private fun scheduleBatchCheck() {
+        mainHandler.handler.removeCallbacks(batchCheck)
+        mainHandler.handler.postAtTime(batchCheck, pendingDueUptimeMs)
     }
 
-    // [flush] flushes the replay queue afterwards, even when an earlier send already took the batch,
-    // so it isn't left for the next periodic flush. The queue is read then: uninstall (close,
-    // opt-out) nulls it, which skips the flush.
-    private fun submitEventSend(
-        flush: Boolean = false,
-        isDue: () -> Boolean = { true },
-    ) {
+    private fun sendBatchIfDue() {
+        if (pendingEvents.isEmpty()) return
+        if (SystemClock.uptimeMillis() >= pendingDueUptimeMs) {
+            sendPendingEvents()
+        } else {
+            scheduleBatchCheck()
+        }
+    }
+
+    // Sends the batch, then flushes the replay queue even when a batch check already sent it, so it
+    // isn't left for the next periodic flush. The queue is read then: uninstall (close, opt-out)
+    // nulls it, which skips the flush.
+    private fun submitSendAndFlush() {
         try {
             executor.submit {
                 try {
-                    if (isDue()) sendPendingEvents()
-                    if (flush) replayQueue?.flush()
+                    sendPendingEvents()
+                    replayQueue?.flush()
                 } catch (e: Throwable) {
                     config.logger.log("Sending replay events failed: $e.")
                 }
@@ -1188,7 +1207,7 @@ public class PostHogReplayIntegration(
 
     /** Sends the buffered records now, so a backgrounded app doesn't hold them. */
     internal fun onAppBackgrounded() {
-        submitEventSend(flush = true)
+        submitSendAndFlush()
     }
 
     private fun resetViewSnapshotStates(status: ViewTreeSnapshotStatus) {
@@ -3374,7 +3393,7 @@ public class PostHogReplayIntegration(
     override fun stop() {
         // An explicit stop sends the records batched before it.
         if (stopRecording(resetManualStart = true, explicit = true)) {
-            submitEventSend(flush = true)
+            submitSendAndFlush()
         }
     }
 
