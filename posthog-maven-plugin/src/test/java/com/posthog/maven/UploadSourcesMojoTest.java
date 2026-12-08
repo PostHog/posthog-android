@@ -549,6 +549,39 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
+    public void aHogVersionThatDoesNotFinishIsStoppedAfterTheTimeout() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.hogExecutable =
+                executable(new File(temp.getRoot(), "hung/hog"), "#!/bin/sh\nexec sleep 60\n")
+                        .getAbsolutePath();
+        mojo.hogVersionTimeoutMillis = 2_000;
+
+        long started = System.nanoTime();
+        String message = requiredUploadFailure().getMessage();
+
+        assertTrue(message, message.contains("`hog --version` did not finish in 2 seconds."));
+        assertTrue("waited for the hung hog", System.nanoTime() - started < 20_000_000_000L);
+        assertFalse(argsFile.exists());
+    }
+
+    @Test(timeout = 60_000)
+    public void hogGetsNoInputToWaitFor() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.hogExecutable =
+                executable(
+                                new File(temp.getRoot(), "reads-input/hog"),
+                                fakeHogScript(0, true).replace("#!/bin/sh\n", "#!/bin/sh\nread line\n"))
+                        .getAbsolutePath();
+        mojo.hogVersionTimeoutMillis = 10_000;
+
+        mojo.execute();
+
+        assertTrue(metaProperties().isFile());
+    }
+
+    @Test
     public void aWarningBeforeTheVersionDoesNotHideIt() throws Exception {
         assumeUnix();
         mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());

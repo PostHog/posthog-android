@@ -19,6 +19,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.execution.ProjectDependencyGraph;
@@ -38,7 +39,7 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
  * of exceptions this build throws. Writes the id they were uploaded under, and the id of the
  * build's release, into {@code posthog-meta.properties}. The PostHog server SDK reads that file at
  * startup, sends the first id on every exception frame, and sends the release id with every
- * exception.
+ * event.
  *
  * <p>Runs {@code hog error-tracking process --kind jvm} after compilation, so the upload includes the
  * sources that annotation processors generate. The file goes into the classes directory, never into
@@ -54,6 +55,13 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
 @Mojo(name = "upload-sources", defaultPhase = LifecyclePhase.PROCESS_CLASSES, threadSafe = true)
 public class UploadSourcesMojo extends AbstractMojo {
     static final String META_PROPERTIES_FILE = "posthog-meta.properties";
+
+    // How long hog --version may run. hog answers at once, so only a hung launcher reaches it.
+    private static final long HOG_VERSION_TIMEOUT_MILLIS = 30_000;
+
+    // How long to wait for the rest of the output after hog exits. A process that hog started can
+    // keep the output open after hog itself exits.
+    private static final long HOG_VERSION_OUTPUT_WAIT_MILLIS = 5_000;
 
     private static final String PLUGIN_KEY = "com.posthog:posthog-maven-plugin";
     private static final String GOAL = "upload-sources";
@@ -88,6 +96,9 @@ public class UploadSourcesMojo extends AbstractMojo {
 
     /** The environment the build runs in. Tests replace it. */
     Map<String, String> environment = System.getenv();
+
+    /** How long hog --version may run before the goal gives up. Tests shorten it. */
+    long hogVersionTimeoutMillis = HOG_VERSION_TIMEOUT_MILLIS;
 
     /** Skips the upload. The build then ships no id, so its exceptions show no source code. */
     @Parameter(property = "posthog.skip", defaultValue = "false")
@@ -823,7 +834,10 @@ public class UploadSourcesMojo extends AbstractMojo {
         if (path != null) {
             childEnvironment.put(Hog.pathKey(childEnvironment, isWindows), path);
         }
-        return builder.start();
+        Process process = builder.start();
+        // hog reads no input. A closed stdin ends a launcher that waits for input.
+        process.getOutputStream().close();
+        return process;
     }
 
     /**
@@ -833,8 +847,16 @@ public class UploadSourcesMojo extends AbstractMojo {
     private String versionProblem(String executable, boolean isWindows, String installHint)
             throws IOException, MojoExecutionException {
         List<String> output = new ArrayList<>();
-        int exitCode =
-                waitFor(start(executable, Collections.singletonList("--version"), isWindows), output::add);
+        Integer exitCode =
+                waitForVersion(
+                        start(executable, Collections.singletonList("--version"), isWindows), output);
+        if (exitCode == null) {
+            return "Could not run hog ("
+                    + executable
+                    + "): `hog --version` did not finish in "
+                    + hogVersionTimeoutMillis / 1000
+                    + " seconds.";
+        }
         String firstLine = output.isEmpty() ? "" : output.get(0).trim();
         getLog().debug(executable + " --version exited with " + exitCode + ": " + firstLine);
         // The output holds stderr too, where a launcher can warn before hog prints its version,
@@ -860,6 +882,52 @@ public class UploadSourcesMojo extends AbstractMojo {
                     + installHint;
         }
         return Hog.versionProblem(versionLine, proguardMapping != null);
+    }
+
+    /**
+     * Waits for the {@code hog --version} process and adds the lines it printed to {@code output}.
+     * Returns its exit code, or null when it ran longer than {@link #hogVersionTimeoutMillis} and
+     * was destroyed, so a hung launcher can't hold the build until the CI job's time limit.
+     */
+    private Integer waitForVersion(Process process, List<String> output)
+            throws MojoExecutionException {
+        // A blocking read on this thread would wait for as long as the launcher prints nothing.
+        List<String> lines = Collections.synchronizedList(new ArrayList<>());
+        Thread reader =
+                new Thread(
+                        () -> {
+                            try (BufferedReader in =
+                                    new BufferedReader(
+                                            new InputStreamReader(
+                                                    process.getInputStream(),
+                                                    StandardCharsets.UTF_8))) {
+                                String line;
+                                while ((line = in.readLine()) != null) {
+                                    lines.add(line);
+                                }
+                            } catch (IOException e) {
+                                // The process was destroyed. The lines read so far stay in the
+                                // output.
+                            }
+                        },
+                        "posthog-hog-version");
+        reader.setDaemon(true);
+        reader.start();
+        try {
+            if (!process.waitFor(hogVersionTimeoutMillis, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly();
+                return null;
+            }
+            reader.join(HOG_VERSION_OUTPUT_WAIT_MILLIS);
+        } catch (InterruptedException e) {
+            process.destroy();
+            Thread.currentThread().interrupt();
+            throw new MojoExecutionException("Interrupted while waiting for hog", e);
+        }
+        synchronized (lines) {
+            output.addAll(lines);
+        }
+        return process.exitValue();
     }
 
     private int waitFor(Process process, Consumer<String> onLine)
