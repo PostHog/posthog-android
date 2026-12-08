@@ -479,6 +479,40 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `every event carries the build's release id`() {
+        val events =
+            eventsWithBuildMeta { postHog ->
+                postHog.capture("user123", "Save", userProperties = mapOf("plan" to "pro"))
+                postHog.identify("user123", mapOf("plan" to "pro"), mapOf("first_seen" to "today"))
+                postHog.alias("user123", "alias-1")
+                postHog.group("user123", "company", "acme", mapOf("name" to "Acme"))
+                postHog.capture("user123", "Explicit", properties = mapOf("\$release_id" to "caller-release-id"))
+                PostHogRequestContext.beginScope(
+                    PostHogRequestContextData(properties = mapOf("\$release_id" to "request-release-id")),
+                    fresh = true,
+                ).use { postHog.capture("user123", "InRequest") }
+            }
+
+        assertEquals(
+            listOf(
+                "Save" to "built-release-id",
+                "\$identify" to "built-release-id",
+                "\$create_alias" to "built-release-id",
+                "\$groupidentify" to "built-release-id",
+                "Explicit" to "caller-release-id",
+                "InRequest" to "request-release-id",
+            ),
+            events.map { (event, props) -> event to props["\$release_id"] },
+        )
+        // A release id is event context, not a person or group property.
+        for ((event, props) in events) {
+            for (key in listOf("\$set", "\$set_once", "\$group_set")) {
+                assertNull((props[key] as? Map<*, *>)?.get("\$release_id"), "$event $key")
+            }
+        }
+    }
+
+    @Test
     fun `a rejected second setup keeps the build's ids`() {
         val (mapIds, props) = captureWithBuildMeta(releaseIdentifier = null, setUpAgainWith = "release-123")
         assertEquals(listOf("built-map-id"), mapIds)
@@ -518,7 +552,88 @@ internal class PostHogTest {
         requestProperties: Map<String, Any>? = null,
         debug: Boolean = false,
         setUpAgainWith: String? = null,
-    ): Pair<List<Any?>, Map<String, Any?>> {
+    ): Pair<List<Any?>, Map<String, Any?>> =
+        withBuildMeta {
+            val mockServer = MockWebServer()
+            mockServer.enqueue(MockResponse().setResponseCode(200))
+            mockServer.start()
+            try {
+                val config = { id: String? ->
+                    PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                        .host(mockServer.url("/").toString())
+                        .flushAt(1)
+                        .debug(debug)
+                        .releaseIdentifier(id)
+                        .build()
+                }
+                val postHog = PostHog.with(config(releaseIdentifier))
+                setUpAgainWith?.let { postHog.setup(config(it)) }
+                val capture = {
+                    if (withOptions) {
+                        val options = PostHogCaptureOptions.builder()
+                        properties?.let { options.properties(it) }
+                        postHog.captureException(RuntimeException("boom"), "user123", options.build())
+                    } else {
+                        postHog.captureException(RuntimeException("boom"), "user123", properties)
+                    }
+                }
+                if (requestProperties != null) {
+                    PostHogRequestContext.beginScope(PostHogRequestContextData(properties = requestProperties), fresh = true)
+                        .use { capture() }
+                } else {
+                    capture()
+                }
+
+                val request = mockServer.takeRequest(5, TimeUnit.SECONDS)
+                assertNotNull(request, "Expected /batch request within 5 seconds")
+                postHog.close()
+
+                val props = request.parseBatch().firstEventProperties()
+                val exceptionList = props["\$exception_list"] as List<*>
+                val stacktrace = (exceptionList.first() as Map<*, *>)["stacktrace"] as Map<*, *>
+                val frames = stacktrace["frames"] as List<*>
+                assertTrue(frames.isNotEmpty())
+                frames.map { (it as Map<*, *>)["map_id"] }.distinct() to props
+            } finally {
+                mockServer.shutdown()
+            }
+        }
+
+    /**
+     * Sends events with [send] from a client whose context class loader serves the same
+     * posthog-meta.properties as [captureWithBuildMeta], and returns the name and the properties
+     * of every event the client delivered, in order.
+     */
+    private fun eventsWithBuildMeta(send: (PostHogInterface) -> Unit): List<Pair<String, Map<String, Any?>>> =
+        withBuildMeta {
+            val mockServer = MockWebServer()
+            repeat(10) { mockServer.enqueue(MockResponse().setResponseCode(200)) }
+            mockServer.start()
+            try {
+                val postHog =
+                    PostHog.with(PostHogConfig.builder(TEST_PROJECT_TOKEN).host(mockServer.url("/").toString()).build())
+                send(postHog)
+                postHog.close()
+                generateSequence { mockServer.takeRequest(1, TimeUnit.SECONDS) }
+                    .flatMap { request ->
+                        request.parseBatch().batch.map { event ->
+                            event.get("event").asString to
+                                com.google.gson.Gson().fromJson<Map<String, Any?>>(
+                                    event.getAsJsonObject("properties"),
+                                    object : com.google.gson.reflect.TypeToken<Map<String, Any?>>() {}.type,
+                                )
+                        }
+                    }.toList()
+            } finally {
+                mockServer.shutdown()
+            }
+        }
+
+    /**
+     * Runs [block] with a context class loader that serves a posthog-meta.properties holding a map
+     * id and a release id.
+     */
+    private fun <T> withBuildMeta(block: () -> T): T {
         val metaDir = java.nio.file.Files.createTempDirectory("posthog-meta").toFile()
         java.io.File(metaDir, "posthog-meta.properties")
             .writeText("io.posthog.proguard.mapid=built-map-id\nio.posthog.release.id=built-release-id\n")
@@ -526,53 +641,13 @@ internal class PostHogTest {
         // during setup still work. The test classpath has no posthog-meta.properties of its own.
         val metaLoader = java.net.URLClassLoader(arrayOf(metaDir.toURI().toURL()), PostHogTest::class.java.classLoader)
 
-        val mockServer = MockWebServer()
-        mockServer.enqueue(MockResponse().setResponseCode(200))
-        mockServer.start()
-
         val thread = Thread.currentThread()
         val previousLoader = thread.contextClassLoader
         thread.contextClassLoader = metaLoader
         try {
-            val config = { id: String? ->
-                PostHogConfig.builder(TEST_PROJECT_TOKEN)
-                    .host(mockServer.url("/").toString())
-                    .flushAt(1)
-                    .debug(debug)
-                    .releaseIdentifier(id)
-                    .build()
-            }
-            val postHog = PostHog.with(config(releaseIdentifier))
-            setUpAgainWith?.let { postHog.setup(config(it)) }
-            val capture = {
-                if (withOptions) {
-                    val options = PostHogCaptureOptions.builder()
-                    properties?.let { options.properties(it) }
-                    postHog.captureException(RuntimeException("boom"), "user123", options.build())
-                } else {
-                    postHog.captureException(RuntimeException("boom"), "user123", properties)
-                }
-            }
-            if (requestProperties != null) {
-                PostHogRequestContext.beginScope(PostHogRequestContextData(properties = requestProperties), fresh = true)
-                    .use { capture() }
-            } else {
-                capture()
-            }
-
-            val request = mockServer.takeRequest(5, TimeUnit.SECONDS)
-            assertNotNull(request, "Expected /batch request within 5 seconds")
-            postHog.close()
-
-            val props = request.parseBatch().firstEventProperties()
-            val exceptionList = props["\$exception_list"] as List<*>
-            val stacktrace = (exceptionList.first() as Map<*, *>)["stacktrace"] as Map<*, *>
-            val frames = stacktrace["frames"] as List<*>
-            assertTrue(frames.isNotEmpty())
-            return frames.map { (it as Map<*, *>)["map_id"] }.distinct() to props
+            return block()
         } finally {
             thread.contextClassLoader = previousLoader
-            mockServer.shutdown()
             metaDir.deleteRecursively()
         }
     }

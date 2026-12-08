@@ -209,7 +209,7 @@ public open class PostHogConfig constructor(
      * `hog error-tracking process --kind jvm --meta-out` (hog 1.1.0 or newer) writes at build time,
      * also when a PostHog build plugin runs it. It takes the map id from
      * `io.posthog.proguard.mapid`, and sends the release id in `io.posthog.release.id` as
-     * `$release_id` on exception events, so PostHog reports the build's release. When set, the SDK
+     * `$release_id` on every event, so PostHog reports the build's release. When set, the SDK
      * reads neither. Defaults to null (no `map_id` attached when that file is absent too).
      */
     public var releaseIdentifier: String? = null

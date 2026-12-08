@@ -1022,6 +1022,31 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `minimal feature flag called event keeps the release id`() {
+        val file = File("src/test/resources/json/basic-flags-minimal-flag-called-events.json")
+        val http = mockHttp(response = MockResponse().setBody(file.readText()))
+        http.enqueue(MockResponse().setBody(""))
+        val url = http.url("/")
+
+        val sut = getSut(url.toString(), preloadFeatureFlags = false, context = TestPostHogContext())
+        sut.register("\$release_id", "rel-abc123")
+
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+        http.takeRequest()
+
+        assertFalse(sut.getFeatureFlag("IAmInactive") as Boolean)
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val batch = serializer.deserialize<PostHogBatchEvent>(http.takeRequest().body.unGzip().reader())
+        val props = batch.batch.first().properties!!
+        assertEquals("\$feature_flag_called", batch.batch.first().event)
+        assertEquals("rel-abc123", props["\$release_id"])
+
+        sut.close()
+    }
+
+    @Test
     fun `feature flag called event keeps the full shape when gated and the flag has an experiment`() {
         val file = File("src/test/resources/json/basic-flags-minimal-flag-called-events.json")
         val responseFlagsApi = file.readText()

@@ -40,9 +40,9 @@ public class PostHog : PostHogStateless(), PostHogInterface {
     private var uncaughtExceptionIntegration: PostHogErrorTrackingAutoCaptureIntegration? = null
 
     /**
-     * The release id the build wrote into posthog-meta.properties, sent as `$release_id` on
-     * exception events. Null when the file holds none, or when [PostHogConfig.releaseIdentifier] is
-     * set and the file is not read. Volatile because exception captures read it without setupLock.
+     * The release id the build wrote into posthog-meta.properties, sent as `$release_id` on every
+     * event. Null when the file holds none, or when [PostHogConfig.releaseIdentifier] is set and the
+     * file is not read. Volatile because captures read it without setupLock.
      */
     @Volatile
     private var buildReleaseId: String? = null
@@ -63,7 +63,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             // Fall back to the ids the build wrote. An explicitly configured releaseIdentifier
             // always wins, and then the file is not read at all, so its release id cannot describe
             // another build than the configured map id. The ids are in place before super.setup
-            // publishes the config, because a thread that captures an exception reads them without
+            // publishes the config, because a thread that captures an event reads them without
             // setupLock. The debug logger only exists after super.setup, so the lookup's messages
             // wait until then.
             val buildMetaMessages = mutableListOf<String>()
@@ -74,7 +74,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
                     } else {
                         buildMetaMessages.add(
                             "releaseIdentifier is set, so $POSTHOG_META_PROPERTIES_FILE is not read and " +
-                                "exceptions carry no \$release_id from it.",
+                                "events carry no \$release_id from it.",
                         )
                         null
                     }
@@ -163,7 +163,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
                 flags = flags,
             )
 
-        super.captureStateless(
+        captureStateless(
             event,
             captureContext.distinctId,
             mergedProperties,
@@ -584,7 +584,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         super.captureExceptionStateless(
             exception,
             distinctId = captureContext.distinctId,
-            properties = withBuildReleaseId(withActiveTraceContext(captureContext.properties)),
+            properties = withActiveTraceContext(captureContext.properties),
         )
     }
 
@@ -615,7 +615,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             ) {
                 mergeCaptureProperties(
                     distinctId = captureContext.distinctId,
-                    properties = withBuildReleaseId(withActiveTraceContext(captureContext.properties)),
+                    properties = withActiveTraceContext(captureContext.properties),
                     userProperties = options.userProperties,
                     groups = options.groups,
                     appendFeatureFlags = options.appendFeatureFlags,
@@ -628,8 +628,30 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         }
     }
 
-    // Adds the build's release id as `$release_id`, which PostHog reports as the exception's
-    // release. A `$release_id` the caller passes wins, also one on the request context: the core
+    // Every event this client sends reaches this path: capture, identify, alias, group,
+    // $feature_flag_called and $exception. So every event carries the build's release id.
+    override fun captureStateless(
+        event: String,
+        distinctId: String,
+        properties: Map<String, Any>?,
+        userProperties: Map<String, Any>?,
+        userPropertiesSetOnce: Map<String, Any>?,
+        groups: Map<String, String>?,
+        timestamp: java.util.Date?,
+    ) {
+        super.captureStateless(
+            event,
+            distinctId,
+            withBuildReleaseId(properties),
+            userProperties,
+            userPropertiesSetOnce,
+            groups,
+            timestamp,
+        )
+    }
+
+    // Adds the build's release id as `$release_id`, which PostHog reports as the release of an
+    // exception. A `$release_id` the caller passes wins, also one on the request context: the core
     // applies the request context's properties before these, so an added one would replace it.
     private fun withBuildReleaseId(properties: Map<String, Any>?): Map<String, Any>? {
         val releaseId = buildReleaseId ?: return properties

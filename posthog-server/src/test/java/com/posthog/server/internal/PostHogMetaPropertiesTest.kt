@@ -121,7 +121,7 @@ internal class PostHogMetaPropertiesTest {
         val otherKey = loaderWith("some.other.key=value\n")
 
         assertNull(loadBuildMetaFromClasspath(logger, listOf(null, otherKey, loaderWith(null))))
-        assertTrue(logger.messages.any { it.contains("carry no map_id and no \$release_id") })
+        assertTrue(logger.messages.any { it.contains("carry no map_id and events carry no \$release_id") })
     }
 
     @Test
