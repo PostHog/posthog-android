@@ -39,7 +39,7 @@ import org.codehaus.plexus.util.xml.Xpp3Dom;
  * of exceptions this build throws. Writes the id they were uploaded under, and the id of the
  * build's release, into {@code posthog-meta.properties}. The PostHog server SDK reads that file at
  * startup, sends the first id on every exception frame, and sends the release id with every
- * event.
+ * exception.
  *
  * <p>Runs {@code hog error-tracking process --kind jvm} after compilation, so the upload includes the
  * sources that annotation processors generate. The file goes into the classes directory, never into
