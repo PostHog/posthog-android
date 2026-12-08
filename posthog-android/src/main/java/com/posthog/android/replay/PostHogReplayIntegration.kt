@@ -1096,6 +1096,11 @@ public class PostHogReplayIntegration(
             scheduleEventSend(EVENT_BATCH_MAX_DELAY_MS) { pendingFirstSequence == sequence }
         }
         pendingEvents.addAll(events)
+        // A full batch goes now: a $snapshot over the upload size limit is rejected whole.
+        if (pendingEvents.size >= EVENT_BATCH_MAX_RECORDS) {
+            sendPendingEvents()
+            return
+        }
         scheduleEventSend(EVENT_BATCH_IDLE_DELAY_MS) { eventSequence == sequence }
     }
 
@@ -4185,6 +4190,7 @@ public class PostHogReplayIntegration(
         // Batched replay records are sent this long after the last record, or after the first one at most.
         private const val EVENT_BATCH_IDLE_DELAY_MS: Long = 500
         private const val EVENT_BATCH_MAX_DELAY_MS: Long = 2_000
+        private const val EVENT_BATCH_MAX_RECORDS: Int = 100
 
         // Compose internals, matched by name in textSemantics(). Kept by consumer-rules.pro.
         private const val NODE_COORDINATOR: String = "androidx.compose.ui.node.NodeCoordinator"

@@ -1442,6 +1442,28 @@ internal class PostHogReplayIntegrationTest {
     }
 
     @Test
+    fun `a batch is sent as soon as it holds 100 records`() {
+        withTouchBatching { h ->
+            // The main looper is never advanced, so no idle or 2 s timer fires in this test.
+            fun record(i: Int) = RRPluginEvent("rrweb/console@1", mapOf("level" to "info"), 1_000L + i)
+
+            h.sut.captureReplayEvents((0 until 101).map(::record))
+            awaitReplayExecutors()
+            assertEquals(1, h.fake.captures)
+            assertEquals(101, h.sentTimestamps().size)
+
+            (0 until 99).forEach { h.sut.captureReplayEvents(listOf(record(it))) }
+            awaitReplayExecutors()
+            assertEquals(1, h.fake.captures)
+
+            h.sut.captureReplayEvents(listOf(record(99)))
+            awaitReplayExecutors()
+            assertEquals(2, h.fake.captures)
+            assertEquals(100, h.sentTimestamps().size)
+        }
+    }
+
+    @Test
     fun `closing with a pending batch sends nothing after the uninstall`() {
         val persisted = RecordingQueue()
         withTouchBatching(persisted = persisted) { h ->
