@@ -41,6 +41,21 @@ internal interface PostHogReplayBufferDelegate {
     fun willBufferSnapshot() {}
 
     /**
+     * Whether the snapshot being added on the current thread finalizes an explicit stop, so it is
+     * persisted although recording is already off. Read on the `add()` caller's thread.
+     */
+    val isFinalizingStop: Boolean
+        get() = false
+
+    /**
+     * Runs [block] on the current thread as part of finalizing an explicit stop, so [isActive] and
+     * [onReplayBufferSnapshot] treat the snapshot it adds as the recording's.
+     */
+    fun finalizingStop(block: () -> Unit) {
+        block()
+    }
+
+    /**
      * The masking generation the snapshot being added on the current thread was collected under,
      * or null when it carries none (e.g. a snapshot a wrapper SDK built). Read on the `add()` caller's thread.
      */

@@ -98,23 +98,37 @@ internal class PostHogReplayQueue internal constructor(
         }
 
         bufferDelegate?.willBufferSnapshot()
+        // Read before the hop: it is marked on the add() caller's thread only.
+        val finalizingStop = bufferDelegate?.isFinalizingStop == true
         executor.executeSafely {
-            if (bufferDelegate?.shouldBufferSnapshot() == true) {
-                // Checked on the executor: a masking drop bumps the generation before scheduling
-                // its clear here, so a stale frame lands before the clear or is discarded now.
-                if (isMaskingStale(record, maskingGeneration)) return@executeSafely
-                val label = maskingGeneration ?: bufferDelegate?.currentMaskingGeneration()
-                bufferQueue.add(record)
-                // The frame's own stamp, not the live value: a flag turning on after the stale check
-                // must still keep this window from migrating.
-                synchronized(bufferedMaskingLock) {
-                    bufferedMaskingGeneration = bufferedMaskingGeneration ?: label
-                }
-                config.logger.log("Buffered replay event '${record.event}'. Buffer depth: ${bufferQueue.depth}")
-                bufferDelegate?.onReplayBufferSnapshot(this)
-            } else if (shouldPersist() && !isMaskingStale(record, maskingGeneration)) {
-                innerQueue.add(record)
+            val delegate = bufferDelegate
+            if (finalizingStop && delegate != null) {
+                delegate.finalizingStop { addOnExecutor(record, maskingGeneration) }
+            } else {
+                addOnExecutor(record, maskingGeneration)
             }
+        }
+    }
+
+    private fun addOnExecutor(
+        record: PostHogEvent,
+        maskingGeneration: Int?,
+    ) {
+        if (bufferDelegate?.shouldBufferSnapshot() == true) {
+            // Checked on the executor: a masking drop bumps the generation before scheduling
+            // its clear here, so a stale frame lands before the clear or is discarded now.
+            if (isMaskingStale(record, maskingGeneration)) return
+            val label = maskingGeneration ?: bufferDelegate?.currentMaskingGeneration()
+            bufferQueue.add(record)
+            // The frame's own stamp, not the live value: a flag turning on after the stale check
+            // must still keep this window from migrating.
+            synchronized(bufferedMaskingLock) {
+                bufferedMaskingGeneration = bufferedMaskingGeneration ?: label
+            }
+            config.logger.log("Buffered replay event '${record.event}'. Buffer depth: ${bufferQueue.depth}")
+            bufferDelegate?.onReplayBufferSnapshot(this)
+        } else if (shouldPersist() && !isMaskingStale(record, maskingGeneration)) {
+            innerQueue.add(record)
         }
     }
 

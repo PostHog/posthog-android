@@ -1251,16 +1251,32 @@ internal class PostHogReplayIntegrationTest {
         awaitingFirstRemoteConfig: Boolean = false,
         persisted: RecordingQueue? = null,
         executor: ExecutorService = createReplayExecutor(),
+        minimumDurationMs: Long? = null,
+        diskQueue: Boolean = false,
         block: (TouchBatchHarness) -> Unit,
     ) {
         val config = configWithSampling(flagActive = true, samplingPasses = true)
+        minimumDurationMs?.let { whenever(config.remoteConfigHolder!!.getRecordingMinimumDurationMs()).thenReturn(it) }
         if (awaitingFirstRemoteConfig) {
             whenever(config.remoteConfigHolder!!.hasRemoteConfigFetched()).thenReturn(false)
         }
         val clock = SteppingDateProvider(1_000_000L)
         config.dateProvider = clock
         val replayQueue =
-            persisted?.let { PostHogReplayQueue(config, it, tmpDir.newFolder().absolutePath, createReplayExecutor()) }
+            if (diskQueue) {
+                // Buffer migration moves files into a disk-backed PostHogQueue only. Offline, so its
+                // flush uploads nothing.
+                config.networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                val storagePrefix = tmpDir.newFolder().absolutePath
+                val queueExecutor = createReplayExecutor()
+                val inner = PostHogQueue(config, EndpointSpec.snapshot(config, PostHogApi(config), storagePrefix), queueExecutor)
+                PostHogReplayQueue(config, inner, storagePrefix, queueExecutor)
+            } else {
+                persisted?.let { PostHogReplayQueue(config, it, tmpDir.newFolder().absolutePath, createReplayExecutor()) }
+            }
         config.replayQueueHolder = replayQueue
         val sut = PostHogReplayIntegration(ApplicationProvider.getApplicationContext(), config, MainHandler(), executor)
         val fake = createPostHogFake()
@@ -1391,6 +1407,24 @@ internal class PostHogReplayIntegrationTest {
             assertEquals(TOUCH_DISTINCT_ID, event.properties!!["distinct_id"])
             assertEquals(listOf(touch), (event.properties!!["\$snapshot_data"] as List<*>).map { (it as RREvent).timestamp })
             assertTrue(persisted.flushes > 0, "stop flushes the replay queue after sending")
+        }
+    }
+
+    @Test
+    fun `the batch a stop sends joins a replay buffer still held for the minimum duration`() {
+        withTouchBatching(diskQueue = true, minimumDurationMs = 1) { h ->
+            val replayQueue = h.config.replayQueueHolder!!
+            val session = PostHogSessionManager.peekSessionId().toString()
+            replayQueue.add(PostHogEvent(PostHogEventName.SNAPSHOT.event, TOUCH_DISTINCT_ID, mutableMapOf("\$session_id" to session)))
+            awaitReplayExecutors()
+            assertEquals(1, replayQueue.bufferDepth)
+            // The buffered window spans the 1 ms minimum only once the stop's batch joins it.
+            Thread.sleep(5)
+            h.touch()
+            h.sut.stop()
+
+            // Migrated with the window: the opening snapshot and the stop's batch are both persisted.
+            awaitCondition { replayQueue.bufferDepth == 0 && replayQueue.depth == 2 }
         }
     }
 

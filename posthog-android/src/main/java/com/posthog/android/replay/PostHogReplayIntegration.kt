@@ -337,6 +337,19 @@ public class PostHogReplayIntegration(
             override val isActive: Boolean
                 get() = this@PostHogReplayIntegration.isSessionReplayActive || finalizingStopCapture.get() == true
 
+            override val isFinalizingStop: Boolean
+                get() = finalizingStopCapture.get() == true
+
+            override fun finalizingStop(block: () -> Unit) {
+                val previous = finalizingStopCapture.get()
+                finalizingStopCapture.set(true)
+                try {
+                    block()
+                } finally {
+                    if (previous == null) finalizingStopCapture.remove() else finalizingStopCapture.set(previous)
+                }
+            }
+
             override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {
                 this@PostHogReplayIntegration.onReplayBufferSnapshot(replayQueue)
             }
@@ -3799,7 +3812,8 @@ public class PostHogReplayIntegration(
         // Only persist while recording is active: on a fresh-false resolve the buffer is cleared, and
         // this stops an in-flight add() that began buffering before the flag flipped from migrating the
         // stale window into the persisted queue (the migrate path bypasses the add() routing gate).
-        if (!isActive()) {
+        // A batch that finalizes an explicit stop counts as the recording's.
+        if (!isActive() && finalizingStopCapture.get() != true) {
             return
         }
 
