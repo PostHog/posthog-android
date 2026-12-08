@@ -1115,8 +1115,9 @@ public class PostHogReplayIntegration(
         }, delayMs)
     }
 
-    // [flush] flushes the replay queue after a send, so the batch isn't left for the next periodic
-    // flush. The queue is read then: uninstall (close, opt-out) nulls it, which skips the flush.
+    // [flush] flushes the replay queue afterwards, even when an earlier send already took the batch,
+    // so it isn't left for the next periodic flush. The queue is read then: uninstall (close,
+    // opt-out) nulls it, which skips the flush.
     private fun submitEventSend(
         flush: Boolean = false,
         isDue: () -> Boolean = { true },
@@ -1124,7 +1125,8 @@ public class PostHogReplayIntegration(
         try {
             executor.submit {
                 try {
-                    if (isDue() && sendPendingEvents() && flush) replayQueue?.flush()
+                    if (isDue()) sendPendingEvents()
+                    if (flush) replayQueue?.flush()
                 } catch (e: Throwable) {
                     config.logger.log("Sending replay events failed: $e.")
                 }

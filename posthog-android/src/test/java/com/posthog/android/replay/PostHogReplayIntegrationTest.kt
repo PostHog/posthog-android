@@ -1409,6 +1409,7 @@ internal class PostHogReplayIntegrationTest {
 
             val event = persisted.records.single()
             assertEquals(listOf(touch), (event.properties!!["\$snapshot_data"] as List<*>).map { (it as RREvent).timestamp })
+            assertTrue(persisted.flushes > 0, "stop flushes the replay queue even though the timer sent the batch")
         }
     }
 
