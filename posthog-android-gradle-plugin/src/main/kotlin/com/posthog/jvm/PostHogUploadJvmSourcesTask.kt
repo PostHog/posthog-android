@@ -26,6 +26,9 @@ import java.nio.file.FileSystem
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Collections
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 /**
  * Uploads the application's sources with `hog error-tracking process --kind jvm`, which writes the
@@ -33,7 +36,7 @@ import java.nio.file.StandardCopyOption
  * [outputDirectory]. The plugin adds that directory to the outputs of the `main` source set, so
  * every archive of the application carries the ids of the sources it was built from and of its
  * release. The PostHog server SDK reads the file at startup, sends the first id on every exception
- * frame, and sends the release id with every exception.
+ * frame, and sends the release id with every event.
  *
  * For a build that ProGuard obfuscates, [proguardMapping] names the mapping. The task then runs
  * after ProGuard, uploads the mapping with the sources, and writes the file into [proguardJar].
@@ -296,27 +299,11 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
      */
     private fun hogVersion(hog: ResolvedPostHogCli): Pair<Int, List<String>> {
         val taskEnvironment = taskEnvironment()
-        val probeEnvironment = taskEnvironment + listOfNotNull(cliPath(hog, taskEnvironment))
-        val process =
-            ProcessBuilder(postHogCliCommandLine(hog.executable, listOf("--version")))
-                .directory(workingDir)
-                .redirectErrorStream(true)
-                .apply {
-                    environment().clear()
-                    environment().putAll(probeEnvironment)
-                }.start()
-        try {
-            val output = process.inputStream.bufferedReader().use { it.readLines() }
-            return process.waitFor() to output.map { it.trim() }.filter { it.isNotEmpty() }
-        } catch (e: InterruptedException) {
-            // A cancelled build can interrupt the task while it waits for hog.
-            process.destroy()
-            Thread.currentThread().interrupt()
-            throw e
-        } catch (e: IOException) {
-            process.destroy()
-            throw e
-        }
+        return runHogVersion(
+            postHogCliCommandLine(hog.executable, listOf("--version")),
+            workingDir,
+            taskEnvironment + listOfNotNull(cliPath(hog, taskEnvironment)),
+        )
     }
 
     /** Why hog's [exitValue] means the upload did not happen, or null when it did. */
@@ -402,6 +389,61 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
             "[PostHog] posthog-cli can't upload JVM sources. Install hog: $HOG_INSTALL_COMMANDS."
 
         private val SEMVER = Regex("""^v?(\d+)\.(\d+)\.(\d+)""")
+
+        // How long `hog --version` may run. hog answers at once, so only a hung launcher reaches it.
+        private const val HOG_VERSION_TIMEOUT_MILLIS = 30_000L
+
+        // How long to wait for the rest of the output after hog exits. A process that hog started
+        // can keep the output open after hog itself exits.
+        private const val HOG_VERSION_OUTPUT_WAIT_MILLIS = 5_000L
+
+        /**
+         * Runs the `hog --version` [command] and returns its exit code and the lines it printed to
+         * stdout and stderr. When the command runs longer than [timeoutMillis], it is destroyed and
+         * this throws an [IOException], so a hung launcher can't hold the build until the CI job's
+         * time limit.
+         */
+        internal fun runHogVersion(
+            command: List<String>,
+            workingDir: File,
+            env: Map<String, String>,
+            timeoutMillis: Long = HOG_VERSION_TIMEOUT_MILLIS,
+        ): Pair<Int, List<String>> {
+            val process =
+                ProcessBuilder(command)
+                    .directory(workingDir)
+                    .redirectErrorStream(true)
+                    .apply {
+                        environment().clear()
+                        environment().putAll(env)
+                    }.start()
+            // hog reads no input for --version. A closed stdin ends a launcher that waits for input.
+            process.outputStream.close()
+            // A blocking read on this thread would wait for as long as the launcher prints nothing.
+            val output = Collections.synchronizedList(mutableListOf<String>())
+            val reader =
+                thread(isDaemon = true, name = "posthog-hog-version") {
+                    try {
+                        process.inputStream.bufferedReader().forEachLine { output.add(it) }
+                    } catch (_: IOException) {
+                        // The process was destroyed. The lines read so far stay in the output.
+                    }
+                }
+            try {
+                if (!process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)) {
+                    process.destroyForcibly()
+                    throw IOException("`hog --version` did not finish in ${timeoutMillis / 1000} seconds")
+                }
+                reader.join(HOG_VERSION_OUTPUT_WAIT_MILLIS)
+            } catch (e: InterruptedException) {
+                // A cancelled build can interrupt the task while it waits for hog.
+                process.destroy()
+                Thread.currentThread().interrupt()
+                throw e
+            }
+            val lines = synchronized(output) { output.toList() }
+            return process.exitValue() to lines.map { it.trim() }.filter { it.isNotEmpty() }
+        }
 
         /**
          * Why Windows would not pass one of the release [values] to hog unchanged, or null. Java
