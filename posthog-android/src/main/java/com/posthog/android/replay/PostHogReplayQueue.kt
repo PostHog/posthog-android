@@ -7,6 +7,7 @@ import com.posthog.internal.executeSafely
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * A replay queue that wraps an inner queue (for actual API sends) and a
@@ -68,6 +69,12 @@ internal class PostHogReplayQueue internal constructor(
         get() = bufferQueue.depth
 
     private val pendingBufferClears = AtomicInteger(0)
+
+    private val bufferEpochCounter = AtomicLong(0)
+
+    /** Bumped by every buffer clear, so replay records taken before a discard can tell. */
+    internal val bufferEpoch: Long
+        get() = bufferEpochCounter.get()
 
     internal val isBufferClearPending: Boolean
         get() = pendingBufferClears.get() > 0
@@ -208,6 +215,7 @@ internal class PostHogReplayQueue internal constructor(
      * still runs before any subsequently-scheduled add()/migrate; only the caller's wait is dropped.
      */
     internal fun clearBuffer() {
+        bufferEpochCounter.incrementAndGet()
         // Counted before scheduling: a migrate running on another executor must not persist
         // frames this clear is about to discard.
         pendingBufferClears.incrementAndGet()

@@ -1,5 +1,6 @@
 ---
+"posthog": patch
 "posthog-android": patch
 ---
 
-Session replay now sends recorded touches in batches instead of one `$snapshot` event per touch down and touch up, so touch-heavy sessions (drawing, stylus input) write far fewer event files to disk. A batch is sent when touches pause for 500 ms, every 2 seconds during continuous touches, when the app goes to the background, and when the app calls `stopSessionReplay()`. Touches still waiting to be sent when the session changes, or when remote config turns recording off (at most the last 0.5 to 2 seconds), are dropped.
+Session replay now sends recorded touches, console logs and network requests in batches instead of one `$snapshot` event each, so busy sessions (drawing, stylus input, chatty logs or network traffic) write far fewer event files to disk. A batch is sent when these records pause for 500 ms, every 2 seconds while they keep coming, when the app goes to the background, and when the app calls `stopSessionReplay()`. Records still waiting to be sent when the session changes, when remote config turns recording off, or when the replay discards what it was holding (at most the last 0.5 to 2 seconds) are dropped.

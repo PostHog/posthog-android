@@ -47,4 +47,11 @@ public interface PostHogSessionReplayHandler {
      * Flags can activate or deactivate session recording trigger groups.
      */
     public fun onFeatureFlagsLoaded() {}
+
+    /**
+     * Takes replay plugin records (network requests, console logs) to send batched with the
+     * recording's other records. Returns false when the handler doesn't batch them, so the caller
+     * captures them itself.
+     */
+    public fun captureReplayEvents(events: List<RREvent>): Boolean = false
 }

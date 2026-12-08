@@ -91,6 +91,7 @@ import com.posthog.internal.replay.RRIncrementalMouseInteractionEvent
 import com.posthog.internal.replay.RRIncrementalMutationData
 import com.posthog.internal.replay.RRMetaEvent
 import com.posthog.internal.replay.RRMouseInteraction
+import com.posthog.internal.replay.RRPluginEvent
 import com.posthog.internal.replay.RRWireframe
 import curtains.Curtains
 import curtains.DispatchState
@@ -1224,11 +1225,16 @@ internal class PostHogReplayIntegrationTest {
         override val size: Int
             get() = records.size
 
+        @Volatile
+        var flushes = 0
+
         override fun add(record: PostHogEvent) {
             records.add(record)
         }
 
-        override fun flush() {}
+        override fun flush() {
+            flushes++
+        }
 
         override fun start() {}
 
@@ -1384,6 +1390,72 @@ internal class PostHogReplayIntegrationTest {
             assertEquals(session, event.properties!!["\$session_id"])
             assertEquals(TOUCH_DISTINCT_ID, event.properties!!["distinct_id"])
             assertEquals(listOf(touch), (event.properties!!["\$snapshot_data"] as List<*>).map { (it as RREvent).timestamp })
+            assertTrue(persisted.flushes > 0, "stop flushes the replay queue after sending")
+        }
+    }
+
+    @Test
+    fun `a batch timer running after a stop but before the stop's send still sends the batch`() {
+        val persisted = RecordingQueue()
+        withTouchBatching(persisted = persisted) { h ->
+            val touch = h.touch()
+            val executorBusy = CountDownLatch(1)
+            h.executor.submit { executorBusy.await(10, TimeUnit.SECONDS) }
+            // The idle timer queues its send, then stop() queues its own behind it.
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(TOUCH_IDLE_MS))
+            h.sut.stop()
+            executorBusy.countDown()
+            awaitReplayExecutors()
+
+            val event = persisted.records.single()
+            assertEquals(listOf(touch), (event.properties!!["\$snapshot_data"] as List<*>).map { (it as RREvent).timestamp })
+        }
+    }
+
+    @Test
+    fun `a replay buffer clear drops the pending batch and keeps a newer record`() {
+        withTouchBatching(persisted = RecordingQueue()) { h ->
+            h.touch()
+            h.config.replayQueueHolder!!.clearBuffer()
+            val newer = h.touch()
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(newer), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `touches, console logs and network requests are sent in one batch`() {
+        withTouchBatching { h ->
+            val touch = h.touch()
+            val console = RRPluginEvent("rrweb/console@1", mapOf("level" to "info"), touch + 10)
+            val network = RRPluginEvent("rrweb/network@1", mapOf("requests" to emptyList<Any>()), touch + 20)
+            assertTrue(h.sut.captureReplayEvents(listOf(console)))
+            assertTrue(h.sut.captureReplayEvents(listOf(network)))
+            awaitReplayExecutors()
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(touch, touch + 10, touch + 20), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `closing with a pending batch sends nothing after the uninstall`() {
+        val persisted = RecordingQueue()
+        withTouchBatching(persisted = persisted) { h ->
+            h.touch()
+            val executorBusy = CountDownLatch(1)
+            h.executor.submit { executorBusy.await(10, TimeUnit.SECONDS) }
+            // What PostHog.close() does: stop the recorder, then uninstall the integrations.
+            h.sut.stop()
+            h.sut.uninstall()
+            executorBusy.countDown()
+            h.elapse(EVENT_BATCH_MAX_MS)
+
+            assertEquals(0, h.fake.captures)
+            assertTrue(persisted.records.isEmpty())
         }
     }
 
@@ -9435,4 +9507,5 @@ private fun assertSolidBlack(frame: RRWireframe) {
 }
 
 private const val TOUCH_IDLE_MS: Long = 500
+private const val EVENT_BATCH_MAX_MS: Long = 2_000
 private const val TOUCH_DISTINCT_ID: String = "touch-user"

@@ -64,6 +64,7 @@ import androidx.core.view.WindowInsetsCompat
 import com.posthog.PostHogEventName
 import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
+import com.posthog.PostHogInternal
 import com.posthog.android.PostHogAndroidConfig
 import com.posthog.android.internal.MainHandler
 import com.posthog.android.internal.densityValue
@@ -321,8 +322,8 @@ public class PostHogReplayIntegration(
     private val maskingGeneration = AtomicInteger(0)
     private val captureMasking = ThreadLocal<ReplayCaptureMasking?>()
 
-    // Set around the capture of the touches an explicit stop() sends, so the replay queue (which
-    // reads [replayBufferDelegate] on this thread) persists that batch after recording turned off.
+    // Set around the capture of a batch that finalizes an explicit stop(), so the replay queue (which
+    // reads [replayBufferDelegate] on this thread) persists it after recording turned off.
     private val finalizingStopCapture = ThreadLocal<Boolean>()
 
     private val replayBufferDelegate =
@@ -1029,108 +1030,158 @@ public class PostHogReplayIntegration(
         }
 
         if (mouseInteractions.isNotEmpty()) {
-            bufferTouches(mouseInteractions)
+            bufferReplayEvents(mouseInteractions, epoch = null)
         }
     }
 
-    // One $snapshot per batch instead of per touch: the queue writes a file per event.
-    // Executor-only; timers hop back onto it. A batch arrives up to 2 s after its touches, so it is
-    // re-gated when sent: touches pending at a session change or an internal stop are dropped.
-    private val pendingTouches = mutableListOf<RREvent>()
-    private var pendingTouchesSessionId: String? = null
-    private var pendingTouchesPostHog: PostHogInterface? = null
-    private var touchSequence: Long = 0
-    private var pendingTouchesFirstSequence: Long = 0
+    // One $snapshot per batch instead of one per touch, console log or network request: the queue
+    // writes a file per event. Executor-only; timers hop back onto it. A batch arrives up to 2 s after
+    // its records, so it is re-gated when sent: records pending at a session change, an internal stop
+    // or a replay buffer clear are dropped.
+    private val pendingEvents = mutableListOf<RREvent>()
+    private var pendingSessionId: String? = null
+    private var pendingPostHog: PostHogInterface? = null
+    private var pendingQueue: PostHogReplayQueue? = null
+    private var pendingEpoch: Long = 0
+    private var eventSequence: Long = 0
+    private var pendingFirstSequence: Long = 0
 
-    private fun bufferTouches(touches: List<RREvent>) {
-        // The same lookup PostHog.capture made per touch, so the batch keeps the touches' session.
+    // The session an explicit stop() ended, so any send of its batch finalizes it. Set in the
+    // stop's lock acquisition, cleared when recording starts again. Guarded by [decorViews].
+    private var stoppedSessionId: String? = null
+
+    /** Batches replay plugin records (console logs, network requests) with the touches. Any thread. */
+    @PostHogInternal
+    override fun captureReplayEvents(events: List<RREvent>): Boolean {
+        if (events.isEmpty()) return true
+        // Taken with the records, so a replay buffer cleared before they reach the batch drops them.
+        val epoch = replayQueue?.bufferEpoch ?: 0
+        try {
+            executor.submit {
+                try {
+                    bufferReplayEvents(events, epoch)
+                } catch (e: Throwable) {
+                    config.logger.log("Buffering replay events failed: $e.")
+                }
+            }
+        } catch (e: Throwable) {
+            config.logger.log("Scheduling replay events failed: $e.")
+        }
+        return true
+    }
+
+    // [epoch] null reads it now, after the session lookup, which can rotate the session and clear
+    // the replay buffer.
+    private fun bufferReplayEvents(
+        events: List<RREvent>,
+        epoch: Long?,
+    ) {
+        // The same lookup PostHog.capture made per event, so the batch keeps the records' session.
         val sessionId = PostHogSessionManager.getActiveSessionId()?.toString() ?: return
-        if (pendingTouches.isNotEmpty() && sessionId != pendingTouchesSessionId) {
-            sendPendingTouches()
+        val queue = replayQueue
+        val recordEpoch = epoch ?: queue?.bufferEpoch ?: 0
+        synchronized(decorViews) {
+            if (!isActive() || replaySessionId != sessionId) return
         }
-        val sequence = ++touchSequence
-        if (pendingTouches.isEmpty()) {
-            pendingTouchesSessionId = sessionId
-            pendingTouchesPostHog = postHog
-            pendingTouchesFirstSequence = sequence
-            scheduleTouchSend(TOUCH_BATCH_MAX_DELAY_MS) { pendingTouchesFirstSequence == sequence }
+        if (pendingEvents.isNotEmpty() && (sessionId != pendingSessionId || recordEpoch != pendingEpoch)) {
+            sendPendingEvents()
         }
-        pendingTouches.addAll(touches)
-        scheduleTouchSend(TOUCH_BATCH_IDLE_DELAY_MS) { touchSequence == sequence }
+        val sequence = ++eventSequence
+        if (pendingEvents.isEmpty()) {
+            pendingSessionId = sessionId
+            pendingPostHog = postHog
+            pendingQueue = queue
+            pendingEpoch = recordEpoch
+            pendingFirstSequence = sequence
+            scheduleEventSend(EVENT_BATCH_MAX_DELAY_MS) { pendingFirstSequence == sequence }
+        }
+        pendingEvents.addAll(events)
+        scheduleEventSend(EVENT_BATCH_IDLE_DELAY_MS) { eventSequence == sequence }
     }
 
-    // [isDue] runs on [executor], so a timer for a batch that was already sent, or a touch that
+    // [isDue] runs on [executor], so a timer for a batch that was already sent, or a record that
     // was followed by another, does nothing.
-    private fun scheduleTouchSend(
+    private fun scheduleEventSend(
         delayMs: Long,
         isDue: () -> Boolean,
     ) {
         mainHandler.handler.postDelayed({
-            submitTouchSend { pendingTouches.isNotEmpty() && isDue() }
+            submitEventSend { pendingEvents.isNotEmpty() && isDue() }
         }, delayMs)
     }
 
-    private fun submitTouchSend(
-        stoppedSessionId: String? = null,
+    // [flush] flushes the replay queue after a send, so the batch isn't left for the next periodic
+    // flush. The queue is read then: uninstall (close, opt-out) nulls it, which skips the flush.
+    private fun submitEventSend(
+        flush: Boolean = false,
         isDue: () -> Boolean = { true },
     ) {
         try {
             executor.submit {
                 try {
-                    if (isDue()) sendPendingTouches(stoppedSessionId)
+                    if (isDue() && sendPendingEvents() && flush) replayQueue?.flush()
                 } catch (e: Throwable) {
-                    config.logger.log("Sending replay touches failed: $e.")
+                    config.logger.log("Sending replay events failed: $e.")
                 }
             }
         } catch (e: Throwable) {
-            config.logger.log("Scheduling replay touches failed: $e.")
+            config.logger.log("Scheduling replay events failed: $e.")
         }
     }
 
-    private fun sendPendingTouches(stoppedSessionId: String? = null) {
-        if (pendingTouches.isEmpty()) return
-        val touches = pendingTouches.toList()
-        val sessionId = pendingTouchesSessionId ?: return
-        val postHog = pendingTouchesPostHog ?: return
-        pendingTouches.clear()
-        pendingTouchesSessionId = null
-        pendingTouchesPostHog = null
-        // The frame path's gate, or the session an explicit stop() ended while the remote flag still
-        // allows replay. Read-only session lookup: a timer must not rotate the session.
-        if (PostHogSessionManager.peekSessionId()?.toString() != sessionId) return
-        val finalizingStop = sessionId == stoppedSessionId
-        if (finalizingStop) {
-            if (config.remoteConfigHolder?.isSessionReplayFlagActive() != true) return
-        } else {
+    private fun sendPendingEvents(): Boolean {
+        if (pendingEvents.isEmpty()) return false
+        val events = pendingEvents.toList()
+        val sessionId = pendingSessionId ?: return false
+        val postHog = pendingPostHog ?: return false
+        val queue = pendingQueue
+        val epoch = pendingEpoch
+        pendingEvents.clear()
+        pendingSessionId = null
+        pendingPostHog = null
+        pendingQueue = null
+        // Uninstalled (close, opt-out) or reinstalled since: the batch belongs to that installation.
+        if (this.postHog !== postHog) return false
+        // Read-only session lookup: a timer must not rotate the session.
+        if (PostHogSessionManager.peekSessionId()?.toString() != sessionId) return false
+        // The replay buffer these records were taken for has been discarded.
+        if ((queue?.bufferEpoch ?: 0) != epoch) return false
+        // The frame path's gate, or the session an explicit stop() ended.
+        val finalizingStop =
             synchronized(decorViews) {
-                if (!isActive() || replaySessionId != sessionId) return
+                when {
+                    isActive() && replaySessionId == sessionId -> false
+                    stoppedSessionId == sessionId -> true
+                    else -> return false
+                }
             }
-        }
+        if (finalizingStop && config.remoteConfigHolder?.isSessionReplayFlagActive() != true) return false
         val properties =
             mutableMapOf<String, Any>(
-                "\$snapshot_data" to touches,
+                "\$snapshot_data" to events,
                 "\$snapshot_source" to "mobile",
                 "\$session_id" to sessionId,
                 "\$window_id" to sessionId,
             )
         if (!finalizingStop) {
-            postHog.capture(PostHogEventName.SNAPSHOT.event, properties = properties, timestamp = Date(touches.first().timestamp))
-            return
+            postHog.capture(PostHogEventName.SNAPSHOT.event, properties = properties, timestamp = Date(events.first().timestamp))
+            return true
         }
         // Recording is already off, so the core would leave out the distinct_id it adds to an
         // active recording's snapshots, and the replay queue would drop the batch.
         properties["distinct_id"] = postHog.distinctId()
         finalizingStopCapture.set(true)
         try {
-            postHog.capture(PostHogEventName.SNAPSHOT.event, properties = properties, timestamp = Date(touches.first().timestamp))
+            postHog.capture(PostHogEventName.SNAPSHOT.event, properties = properties, timestamp = Date(events.first().timestamp))
         } finally {
             finalizingStopCapture.remove()
         }
+        return true
     }
 
-    /** Sends the buffered touches now, so a backgrounded app doesn't hold them. */
+    /** Sends the buffered records now, so a backgrounded app doesn't hold them. */
     internal fun onAppBackgrounded() {
-        submitTouchSend()
+        submitEventSend(flush = true)
     }
 
     private fun resetViewSnapshotStates(status: ViewTreeSnapshotStatus) {
@@ -3270,6 +3321,7 @@ public class PostHogReplayIntegration(
                         resetSessionStateIfNeeded(currentSessionId, force = !resumeCurrent)
                         pixelCopyBitmapBuffer.open()
                         isSessionReplayActive = true
+                        stoppedSessionId = null
                         true
                     }
                 }
@@ -3313,20 +3365,28 @@ public class PostHogReplayIntegration(
     }
 
     override fun stop() {
-        // An explicit stop sends the touches recorded before it. Not while the first remote config is
-        // pending: the batch would be cleared with the buffered frames. Volatile reads and the session
-        // lock only: no lock stop()'s caller may hold.
-        val stoppedSessionId =
-            if (isSessionReplayActive && !awaitingFirstRemoteConfig) PostHogSessionManager.peekSessionId()?.toString() else null
-        stopRecording(resetManualStart = true)
-        stoppedSessionId?.let { submitTouchSend(stoppedSessionId = it) }
+        // An explicit stop sends the records batched before it.
+        if (stopRecording(resetManualStart = true, explicit = true)) {
+            submitEventSend(flush = true)
+        }
     }
 
-    private fun stopRecording(resetManualStart: Boolean = false) {
+    // Returns whether an explicit stop ended a recording whose pending batch it finalizes.
+    private fun stopRecording(
+        resetManualStart: Boolean = false,
+        explicit: Boolean = false,
+    ): Boolean {
+        var finalizes = false
         synchronized(pixelCopyBitmapBuffer) {
             synchronized(decorViews) {
                 if (resetManualStart) {
                     startedWithAutomaticDisabled = false
+                }
+                // Not while the first remote config is pending: the batch would be cleared with the
+                // buffered frames. Volatile reads and the session lock only.
+                if (explicit && isSessionReplayActive && !awaitingFirstRemoteConfig) {
+                    stoppedSessionId = PostHogSessionManager.peekSessionId()?.toString()
+                    finalizes = stoppedSessionId != null
                 }
                 isSessionReplayActive = false
                 snapshotGeneration++
@@ -3338,6 +3398,7 @@ public class PostHogReplayIntegration(
                 decorViews.values.forEach { it.drawState.invalidateMaskCapture() }
             }
         }
+        return finalizes
     }
 
     override fun isActive(): Boolean {
@@ -4121,9 +4182,9 @@ public class PostHogReplayIntegration(
         // discards this tick and retries at the next scheduled snapshot.
         private const val MAX_BASELINE_ARM_ATTEMPTS: Int = 3
 
-        // Buffered touches are sent this long after the last touch, or after the first one at most.
-        private const val TOUCH_BATCH_IDLE_DELAY_MS: Long = 500
-        private const val TOUCH_BATCH_MAX_DELAY_MS: Long = 2_000
+        // Batched replay records are sent this long after the last record, or after the first one at most.
+        private const val EVENT_BATCH_IDLE_DELAY_MS: Long = 500
+        private const val EVENT_BATCH_MAX_DELAY_MS: Long = 2_000
 
         // Compose internals, matched by name in textSemantics(). Kept by consumer-rules.pro.
         private const val NODE_COORDINATOR: String = "androidx.compose.ui.node.NodeCoordinator"

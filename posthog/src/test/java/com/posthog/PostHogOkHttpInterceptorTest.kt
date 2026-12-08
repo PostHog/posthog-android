@@ -16,6 +16,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 internal class PostHogOkHttpInterceptorTest {
     private data class ExpectedHeaders(
@@ -181,9 +182,35 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `network requests go to the replay handler when it batches them`() {
+        val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+        withTracingSut(tracingHeaders = null, replay = replay) { postHog ->
+            postHog.startSession()
+            try {
+                assertTrue(postHog.isSessionReplayActive())
+                withServer { server ->
+                    server.enqueue(MockResponse().setBody("ok"))
+                    val client = newClient(postHog, captureNetworkTelemetry = true)
+                    try {
+                        executeRequest(client = client, server = server, host = PRIMARY_HOST)
+                    } finally {
+                        client.shutdown()
+                    }
+                }
+
+                val event = replay.replayEvents.single()
+                assertEquals("rrweb/network@1", (event.data as Map<*, *>)["plugin"])
+            } finally {
+                postHog.endSession()
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun withTracingSut(
         tracingHeaders: List<String>?,
+        replay: PostHogSessionReplayHandlerFake? = null,
         block: (PostHogInterface) -> Unit,
     ) {
         val executors = TestExecutors()
@@ -194,6 +221,7 @@ internal class PostHogOkHttpInterceptorTest {
                 this.replayStoragePrefix = tmpDir.newFolder().absolutePath
                 this.cachePreferences = PostHogMemoryPreferences()
                 this.preloadFeatureFlags = false
+                replay?.let { addIntegration(it) }
             }
 
         val postHog =
