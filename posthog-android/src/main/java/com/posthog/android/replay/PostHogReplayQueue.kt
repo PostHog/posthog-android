@@ -70,11 +70,14 @@ internal class PostHogReplayQueue internal constructor(
 
     private val pendingBufferClears = AtomicInteger(0)
 
-    private val bufferEpochCounter = AtomicLong(0)
-
-    /** Bumped by every buffer clear, so replay records taken before a discard can tell. */
-    internal val bufferEpoch: Long
-        get() = bufferEpochCounter.get()
+    /**
+     * Changed by every buffer clear, so replay records taken before a discard can tell. Drawn from
+     * one process-wide counter: a batch held across close() and a setup() for another project can't
+     * match the new queue's epoch, even when the session ID is kept.
+     */
+    @Volatile
+    internal var bufferEpoch: Long = nextBufferEpoch()
+        private set
 
     internal val isBufferClearPending: Boolean
         get() = pendingBufferClears.get() > 0
@@ -230,7 +233,7 @@ internal class PostHogReplayQueue internal constructor(
      * still runs before any subsequently-scheduled add()/migrate; only the caller's wait is dropped.
      */
     internal fun clearBuffer() {
-        bufferEpochCounter.incrementAndGet()
+        bufferEpoch = nextBufferEpoch()
         // Counted before scheduling: a migrate running on another executor must not persist
         // frames this clear is about to discard.
         pendingBufferClears.incrementAndGet()
@@ -264,5 +267,11 @@ internal class PostHogReplayQueue internal constructor(
                 bufferDelegate?.onReplayBufferSnapshot(this)
             }
         }
+    }
+
+    private companion object {
+        private val bufferEpochs = AtomicLong(0)
+
+        fun nextBufferEpoch(): Long = bufferEpochs.incrementAndGet()
     }
 }

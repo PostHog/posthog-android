@@ -161,6 +161,14 @@ internal class PostHogReplayQueueTest {
             .forEach { it.submit {}.get(2, TimeUnit.SECONDS) }
     }
 
+    @Test
+    fun `a queue from a later setup starts at a different buffer epoch`() {
+        val first = createReplayQueue(FakeQueue())
+        val second = createReplayQueue(FakeQueue())
+
+        assertTrue(second.bufferEpoch != first.bufferEpoch)
+    }
+
     private fun createReplayQueue(
         fakeInnerQueue: FakeQueue,
         storagePrefix: String = tmpDir.newFolder().absolutePath,
