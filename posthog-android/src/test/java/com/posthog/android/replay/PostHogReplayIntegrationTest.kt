@@ -1219,8 +1219,31 @@ internal class PostHogReplayIntegrationTest {
         fun sentTimestamps(): List<Long> = (fake.properties!!["\$snapshot_data"] as List<*>).map { (it as RREvent).timestamp }
     }
 
+    private class RecordingQueue : PostHogQueueInterface<PostHogEvent> {
+        val records = Collections.synchronizedList(mutableListOf<PostHogEvent>())
+        override val size: Int
+            get() = records.size
+
+        override fun add(record: PostHogEvent) {
+            records.add(record)
+        }
+
+        override fun flush() {}
+
+        override fun start() {}
+
+        override fun stop() {}
+
+        override fun clear() {
+            records.clear()
+        }
+    }
+
+    // [persisted] receives the $snapshot events a real PostHogReplayQueue lets through, as
+    // PostHog.capture hands them to it.
     private fun withTouchBatching(
         awaitingFirstRemoteConfig: Boolean = false,
+        persisted: RecordingQueue? = null,
         block: (TouchBatchHarness) -> Unit,
     ) {
         val config = configWithSampling(flagActive = true, samplingPasses = true)
@@ -1230,6 +1253,9 @@ internal class PostHogReplayIntegrationTest {
         val clock = SteppingDateProvider(1_000_000L)
         config.dateProvider = clock
         val executor = createReplayExecutor()
+        val replayQueue =
+            persisted?.let { PostHogReplayQueue(config, it, tmpDir.newFolder().absolutePath, createReplayExecutor()) }
+        config.replayQueueHolder = replayQueue
         val sut = PostHogReplayIntegration(ApplicationProvider.getApplicationContext(), config, MainHandler(), executor)
         val fake = createPostHogFake()
         fake.sessionReplayActive = false
@@ -1237,6 +1263,22 @@ internal class PostHogReplayIntegrationTest {
         sut.install(
             object : PostHogInterface by fake {
                 override fun getSessionId(): UUID? = PostHogSessionManager.peekSessionId()
+
+                override fun distinctId(): String = TOUCH_DISTINCT_ID
+
+                override fun capture(
+                    event: String,
+                    distinctId: String?,
+                    properties: Map<String, Any>?,
+                    userProperties: Map<String, Any>?,
+                    userPropertiesSetOnce: Map<String, Any>?,
+                    groups: Map<String, String>?,
+                    timestamp: Date?,
+                    options: Map<String, Any?>?,
+                ) {
+                    fake.capture(event, distinctId, properties, userProperties, userPropertiesSetOnce, groups, timestamp, options)
+                    replayQueue?.add(PostHogEvent(event, TOUCH_DISTINCT_ID, properties?.toMutableMap(), timestamp ?: Date()))
+                }
             },
         )
         try {
@@ -1329,16 +1371,19 @@ internal class PostHogReplayIntegrationTest {
 
     @Test
     fun `stop sends the touches recorded before the stop`() {
-        withTouchBatching { h ->
+        val persisted = RecordingQueue()
+        withTouchBatching(persisted = persisted) { h ->
             val session = PostHogSessionManager.peekSessionId().toString()
             val touch = h.touch()
             h.sut.stop()
             awaitReplayExecutors()
 
             assertFalse(h.sut.isActive())
-            assertEquals(1, h.fake.captures)
-            assertEquals(session, h.fake.properties!!["\$session_id"])
-            assertEquals(listOf(touch), h.sentTimestamps())
+            val event = persisted.records.single()
+            assertEquals(PostHogEventName.SNAPSHOT.event, event.event)
+            assertEquals(session, event.properties!!["\$session_id"])
+            assertEquals(TOUCH_DISTINCT_ID, event.properties!!["distinct_id"])
+            assertEquals(listOf(touch), (event.properties!!["\$snapshot_data"] as List<*>).map { (it as RREvent).timestamp })
         }
     }
 
@@ -1347,7 +1392,7 @@ internal class PostHogReplayIntegrationTest {
         withTouchBatching { h ->
             h.touch()
             val executorBusy = CountDownLatch(1)
-            h.executor.submit { executorBusy.await(2, TimeUnit.SECONDS) }
+            h.executor.submit { executorBusy.await(10, TimeUnit.SECONDS) }
             h.sut.stop()
             PostHogSessionManager.setSessionId(UUID.randomUUID())
             executorBusy.countDown()
@@ -1378,7 +1423,7 @@ internal class PostHogReplayIntegrationTest {
         withTouchBatching { h ->
             h.touch()
             val executorBusy = CountDownLatch(1)
-            h.executor.submit { executorBusy.await(2, TimeUnit.SECONDS) }
+            h.executor.submit { executorBusy.await(10, TimeUnit.SECONDS) }
             h.sut.stop()
             whenever(h.config.remoteConfigHolder!!.isSessionReplayFlagActive()).thenReturn(false)
             executorBusy.countDown()
@@ -9390,3 +9435,4 @@ private fun assertSolidBlack(frame: RRWireframe) {
 }
 
 private const val TOUCH_IDLE_MS: Long = 500
+private const val TOUCH_DISTINCT_ID: String = "touch-user"

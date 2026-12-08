@@ -61,7 +61,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import com.posthog.PostHog
 import com.posthog.PostHogEventName
 import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
@@ -300,8 +299,7 @@ public class PostHogReplayIntegration(
 
     // True while recording optimistically off the disk-cached session-replay flag and the first
     // live remote config is still pending. Snapshots are buffered (not persisted) until the server
-    // confirms or rejects the flag. Written under [bufferingLock]; read under it too, except for
-    // stop()'s lock-free check whether a touch batch would be cleared with the buffered frames.
+    // confirms or rejects the flag. Written under [bufferingLock]; stop() reads it without the lock.
     @Volatile
     private var awaitingFirstRemoteConfig: Boolean = false
 
@@ -323,6 +321,10 @@ public class PostHogReplayIntegration(
     private val maskingGeneration = AtomicInteger(0)
     private val captureMasking = ThreadLocal<ReplayCaptureMasking?>()
 
+    // Set around the capture of the touches an explicit stop() sends, so the replay queue (which
+    // reads [replayBufferDelegate] on this thread) persists that batch after recording turned off.
+    private val finalizingStopCapture = ThreadLocal<Boolean>()
+
     private val replayBufferDelegate =
         object : PostHogReplayBufferDelegate {
             override val isBuffering: Boolean
@@ -331,7 +333,7 @@ public class PostHogReplayIntegration(
             override fun shouldBufferSnapshot(): Boolean = this@PostHogReplayIntegration.shouldBufferSnapshot()
 
             override val isActive: Boolean
-                get() = this@PostHogReplayIntegration.isSessionReplayActive
+                get() = this@PostHogReplayIntegration.isSessionReplayActive || finalizingStopCapture.get() == true
 
             override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {
                 this@PostHogReplayIntegration.onReplayBufferSnapshot(replayQueue)
@@ -1031,13 +1033,9 @@ public class PostHogReplayIntegration(
         }
     }
 
-    // Touch batching: one $snapshot per batch instead of per touch, because the queue writes a
-    // file per event. Everything below runs on [executor]; the timers only hop back onto it.
-    // The replay queue decides hold, drop or upload when a batch arrives, up to 2 s after its
-    // touches, so a batch is sent only while its session is still recording, or right after an
-    // explicit stop() in that same session while the remote replay flag is still on. Touches still
-    // pending when the session changes or an internal stop (remote config, sampling, triggers) ends
-    // recording, at most the last 0.5 to 2 s, are dropped.
+    // One $snapshot per batch instead of per touch: the queue writes a file per event.
+    // Executor-only; timers hop back onto it. A batch arrives up to 2 s after its touches, so it is
+    // re-gated when sent: touches pending at a session change or an internal stop are dropped.
     private val pendingTouches = mutableListOf<RREvent>()
     private var pendingTouchesSessionId: String? = null
     private var pendingTouchesPostHog: PostHogInterface? = null
@@ -1093,31 +1091,41 @@ public class PostHogReplayIntegration(
         if (pendingTouches.isEmpty()) return
         val touches = pendingTouches.toList()
         val sessionId = pendingTouchesSessionId ?: return
-        val postHog = pendingTouchesPostHog ?: PostHog
+        val postHog = pendingTouchesPostHog ?: return
         pendingTouches.clear()
         pendingTouchesSessionId = null
         pendingTouchesPostHog = null
         // The frame path's gate, or the session an explicit stop() ended while the remote flag still
         // allows replay. Read-only session lookup: a timer must not rotate the session.
         if (PostHogSessionManager.peekSessionId()?.toString() != sessionId) return
-        if (sessionId == stoppedSessionId) {
+        val finalizingStop = sessionId == stoppedSessionId
+        if (finalizingStop) {
             if (config.remoteConfigHolder?.isSessionReplayFlagActive() != true) return
         } else {
             synchronized(decorViews) {
                 if (!isActive() || replaySessionId != sessionId) return
             }
         }
-        postHog.capture(
-            PostHogEventName.SNAPSHOT.event,
-            properties =
-                mapOf(
-                    "\$snapshot_data" to touches,
-                    "\$snapshot_source" to "mobile",
-                    "\$session_id" to sessionId,
-                    "\$window_id" to sessionId,
-                ),
-            timestamp = Date(touches.first().timestamp),
-        )
+        val properties =
+            mutableMapOf<String, Any>(
+                "\$snapshot_data" to touches,
+                "\$snapshot_source" to "mobile",
+                "\$session_id" to sessionId,
+                "\$window_id" to sessionId,
+            )
+        if (!finalizingStop) {
+            postHog.capture(PostHogEventName.SNAPSHOT.event, properties = properties, timestamp = Date(touches.first().timestamp))
+            return
+        }
+        // Recording is already off, so the core would leave out the distinct_id it adds to an
+        // active recording's snapshots, and the replay queue would drop the batch.
+        properties["distinct_id"] = postHog.distinctId()
+        finalizingStopCapture.set(true)
+        try {
+            postHog.capture(PostHogEventName.SNAPSHOT.event, properties = properties, timestamp = Date(touches.first().timestamp))
+        } finally {
+            finalizingStopCapture.remove()
+        }
     }
 
     /** Sends the buffered touches now, so a backgrounded app doesn't hold them. */
@@ -3305,9 +3313,9 @@ public class PostHogReplayIntegration(
     }
 
     override fun stop() {
-        // An explicit stop sends the touches recorded before it, including the tap that called it.
-        // Not while the first remote config is pending: the batch would be cleared with the buffered
-        // frames. Volatile reads and the session lock only: no lock stop()'s caller may hold.
+        // An explicit stop sends the touches recorded before it. Not while the first remote config is
+        // pending: the batch would be cleared with the buffered frames. Volatile reads and the session
+        // lock only: no lock stop()'s caller may hold.
         val stoppedSessionId =
             if (isSessionReplayActive && !awaitingFirstRemoteConfig) PostHogSessionManager.peekSessionId()?.toString() else null
         stopRecording(resetManualStart = true)
