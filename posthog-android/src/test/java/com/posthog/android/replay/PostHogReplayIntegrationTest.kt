@@ -1254,6 +1254,7 @@ internal class PostHogReplayIntegrationTest {
         minimumDurationMs: Long? = null,
         diskQueue: Boolean = false,
         queueExecutor: ExecutorService = createReplayExecutor(),
+        beforeQueueWrite: (() -> Unit)? = null,
         block: (TouchBatchHarness) -> Unit,
     ) {
         val config = configWithSampling(flagActive = true, samplingPasses = true)
@@ -1299,6 +1300,7 @@ internal class PostHogReplayIntegrationTest {
                     options: Map<String, Any?>?,
                 ) {
                     fake.capture(event, distinctId, properties, userProperties, userPropertiesSetOnce, groups, timestamp, options)
+                    beforeQueueWrite?.invoke()
                     replayQueue?.add(PostHogEvent(event, TOUCH_DISTINCT_ID, properties?.toMutableMap(), timestamp ?: Date()))
                 }
             },
@@ -1480,6 +1482,36 @@ internal class PostHogReplayIntegrationTest {
             awaitReplayExecutors()
             awaitReplayExecutors()
 
+            assertEquals(0, replayQueue.depth)
+        }
+    }
+
+    @Test
+    fun `a stop's batch is dropped when the session rotates before it reaches the replay queue`() {
+        var rotate = false
+        lateinit var sut: PostHogReplayIntegration
+        val queueExecutor = createReplayExecutor()
+        withTouchBatching(
+            diskQueue = true,
+            minimumDurationMs = 60_000,
+            queueExecutor = queueExecutor,
+            // Where beforeSend runs: the session rotates, and its buffer clear finishes first.
+            beforeQueueWrite = {
+                if (rotate) {
+                    ReflectionHelpers.callInstanceMethod<Unit>(sut, "resetBufferingState")
+                    queueExecutor.submit {}.get(10, TimeUnit.SECONDS)
+                }
+            },
+        ) { h ->
+            sut = h.sut
+            val replayQueue = h.config.replayQueueHolder!!
+            h.touch()
+            rotate = true
+            h.sut.stop()
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertEquals(0, replayQueue.bufferDepth)
             assertEquals(0, replayQueue.depth)
         }
     }

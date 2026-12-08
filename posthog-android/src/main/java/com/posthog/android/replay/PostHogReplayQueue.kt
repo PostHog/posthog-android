@@ -93,6 +93,9 @@ internal class PostHogReplayQueue internal constructor(
 
     override fun add(record: PostHogEvent) {
         val maskingGeneration = bufferDelegate?.currentCaptureMaskingGeneration()
+        // Read on the add() caller's thread: it is marked there only.
+        val finalizingStopEpoch = bufferDelegate?.finalizingStopEpoch
+        if (isStaleStopBatch(finalizingStopEpoch)) return
         if (bufferDelegate?.shouldBufferSnapshot() != true) {
             if (shouldPersist() && !isMaskingStale(record, maskingGeneration)) {
                 innerQueue.add(record)
@@ -101,9 +104,10 @@ internal class PostHogReplayQueue internal constructor(
         }
 
         bufferDelegate?.willBufferSnapshot()
-        // Read before the hop: it is marked on the add() caller's thread only.
-        val finalizingStopEpoch = bufferDelegate?.finalizingStopEpoch
         executor.executeSafely {
+            // Checked again on the executor: a rotation's clear may have run first, and the batch
+            // would then sit in the next session's buffer.
+            if (isStaleStopBatch(finalizingStopEpoch)) return@executeSafely
             val delegate = bufferDelegate
             if (finalizingStopEpoch != null && delegate != null) {
                 delegate.finalizingStop(finalizingStopEpoch) { addOnExecutor(record, maskingGeneration) }
@@ -111,6 +115,13 @@ internal class PostHogReplayQueue internal constructor(
                 addOnExecutor(record, maskingGeneration)
             }
         }
+    }
+
+    // A stop's batch whose buffer was discarded (a session rotation) since it was sent.
+    private fun isStaleStopBatch(finalizingStopEpoch: Long?): Boolean {
+        if (finalizingStopEpoch == null || finalizingStopEpoch == bufferEpoch) return false
+        config.logger.log("Dropped a stopped recording's replay batch: its replay buffer was discarded.")
+        return true
     }
 
     private fun addOnExecutor(
