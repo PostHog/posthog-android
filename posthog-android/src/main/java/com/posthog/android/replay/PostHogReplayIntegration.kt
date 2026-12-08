@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.posthog.PostHog
 import com.posthog.PostHogEventName
 import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
@@ -102,7 +103,6 @@ import com.posthog.internal.replay.RRMouseInteraction
 import com.posthog.internal.replay.RRMutatedNode
 import com.posthog.internal.replay.RRRemovedNode
 import com.posthog.internal.replay.RRWireframe
-import com.posthog.internal.replay.capture
 import curtains.Curtains
 import curtains.DispatchState
 import curtains.OnRootViewsChangedListener
@@ -113,6 +113,7 @@ import curtains.touchEventInterceptors
 import curtains.windowAttachCount
 import java.lang.ref.WeakReference
 import java.util.Collections
+import java.util.Date
 import java.util.IdentityHashMap
 import java.util.WeakHashMap
 import java.util.concurrent.CountDownLatch
@@ -1024,12 +1025,84 @@ public class PostHogReplayIntegration(
         }
 
         if (mouseInteractions.isNotEmpty()) {
-            // TODO: we can probably batch those
-            // if we batch them, we need to be aware that the order of the events matters
-            // also because if we send a mouse interaction later, it might be attached to the wrong
-            // screen
-            mouseInteractions.capture(postHog)
+            bufferTouches(mouseInteractions)
         }
+    }
+
+    // Touch batching: one $snapshot per batch instead of per touch, because the queue writes a
+    // file per event. Everything below runs on [executor]; the timers only hop back onto it.
+    private val pendingTouches = mutableListOf<RREvent>()
+    private var pendingTouchesSessionId: String? = null
+    private var pendingTouchesPostHog: PostHogInterface? = null
+    private var touchSequence: Long = 0
+    private var pendingTouchesFirstSequence: Long = 0
+
+    private fun bufferTouches(touches: List<RREvent>) {
+        // The same lookup PostHog.capture made per touch, so the batch keeps the touches' session.
+        val sessionId = PostHogSessionManager.getActiveSessionId()?.toString() ?: return
+        if (pendingTouches.isNotEmpty() && sessionId != pendingTouchesSessionId) {
+            sendPendingTouches()
+        }
+        val sequence = ++touchSequence
+        if (pendingTouches.isEmpty()) {
+            pendingTouchesSessionId = sessionId
+            pendingTouchesPostHog = postHog
+            pendingTouchesFirstSequence = sequence
+            scheduleTouchSend(TOUCH_BATCH_MAX_DELAY_MS) { pendingTouchesFirstSequence == sequence }
+        }
+        pendingTouches.addAll(touches)
+        scheduleTouchSend(TOUCH_BATCH_IDLE_DELAY_MS) { touchSequence == sequence }
+    }
+
+    // [isDue] runs on [executor], so a timer for a batch that was already sent, or a touch that
+    // was followed by another, does nothing.
+    private fun scheduleTouchSend(
+        delayMs: Long,
+        isDue: () -> Boolean,
+    ) {
+        mainHandler.handler.postDelayed({
+            submitTouchSend { pendingTouches.isNotEmpty() && isDue() }
+        }, delayMs)
+    }
+
+    private fun submitTouchSend(isDue: () -> Boolean = { true }) {
+        try {
+            executor.submit {
+                try {
+                    if (isDue()) sendPendingTouches()
+                } catch (e: Throwable) {
+                    config.logger.log("Sending replay touches failed: $e.")
+                }
+            }
+        } catch (e: Throwable) {
+            config.logger.log("Scheduling replay touches failed: $e.")
+        }
+    }
+
+    private fun sendPendingTouches() {
+        if (pendingTouches.isEmpty()) return
+        val touches = pendingTouches.toList()
+        val sessionId = pendingTouchesSessionId ?: return
+        val postHog = pendingTouchesPostHog ?: PostHog
+        pendingTouches.clear()
+        pendingTouchesSessionId = null
+        pendingTouchesPostHog = null
+        postHog.capture(
+            PostHogEventName.SNAPSHOT.event,
+            properties =
+                mapOf(
+                    "\$snapshot_data" to touches,
+                    "\$snapshot_source" to "mobile",
+                    "\$session_id" to sessionId,
+                    "\$window_id" to sessionId,
+                ),
+            timestamp = Date(touches.first().timestamp),
+        )
+    }
+
+    /** Sends the buffered touches now, so a backgrounded app doesn't hold them. */
+    internal fun onAppBackgrounded() {
+        submitTouchSend()
     }
 
     private fun resetViewSnapshotStates(status: ViewTreeSnapshotStatus) {
@@ -3231,6 +3304,8 @@ public class PostHogReplayIntegration(
                 decorViews.values.forEach { it.drawState.invalidateMaskCapture() }
             }
         }
+        // Queued after any touch already handed to the executor, so those are sent too.
+        submitTouchSend()
     }
 
     override fun isActive(): Boolean {
@@ -4013,6 +4088,10 @@ public class PostHogReplayIntegration(
         // Pre-walk re-arm attempts per capture: a screen that redraws during every attempt
         // discards this tick and retries at the next scheduled snapshot.
         private const val MAX_BASELINE_ARM_ATTEMPTS: Int = 3
+
+        // Buffered touches are sent this long after the last touch, or after the first one at most.
+        private const val TOUCH_BATCH_IDLE_DELAY_MS: Long = 500
+        private const val TOUCH_BATCH_MAX_DELAY_MS: Long = 2_000
 
         // Compose internals, matched by name in textSemantics(). Kept by consumer-rules.pro.
         private const val NODE_COORDINATOR: String = "androidx.compose.ui.node.NodeCoordinator"

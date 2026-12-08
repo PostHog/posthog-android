@@ -48,16 +48,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.posthog.PostHog
 import com.posthog.PostHogEvent
+import com.posthog.PostHogEventName
 import com.posthog.PostHogFake
 import com.posthog.PostHogInterface
+import com.posthog.android.FakeLifecycle
 import com.posthog.android.PROJECT_TOKEN
 import com.posthog.android.PostHogAndroidConfig
 import com.posthog.android.createPostHogFake
 import com.posthog.android.internal.MainHandler
+import com.posthog.android.internal.PostHogLifecycleObserverIntegration
 import com.posthog.android.internal.webpBase64
 import com.posthog.android.replay.PostHogMaskModifier.postHogMask
 import com.posthog.android.replay.PostHogMaskModifier.postHogUnmask
@@ -119,6 +124,7 @@ import org.robolectric.shadows.ShadowPixelCopy
 import org.robolectric.util.ReflectionHelpers
 import java.lang.ref.Reference
 import java.lang.ref.WeakReference
+import java.time.Duration
 import java.util.Collections
 import java.util.Date
 import java.util.UUID
@@ -636,8 +642,10 @@ internal class PostHogReplayIntegrationTest {
             assertTrue(status.drawState.isOnDrawnCalled)
 
             // An early bail (stopped before execution) must release the gate too.
+            // stop() also queues the touch batch send behind the capture.
             sut.stop()
-            tasks.removeAt(0).run()
+            tasks.toList().forEach { it.run() }
+            tasks.clear()
             sut.start(resumeCurrent = true)
             status.listener.onDraw()
             assertEquals(1, tasks.size)
@@ -1156,31 +1164,191 @@ internal class PostHogReplayIntegrationTest {
 
     @Test
     fun `captureTouches enabled by default records touch start and end coordinates`() {
+        withTouchBatching { h ->
+            assertTrue(h.config.sessionReplayConfig.captureTouches)
+            h.touch(MotionEvent.ACTION_DOWN)
+            h.touch(MotionEvent.ACTION_UP)
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            val touches = h.sentTouches()
+            assertEquals(listOf(RRMouseInteraction.TouchStart, RRMouseInteraction.TouchEnd), touches.map { it.type })
+            touches.forEach {
+                assertEquals(42, it.x)
+                assertEquals(73, it.y)
+            }
+        }
+    }
+
+    private class SteppingDateProvider(
+        @Volatile var nowMs: Long,
+    ) : PostHogDateProvider {
+        override fun currentTimeMillis(): Long = nowMs
+
+        override fun currentDate(): Date = Date(nowMs)
+
+        override fun addSecondsToCurrentDate(seconds: Int): Date = Date(nowMs + seconds * 1000L)
+
+        override fun nanoTime(): Long = nowMs * 1_000_000
+    }
+
+    // Touches are recorded on a real replay executor; batch timers run on the paused main looper.
+    private inner class TouchBatchHarness(
+        val sut: PostHogReplayIntegration,
+        val fake: PostHogFake,
+        val config: PostHogAndroidConfig,
+        private val clock: SteppingDateProvider,
+    ) {
+        fun touch(action: Int = MotionEvent.ACTION_DOWN): Long {
+            val timestamp = clock.nowMs
+            dispatchTouch(sut, action)
+            awaitReplayExecutors()
+            return timestamp
+        }
+
+        fun elapse(ms: Long) {
+            clock.nowMs += ms
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+            awaitReplayExecutors()
+        }
+
+        fun sentTouches(): List<RRIncrementalMouseInteractionData> =
+            (fake.properties!!["\$snapshot_data"] as List<*>).map {
+                (it as RRIncrementalMouseInteractionEvent).data as RRIncrementalMouseInteractionData
+            }
+
+        fun sentTimestamps(): List<Long> = (fake.properties!!["\$snapshot_data"] as List<*>).map { (it as RREvent).timestamp }
+    }
+
+    private fun withTouchBatching(block: (TouchBatchHarness) -> Unit) {
         val config = configWithSampling(flagActive = true, samplingPasses = true)
-        val executor = QueuedReplayExecutor(createReplayExecutor())
-        val sut = PostHogReplayIntegration(ApplicationProvider.getApplicationContext(), config, MainHandler(), executor)
+        val clock = SteppingDateProvider(1_000_000L)
+        config.dateProvider = clock
+        val sut = PostHogReplayIntegration(ApplicationProvider.getApplicationContext(), config, MainHandler(), createReplayExecutor())
         val fake = createPostHogFake()
         sut.install(fake)
         try {
+            PostHogSessionManager.startSession()
             sut.start(resumeCurrent = true)
             assertTrue(sut.isActive())
-            assertTrue(config.sessionReplayConfig.captureTouches)
-            listOf(
-                MotionEvent.ACTION_DOWN to RRMouseInteraction.TouchStart,
-                MotionEvent.ACTION_UP to RRMouseInteraction.TouchEnd,
-            ).forEach { (action, type) ->
-                dispatchTouch(sut, action)
-                executor.tasks.removeAt(0).run()
-                val events = fake.properties!!["\$snapshot_data"] as List<*>
-                val event = events.single() as RRIncrementalMouseInteractionEvent
-                val data = event.data as RRIncrementalMouseInteractionData
-                assertEquals(type, data.type)
-                assertEquals(42, data.x)
-                assertEquals(73, data.y)
-            }
-            assertEquals(2, fake.captures)
+            block(TouchBatchHarness(sut, fake, config, clock))
         } finally {
             sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `touches inside the batch window are sent as one snapshot holding every record`() {
+        withTouchBatching { h ->
+            val timestamps =
+                listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP, MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)
+                    .map { action -> h.touch(action).also { h.elapse(100) } }
+            assertEquals(0, h.fake.captures)
+
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(PostHogEventName.SNAPSHOT.event, h.fake.event)
+            assertEquals("mobile", h.fake.properties!!["\$snapshot_source"])
+            val sessionId = PostHogSessionManager.peekSessionId().toString()
+            assertEquals(sessionId, h.fake.properties!!["\$session_id"])
+            assertEquals(sessionId, h.fake.properties!!["\$window_id"])
+            assertEquals(
+                listOf(
+                    RRMouseInteraction.TouchStart,
+                    RRMouseInteraction.TouchEnd,
+                    RRMouseInteraction.TouchStart,
+                    RRMouseInteraction.TouchEnd,
+                ),
+                h.sentTouches().map { it.type },
+            )
+            assertEquals(timestamps, h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `a touch batch is sent once touches stop for the idle delay`() {
+        withTouchBatching { h ->
+            h.touch()
+            h.elapse(TOUCH_IDLE_MS - 1)
+            assertEquals(0, h.fake.captures)
+
+            h.elapse(1)
+            assertEquals(1, h.fake.captures)
+            assertEquals(1, h.sentTouches().size)
+        }
+    }
+
+    @Test
+    fun `continuous touches are still sent every two seconds`() {
+        withTouchBatching { h ->
+            // Each touch lands before the previous one's idle delay runs out.
+            val first = (0 until 5).map { h.touch().also { h.elapse(400) } }
+            assertEquals(1, h.fake.captures)
+            assertEquals(first, h.sentTimestamps())
+
+            val second = (0 until 5).map { h.touch().also { h.elapse(400) } }
+            assertEquals(2, h.fake.captures)
+            assertEquals(second, h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `a touch in a new session sends the earlier batch under its own session`() {
+        withTouchBatching { h ->
+            val oldSession = PostHogSessionManager.peekSessionId().toString()
+            val oldTouch = h.touch()
+            val newSession = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(newSession)
+            val newTouch = h.touch()
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(oldSession, h.fake.properties!!["\$session_id"])
+            assertEquals(listOf(oldTouch), h.sentTimestamps())
+
+            h.elapse(TOUCH_IDLE_MS)
+            assertEquals(2, h.fake.captures)
+            assertEquals(newSession.toString(), h.fake.properties!!["\$session_id"])
+            assertEquals(listOf(newTouch), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `stopping replay sends the buffered touches`() {
+        withTouchBatching { h ->
+            val touch = h.touch()
+            h.sut.stop()
+            awaitReplayExecutors()
+
+            assertFalse(h.sut.isActive())
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(touch), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `the app going to the background sends the buffered touches`() {
+        withTouchBatching { h ->
+            h.config.addIntegration(h.sut)
+            val lifecycle = PostHogLifecycleObserverIntegration(context, h.config, MainHandler(), FakeLifecycle(Lifecycle.State.STARTED))
+            val touch = h.touch()
+            lifecycle.onStop(mock<LifecycleOwner>())
+            awaitReplayExecutors()
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(touch), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `a touch batch is stamped with its first touch time`() {
+        withTouchBatching { h ->
+            val first = h.touch()
+            h.elapse(300)
+            h.touch(MotionEvent.ACTION_UP)
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(Date(first), h.fake.timestamp)
         }
     }
 
@@ -9131,3 +9299,5 @@ private fun assertSolidBlack(frame: RRWireframe) {
         image.recycle()
     }
 }
+
+private const val TOUCH_IDLE_MS: Long = 500
