@@ -283,11 +283,11 @@ internal class PostHogReplayIntegrationTest {
             text or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or noSuggestions,
             text or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
             number or InputType.TYPE_NUMBER_VARIATION_PASSWORD,
+            text or InputType.TYPE_TEXT_VARIATION_URI,
         ).forEach {
             assertEquals(PostHogReplayIntegration.MaskRule.MASK_TEXT, ruleFor(it), "inputType 0x${it.toString(16)}")
         }
         listOf(
-            text or InputType.TYPE_TEXT_VARIATION_URI,
             number,
         ).forEach {
             assertEquals(PostHogReplayIntegration.MaskRule.NONE, ruleFor(it), "inputType 0x${it.toString(16)}")

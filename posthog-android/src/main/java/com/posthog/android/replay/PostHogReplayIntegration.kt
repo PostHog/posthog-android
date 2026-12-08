@@ -1608,7 +1608,9 @@ public class PostHogReplayIntegration(
     private fun TextView.isPasswordInputType(): Boolean {
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         return when (inputType and InputType.TYPE_MASK_CLASS) {
-            InputType.TYPE_CLASS_TEXT -> variation in textPasswordVariations
+            // URI fields are masked on purpose, matching iOS and Flutter, until the wider sensitive-input check (#1039) lands.
+            InputType.TYPE_CLASS_TEXT ->
+                variation in textPasswordVariations || variation == InputType.TYPE_TEXT_VARIATION_URI
             InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
             else -> false
         }
