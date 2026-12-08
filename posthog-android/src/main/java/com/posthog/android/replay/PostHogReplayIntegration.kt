@@ -3869,7 +3869,9 @@ public class PostHogReplayIntegration(
         }
     }
 
-    // A stop's migration runs after recording is off, so it rechecks the replay flag when it runs.
+    // A stop's migration runs after recording is off, so it rechecks the replay flag, opt-out and
+    // that its queue is still installed when it runs: a buffered window never passed the hold, so
+    // it must not be released after an opt-out or uninstall.
     private fun migrateBufferToQueueOnBackgroundThread(
         replayQueue: PostHogReplayQueue,
         finalizingStop: Boolean = false,
@@ -3877,7 +3879,11 @@ public class PostHogReplayIntegration(
         try {
             executor.submit {
                 try {
-                    if (finalizingStop && !isSessionReplayFlagActive()) return@submit
+                    if (finalizingStop &&
+                        (!isSessionReplayFlagActive() || config.optOut || this.replayQueue !== replayQueue)
+                    ) {
+                        return@submit
+                    }
                     replayQueue.migrateBufferToQueue()
                 } catch (e: Throwable) {
                     config.logger.log("Session Replay migrateBufferToQueue failed: $e.")

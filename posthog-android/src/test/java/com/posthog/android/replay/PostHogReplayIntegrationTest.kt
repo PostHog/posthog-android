@@ -1453,6 +1453,38 @@ internal class PostHogReplayIntegrationTest {
     }
 
     @Test
+    fun `an opt-out after a stop releases none of the buffered recording`() {
+        val queueExecutor = createReplayExecutor()
+        withTouchBatching(diskQueue = true, minimumDurationMs = 1, queueExecutor = queueExecutor) { h ->
+            val replayQueue = h.config.replayQueueHolder!!
+            val session = PostHogSessionManager.peekSessionId().toString()
+            replayQueue.add(PostHogEvent(PostHogEventName.SNAPSHOT.event, TOUCH_DISTINCT_ID, mutableMapOf("\$session_id" to session)))
+            awaitReplayExecutors()
+            Thread.sleep(5)
+            h.touch()
+            h.sut.stop()
+            // Hold the replay executor once the stop's send has run, so the migration it schedules waits.
+            val held = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            h.executor.submit {
+                held.countDown()
+                release.await(10, TimeUnit.SECONDS)
+            }
+            assertTrue(held.await(10, TimeUnit.SECONDS))
+            queueExecutor.submit {}.get(10, TimeUnit.SECONDS)
+            // What optOut() does: opt out, stop replay, then uninstall the integrations.
+            h.config.optOut = true
+            h.sut.stop()
+            h.sut.uninstall()
+            release.countDown()
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertEquals(0, replayQueue.depth)
+        }
+    }
+
+    @Test
     fun `a batch timer running after a stop but before the stop's send still sends the batch`() {
         val persisted = RecordingQueue()
         withTouchBatching(persisted = persisted) { h ->
