@@ -341,6 +341,12 @@ public class PostHogReplayIntegration(
                 get() = finalizingStopCapture.get() == true
 
             override fun finalizingStop(block: () -> Unit) {
+                // Checked again here: the flag can turn off while the queued add() waits, and the
+                // mark would then release the buffered recording.
+                if (!isSessionReplayFlagActive()) {
+                    block()
+                    return
+                }
                 val previous = finalizingStopCapture.get()
                 finalizingStopCapture.set(true)
                 try {
@@ -3821,8 +3827,10 @@ public class PostHogReplayIntegration(
             return
         }
 
-        migrateBufferIfMinimumDurationMet(replayQueue)
+        migrateBufferIfMinimumDurationMet(replayQueue, finalizingStop = finalizingStopCapture.get() == true)
     }
+
+    private fun isSessionReplayFlagActive(): Boolean = config.remoteConfigHolder?.isSessionReplayFlagActive() == true
 
     /**
      * Migrates the buffer to the persisted queue when it should flush now — no minimum duration is
@@ -3830,7 +3838,10 @@ public class PostHogReplayIntegration(
      * it buffering for the minimum-duration window. Each caller gates recording first: the snapshot
      * callback on [isActive], the first-config resolve on [isRecordingPermittedForCurrentSession].
      */
-    private fun migrateBufferIfMinimumDurationMet(replayQueue: PostHogReplayQueue) {
+    private fun migrateBufferIfMinimumDurationMet(
+        replayQueue: PostHogReplayQueue,
+        finalizingStop: Boolean = false,
+    ) {
         // Applies a mask flag that turned on since the last read, which schedules the buffer's clear.
         currentMaskingGeneration()
         // The buffered window is about to be discarded, so its duration must not end buffering.
@@ -3841,7 +3852,7 @@ public class PostHogReplayIntegration(
 
         if (minimumDurationMs == null || minimumDurationMs <= 0) {
             synchronized(bufferingLock) { hasPassedMinimumDuration = true }
-            migrateBufferToQueueOnBackgroundThread(replayQueue)
+            migrateBufferToQueueOnBackgroundThread(replayQueue, finalizingStop)
             return
         }
 
@@ -3853,14 +3864,19 @@ public class PostHogReplayIntegration(
             )
             // Flip state before migration so new snapshots don't keep entering the buffer during long-running migrations.
             synchronized(bufferingLock) { hasPassedMinimumDuration = true }
-            migrateBufferToQueueOnBackgroundThread(replayQueue)
+            migrateBufferToQueueOnBackgroundThread(replayQueue, finalizingStop)
         }
     }
 
-    private fun migrateBufferToQueueOnBackgroundThread(replayQueue: PostHogReplayQueue) {
+    // A stop's migration runs after recording is off, so it rechecks the replay flag when it runs.
+    private fun migrateBufferToQueueOnBackgroundThread(
+        replayQueue: PostHogReplayQueue,
+        finalizingStop: Boolean = false,
+    ) {
         try {
             executor.submit {
                 try {
+                    if (finalizingStop && !isSessionReplayFlagActive()) return@submit
                     replayQueue.migrateBufferToQueue()
                 } catch (e: Throwable) {
                     config.logger.log("Session Replay migrateBufferToQueue failed: $e.")

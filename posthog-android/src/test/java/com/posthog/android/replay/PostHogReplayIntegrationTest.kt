@@ -1253,6 +1253,7 @@ internal class PostHogReplayIntegrationTest {
         executor: ExecutorService = createReplayExecutor(),
         minimumDurationMs: Long? = null,
         diskQueue: Boolean = false,
+        queueExecutor: ExecutorService = createReplayExecutor(),
         block: (TouchBatchHarness) -> Unit,
     ) {
         val config = configWithSampling(flagActive = true, samplingPasses = true)
@@ -1271,7 +1272,6 @@ internal class PostHogReplayIntegrationTest {
                         override fun isConnected(): Boolean = false
                     }
                 val storagePrefix = tmpDir.newFolder().absolutePath
-                val queueExecutor = createReplayExecutor()
                 val inner = PostHogQueue(config, EndpointSpec.snapshot(config, PostHogApi(config), storagePrefix), queueExecutor)
                 PostHogReplayQueue(config, inner, storagePrefix, queueExecutor)
             } else {
@@ -1425,6 +1425,30 @@ internal class PostHogReplayIntegrationTest {
 
             // Migrated with the window: the opening snapshot and the stop's batch are both persisted.
             awaitCondition { replayQueue.bufferDepth == 0 && replayQueue.depth == 2 }
+        }
+    }
+
+    @Test
+    fun `a stop's batch releases no buffered recording when the flag turns off before the queue takes it`() {
+        val queueExecutor = createReplayExecutor()
+        withTouchBatching(diskQueue = true, minimumDurationMs = 1, queueExecutor = queueExecutor) { h ->
+            val replayQueue = h.config.replayQueueHolder!!
+            val session = PostHogSessionManager.peekSessionId().toString()
+            replayQueue.add(PostHogEvent(PostHogEventName.SNAPSHOT.event, TOUCH_DISTINCT_ID, mutableMapOf("\$session_id" to session)))
+            awaitReplayExecutors()
+            Thread.sleep(5)
+            h.touch()
+            val release = CountDownLatch(1)
+            queueExecutor.submit { release.await(10, TimeUnit.SECONDS) }
+            h.sut.stop()
+            // The stop's batch is sent with the flag on and waits on the queue's executor.
+            h.executor.submit {}.get(10, TimeUnit.SECONDS)
+            whenever(h.config.remoteConfigHolder!!.isSessionReplayFlagActive()).thenReturn(false)
+            release.countDown()
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertEquals(0, replayQueue.depth)
         }
     }
 
