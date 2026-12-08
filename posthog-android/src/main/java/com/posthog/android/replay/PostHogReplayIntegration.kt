@@ -1109,6 +1109,8 @@ public class PostHogReplayIntegration(
     ) {
         // The same lookup PostHog.capture made per event, so the batch keeps the records' session.
         val sessionId = PostHogSessionManager.getActiveSessionId()?.toString() ?: return
+        // Null once uninstalled (close, opt-out): nothing could send a batch started now.
+        val client = postHog ?: return
         val queue = replayQueue
         val recordEpoch = epoch ?: queue?.bufferEpoch ?: 0
         synchronized(decorViews) {
@@ -1120,7 +1122,7 @@ public class PostHogReplayIntegration(
         val now = SystemClock.uptimeMillis()
         if (pendingEvents.isEmpty()) {
             pendingSessionId = sessionId
-            pendingPostHog = postHog
+            pendingPostHog = client
             pendingQueue = queue
             pendingEpoch = recordEpoch
             pendingFirstUptimeMs = now
@@ -1171,14 +1173,16 @@ public class PostHogReplayIntegration(
     private fun sendPendingEvents(): Boolean {
         if (pendingEvents.isEmpty()) return false
         val events = pendingEvents.toList()
-        val sessionId = pendingSessionId ?: return false
-        val postHog = pendingPostHog ?: return false
+        val sessionId = pendingSessionId
+        val postHog = pendingPostHog
         val queue = pendingQueue
         val epoch = pendingEpoch
+        // Cleared first, so a batch that can't be sent is dropped instead of growing.
         pendingEvents.clear()
         pendingSessionId = null
         pendingPostHog = null
         pendingQueue = null
+        if (sessionId == null || postHog == null) return false
         // Uninstalled (close, opt-out) or reinstalled since: the batch belongs to that installation.
         if (this.postHog !== postHog) return false
         // Read-only session lookup: a timer must not rotate the session.

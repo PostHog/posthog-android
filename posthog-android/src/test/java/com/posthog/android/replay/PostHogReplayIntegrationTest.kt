@@ -1493,6 +1493,23 @@ internal class PostHogReplayIntegrationTest {
     }
 
     @Test
+    fun `a record taken while uninstalling does not leave a batch that never sends`() {
+        withTouchBatching { h ->
+            // What an opt-out does between the record-time check and the batch taking the client.
+            val client = ReflectionHelpers.getField<PostHogInterface>(h.sut, "postHog")
+            ReflectionHelpers.setField(h.sut, "postHog", null)
+            h.touch()
+            ReflectionHelpers.setField(h.sut, "postHog", client)
+            h.elapse(TOUCH_IDLE_MS)
+            val later = h.touch()
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(later), h.sentTimestamps())
+        }
+    }
+
+    @Test
     fun `a batch is sent as soon as it holds 100 records`() {
         withTouchBatching { h ->
             // The main looper is never advanced, so no idle or 2 s timer fires in this test.
