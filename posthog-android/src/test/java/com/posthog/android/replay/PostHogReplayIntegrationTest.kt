@@ -642,10 +642,8 @@ internal class PostHogReplayIntegrationTest {
             assertTrue(status.drawState.isOnDrawnCalled)
 
             // An early bail (stopped before execution) must release the gate too.
-            // stop() also queues the touch batch send behind the capture.
             sut.stop()
-            tasks.toList().forEach { it.run() }
-            tasks.clear()
+            tasks.removeAt(0).run()
             sut.start(resumeCurrent = true)
             status.listener.onDraw()
             assertEquals(1, tasks.size)
@@ -1197,6 +1195,7 @@ internal class PostHogReplayIntegrationTest {
         val sut: PostHogReplayIntegration,
         val fake: PostHogFake,
         val config: PostHogAndroidConfig,
+        val executor: ExecutorService,
         private val clock: SteppingDateProvider,
     ) {
         fun touch(action: Int = MotionEvent.ACTION_DOWN): Long {
@@ -1220,18 +1219,33 @@ internal class PostHogReplayIntegrationTest {
         fun sentTimestamps(): List<Long> = (fake.properties!!["\$snapshot_data"] as List<*>).map { (it as RREvent).timestamp }
     }
 
-    private fun withTouchBatching(block: (TouchBatchHarness) -> Unit) {
+    private fun withTouchBatching(
+        awaitingFirstRemoteConfig: Boolean = false,
+        block: (TouchBatchHarness) -> Unit,
+    ) {
         val config = configWithSampling(flagActive = true, samplingPasses = true)
+        if (awaitingFirstRemoteConfig) {
+            whenever(config.remoteConfigHolder!!.hasRemoteConfigFetched()).thenReturn(false)
+        }
         val clock = SteppingDateProvider(1_000_000L)
         config.dateProvider = clock
-        val sut = PostHogReplayIntegration(ApplicationProvider.getApplicationContext(), config, MainHandler(), createReplayExecutor())
+        val executor = createReplayExecutor()
+        val sut = PostHogReplayIntegration(ApplicationProvider.getApplicationContext(), config, MainHandler(), executor)
         val fake = createPostHogFake()
-        sut.install(fake)
+        fake.sessionReplayActive = false
+        // The fake has no session; replay reads the client's to tell which session it records.
+        sut.install(
+            object : PostHogInterface by fake {
+                override fun getSessionId(): UUID? = PostHogSessionManager.peekSessionId()
+            },
+        )
         try {
+            // What the core's session listener does when a session starts.
             PostHogSessionManager.startSession()
-            sut.start(resumeCurrent = true)
+            sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
             assertTrue(sut.isActive())
-            block(TouchBatchHarness(sut, fake, config, clock))
+            block(TouchBatchHarness(sut, fake, config, executor, clock))
         } finally {
             sut.uninstall()
         }
@@ -1294,35 +1308,68 @@ internal class PostHogReplayIntegrationTest {
     }
 
     @Test
-    fun `a touch in a new session sends the earlier batch under its own session`() {
+    fun `a session change drops the earlier session's pending touches`() {
         withTouchBatching { h ->
-            val oldSession = PostHogSessionManager.peekSessionId().toString()
-            val oldTouch = h.touch()
+            h.touch()
             val newSession = UUID.randomUUID()
             PostHogSessionManager.setSessionId(newSession)
+            // What the core's session listener does on a rotation.
+            h.sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(h.sut.isActive())
             val newTouch = h.touch()
-
-            assertEquals(1, h.fake.captures)
-            assertEquals(oldSession, h.fake.properties!!["\$session_id"])
-            assertEquals(listOf(oldTouch), h.sentTimestamps())
+            assertEquals(0, h.fake.captures)
 
             h.elapse(TOUCH_IDLE_MS)
-            assertEquals(2, h.fake.captures)
+            assertEquals(1, h.fake.captures)
             assertEquals(newSession.toString(), h.fake.properties!!["\$session_id"])
             assertEquals(listOf(newTouch), h.sentTimestamps())
         }
     }
 
     @Test
-    fun `stopping replay sends the buffered touches`() {
+    fun `stop sends the touches recorded before the stop`() {
         withTouchBatching { h ->
+            val session = PostHogSessionManager.peekSessionId().toString()
             val touch = h.touch()
             h.sut.stop()
             awaitReplayExecutors()
 
             assertFalse(h.sut.isActive())
             assertEquals(1, h.fake.captures)
+            assertEquals(session, h.fake.properties!!["\$session_id"])
             assertEquals(listOf(touch), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `pending touches at a stop are dropped if the session changes before the send runs`() {
+        withTouchBatching { h ->
+            h.touch()
+            val executorBusy = CountDownLatch(1)
+            h.executor.submit { executorBusy.await(2, TimeUnit.SECONDS) }
+            h.sut.stop()
+            PostHogSessionManager.setSessionId(UUID.randomUUID())
+            executorBusy.countDown()
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
+    fun `pending touches are dropped when the first remote config turns replay off`() {
+        withTouchBatching(awaitingFirstRemoteConfig = true) { h ->
+            h.touch()
+            val remoteConfig = h.config.remoteConfigHolder!!
+            whenever(remoteConfig.isSessionReplayFlagActive()).thenReturn(false)
+            whenever(remoteConfig.hasRemoteConfigFetched()).thenReturn(true)
+            h.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(h.sut.isActive())
+
+            h.elapse(TOUCH_IDLE_MS)
+            assertEquals(0, h.fake.captures)
         }
     }
 

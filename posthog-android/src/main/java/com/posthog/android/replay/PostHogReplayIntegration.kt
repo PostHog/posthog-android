@@ -1031,6 +1031,11 @@ public class PostHogReplayIntegration(
 
     // Touch batching: one $snapshot per batch instead of per touch, because the queue writes a
     // file per event. Everything below runs on [executor]; the timers only hop back onto it.
+    // The replay queue decides hold, drop or upload when a batch arrives, up to 2 s after its
+    // touches, so a batch is sent only while its session is still recording, or right after an
+    // explicit stop() in that same session. Touches still pending when the session changes or an
+    // internal stop (remote config, sampling, triggers) ends recording, at most the last 0.5 to 2 s,
+    // are dropped.
     private val pendingTouches = mutableListOf<RREvent>()
     private var pendingTouchesSessionId: String? = null
     private var pendingTouchesPostHog: PostHogInterface? = null
@@ -1065,11 +1070,14 @@ public class PostHogReplayIntegration(
         }, delayMs)
     }
 
-    private fun submitTouchSend(isDue: () -> Boolean = { true }) {
+    private fun submitTouchSend(
+        stoppedSessionId: String? = null,
+        isDue: () -> Boolean = { true },
+    ) {
         try {
             executor.submit {
                 try {
-                    if (isDue()) sendPendingTouches()
+                    if (isDue()) sendPendingTouches(stoppedSessionId)
                 } catch (e: Throwable) {
                     config.logger.log("Sending replay touches failed: $e.")
                 }
@@ -1079,7 +1087,7 @@ public class PostHogReplayIntegration(
         }
     }
 
-    private fun sendPendingTouches() {
+    private fun sendPendingTouches(stoppedSessionId: String? = null) {
         if (pendingTouches.isEmpty()) return
         val touches = pendingTouches.toList()
         val sessionId = pendingTouchesSessionId ?: return
@@ -1087,6 +1095,14 @@ public class PostHogReplayIntegration(
         pendingTouches.clear()
         pendingTouchesSessionId = null
         pendingTouchesPostHog = null
+        // The frame path's gate, or the session an explicit stop() ended. Read-only session
+        // lookup: a timer must not rotate the session.
+        if (PostHogSessionManager.peekSessionId()?.toString() != sessionId) return
+        if (sessionId != stoppedSessionId) {
+            synchronized(decorViews) {
+                if (!isActive() || replaySessionId != sessionId) return
+            }
+        }
         postHog.capture(
             PostHogEventName.SNAPSHOT.event,
             properties =
@@ -3285,7 +3301,11 @@ public class PostHogReplayIntegration(
     }
 
     override fun stop() {
+        // An explicit stop sends the touches recorded before it, including the tap that called it.
+        // Only the session lock: no replay state is re-checked here.
+        val stoppedSessionId = if (isSessionReplayActive) PostHogSessionManager.peekSessionId()?.toString() else null
         stopRecording(resetManualStart = true)
+        stoppedSessionId?.let { submitTouchSend(stoppedSessionId = it) }
     }
 
     private fun stopRecording(resetManualStart: Boolean = false) {
@@ -3304,8 +3324,6 @@ public class PostHogReplayIntegration(
                 decorViews.values.forEach { it.drawState.invalidateMaskCapture() }
             }
         }
-        // Queued after any touch already handed to the executor, so those are sent too.
-        submitTouchSend()
     }
 
     override fun isActive(): Boolean {
