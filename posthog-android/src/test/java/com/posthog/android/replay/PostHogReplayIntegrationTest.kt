@@ -1574,6 +1574,31 @@ internal class PostHogReplayIntegrationTest {
     }
 
     @Test
+    fun `a batch from before a new setup is dropped although the client and session are kept`() {
+        val persisted = RecordingQueue()
+        withTouchBatching(persisted = persisted) { h ->
+            h.touch()
+            val client = ReflectionHelpers.getField<PostHogInterface>(h.sut, "postHog")
+            // close() and setup() again, with the same client and session but a new replay queue.
+            h.sut.uninstall()
+            h.config.replayQueueHolder =
+                PostHogReplayQueue(
+                    h.config,
+                    RecordingQueue(),
+                    tmpDir.newFolder().absolutePath,
+                    createReplayExecutor(),
+                )
+            h.sut.install(client)
+            h.sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(h.sut.isActive())
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
     fun `pending touches at a stop are dropped if the session changes before the send runs`() {
         withTouchBatching { h ->
             h.touch()

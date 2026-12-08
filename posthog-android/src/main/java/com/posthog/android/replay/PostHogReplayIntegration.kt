@@ -1193,8 +1193,9 @@ public class PostHogReplayIntegration(
         if (this.postHog !== postHog) return false
         // Read-only session lookup: a timer must not rotate the session.
         if (PostHogSessionManager.peekSessionId()?.toString() != sessionId) return false
-        // The replay buffer these records were taken for has been discarded.
-        if ((queue?.bufferEpoch ?: 0) != epoch) return false
+        // A setup since installed another queue, or the replay buffer these records were taken
+        // for has been discarded.
+        if (this.replayQueue !== queue || (queue?.bufferEpoch ?: 0) != epoch) return false
         // The frame path's gate, or the session an explicit stop() ended.
         val finalizingStop =
             synchronized(decorViews) {
