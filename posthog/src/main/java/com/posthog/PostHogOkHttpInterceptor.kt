@@ -104,7 +104,8 @@ public class PostHogOkHttpInterceptor(
         // Batched with the replay's other records when the client's replay handler takes them.
         val batched =
             when (val client = postHog) {
-                null -> PostHog.captureReplayEvents(events)
+                // PostHog itself (the companion) is the shared instance, as the default is.
+                null, PostHog -> PostHog.captureReplayEvents(events)
                 is PostHog -> client.captureReplayEvents(events)
                 else -> false
             }

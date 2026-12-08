@@ -213,6 +213,37 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `network requests through the shared PostHog client go to the replay handler`() {
+        val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+        val captured = java.util.Collections.synchronizedList(mutableListOf<String>())
+        withTracingSut(tracingHeaders = null, replay = replay, beforeSend = {
+            captured.add(it.event)
+            it
+        }) { postHog ->
+            PostHog.overrideSharedInstance(postHog)
+            postHog.startSession()
+            try {
+                withServer { server ->
+                    server.enqueue(MockResponse().setBody("ok"))
+                    // The PostHog companion, which forwards to the shared instance.
+                    val client = newClient(PostHog, captureNetworkTelemetry = true)
+                    try {
+                        executeRequest(client = client, server = server, host = PRIMARY_HOST)
+                    } finally {
+                        client.shutdown()
+                    }
+                }
+
+                assertEquals(1, replay.replayEvents.size)
+                assertTrue("\$snapshot" !in captured)
+            } finally {
+                postHog.endSession()
+                PostHog.resetSharedInstance()
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun withTracingSut(
         tracingHeaders: List<String>?,
