@@ -3766,6 +3766,288 @@ internal class PostHogRemoteConfigTest {
         http.shutdown()
     }
 
+    private val enabledFlagsFixture = "src/test/resources/json/basic-flags-recording-bool-linked-enabled.json"
+
+    private fun flagLegConfig(vararg legs: Any?) =
+        mapOf(
+            "endpoint" to "/b/",
+            "version" to 2,
+            "triggerGroups" to
+                legs.mapIndexed { index, leg ->
+                    mapOf("id" to "g$index", "sampleRate" to 1.0, "conditions" to mapOf("flag" to leg))
+                },
+        )
+
+    private fun loadFlagsAndCollectCalls(
+        cachedRecording: Map<String, Any?>,
+        flagsFixture: String = enabledFlagsFixture,
+    ): List<Pair<String, Any?>> {
+        preferences.setValue(SESSION_REPLAY, cachedRecording)
+        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
+        val http = mockHttp(response = MockResponse().setBody(File(flagsFixture).readText()))
+        val sut =
+            getSut(
+                host = http.url("/").toString(),
+                featureFlagCalledProvider = { key, value -> calls.add(key to value) },
+            )
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        sut.clear()
+        http.shutdown()
+        return calls.toList()
+    }
+
+    @Test
+    fun `v2 flag leg true is reported to the feature flag called provider`() {
+        val calls = loadFlagsAndCollectCalls(flagLegConfig("session-replay-flag"))
+
+        assertEquals(listOf("session-replay-flag" to (true as Any)), calls)
+    }
+
+    @Test
+    fun `v2 flag leg false is reported with the value false`() {
+        val calls =
+            loadFlagsAndCollectCalls(
+                flagLegConfig("session-replay-flag"),
+                "src/test/resources/json/basic-flags-recording-bool-linked-disabled.json",
+            )
+
+        assertEquals(listOf("session-replay-flag" to (false as Any)), calls)
+    }
+
+    @Test
+    fun `v2 flag leg variant is reported with the variant string`() {
+        val calls =
+            loadFlagsAndCollectCalls(
+                flagLegConfig("session-replay-flag"),
+                "src/test/resources/json/basic-flags-recording-bool-linked-variant-match.json",
+            )
+
+        assertEquals(listOf("session-replay-flag" to ("variant-1" as Any)), calls)
+    }
+
+    @Test
+    fun `v2 flag leg with an absent flag reports nothing`() {
+        val calls = loadFlagsAndCollectCalls(flagLegConfig("missing-flag"))
+
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun `v2 flag leg with the flag and variant form reports the real Boolean value`() {
+        val calls =
+            loadFlagsAndCollectCalls(
+                flagLegConfig(mapOf("flag" to "session-replay-flag", "variant" to "variant-1")),
+            )
+
+        assertEquals(listOf("session-replay-flag" to (true as Any)), calls)
+    }
+
+    @Test
+    fun `two v2 groups with the same flag report once per pass`() {
+        val calls = loadFlagsAndCollectCalls(flagLegConfig("session-replay-flag", "session-replay-flag"))
+
+        assertEquals(1, calls.size)
+    }
+
+    @Test
+    fun `two v2 flags report once each`() {
+        val calls = loadFlagsAndCollectCalls(flagLegConfig("session-replay-flag", "4535-funnel-bar-viz"))
+
+        assertEquals(2, calls.size)
+        assertEquals(setOf("session-replay-flag", "4535-funnel-bar-viz"), calls.map { it.first }.toSet())
+    }
+
+    @Test
+    fun `v1 linkedFlag next to v2 groups is not reported`() {
+        val calls =
+            loadFlagsAndCollectCalls(
+                flagLegConfig("4535-funnel-bar-viz") + mapOf("linkedFlag" to "session-replay-flag"),
+            )
+
+        assertEquals(listOf("4535-funnel-bar-viz" to (true as Any)), calls)
+    }
+
+    @Test
+    fun `v2 flag leg with an empty or unparseable flag reports nothing`() {
+        val calls = loadFlagsAndCollectCalls(flagLegConfig("", mapOf("variant" to "variant-1")))
+
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun `v2 flag leg is reported from the config load`() {
+        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
+        val http = mockHttp(response = MockResponse().setBody(File(enabledFlagsFixture).readText()))
+        http.enqueue(
+            MockResponse().setBody(
+                File("src/test/resources/json/remote-config-v2-trigger-groups-flag-leg.json").readText(),
+            ),
+        )
+        val sut =
+            getSut(
+                host = http.url("/").toString(),
+                featureFlagCalledProvider = { key, value -> calls.add(key to value) },
+            )
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertEquals(listOf("session-replay-flag" to (true as Any)), calls.toList())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `v2 flag leg is reported when flags are quota limited`() {
+        preferences.setValue(SESSION_REPLAY, flagLegConfig("session-replay-flag"))
+        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
+        val http = mockHttp(response = MockResponse().setBody(File(enabledFlagsFixture).readText()))
+        http.enqueue(
+            MockResponse().setBody(File("src/test/resources/json/basic-flags-quota-limited.json").readText()),
+        )
+        val sut =
+            getSut(
+                host = http.url("/").toString(),
+                featureFlagCalledProvider = { key, value -> calls.add(key to value) },
+            )
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertEquals(
+            listOf("session-replay-flag" to (true as Any), "session-replay-flag" to (true as Any)),
+            calls.toList(),
+        )
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `v2 flag leg is reported at preload`() {
+        preferences.setValue(SESSION_REPLAY, flagLegConfig("session-replay-flag"))
+        preferences.setValue(FEATURE_FLAGS, mapOf("session-replay-flag" to true))
+        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
+
+        val sut =
+            getSut(
+                host = "http://localhost:1/",
+                featureFlagCalledProvider = { key, value -> calls.add(key to value) },
+            )
+
+        assertEquals(listOf<Pair<String, Any?>>("session-replay-flag" to true), calls.toList())
+
+        sut.clear()
+    }
+
+    @Test
+    fun `v2 flag leg is not reported under React Native`() {
+        PostHogSessionManager.isReactNative = true
+        try {
+            val calls = loadFlagsAndCollectCalls(flagLegConfig("session-replay-flag"))
+
+            assertTrue(calls.isEmpty())
+        } finally {
+            PostHogSessionManager.isReactNative = false
+        }
+    }
+
+    private fun v1LinkedFlagCallsAndDecision(flagsFixture: String): Pair<List<Pair<String, Any?>>, Boolean> {
+        preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/b/", "linkedFlag" to "session-replay-flag"))
+        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
+        val http = mockHttp(response = MockResponse().setBody(File(flagsFixture).readText()))
+        val sut =
+            getSut(
+                host = http.url("/").toString(),
+                featureFlagCalledProvider = { key, value -> calls.add(key to value) },
+            )
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        val active = sut.isSessionReplayFlagActive()
+        sut.clear()
+        http.shutdown()
+        return calls.toList() to active
+    }
+
+    private fun assertV1LinkedFlagNotReportedUnderReactNative(
+        flagsFixture: String,
+        expectedActive: Boolean,
+    ) {
+        PostHogSessionManager.isReactNative = true
+        try {
+            val (calls, active) = v1LinkedFlagCallsAndDecision(flagsFixture)
+
+            assertTrue(calls.isEmpty())
+            assertEquals(expectedActive, active)
+        } finally {
+            PostHogSessionManager.isReactNative = false
+        }
+    }
+
+    @Test
+    fun `v1 linked flag true is not reported under React Native and the decision is unchanged`() {
+        assertV1LinkedFlagNotReportedUnderReactNative(enabledFlagsFixture, expectedActive = true)
+    }
+
+    @Test
+    fun `v1 linked flag false is not reported under React Native and the decision is unchanged`() {
+        assertV1LinkedFlagNotReportedUnderReactNative(
+            "src/test/resources/json/basic-flags-recording-bool-linked-disabled.json",
+            expectedActive = false,
+        )
+    }
+
+    @Test
+    fun `v1 linked flag variant is not reported under React Native and the decision is unchanged`() {
+        assertV1LinkedFlagNotReportedUnderReactNative(
+            "src/test/resources/json/basic-flags-recording-bool-linked-variant-match.json",
+            expectedActive = true,
+        )
+    }
+
+    @Test
+    fun `v1 linked flag is reported outside React Native with the same decision`() {
+        val (calls, active) = v1LinkedFlagCallsAndDecision(enabledFlagsFixture)
+
+        assertEquals(listOf<Pair<String, Any?>>("session-replay-flag" to true), calls)
+        assertTrue(active)
+    }
+
+    @Test
+    fun `v2 trigger group decisions do not report`() {
+        preferences.setValue(SESSION_REPLAY, flagLegConfig("session-replay-flag"))
+        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
+        val http = mockHttp(response = MockResponse().setBody(File(enabledFlagsFixture).readText()))
+        val sut =
+            getSut(
+                host = http.url("/").toString(),
+                featureFlagCalledProvider = { key, value -> calls.add(key to value) },
+            )
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+        val reported = calls.size
+        assertEquals(1, reported)
+
+        repeat(10) {
+            sut.isSessionRecordingPermittedByTriggerGroups("session-1")
+            sut.onSessionRecordingTriggerEvent("session-1", "purchase", null)
+        }
+
+        assertEquals(reported, calls.size)
+
+        sut.clear()
+        http.shutdown()
+    }
+
     @Test
     fun `v2 trigger groups wait while no group records and some group is pending`() {
         val response =

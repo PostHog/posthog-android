@@ -2824,6 +2824,10 @@ public class PostHog private constructor(
         if (remoteConfig == null) {
             return
         }
+        // capture() drops the event while disabled or opted out; marking it called would suppress the next exposure
+        if (!enabled || isOptedOut()) {
+            return
+        }
         val effectiveSendFeatureFlagEvent =
             sendFeatureFlagEvent
                 ?: config?.sendFeatureFlagEvent
