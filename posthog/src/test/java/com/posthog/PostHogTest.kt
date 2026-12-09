@@ -2120,10 +2120,10 @@ internal class PostHogTest {
         val replay = PostHogSessionReplayHandlerFake(true)
         val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
         val calls = mutableListOf<String>()
-        var replayTimeoutMs: Long? = null
+        val replayTimeouts = mutableListOf<Long>()
         replay.onSendPendingReplayEvents = { timeoutMs ->
             calls.add("replay after ${replay.lastEventName}")
-            replayTimeoutMs = timeoutMs
+            replayTimeouts.add(timeoutMs)
         }
         val previous = Thread.UncaughtExceptionHandler { _, _ -> calls.add("delegate") }
         var installed: Thread.UncaughtExceptionHandler? = previous
@@ -2142,7 +2142,7 @@ internal class PostHogTest {
 
             assertEquals(listOf("replay after \$exception", "delegate"), calls)
             // Bounded, so a busy replay executor can't hang the crash.
-            assertTrue(replayTimeoutMs!! in 1..1_000)
+            assertTrue(replayTimeouts.single() in 1..1_000)
         } finally {
             crashHandler.uninstall()
             sut.close()
