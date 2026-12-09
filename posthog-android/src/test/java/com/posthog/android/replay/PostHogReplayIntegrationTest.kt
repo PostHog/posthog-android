@@ -1603,18 +1603,37 @@ internal class PostHogReplayIntegrationTest {
     }
 
     @Test
-    fun `touches, console logs and network requests are sent in one batch`() {
+    fun `a console log is sent at once with the touches pending before it`() {
         withTouchBatching { h ->
-            val touch = h.touch()
-            val console = RRPluginEvent("rrweb/console@1", mapOf("level" to "info"), touch + 10)
-            val network = RRPluginEvent("rrweb/network@1", mapOf("requests" to emptyList<Any>()), touch + 20)
+            val down = h.touch()
+            val up = h.touch(MotionEvent.ACTION_UP)
+            val console = RRPluginEvent("rrweb/console@1", mapOf("level" to "info"), up + 10)
             assertTrue(h.sut.captureReplayEvents(listOf(console)))
-            assertTrue(h.sut.captureReplayEvents(listOf(network)))
+            // No batch timer runs: the main looper isn't advanced.
             awaitReplayExecutors()
-            h.elapse(TOUCH_IDLE_MS)
 
             assertEquals(1, h.fake.captures)
-            assertEquals(listOf(touch, touch + 10, touch + 20), h.sentTimestamps())
+            assertEquals(listOf(down, up, up + 10), h.sentTimestamps())
+
+            // A touch after it waits for the batch again.
+            val later = h.touch()
+            assertEquals(1, h.fake.captures)
+            h.elapse(TOUCH_IDLE_MS)
+            assertEquals(2, h.fake.captures)
+            assertEquals(listOf(later), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `a network request is sent at once with the touches pending before it`() {
+        withTouchBatching { h ->
+            val touch = h.touch()
+            val network = RRPluginEvent("rrweb/network@1", mapOf("requests" to emptyList<Any>()), touch + 20)
+            assertTrue(h.sut.captureReplayEvents(listOf(network)))
+            awaitReplayExecutors()
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(touch, touch + 20), h.sentTimestamps())
         }
     }
 
@@ -1652,24 +1671,70 @@ internal class PostHogReplayIntegrationTest {
     }
 
     @Test
-    fun `a batch is sent as soon as it holds 100 records`() {
+    fun `a touch batch is sent as soon as it holds 100 records`() {
         withTouchBatching { h ->
             // The main looper is never advanced, so no idle or 2 s timer fires in this test.
-            fun record(i: Int) = RRPluginEvent("rrweb/console@1", mapOf("level" to "info"), 1_000L + i)
+            repeat(99) { h.touch() }
+            assertEquals(0, h.fake.captures)
 
-            h.sut.captureReplayEvents((0 until 101).map(::record))
-            awaitReplayExecutors()
+            h.touch()
             assertEquals(1, h.fake.captures)
-            assertEquals(101, h.sentTimestamps().size)
-
-            (0 until 99).forEach { h.sut.captureReplayEvents(listOf(record(it))) }
-            awaitReplayExecutors()
-            assertEquals(1, h.fake.captures)
-
-            h.sut.captureReplayEvents(listOf(record(99)))
-            awaitReplayExecutors()
-            assertEquals(2, h.fake.captures)
             assertEquals(100, h.sentTimestamps().size)
+        }
+    }
+
+    @Test
+    fun `an uncaught exception's send delivers the pending touches without waiting for the timer`() {
+        withTouchBatching { h ->
+            val touch = h.touch()
+            assertEquals(0, h.fake.captures)
+
+            // What the uncaught exception handler does on the crashing thread, before its flush.
+            h.sut.sendPendingReplayEvents(CRASH_SEND_TIMEOUT_MS)
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(touch), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `an uncaught exception on the replay executor sends the batch without waiting on itself`() {
+        withTouchBatching { h ->
+            val touch = h.touch()
+
+            // A timeout long enough that waiting on itself would outlast the get below.
+            val waitedMs =
+                h.executor.submit<Long> {
+                    val start = System.nanoTime()
+                    h.sut.sendPendingReplayEvents(30_000)
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+                }.get(5, TimeUnit.SECONDS)
+
+            assertTrue(waitedMs < 1_000, "waited $waitedMs ms")
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(touch), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `an uncaught exception waits a bounded time for a busy replay executor`() {
+        withTouchBatching { h ->
+            val touch = h.touch()
+            val release = CountDownLatch(1)
+            h.executor.submit { release.await(10, TimeUnit.SECONDS) }
+            try {
+                val crashing = Thread { h.sut.sendPendingReplayEvents(CRASH_SEND_TIMEOUT_MS) }
+                crashing.start()
+                crashing.join(5_000)
+                assertFalse(crashing.isAlive, "the crashing thread is still waiting")
+                assertEquals(0, h.fake.captures)
+            } finally {
+                release.countDown()
+            }
+            // The send isn't cancelled: it still runs if the process lives on.
+            awaitReplayExecutors()
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(touch), h.sentTimestamps())
         }
     }
 
@@ -9766,3 +9831,6 @@ private fun assertSolidBlack(frame: RRWireframe) {
 private const val TOUCH_IDLE_MS: Long = 500
 private const val EVENT_BATCH_MAX_MS: Long = 2_000
 private const val TOUCH_DISTINCT_ID: String = "touch-user"
+
+// The crash path's wait in PostHog.
+private const val CRASH_SEND_TIMEOUT_MS: Long = 300

@@ -1,5 +1,6 @@
 package com.posthog.errortracking
 
+import com.posthog.PostHog
 import com.posthog.PostHogConfig
 import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
@@ -121,6 +122,8 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
                 }
 
                 override fun flush() {
+                    // Replay records still waiting in a batch, so the flush and the next launch see them.
+                    (postHog as? PostHog)?.sendPendingReplayEventsBeforeCrash()
                     postHog.flush()
                 }
             },

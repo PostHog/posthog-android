@@ -66,6 +66,10 @@ private const val APP_LANGUAGE = "\$app_language"
 private const val UNHASHABLE_PERSON_PROPERTIES = ""
 private const val REPLAY_DEBUG_PROPERTIES_INTERVAL_MILLIS = 30_000L
 
+// How long a crashing thread waits for the replay executor to send its pending batch: bounded, so a
+// busy executor can't hold up the app's own crash handling.
+private const val CRASH_REPLAY_SEND_TIMEOUT_MS = 300L
+
 // Kept on every event because the app reads them per event; the rest of the replay debug bundle is throttled.
 private val REQUIRED_REPLAY_DEBUG_PROPERTY_KEYS =
     setOf(
@@ -3377,8 +3381,19 @@ public class PostHog private constructor(
         return sessionReplayHandler?.isActive() == true && isSessionActive()
     }
 
-    // For the network interceptor: hands replay plugin records to the replay handler to batch.
+    // For the network interceptor: hands replay plugin records to the replay handler to send.
     internal fun captureReplayEvents(events: List<RREvent>): Boolean = sessionReplayHandler?.captureReplayEvents(events) == true
+
+    // For the uncaught exception handler, before its flush: the replay's pending batch would
+    // otherwise die with the process.
+    internal fun sendPendingReplayEventsBeforeCrash() {
+        if (!isEnabled()) return
+        try {
+            sessionReplayHandler?.sendPendingReplayEvents(CRASH_REPLAY_SEND_TIMEOUT_MS)
+        } catch (e: Throwable) {
+            config?.logger?.log("Sending replay events before the crash failed: $e.")
+        }
+    }
 
     private fun shouldRecordSession(): Boolean {
         val sessionId = PostHogSessionManager.getActiveSessionId()?.toString()

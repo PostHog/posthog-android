@@ -1054,14 +1054,15 @@ public class PostHogReplayIntegration(
         }
 
         if (mouseInteractions.isNotEmpty()) {
-            bufferReplayEvents(mouseInteractions, epoch = null)
+            bufferReplayEvents(mouseInteractions, epoch = null, sendNow = false)
         }
     }
 
-    // One $snapshot per batch instead of one per touch, console log or network request: the queue
-    // writes a file per event. Executor-only; timers hop back onto it. A batch arrives up to 2 s after
-    // its records, so it is re-gated when sent: records pending at a session change, an internal stop
-    // or a replay buffer clear are dropped.
+    // One $snapshot per batch of touches instead of one per touch: the queue writes a file per event.
+    // Console logs and network requests are sent right away with the touches pending before them: they
+    // are what explains a crash, and the batch would hold them in memory for up to 2 s. Executor-only;
+    // timers hop back onto it. A batch arrives up to 2 s after its records, so it is re-gated when sent:
+    // records pending at a session change, an internal stop or a replay buffer clear are dropped.
     private val pendingEvents = mutableListOf<RREvent>()
     private var pendingSessionId: String? = null
     private var pendingPostHog: PostHogInterface? = null
@@ -1091,7 +1092,15 @@ public class PostHogReplayIntegration(
     // stop's lock acquisition, cleared when recording starts again. Guarded by [decorViews].
     private var stoppedSessionId: String? = null
 
-    /** Batches replay plugin records (console logs, network requests) with the touches. Any thread. */
+    // The replay executor's thread, as seen by the batch work, so a crash on it sends the batch inline
+    // instead of waiting on itself.
+    @Volatile
+    private var batchThread: Thread? = null
+
+    /**
+     * Sends replay plugin records (console logs, network requests) now, with the touches still
+     * pending before them. Any thread.
+     */
     @PostHogInternal
     override fun captureReplayEvents(events: List<RREvent>): Boolean {
         if (events.isEmpty()) return true
@@ -1100,7 +1109,7 @@ public class PostHogReplayIntegration(
         try {
             executor.submit {
                 try {
-                    bufferReplayEvents(events, epoch)
+                    bufferReplayEvents(events, epoch, sendNow = true)
                 } catch (e: Throwable) {
                     config.logger.log("Buffering replay events failed: $e.")
                 }
@@ -1112,11 +1121,13 @@ public class PostHogReplayIntegration(
     }
 
     // [epoch] null reads it now, after the session lookup, which can rotate the session and clear
-    // the replay buffer.
+    // the replay buffer. [sendNow] sends the batch with these records instead of waiting.
     private fun bufferReplayEvents(
         events: List<RREvent>,
         epoch: Long?,
+        sendNow: Boolean,
     ) {
+        batchThread = Thread.currentThread()
         // The same lookup PostHog.capture made per event, so the batch keeps the records' session.
         val sessionId = PostHogSessionManager.getActiveSessionId()?.toString() ?: return
         // Null once uninstalled (close, opt-out): nothing could send a batch started now.
@@ -1138,8 +1149,8 @@ public class PostHogReplayIntegration(
             pendingFirstUptimeMs = now
         }
         pendingEvents.addAll(events)
-        // A full batch goes now: a $snapshot over the upload size limit is rejected whole.
-        if (pendingEvents.size >= EVENT_BATCH_MAX_RECORDS) {
+        // A full batch goes now too: a $snapshot over the upload size limit is rejected whole.
+        if (sendNow || pendingEvents.size >= EVENT_BATCH_MAX_RECORDS) {
             sendPendingEvents()
             return
         }
@@ -1236,6 +1247,37 @@ public class PostHogReplayIntegration(
     /** Sends the buffered records now, so a backgrounded app doesn't hold them. */
     internal fun onAppBackgrounded() {
         submitSendAndFlush()
+    }
+
+    /**
+     * Sends the pending batch to the replay queue before an uncaught exception ends the process, so
+     * the flush that follows or the next launch delivers it. Runs on the crashing thread and waits at
+     * most [timeoutMs] for the replay executor; a crash on the executor itself sends inline.
+     */
+    @PostHogInternal
+    override fun sendPendingReplayEvents(timeoutMs: Long) {
+        // Not installed, or uninstalled (close, opt-out): no batch could be sent.
+        if (postHog == null) return
+        try {
+            // The batch is this thread's own state, and waiting on the executor would wait on itself.
+            if (Thread.currentThread() === batchThread) {
+                sendPendingEvents()
+                return
+            }
+            // Runs after any records already handed to the executor, so they go too.
+            executor.submit {
+                try {
+                    sendPendingEvents()
+                } catch (e: Throwable) {
+                    config.logger.log("Sending replay events failed: $e.")
+                }
+            }.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: Throwable) {
+            // A busy executor (a capture in flight) times out; the send may still finish before exit.
+            config.logger.log("Sending replay events before the crash failed: $e.")
+        }
     }
 
     private fun resetViewSnapshotStates(status: ViewTreeSnapshotStatus) {

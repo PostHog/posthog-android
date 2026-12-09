@@ -1,5 +1,7 @@
 package com.posthog
 
+import com.posthog.errortracking.PostHogErrorTrackingAutoCaptureIntegration
+import com.posthog.internal.PostHogApiEndpoint
 import com.posthog.internal.PostHogBatchEvent
 import com.posthog.internal.PostHogContext
 import com.posthog.internal.PostHogDateProvider
@@ -25,11 +27,13 @@ import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogPreferences.Companion.SURVEYS
 import com.posthog.internal.PostHogPrintLogger
 import com.posthog.internal.PostHogPushSubscriptionReceiver
+import com.posthog.internal.PostHogQueueInterface
 import com.posthog.internal.PostHogSendCachedEventsIntegration
 import com.posthog.internal.PostHogSerializer
 import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.internal.errortracking.PostHogThrowable
+import com.posthog.internal.errortracking.UncaughtExceptionHandlerAdapter
 import com.posthog.internal.surveys.PostHogSurveysHandler
 import com.posthog.surveys.Survey
 import com.posthog.vendor.uuid.TimeBasedEpochGenerator
@@ -110,9 +114,16 @@ internal class PostHogTest {
         exceptionStepsMaxBytes: Int = 32768,
         sessionReplay: Boolean = false,
         disableGeoIp: Boolean = false,
+        queueProvider: ((PostHogApiEndpoint) -> PostHogQueueInterface<PostHogEvent>)? = null,
     ): PostHogInterface {
         config =
-            PostHogConfig(PROJECT_TOKEN, host).apply {
+            (
+                if (queueProvider != null) {
+                    PostHogConfig(PROJECT_TOKEN, host, queueProvider = { _, _, endpoint, _, _ -> queueProvider(endpoint) })
+                } else {
+                    PostHogConfig(PROJECT_TOKEN, host)
+                }
+            ).apply {
                 // for testing
                 this.flushAt = flushAt
                 this.storagePrefix = File(storagePrefix, "events").absolutePath
@@ -2110,6 +2121,58 @@ internal class PostHogTest {
         assertEquals(50, integration.lastEventProperties?.get("amount"))
 
         sut.close()
+    }
+
+    @Test
+    fun `an uncaught exception sends the pending replay batch after capturing it and before delegating`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val calls = mutableListOf<String>()
+        val sut =
+            getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay) { endpoint ->
+                object : PostHogQueueInterface<PostHogEvent> {
+                    override val size = 0
+
+                    override fun add(record: PostHogEvent) {}
+
+                    override fun flush() {
+                        if (endpoint == PostHogApiEndpoint.BATCH) calls.add("flush")
+                    }
+
+                    override fun clear() {}
+
+                    override fun start() {}
+
+                    override fun stop() {}
+                }
+            }
+        val replayTimeouts = mutableListOf<Long>()
+        replay.onSendPendingReplayEvents = { timeoutMs ->
+            calls.add("replay after ${replay.lastEventName}")
+            replayTimeouts.add(timeoutMs)
+        }
+        val previous = Thread.UncaughtExceptionHandler { _, _ -> calls.add("delegate") }
+        var installed: Thread.UncaughtExceptionHandler? = previous
+        val adapter =
+            object : UncaughtExceptionHandlerAdapter {
+                override fun getDefaultUncaughtExceptionHandler() = installed
+
+                override fun setDefaultUncaughtExceptionHandler(exceptionHandler: Thread.UncaughtExceptionHandler?) {
+                    installed = exceptionHandler
+                }
+            }
+        val crashHandler = PostHogErrorTrackingAutoCaptureIntegration(config, adapter, enabledGate = { true })
+        crashHandler.install(sut)
+        try {
+            crashHandler.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(listOf("replay after \$exception", "flush", "delegate"), calls)
+            // Bounded, so a busy replay executor can't hang the crash.
+            assertTrue(replayTimeouts.single() in 1..1_000)
+        } finally {
+            crashHandler.uninstall()
+            sut.close()
+        }
     }
 
     @Test
