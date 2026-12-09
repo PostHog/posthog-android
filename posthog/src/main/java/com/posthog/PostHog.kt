@@ -226,7 +226,7 @@ public class PostHog private constructor(
     private var sessionReplayHandler: PostHogSessionReplayHandler? = null
 
     // Sends the replay's pending batch on a crash autocapture doesn't capture. Kept out of the
-    // integrations list so it links into the handler chain after them and unlinks before them:
+    // integrations list so it links into the handler chain after them and unlinks around them:
     // both handlers only unlink while on top of the chain.
     private var replayCrashIntegration: PostHogReplayCrashIntegration? = null
 
@@ -663,11 +663,7 @@ public class PostHog private constructor(
     private fun uninstallIntegrations() {
         stopSessionReplay()
         val config = config ?: return
-        try {
-            replayCrashIntegration?.uninstall()
-        } catch (e: Throwable) {
-            config.logger.log("Integration ${PostHogReplayCrashIntegration::class.java.name} failed to uninstall: $e.")
-        }
+        uninstallReplayCrashIntegration(config)
         config.integrations.forEach {
             try {
                 it.uninstall()
@@ -680,6 +676,17 @@ public class PostHog private constructor(
             } catch (e: Throwable) {
                 config.logger.log("Integration ${it.javaClass.name} failed to uninstall: $e.")
             }
+        }
+        // Autocapture linked above it later (a remote config turning it on) kept it from unlinking;
+        // autocapture has unlinked now, so it's back on top.
+        uninstallReplayCrashIntegration(config)
+    }
+
+    private fun uninstallReplayCrashIntegration(config: PostHogConfig) {
+        try {
+            replayCrashIntegration?.uninstall()
+        } catch (e: Throwable) {
+            config.logger.log("Integration ${PostHogReplayCrashIntegration::class.java.name} failed to uninstall: $e.")
         }
     }
 

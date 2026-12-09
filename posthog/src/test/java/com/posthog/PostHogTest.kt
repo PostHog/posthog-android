@@ -2332,6 +2332,27 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `close restores the handler chain when exception autocapture links after the replay crash handler`() {
+        val http = mockHttp()
+        val original = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, sessionReplay = true)
+            val autoCapture = config.integrations.filterIsInstance<PostHogErrorTrackingAutoCaptureIntegration>().single()
+            // What a fresh remote config turning autocapture on does after setup.
+            config.errorTrackingConfig.autoCapture = true
+            autoCapture.install(sut)
+            assertSame(autoCapture, Thread.getDefaultUncaughtExceptionHandler())
+
+            sut.close()
+
+            assertSame(original, Thread.getDefaultUncaughtExceptionHandler())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(original)
+            PostHogErrorTrackingAutoCaptureIntegration.resetForTests()
+        }
+    }
+
+    @Test
     fun `session replay handler is not told about an event beforeSend dropped`() {
         val http = mockHttp()
         val integration = PostHogSessionReplayHandlerFake(true)
