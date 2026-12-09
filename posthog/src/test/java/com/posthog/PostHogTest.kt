@@ -1,6 +1,7 @@
 package com.posthog
 
 import com.posthog.errortracking.PostHogErrorTrackingAutoCaptureIntegration
+import com.posthog.internal.PostHogApiEndpoint
 import com.posthog.internal.PostHogBatchEvent
 import com.posthog.internal.PostHogContext
 import com.posthog.internal.PostHogDateProvider
@@ -26,6 +27,7 @@ import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogPreferences.Companion.SURVEYS
 import com.posthog.internal.PostHogPrintLogger
 import com.posthog.internal.PostHogPushSubscriptionReceiver
+import com.posthog.internal.PostHogQueueInterface
 import com.posthog.internal.PostHogSendCachedEventsIntegration
 import com.posthog.internal.PostHogSerializer
 import com.posthog.internal.PostHogSessionManager
@@ -112,9 +114,16 @@ internal class PostHogTest {
         exceptionStepsMaxBytes: Int = 32768,
         sessionReplay: Boolean = false,
         disableGeoIp: Boolean = false,
+        queueProvider: ((PostHogApiEndpoint) -> PostHogQueueInterface<PostHogEvent>)? = null,
     ): PostHogInterface {
         config =
-            PostHogConfig(PROJECT_TOKEN, host).apply {
+            (
+                if (queueProvider != null) {
+                    PostHogConfig(PROJECT_TOKEN, host, queueProvider = { _, _, endpoint, _, _ -> queueProvider(endpoint) })
+                } else {
+                    PostHogConfig(PROJECT_TOKEN, host)
+                }
+            ).apply {
                 // for testing
                 this.flushAt = flushAt
                 this.storagePrefix = File(storagePrefix, "events").absolutePath
@@ -2118,8 +2127,25 @@ internal class PostHogTest {
     fun `an uncaught exception sends the pending replay batch after capturing it and before delegating`() {
         val http = mockHttp()
         val replay = PostHogSessionReplayHandlerFake(true)
-        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
         val calls = mutableListOf<String>()
+        val sut =
+            getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay) { endpoint ->
+                object : PostHogQueueInterface<PostHogEvent> {
+                    override val size = 0
+
+                    override fun add(record: PostHogEvent) {}
+
+                    override fun flush() {
+                        if (endpoint == PostHogApiEndpoint.BATCH) calls.add("flush")
+                    }
+
+                    override fun clear() {}
+
+                    override fun start() {}
+
+                    override fun stop() {}
+                }
+            }
         val replayTimeouts = mutableListOf<Long>()
         replay.onSendPendingReplayEvents = { timeoutMs ->
             calls.add("replay after ${replay.lastEventName}")
@@ -2140,7 +2166,7 @@ internal class PostHogTest {
         try {
             crashHandler.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
 
-            assertEquals(listOf("replay after \$exception", "delegate"), calls)
+            assertEquals(listOf("replay after \$exception", "flush", "delegate"), calls)
             // Bounded, so a busy replay executor can't hang the crash.
             assertTrue(replayTimeouts.single() in 1..1_000)
         } finally {
