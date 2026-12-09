@@ -29,6 +29,9 @@ internal class PostHogCliCommandLineTest {
             listOf("C:\\Windows\\System32\\cmd.exe", "/d", "/v:off", "/c", "hog") + args,
             postHogCliCommandLine("hog", args, isWindows = true, systemRoot = null),
         )
+        assertEquals(mapOf("NoDefaultCurrentDirectoryInExePath" to "1"), cmdEnvironment("hog", isWindows = true))
+        assertEquals(emptyMap(), cmdEnvironment("C:\\hog.exe", isWindows = true))
+        assertEquals(emptyMap(), cmdEnvironment("/usr/local/bin/hog", isWindows = false))
     }
 
     @Test
@@ -87,6 +90,18 @@ internal class PostHogCliCommandLineTest {
             postHogCliCommandLine(spaced, args, isWindows = true, systemRoot = "C:\\Windows"),
         )
         assertNull(cmdProblem(spaced, spacedArgs, isWindows = false))
+
+        // ProcessBuilder quotes a value with a no-break space as it quotes one with a space.
+        assertFailsWith<GradleException> {
+            postHogCliCommandLine(spaced, listOf("--release-name=demo\u00a0app"), isWindows = true)
+        }
+        assertFailsWith<GradleException> {
+            postHogCliCommandLine("C:\\Users\\Jane\u00a0Doe\\npm\\hog.cmd", spacedArgs, isWindows = true)
+        }
+        // Older JDK 8 builds leave such a value unquoted, so an operator in it is still refused.
+        assertFailsWith<GradleException> {
+            postHogCliCommandLine("hog", listOf("--release-name=demo\u00a0&whoami"), isWindows = true)
+        }
     }
 
     @Test
@@ -95,5 +110,8 @@ internal class PostHogCliCommandLineTest {
             postHogCliCommandLine("C:\\Users\\Jane (Work)\\npm\\hog.cmd", args, isWindows = true)
         }
         assertNull(cmdProblem("C:\\Users\\Jane(Work)\\npm\\hog.cmd", args, isWindows = true))
+        assertFailsWith<GradleException> {
+            postHogCliCommandLine("C:\\tools\u00a0(x86)\\hog.cmd", args, isWindows = true)
+        }
     }
 }

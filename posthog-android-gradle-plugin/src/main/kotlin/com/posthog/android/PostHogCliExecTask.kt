@@ -110,6 +110,7 @@ public abstract class PostHogCliExecTask : Exec() {
             }
         executable = commandLine.first()
         args(commandLine.drop(1))
+        cmdEnvironment(resolved.executable).forEach { (name, value) -> environment(name, value) }
 
         val cliEnvironment =
             postHogCliEnvironment(
@@ -207,6 +208,18 @@ internal fun postHogCliCommandLine(
     }
     return listOf(executable) + args
 }
+
+/**
+ * The variables that [executable] gets when it runs through cmd. cmd looks for a bare name in its
+ * working directory before PATH, and the tasks start the CLI in the project. An npm shim starts a
+ * bare node when no node.exe is next to it, and posthog-cli runs by its bare name, so a node.exe or
+ * a posthog-cli.cmd in the checkout would run with the upload credentials. With
+ * NoDefaultCurrentDirectoryInExePath set, cmd looks for a bare name on PATH only.
+ */
+internal fun cmdEnvironment(
+    executable: String,
+    isWindows: Boolean = Os.isFamily(Os.FAMILY_WINDOWS),
+): Map<String, String> = if (runsThroughCmd(executable, isWindows)) mapOf("NoDefaultCurrentDirectoryInExePath" to "1") else emptyMap()
 
 internal const val CMD_UNSAFE_HINT: String =
     "Install hog with irm https://releases.posthog.com/hog/install.ps1 | iex, so that hog.exe runs " +

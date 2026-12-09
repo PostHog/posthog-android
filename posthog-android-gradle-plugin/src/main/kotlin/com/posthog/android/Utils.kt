@@ -360,10 +360,18 @@ private val NPM_HOG_PLATFORM_PACKAGES = listOf("@posthog/hog-windows-x64", "@pos
  * hog-worker.exe next to it. A global install puts the shim in the npm prefix, next to
  * node_modules. A project install puts it in node_modules/.bin. The platform package sits next to
  * the hog package, or inside it.
+ *
+ * Only those two layouts are searched, so the binary always belongs to the installation of the
+ * shim. For a shim in another folder, such as C:\tools\bin, the parent folder C:\tools is not part
+ * of an npm installation, and a hog.exe there is not the one the shim starts.
  */
 internal fun npmInstalledHogExe(shim: File): File? {
     val shimDirectory = shim.absoluteFile.parentFile
-    val nodeModules = listOfNotNull(File(shimDirectory, "node_modules"), shimDirectory.parentFile)
+    val projectNodeModules =
+        shimDirectory.parentFile?.takeIf {
+            shimDirectory.name.equals(".bin", ignoreCase = true) && it.name.equals("node_modules", ignoreCase = true)
+        }
+    val nodeModules = listOfNotNull(File(shimDirectory, "node_modules"), projectNodeModules)
     return nodeModules
         .flatMap { modules ->
             NPM_HOG_PLATFORM_PACKAGES.flatMap { platformPackage ->
@@ -441,11 +449,23 @@ private const val CMD_OPERATORS = "&|<>^"
 // starts cmd with /v:off, which keeps delayed expansion off also where the registry turns it on.
 private val CMD_VARIABLE = Regex("%[^%]+%")
 
-// With a space, ProcessBuilder quotes the path, and `cmd /c` keeps those quotes only when no
-// other value is quoted and the path holds none of these characters.
+// When ProcessBuilder quotes the path, `cmd /c` keeps those quotes only when no other value is
+// quoted and the path holds none of these characters.
 private const val CMD_UNQUOTES_PATH_WITH = "&<>()@^|"
 
+/**
+ * Whether every JDK quotes [value]. Only such a value keeps an operator literal, so this is the
+ * narrow rule.
+ */
 private fun isQuotedForCmd(value: String): Boolean = value.isEmpty() || value.any { it == ' ' || it == '\t' }
+
+/**
+ * Whether a JDK can quote [value]. Current JDKs also quote a value with any other space or
+ * whitespace character, such as a no-break space, and older JDK 8 builds don't. A path that cmd
+ * could cut short counts as quoted when any JDK quotes it, so this is the broad rule.
+ */
+private fun mayBeQuotedForCmd(value: String): Boolean =
+    value.isEmpty() || value.any { Character.isSpaceChar(it) || Character.isWhitespace(it) }
 
 /**
  * Whether cmd would change [value]. A quote in the value ends the quoting, and a line break ends
@@ -471,11 +491,11 @@ internal fun cmdProblem(
     (listOf(executable) + args).firstOrNull(::isUnsafeForCmd)?.let {
         return "$executable runs through cmd here, and cmd would not pass on \"$it\" unchanged."
     }
-    if (executable.contains(' ') && args.any(::isQuotedForCmd)) {
+    if (mayBeQuotedForCmd(executable) && args.any(::mayBeQuotedForCmd)) {
         return "$executable runs through cmd here, and cmd cannot start it from a path with a space " +
             "with an argument that has a space."
     }
-    if (executable.contains(' ') && executable.any { it in CMD_UNQUOTES_PATH_WITH }) {
+    if (mayBeQuotedForCmd(executable) && executable.any { it in CMD_UNQUOTES_PATH_WITH }) {
         return "$executable runs through cmd here, and cmd removes the quotes from a path with a " +
             "space and one of $CMD_UNQUOTES_PATH_WITH."
     }

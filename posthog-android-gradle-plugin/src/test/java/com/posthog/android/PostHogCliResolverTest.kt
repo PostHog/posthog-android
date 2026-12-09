@@ -209,6 +209,23 @@ internal class PostHogCliResolverTest {
         val hoistedExe = createExecutable(File(pathDirectory, "node_modules/@posthog/hog-windows-x64/bin/hog.exe"))
         assertEquals(ResolvedPostHogCli(PostHogCli.HOG, hoistedExe.absolutePath), resolveOnWindows(environment))
 
+        val projectBin = temporaryFolder.newFolder("project", "node_modules", ".bin")
+        createExecutable(File(projectBin, "hog.cmd"))
+        val projectExe = createExecutable(File(projectBin.parentFile, "@posthog/hog-windows-x64/bin/hog.exe"))
+        assertEquals(
+            ResolvedPostHogCli(PostHogCli.HOG, projectExe.absolutePath),
+            resolveOnWindows(mapOf("Path" to projectBin.absolutePath)),
+        )
+
+        // Outside node_modules/.bin, the parent folder belongs to no npm installation of the shim.
+        val toolsBin = temporaryFolder.newFolder("tools", "bin")
+        val toolsShim = createExecutable(File(toolsBin, "hog.cmd"))
+        createExecutable(File(toolsBin.parentFile, "@posthog/hog-windows-x64/bin/hog.exe"))
+        assertEquals(
+            ResolvedPostHogCli(PostHogCli.HOG, toolsShim.absolutePath),
+            resolveOnWindows(mapOf("Path" to toolsBin.absolutePath)),
+        )
+
         // A configured bare name runs through cmd, which finds a name that has its extension as it is.
         assertTrue(isPostHogCliInstalled(hog, environment, isWindows = true))
         assertTrue(isPostHogCliInstalled("hog.cmd", environment, isWindows = true))

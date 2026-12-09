@@ -5,6 +5,7 @@ import com.posthog.android.HOG_INSTALL_COMMANDS
 import com.posthog.android.PostHogCli
 import com.posthog.android.PostHogCliExecTask
 import com.posthog.android.ResolvedPostHogCli
+import com.posthog.android.cmdEnvironment
 import com.posthog.android.isPostHogCliInstalled
 import com.posthog.android.postHogCliCommandLine
 import org.apache.tools.ant.taskdefs.condition.Os
@@ -296,7 +297,7 @@ public abstract class PostHogUploadJvmSourcesTask : PostHogCliExecTask() {
         return runHogVersion(
             postHogCliCommandLine(hog.executable, listOf("--version")),
             workingDir,
-            taskEnvironment + listOfNotNull(cliPath(hog, taskEnvironment)),
+            taskEnvironment + listOfNotNull(cliPath(hog, taskEnvironment)) + cmdEnvironment(hog.executable),
         )
     }
 
