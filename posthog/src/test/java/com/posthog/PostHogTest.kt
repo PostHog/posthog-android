@@ -2264,6 +2264,40 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `the replay crash send waits for a busy replay queue to write the batch to disk`() {
+        val http = mockHttp()
+        val storagePrefix = tmpDir.newFolder().absolutePath
+        val replay = PostHogSessionReplayHandlerFake(true)
+        // A high flushAt keeps the batch on disk instead of uploading it.
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                flushAt = 100,
+                storagePrefix = storagePrefix,
+                preloadFeatureFlags = false,
+                integration = replay,
+            )
+        // What the replay integration's send does: capture the batch into the replay queue.
+        replay.onSendPendingReplayEvents = { sut.capture("\$snapshot", properties = props) }
+        val snapshotsDir = File(storagePrefix, "snapshots")
+        var filesWhenDelegated = -1
+        val adapter =
+            FakeHandlerAdapter(Thread.UncaughtExceptionHandler { _, _ -> filesWhenDelegated = snapshotsDir.walk().count { it.isFile } })
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCaptureHandlesCrash = { false }, adapter)
+        crashHandler.install(sut)
+        // Earlier work still holds the replay queue's executor.
+        replayQueueExecutor.submit { Thread.sleep(100) }
+        try {
+            adapter.installed!!.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(1, filesWhenDelegated)
+        } finally {
+            crashHandler.uninstall()
+            sut.close()
+        }
+    }
+
+    @Test
     fun `an uninstalled replay crash handler left in the chain sends nothing but still delegates`() {
         val http = mockHttp()
         val replay = PostHogSessionReplayHandlerFake(true)

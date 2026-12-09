@@ -57,6 +57,7 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 private const val PUSH_NOTIFICATION_OPENED_EVENT = "\$push_notification_opened"
 private const val MAX_DEBUG_ERROR_LENGTH = 500
@@ -3420,9 +3421,20 @@ public class PostHog private constructor(
     // otherwise die with the process.
     internal fun sendPendingReplayEventsBeforeCrash() {
         if (!isEnabled()) return
+        val handler = sessionReplayHandler ?: return
         try {
-            sessionReplayHandler?.sendPendingReplayEvents(CRASH_REPLAY_SEND_TIMEOUT_MS)
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CRASH_REPLAY_SEND_TIMEOUT_MS)
+            handler.sendPendingReplayEvents(CRASH_REPLAY_SEND_TIMEOUT_MS)
+            // The send only hands the batch to the replay queue, which writes it to disk on its own
+            // executor: wait for that too, within the same budget.
+            val remainingNanos = deadline - System.nanoTime()
+            if (remainingNanos > 0) {
+                replayExecutor.submit {}.get(remainingNanos, TimeUnit.NANOSECONDS)
+            }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
         } catch (e: Throwable) {
+            // A busy queue times out; the write may still finish before the process exits.
             config?.logger?.log("Sending replay events before the crash failed: $e.")
         }
     }
