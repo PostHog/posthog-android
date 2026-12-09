@@ -7,6 +7,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 internal class PostHogCliResolverTest {
@@ -157,15 +158,19 @@ internal class PostHogCliResolverTest {
         val resolved = resolveOnUnix(workingDirectory = androidRoot, nodeInstallLocations = emptyList())
 
         assertEquals(ResolvedPostHogCli(PostHogCli.HOG, hog), resolved)
+        assertFalse(isPostHogCliInstalled(resolved.executable, emptyMap(), isWindows = false))
     }
 
     @Test
     fun `keeps an explicitly configured executable`() {
-        val customExecutable = temporaryFolder.newFile("custom-posthog-cli").absolutePath
+        val customExecutable = createExecutable(temporaryFolder.newFile("custom-posthog-cli")).absolutePath
+        val missingExecutable = File(temporaryFolder.root, "missing/hog").absolutePath
 
         val resolved = resolveOnUnix(configured = customExecutable)
 
         assertEquals(ResolvedPostHogCli(PostHogCli.POSTHOG_CLI, customExecutable), resolved)
+        assertTrue(isPostHogCliInstalled(customExecutable, emptyMap(), isWindows = false))
+        assertFalse(isPostHogCliInstalled(missingExecutable, emptyMap(), isWindows = false))
     }
 
     @Test
@@ -191,13 +196,41 @@ internal class PostHogCliResolverTest {
     }
 
     @Test
-    fun `keeps the bare name for an npm shim on the Windows PATH`() {
+    fun `runs the npm hog shim on the Windows PATH by its platform exe or its full path`() {
         val pathDirectory = temporaryFolder.newFolder("npm-bin")
-        createExecutable(File(pathDirectory, "hog.cmd"))
+        val shim = createExecutable(File(pathDirectory, "hog.cmd"))
+        val environment = mapOf("Path" to pathDirectory.absolutePath)
 
-        val resolved = resolveOnWindows(mapOf("Path" to pathDirectory.absolutePath))
+        // A bare name would let cmd run a hog.cmd from the working directory first.
+        assertEquals(ResolvedPostHogCli(PostHogCli.HOG, shim.absolutePath), resolveOnWindows(environment))
 
-        assertEquals(ResolvedPostHogCli(PostHogCli.HOG, hog), resolved)
+        val nestedExe = createExecutable(File(pathDirectory, "node_modules/hog/node_modules/@posthog/hog-windows-arm64/bin/hog.exe"))
+        assertEquals(ResolvedPostHogCli(PostHogCli.HOG, nestedExe.absolutePath), resolveOnWindows(environment))
+        val hoistedExe = createExecutable(File(pathDirectory, "node_modules/@posthog/hog-windows-x64/bin/hog.exe"))
+        assertEquals(ResolvedPostHogCli(PostHogCli.HOG, hoistedExe.absolutePath), resolveOnWindows(environment))
+
+        val projectBin = temporaryFolder.newFolder("project", "node_modules", ".bin")
+        createExecutable(File(projectBin, "hog.cmd"))
+        val projectExe = createExecutable(File(projectBin.parentFile, "@posthog/hog-windows-x64/bin/hog.exe"))
+        assertEquals(
+            ResolvedPostHogCli(PostHogCli.HOG, projectExe.absolutePath),
+            resolveOnWindows(mapOf("Path" to projectBin.absolutePath)),
+        )
+
+        // Outside node_modules/.bin, the parent folder belongs to no npm installation of the shim.
+        val toolsBin = temporaryFolder.newFolder("tools", "bin")
+        val toolsShim = createExecutable(File(toolsBin, "hog.cmd"))
+        createExecutable(File(toolsBin.parentFile, "@posthog/hog-windows-x64/bin/hog.exe"))
+        assertEquals(
+            ResolvedPostHogCli(PostHogCli.HOG, toolsShim.absolutePath),
+            resolveOnWindows(mapOf("Path" to toolsBin.absolutePath)),
+        )
+
+        // A configured bare name runs through cmd, which finds a name that has its extension as it is.
+        assertTrue(isPostHogCliInstalled(hog, environment, isWindows = true))
+        assertTrue(isPostHogCliInstalled("hog.cmd", environment, isWindows = true))
+        assertFalse(isPostHogCliInstalled("hog.exe", environment, isWindows = true))
+        assertFalse(isPostHogCliInstalled(hog, mapOf("Path" to temporaryFolder.newFolder("empty").absolutePath), isWindows = true))
     }
 
     @Test
@@ -252,8 +285,8 @@ internal class PostHogCliResolverTest {
             configured = null,
             logger = logger,
             environment = environment,
-            home = temporaryFolder.newFolder("home"),
-            workingDirectory = temporaryFolder.newFolder("android"),
+            home = temporaryFolder.newFolder(),
+            workingDirectory = temporaryFolder.newFolder(),
             isWindows = true,
         )
 
