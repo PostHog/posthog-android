@@ -1,5 +1,6 @@
 package com.posthog
 
+import com.posthog.errortracking.PostHogErrorTrackingAutoCaptureIntegration
 import com.posthog.internal.PostHogBatchEvent
 import com.posthog.internal.PostHogContext
 import com.posthog.internal.PostHogDateProvider
@@ -30,6 +31,7 @@ import com.posthog.internal.PostHogSerializer
 import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.internal.errortracking.PostHogThrowable
+import com.posthog.internal.errortracking.UncaughtExceptionHandlerAdapter
 import com.posthog.internal.surveys.PostHogSurveysHandler
 import com.posthog.surveys.Survey
 import com.posthog.vendor.uuid.TimeBasedEpochGenerator
@@ -2110,6 +2112,41 @@ internal class PostHogTest {
         assertEquals(50, integration.lastEventProperties?.get("amount"))
 
         sut.close()
+    }
+
+    @Test
+    fun `an uncaught exception sends the pending replay batch after capturing it and before delegating`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
+        val calls = mutableListOf<String>()
+        var replayTimeoutMs: Long? = null
+        replay.onSendPendingReplayEvents = { timeoutMs ->
+            calls.add("replay after ${replay.lastEventName}")
+            replayTimeoutMs = timeoutMs
+        }
+        val previous = Thread.UncaughtExceptionHandler { _, _ -> calls.add("delegate") }
+        var installed: Thread.UncaughtExceptionHandler? = previous
+        val adapter =
+            object : UncaughtExceptionHandlerAdapter {
+                override fun getDefaultUncaughtExceptionHandler() = installed
+
+                override fun setDefaultUncaughtExceptionHandler(exceptionHandler: Thread.UncaughtExceptionHandler?) {
+                    installed = exceptionHandler
+                }
+            }
+        val crashHandler = PostHogErrorTrackingAutoCaptureIntegration(config, adapter, enabledGate = { true })
+        crashHandler.install(sut)
+        try {
+            crashHandler.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(listOf("replay after \$exception", "delegate"), calls)
+            // Bounded, so a busy replay executor can't hang the crash.
+            assertTrue(replayTimeoutMs!! in 1..1_000)
+        } finally {
+            crashHandler.uninstall()
+            sut.close()
+        }
     }
 
     @Test

@@ -49,9 +49,16 @@ public interface PostHogSessionReplayHandler {
     public fun onFeatureFlagsLoaded() {}
 
     /**
-     * Takes replay plugin records (network requests, console logs) to send batched with the
-     * recording's other records. Returns false when the handler doesn't batch them, so the caller
-     * captures them itself.
+     * Takes replay plugin records (network requests, console logs) to send right away, with the
+     * recording's records still waiting in a batch. Returns false when the handler doesn't take them,
+     * so the caller captures them itself.
      */
     public fun captureReplayEvents(events: List<RREvent>): Boolean = false
+
+    /**
+     * Called on the crashing thread when an uncaught exception is captured, before the flush: sends
+     * the records still waiting in a batch to the replay queue. Waits at most [timeoutMs] and never
+     * throws.
+     */
+    public fun sendPendingReplayEvents(timeoutMs: Long) {}
 }
