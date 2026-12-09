@@ -1,6 +1,7 @@
 package com.posthog
 
 import com.posthog.internal.PostHogMemoryPreferences
+import com.posthog.internal.PostHogPreferences.Companion.AI_EVENT_CAP
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.internal.replay.PostHogSessionReplayHandler
 import com.posthog.internal.surveys.PostHogSurveysHandler
@@ -15,6 +16,7 @@ import java.io.FilterInputStream
 import java.io.FilterOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -91,6 +93,50 @@ internal class PostHogCaptureAiTest {
     @Suppress("UNCHECKED_CAST")
     private fun Map<String, Any?>.properties(): Map<String, Any?> = this["properties"] as Map<String, Any?>
 
+    // writes every byte twice, so the stored event is double its JSON size
+    private fun doublingEncryption(): PostHogEncryption =
+        object : PostHogEncryption {
+            override fun encrypt(outputStream: OutputStream): OutputStream =
+                object : FilterOutputStream(outputStream) {
+                    override fun write(b: Int) {
+                        out.write(b)
+                        out.write(b)
+                    }
+
+                    override fun write(
+                        b: ByteArray,
+                        off: Int,
+                        len: Int,
+                    ) {
+                        val doubled = ByteArray(len * 2)
+                        for (i in 0 until len) {
+                            doubled[2 * i] = b[off + i]
+                            doubled[2 * i + 1] = b[off + i]
+                        }
+                        out.write(doubled)
+                    }
+                }
+
+            override fun decrypt(inputStream: InputStream): InputStream =
+                object : FilterInputStream(inputStream) {
+                    override fun read(): Int = super.read().also { super.read() }
+
+                    override fun read(
+                        b: ByteArray,
+                        off: Int,
+                        len: Int,
+                    ): Int {
+                        var n = 0
+                        while (n < len) {
+                            val c = read()
+                            if (c < 0) break
+                            b[off + n++] = c.toByte()
+                        }
+                        return if (n == 0 && len > 0) -1 else n
+                    }
+                }
+        }
+
     @Test
     fun `captureAi keeps the newest events while captureAiMaxQueueSize events wait to be written`() {
         val http = httpServers.mockHttp(total = 3)
@@ -139,7 +185,7 @@ internal class PostHogCaptureAiTest {
         aiExecutor.execute { release.await() }
         try {
             assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("messages" to messages)))
-            messages.add("x".repeat(8192))
+            messages.add("x".repeat(80_000))
         } finally {
             release.countDown()
         }
@@ -263,12 +309,30 @@ internal class PostHogCaptureAiTest {
     }
 
     @Test
-    fun `an AI event over captureAiMaxEventBytes returns null and logs only its name and size`() {
+    fun `an AI event over captureAiMaxEventBytes is sent without its content`() {
         val http = httpServers.mockHttp()
         val sut = getSut(http) { captureAiMaxEventBytes = 1 }
         val prompt = "p".repeat(70_000)
 
-        val uuid = sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to prompt))
+        val uuid = sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to prompt, "\$ai_model" to "gpt-5"))
+
+        aiExecutor.awaitExecution()
+        val event = events(takeRequest(http)).single()
+        assertEquals(assertNotNull(uuid).toString(), event["uuid"])
+        assertEquals("gpt-5", event.properties()["\$ai_model"])
+        assertNull(event.properties()["\$ai_input"])
+        assertEquals("event_too_large", event.properties()["\$ai_content_removal_reason"])
+        assertTrue((event.properties()["\$ai_event_bytes_before_removal"] as Number).toLong() > 70_000)
+        assertTrue(logger.messages.none { it.contains("pppp") })
+    }
+
+    @Test
+    fun `an AI event still over captureAiMaxEventBytes without its content returns null and logs only its name and size`() {
+        val http = httpServers.mockHttp()
+        val sut = getSut(http) { captureAiMaxEventBytes = 1 }
+        val metadata = "m".repeat(70_000)
+
+        val uuid = sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "p", "metadata" to metadata))
 
         assertNull(uuid)
         aiExecutor.awaitExecution()
@@ -278,19 +342,19 @@ internal class PostHogCaptureAiTest {
         assertTrue(aiQueueFiles().isEmpty())
         val dropped = logger.messages.single { it.startsWith("Dropping AI event") }
         assertTrue(
-            dropped.matches(Regex("Dropping AI event \\\$ai_generation of more than 1 bytes, over the limit\\.")),
+            dropped.matches(Regex("Dropping AI event \\\$ai_generation of more than 65537 bytes, over the limit\\.")),
             dropped,
         )
-        assertTrue(logger.messages.none { it.contains("pppp") })
+        assertTrue(logger.messages.none { it.contains("mmmm") })
     }
 
     @Test
     fun `a captureAiMaxEventBytes over the ceiling logs a warning`() {
-        getSut(httpServers.mockHttp()) { captureAiMaxEventBytes = 16 * 1024 * 1024 }
+        getSut(httpServers.mockHttp()) { captureAiMaxEventBytes = 50_000_000 }
 
         assertTrue(
             logger.messages.any {
-                it == "captureAiMaxEventBytes 16777216 is over the 8454144 byte ceiling, using 8454144."
+                it == "captureAiMaxEventBytes 50000000 is over the 48000000 byte ceiling, using 48000000."
             },
             logger.messages.toString(),
         )
@@ -323,52 +387,10 @@ internal class PostHogCaptureAiTest {
         val http = httpServers.mockHttp()
         val sut =
             getSut(http) {
-                captureAiMaxEventBytes = 100_000
-                // writes every byte twice, so the stored event is double its JSON size
-                encryption =
-                    object : PostHogEncryption {
-                        override fun encrypt(outputStream: OutputStream): OutputStream =
-                            object : FilterOutputStream(outputStream) {
-                                override fun write(b: Int) {
-                                    out.write(b)
-                                    out.write(b)
-                                }
-
-                                override fun write(
-                                    b: ByteArray,
-                                    off: Int,
-                                    len: Int,
-                                ) {
-                                    val doubled = ByteArray(len * 2)
-                                    for (i in 0 until len) {
-                                        doubled[2 * i] = b[off + i]
-                                        doubled[2 * i + 1] = b[off + i]
-                                    }
-                                    out.write(doubled)
-                                }
-                            }
-
-                        override fun decrypt(inputStream: InputStream): InputStream =
-                            object : FilterInputStream(inputStream) {
-                                override fun read(): Int = super.read().also { super.read() }
-
-                                override fun read(
-                                    b: ByteArray,
-                                    off: Int,
-                                    len: Int,
-                                ): Int {
-                                    var n = 0
-                                    while (n < len) {
-                                        val c = read()
-                                        if (c < 0) break
-                                        b[off + n++] = c.toByte()
-                                    }
-                                    return if (n == 0 && len > 0) -1 else n
-                                }
-                            }
-                    }
+                captureAiMaxEventBytes = 40_000
+                encryption = doublingEncryption()
             }
-        // under the 100,000 byte limit as JSON, over it once encrypted
+        // under the 40,000 + 64 KiB byte limit as JSON, over it once encrypted
         val prompt = "p".repeat(60_000)
 
         val uuid = sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to prompt))
@@ -464,5 +486,310 @@ internal class PostHogCaptureAiTest {
         assertEquals(1, http.requestCount)
         assertEquals(1, aiQueueFiles().size)
         assertTrue(logger.messages.any { it.contains("network error") })
+    }
+
+    private fun tooBig(
+        limit: Long,
+        size: Long,
+    ) = "{\"result\":\"drop\",\"details\":\"ai_event_too_big\",\"limit\":$limit,\"size\":$size}"
+
+    private fun aiResponse(
+        cap: String? = null,
+        code: Int = 200,
+        vararg entries: Pair<UUID, String>,
+    ): MockResponse {
+        val results = entries.joinToString(",") { (uuid, json) -> "\"$uuid\":$json" }
+        return MockResponse().setResponseCode(code).setBody("{\"results\":{$results}}").apply {
+            cap?.let { addHeader("PostHog-Max-Event-Bytes", it) }
+        }
+    }
+
+    private fun learnedCap(): Any? = (config.cachePreferences!!.getValue(AI_EVENT_CAP) as? String)?.removePrefix("$PROJECT_TOKEN:")?.toInt()
+
+    private fun aiHttp(vararg responses: MockResponse): MockWebServer =
+        httpServers.mockHttp(total = 0).also { server -> responses.forEach { server.enqueue(it) } }
+
+    private fun flushAi(sut: PostHogInterface) {
+        sut.flush()
+        aiExecutor.awaitExecution()
+    }
+
+    private fun content(bytes: Int) = "c".repeat(bytes)
+
+    @Test
+    fun `a header above the starting limit lets a larger AI event keep its content`() {
+        val http = aiHttp(aiResponse(cap = "13000000"), aiResponse())
+        val sut = getSut(http) { flushAt = 100 }
+        sut.captureAi("\$ai_generation")
+        flushAi(sut)
+        takeRequest(http)
+
+        assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to content(12_500_000))))
+        flushAi(sut)
+
+        val event = events(takeRequest(http)).single()
+        assertEquals(12_500_000, (event.properties()["\$ai_input"] as String).length)
+        assertEquals(13_000_000, learnedCap())
+    }
+
+    @Test
+    fun `a header below the starting limit strips a larger AI event before it is sent`() {
+        val http = aiHttp(aiResponse(cap = "5000000"), aiResponse())
+        val sut = getSut(http) { flushAt = 100 }
+        sut.captureAi("\$ai_generation")
+        flushAi(sut)
+        takeRequest(http)
+
+        val uuid = sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to content(6_000_000), "\$ai_model" to "gpt-5"))
+        flushAi(sut)
+
+        val event = events(takeRequest(http)).single()
+        assertEquals(assertNotNull(uuid).toString(), event["uuid"])
+        assertNull(event.properties()["\$ai_input"])
+        assertEquals("gpt-5", event.properties()["\$ai_model"])
+        assertEquals("event_too_large", event.properties()["\$ai_content_removal_reason"])
+        assertTrue((event.properties()["\$ai_event_bytes_before_removal"] as Number).toLong() > 6_000_000)
+    }
+
+    @Test
+    fun `a header on an error status updates the cap and the error is handled as before`() {
+        listOf(400, 402, 503).forEach { status ->
+            val http = aiHttp(aiResponse(cap = "5000000", code = status))
+            val sut = getSut(http) { flushAt = 100 }
+            sut.captureAi("\$ai_generation")
+            flushAi(sut)
+            takeRequest(http)
+
+            assertEquals(5_000_000, learnedCap(), "status $status")
+            // a 503 keeps the event queued for retry, the other statuses drop it
+            assertEquals(if (status == 503) 1 else 0, aiQueueFiles().size, "status $status")
+            sut.close()
+        }
+    }
+
+    @Test
+    fun `a malformed header leaves the learned cap unchanged and a missing header keeps it`() {
+        val malformed = listOf("", "12MB", "-1", "0", "48000001", "1e7", "999999")
+        val http = aiHttp(aiResponse(cap = "13000000"))
+        malformed.forEach { http.enqueue(aiResponse(cap = it)) }
+        http.enqueue(aiResponse())
+        val sut = getSut(http) { flushAt = 100 }
+
+        (listOf("13000000") + malformed + "none").forEach { _ ->
+            sut.captureAi("\$ai_generation")
+            flushAi(sut)
+        }
+
+        assertEquals(malformed.size + 2, http.requestCount)
+        assertEquals(13_000_000, learnedCap())
+    }
+
+    @Test
+    fun `the option wins over a larger learned cap`() {
+        val http = aiHttp(aiResponse(cap = "12000000"), aiResponse())
+        val sut =
+            getSut(http) {
+                flushAt = 100
+                captureAiMaxEventBytes = 2_000_000
+            }
+        sut.captureAi("\$ai_generation")
+        flushAi(sut)
+        takeRequest(http)
+
+        sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to content(3_000_000)))
+        flushAi(sut)
+
+        assertNull(events(takeRequest(http)).single().properties()["\$ai_input"])
+        assertTrue(logger.warnings.none { it.contains("this project's cap") })
+    }
+
+    @Test
+    fun `an option above the starting limit is used until a lower cap is learned, with one warning`() {
+        val http = aiHttp(aiResponse(cap = "12000000"), aiResponse(cap = "12000000"), aiResponse())
+        val sut =
+            getSut(http) {
+                flushAt = 100
+                captureAiMaxEventBytes = 30_000_000
+            }
+
+        sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to content(20_000_000)))
+        flushAi(sut)
+        assertEquals(20_000_000, (events(takeRequest(http)).single().properties()["\$ai_input"] as String).length)
+
+        sut.captureAi("\$ai_generation")
+        flushAi(sut)
+        takeRequest(http)
+        sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to content(13_000_000)))
+        flushAi(sut)
+
+        assertNull(events(takeRequest(http)).single().properties()["\$ai_input"])
+        val warnings = logger.warnings.filter { it.contains("this project's cap") }
+        assertEquals(1, warnings.size, warnings.toString())
+        assertTrue(warnings.single().contains("30000000") && warnings.single().contains("12000000"))
+    }
+
+    @Test
+    fun `a queued event is sized against a cap learned before its batch is built`() {
+        val http = aiHttp(aiResponse(cap = "5000000"), aiResponse())
+        val sut = getSut(http) { flushAt = 100 }
+        sut.captureAi("\$ai_generation")
+        val uuid = sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to content(6_000_000)))
+
+        flushAi(sut)
+
+        takeRequest(http)
+        val event = events(takeRequest(http)).single()
+        assertEquals(assertNotNull(uuid).toString(), event["uuid"])
+        assertNull(event.properties()["\$ai_input"])
+        assertEquals("event_too_large", event.properties()["\$ai_content_removal_reason"])
+    }
+
+    @Test
+    fun `an event refused for size is sent once more without its content and reported delivered`() {
+        val http = httpServers.mockHttp(total = 0)
+        val sut = getSut(http) { flushAt = 100 }
+        val uuid = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "prompt", "\$ai_model" to "gpt-5")))
+        http.enqueue(aiResponse(code = 200, entries = arrayOf(uuid to tooBig(limit = 5_000_000, size = 5_100_000))))
+        http.enqueue(aiResponse(entries = arrayOf(uuid to "{\"result\":\"ok\"}")))
+
+        flushAi(sut)
+
+        val first = events(takeRequest(http)).single()
+        val second = events(takeRequest(http)).single()
+        assertEquals("prompt", first.properties()["\$ai_input"])
+        assertEquals(uuid.toString(), second["uuid"])
+        assertNull(second.properties()["\$ai_input"])
+        assertEquals("gpt-5", second.properties()["\$ai_model"])
+        assertEquals("event_too_large", second.properties()["\$ai_content_removal_reason"])
+        assertNotNull(second.properties()["\$ai_event_bytes_before_removal"])
+        assertEquals(2, http.requestCount)
+        assertTrue(aiQueueFiles().isEmpty())
+        assertTrue(logger.messages.none { it.startsWith("Flushing failed") })
+        assertEquals(5_000_000, learnedCap())
+    }
+
+    @Test
+    fun `a stripped event refused for size again is dropped after exactly two sends`() {
+        val http = httpServers.mockHttp(total = 0)
+        val sut = getSut(http) { flushAt = 100 }
+        val uuid = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "prompt")))
+        repeat(3) { http.enqueue(aiResponse(entries = arrayOf(uuid to tooBig(limit = 100, size = 200)))) }
+
+        flushAi(sut)
+        flushAi(sut)
+
+        assertEquals(2, http.requestCount)
+        assertTrue(aiQueueFiles().isEmpty())
+    }
+
+    @Test
+    fun `an event without content refused for size is dropped without a resend`() {
+        val http = httpServers.mockHttp(total = 0)
+        val sut = getSut(http) { flushAt = 100 }
+        val uuid = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_model" to "gpt-5")))
+        http.enqueue(aiResponse(entries = arrayOf(uuid to tooBig(limit = 100, size = 200))))
+
+        flushAi(sut)
+        flushAi(sut)
+
+        assertEquals(1, http.requestCount)
+        assertTrue(aiQueueFiles().isEmpty())
+    }
+
+    @Test
+    fun `a 413 for one AI event sends it once more without its content`() {
+        val http = aiHttp(MockResponse().setResponseCode(413), aiResponse(), MockResponse().setResponseCode(413))
+        val sut = getSut(http) { flushAt = 100 }
+        val uuid = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "prompt")))
+
+        flushAi(sut)
+        assertEquals(uuid.toString(), events(takeRequest(http).also { assertEquals("/i/v1/ai/events", it.path) }).single()["uuid"])
+        val second = events(takeRequest(http)).single()
+        assertEquals(uuid.toString(), second["uuid"])
+        assertNull(second.properties()["\$ai_input"])
+        assertEquals(2, http.requestCount)
+        assertTrue(aiQueueFiles().isEmpty())
+        assertNull(learnedCap())
+    }
+
+    @Test
+    fun `a 413 for several AI events keeps their content and halves the batch as before`() {
+        val http = aiHttp(MockResponse().setResponseCode(413))
+        val sut = getSut(http) { flushAt = 100 }
+        sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "prompt"))
+        sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "prompt"))
+
+        flushAi(sut)
+
+        assertEquals(2, events(takeRequest(http)).size)
+        assertEquals(1, http.requestCount)
+        assertEquals(2, aiQueueFiles().size)
+        assertTrue(aiQueueFiles().all { it.readText().contains("prompt") })
+    }
+
+    @Test
+    fun `an event refused for size waits behind the retried events, which keep their request identity`() =
+        mixedRetryAndRefusal(
+            encrypted = false,
+        )
+
+    @Test
+    fun `an encrypted event refused for size is rewritten and sent again without its content`() = mixedRetryAndRefusal(encrypted = true)
+
+    private fun mixedRetryAndRefusal(encrypted: Boolean) {
+        val http = httpServers.mockHttp(total = 0)
+        val sut =
+            getSut(http) {
+                flushAt = 100
+                if (encrypted) encryption = doublingEncryption()
+            }
+        val refused = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "prompt")))
+        val retried = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "other")))
+        http.enqueue(aiResponse(entries = arrayOf(refused to tooBig(limit = 100, size = 200), retried to "{\"result\":\"retry\"}")))
+        http.enqueue(aiResponse(entries = arrayOf(retried to "{\"result\":\"ok\"}")))
+        http.enqueue(aiResponse(entries = arrayOf(refused to "{\"result\":\"ok\"}")))
+
+        flushAi(sut)
+
+        val first = takeRequest(http)
+        assertEquals(1, http.requestCount)
+        assertEquals(2, aiQueueFiles().size)
+        if (!encrypted) {
+            val stored = aiQueueFiles().map { it.readText() }
+            assertEquals(1, stored.count { it.contains("event_too_large") })
+            assertTrue(stored.none { it.contains("prompt") })
+        }
+
+        // outlast the retry backoff (at most 1.25 s)
+        Thread.sleep(1500)
+        flushAi(sut)
+
+        val second = takeRequest(http)
+        val third = takeRequest(http)
+        assertEquals(listOf(retried.toString()), events(second).map { it["uuid"] })
+        assertEquals(first.headers["PostHog-Request-Id"], second.headers["PostHog-Request-Id"])
+        assertEquals("2", second.headers["PostHog-Attempt"])
+        val resent = events(third).single()
+        assertEquals(refused.toString(), resent["uuid"])
+        assertNull(resent.properties()["\$ai_input"])
+        assertEquals("event_too_large", resent.properties()["\$ai_content_removal_reason"])
+        assertTrue(aiQueueFiles().isEmpty())
+    }
+
+    @Test
+    fun `the learned cap is not an event property and survives reset`() {
+        val http = aiHttp(aiResponse(cap = "5000000"), aiResponse())
+        val sut = getSut(http) { flushAt = 100 }
+        sut.captureAi("\$ai_generation")
+        flushAi(sut)
+        takeRequest(http)
+
+        sut.reset()
+        sut.captureAi("\$ai_generation")
+        flushAi(sut)
+
+        val properties = events(takeRequest(http)).single().properties()
+        assertTrue(properties.keys.none { it.contains("aiEventCap") || it.contains(PROJECT_TOKEN) })
+        assertEquals(5_000_000, learnedCap())
     }
 }

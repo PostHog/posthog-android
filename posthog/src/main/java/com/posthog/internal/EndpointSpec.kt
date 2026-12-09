@@ -25,6 +25,11 @@ import java.io.OutputStream
  * queued files on top of [maxQueueSize]; the newest record is always kept.
  * Null means no limit.
  *
+ * [fitToSizeLimit] runs when a batch is built on each record whose stored file is over [sizeLimitBytes]: it returns the record to send, which
+ * is a smaller copy when the record no longer fits the limit, or null when it can't be made to fit and
+ * is dropped. [stripContent] returns a copy of a record that capture refused for its size without the
+ * content that made it large, or null when there is none to remove. Both are null for most endpoints.
+ *
  * The queue itself stays record-type-agnostic; everything that varies
  * between endpoints lives here.
  */
@@ -46,6 +51,9 @@ public class EndpointSpec<Record> internal constructor(
     internal val recordId: ((Record) -> String?)? = null,
     internal val maxBatchBytes: Long? = null,
     internal val maxQueueBytes: Long? = null,
+    internal val sizeLimitBytes: (() -> Long)? = null,
+    internal val fitToSizeLimit: ((Record) -> Record?)? = null,
+    internal val stripContent: ((Record) -> Record?)? = null,
 ) {
     @PostHogInternal
     public companion object {
@@ -80,7 +88,8 @@ public class EndpointSpec<Record> internal constructor(
          * Returns the [EndpointSpec] for the capture v1 AI endpoint (`/i/v1/ai/events`), used by
          * `captureAi`. Same codec, results and retry policy as [batch], on its own queue: AI events
          * can be megabytes, so the queue is capped by bytes as well as count, and an event over
-         * [PostHogConfig.captureAiMaxEventBytes] is dropped when queued.
+         * [PostHogConfig.captureAiMaxEventBytes] or the cap capture reports loses its AI content, and is
+         * dropped when it is still too large.
          */
         @JvmStatic
         public fun ai(
@@ -108,6 +117,9 @@ public class EndpointSpec<Record> internal constructor(
                 recordId = { event -> event.uuid?.toString() },
                 maxBatchBytes = CAPTURE_V1_MAX_BATCH_BYTES,
                 maxQueueBytes = AI_MAX_QUEUE_BYTES,
+                sizeLimitBytes = { api.aiEventLimit.maxEventBytes },
+                fitToSizeLimit = { event -> config.fitAiEvent(event, api.aiEventLimit.maxEventBytes)?.first },
+                stripContent = config::withoutAiContent,
             )
 
         @JvmStatic
@@ -187,11 +199,12 @@ public class EndpointSpec<Record> internal constructor(
 /**
  * What an endpoint's `send` reports back to the queue: the record ids the
  * server asked to retry, empty when every record is done, and the
- * `Retry-After` the server sent with that answer.
+ * `Retry-After` the server sent with that answer, and the ids it refused for their size.
  */
 internal class SendResult(
     val retryIds: Set<String> = emptySet(),
     val retryAfterSeconds: Int? = null,
+    val sizeRefusedIds: Set<String> = emptySet(),
 )
 
 /**
@@ -228,6 +241,14 @@ private object SerializedSizeExceeded : RuntimeException() {
 internal fun PostHogConfig.serializedSize(
     event: PostHogEvent,
     stopAfter: Long = Long.MAX_VALUE,
+): Long = serializedSize<PostHogEvent>(event, stopAfter)
+
+/** Bytes [properties] take serialized, as [serializedSize] counts an event. */
+internal fun PostHogConfig.serializedSize(properties: Map<String, Any>): Long = serializedSize<Map<String, Any>>(properties)
+
+private inline fun <reified T> PostHogConfig.serializedSize(
+    value: T,
+    stopAfter: Long = Long.MAX_VALUE,
 ): Long {
     var count = 0L
     val counter =
@@ -247,22 +268,12 @@ internal fun PostHogConfig.serializedSize(
             }
         }
     try {
-        serializer.serialize(event, counter.writer().buffered())
+        serializer.serialize(value, counter.writer().buffered())
     } catch (e: SerializedSizeExceeded) {
         return stopAfter + 1
     }
     return count
 }
-
-/**
- * Size limit for a serialized AI event, before any [PostHogConfig.encryption]: [PostHogConfig.captureAiMaxEventBytes],
- * capped at its default (PostHog's 8 MiB properties limit plus 64 KiB for the rest of the event).
- */
-internal val PostHogConfig.captureAiMaxStoredEventBytes: Long
-    get() {
-        val limit = PostHogConfig.DEFAULT_CAPTURE_AI_MAX_EVENT_BYTES
-        return (if (captureAiMaxEventBytes > 0) minOf(captureAiMaxEventBytes, limit) else limit).toLong()
-    }
 
 /** `/snapshot` (replay) retry policy: 408, 429, the listed 5xx, plus 3xx redirects. */
 internal fun isSnapshotRetriableStatusCode(code: Int): Boolean = code in setOf(408, 429, 500, 502, 503, 504) || code in 300..399

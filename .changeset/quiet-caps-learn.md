@@ -1,0 +1,6 @@
+---
+"posthog": minor
+"posthog-android": minor
+---
+
+`captureAi` now learns the largest AI event your project accepts from PostHog and applies it, instead of stopping events at 8 MiB. The SDK starts at 12 MB of properties, follows the `PostHog-Max-Event-Bytes` header on every response from the AI endpoint, keeps the value per project token for the next launch, and checks events already queued against it when a batch is built. An AI event over the limit is now sent without its content (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`) and marked with `$ai_content_removal_reason` and `$ai_event_bytes_before_removal`, where it was dropped before. An event PostHog refuses for its size, including a 413 for a request with one AI event, is sent once more without its content. `captureAiMaxEventBytes` now means the largest AI event you want to send, as bytes of serialized properties: it lowers the limit, or raises it above 12 MB until PostHog reports the project's cap, up to 48000000. It is unset by default. The SDK compares the whole serialized event with it plus 64 KiB for the fields around the properties, where the value used to bound the whole event, so the same value now lets up to 64 KiB more through. `DEFAULT_CAPTURE_AI_MAX_EVENT_BYTES` is deprecated; use `CAPTURE_AI_STARTING_MAX_EVENT_BYTES`.

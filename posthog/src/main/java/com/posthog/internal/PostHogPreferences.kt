@@ -60,6 +60,7 @@ public interface PostHogPreferences {
         public const val PUSH_OPENED_MESSAGE_IDS: String = "pushOpenedMessageIds"
 
         internal const val PUSH_SUBSCRIPTION_REJECTED: String = "pushSubscriptionRejected"
+        internal const val AI_EVENT_CAP = "aiEventCap"
         internal const val PERSON_PROPERTIES_FOR_FLAGS = "personPropertiesForFlags"
         internal const val GROUP_PROPERTIES_FOR_FLAGS = "groupPropertiesForFlags"
         public const val SURVEY_PROGRESS: String = "surveyProgress"
@@ -74,6 +75,7 @@ public interface PostHogPreferences {
             setOf(
                 PUSH_OPENED_MESSAGE_IDS,
                 PUSH_SUBSCRIPTION_REJECTED,
+                AI_EVENT_CAP,
                 GROUPS,
                 ANONYMOUS_ID,
                 DISTINCT_ID,

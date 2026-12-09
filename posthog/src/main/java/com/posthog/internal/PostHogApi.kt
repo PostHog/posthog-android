@@ -51,6 +51,7 @@ public class PostHogApi(
         private const val ERROR_BODY_PEEK_BYTES = 2048L
         private const val CAPTURE_V1_ANALYTICS_PATH = "/i/v1/analytics/events"
         private const val CAPTURE_V1_AI_PATH = "/i/v1/ai/events"
+        private const val AI_EVENT_TOO_BIG = "ai_event_too_big"
         private const val CAPTURE_V1_MAX_REDIRECTS = 5
         private const val CAPTURE_V1_MAX_PENDING_RETRIES = 16
         private const val CAPTURE_V1_MAX_RESULTS_BYTES = 1024L * 1024L
@@ -141,6 +142,8 @@ public class PostHogApi(
     }
 
     private val captureV1Lock = Any()
+
+    internal val aiEventLimit: AiEventLimit by lazy { AiEventLimit(config) }
 
     // The identity of each capture v1 request whose events are still to be retried, keyed by endpoint
     // path and uuid set, so a send of other events in between keeps it. Holds the most recent
@@ -245,6 +248,11 @@ public class PostHogApi(
                 // The status only: the results name event uuids.
                 config.logger.log("Response ${response.request.url}: ${response.code}")
 
+                // Every status carries it, so an error response teaches the cap too.
+                if (path == CAPTURE_V1_AI_PATH) {
+                    aiEventLimit.observe(response.header(CAPTURE_AI_MAX_EVENT_BYTES_HEADER))
+                }
+
                 if (response.code == 404 && warnedCaptureNotFound.compareAndSet(false, true)) {
                     config.logger.logWarning(
                         "${response.request.url.withoutCredentials()} returned 404. Events stay queued and are retried. " +
@@ -340,6 +348,7 @@ public class PostHogApi(
         }
 
         val retryUuids = mutableSetOf<String>()
+        val sizeRefusedUuids = mutableSetOf<String>()
         // Drop counts by the server's `details` tag, an opaque string.
         val droppedByDetails = sortedMapOf<String, Int>()
         var duplicatesDropped = 0
@@ -350,6 +359,10 @@ public class PostHogApi(
             when (entry["result"]) {
                 "retry" -> retryUuids.add(uuid)
                 "drop" -> {
+                    if (path == CAPTURE_V1_AI_PATH && entry["details"] == AI_EVENT_TOO_BIG) {
+                        sizeRefusedUuids.add(uuid)
+                        aiEventLimit.observe(entry["limit"])
+                    }
                     val details = (entry["details"] as? String)?.let(::cleanDropReason) ?: "no details"
                     droppedByDetails[details] = (droppedByDetails[details] ?: 0) + 1
                 }
@@ -380,7 +393,7 @@ public class PostHogApi(
                 putCaptureV1PendingRetry(path to retryUuids, identity.copy(uuids = retryUuids))
             }
         }
-        return SendResult(retryUuids, parseRetryAfter(response))
+        return SendResult(retryUuids, parseRetryAfter(response), sizeRefusedUuids)
     }
 
     private fun readCaptureV1Results(response: Response): Map<*, *>? {

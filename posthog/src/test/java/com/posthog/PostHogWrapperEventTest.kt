@@ -173,7 +173,7 @@ internal class PostHogWrapperEventTest {
         try {
             assertNotNull(sut.sendBuiltEventForWrapper(built, ai = true))
             @Suppress("UNCHECKED_CAST")
-            (built.properties!!["messages"] as MutableList<String>).add("x".repeat(8192))
+            (built.properties!!["messages"] as MutableList<String>).add("x".repeat(80_000))
         } finally {
             release.countDown()
         }

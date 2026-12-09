@@ -469,16 +469,25 @@ public open class PostHogConfig(
     public var captureAiTimeout: Int = DEFAULT_CAPTURE_AI_TIMEOUT_SECONDS
 
     /**
-     * Maximum size, in bytes, of a serialized [PostHog.captureAi] event, measured before [encryption].
-     * The SDK drops a larger event; then `captureAi` returns null and logs only the event name and the limit.
+     * The largest [PostHog.captureAi] event that you want to send, as bytes of its serialized
+     * properties. PostHog may lower it: the SDK learns the project's limit from capture, keeps it for
+     * the next launch, and uses the smaller of the two. The SDK compares the whole serialized event,
+     * measured before [encryption], with this limit plus 64 KiB for the fields around the properties.
+     * In earlier versions this value bounded the whole event, so the same value now lets up to 64 KiB more through.
      *
-     * Use it to lower the limit. PostHog drops AI events whose properties are over 8 MiB, so the default
-     * allows 8 MiB plus 64 KiB for the rest of the event. A larger value uses the default and logs a
-     * warning. A value of 0 or less uses the default.
+     * An event over the limit is sent without its content (`$ai_input`, `$ai_output`, `$ai_output_choices`,
+     * `$ai_input_state`, `$ai_output_state` and `$ai_tools`), marked with `$ai_content_removal_reason`
+     * and `$ai_event_bytes_before_removal`. If it is still over, `captureAi` returns null and logs only the
+     * event name and the limit. The SDK logs a warning once when PostHog's limit is below this value.
      *
-     * Default: 8454144 (8 MiB + 64 KiB).
+     * Until capture reports a limit, the SDK uses this value, or [CAPTURE_AI_STARTING_MAX_EVENT_BYTES]
+     * when it is not set. Set it above PostHog's limit only when your project has been granted a higher
+     * one. The largest value is 48000000; a larger one uses that and logs a warning. A value of 0 or
+     * less leaves it unset.
+     *
+     * Default: 0 (not set).
      */
-    public var captureAiMaxEventBytes: Int = DEFAULT_CAPTURE_AI_MAX_EVENT_BYTES
+    public var captureAiMaxEventBytes: Int = 0
 
     /**
      * Your PostHog project token, trimmed of leading and trailing whitespace.
@@ -664,7 +673,11 @@ public open class PostHogConfig(
         /** Default for [captureAiTimeout]. */
         public const val DEFAULT_CAPTURE_AI_TIMEOUT_SECONDS: Int = 60
 
-        /** Default for [captureAiMaxEventBytes]: PostHog's 8 MiB limit on an AI event's properties, plus 64 KiB for the rest of the event. */
+        /** The limit on an AI event's properties used by [captureAiMaxEventBytes] until capture reports the project's own: 12 MB. */
+        public const val CAPTURE_AI_STARTING_MAX_EVENT_BYTES: Int = 12_000_000
+
+        /** The 4.0 default of [captureAiMaxEventBytes]: 8 MiB + 64 KiB. It no longer applies; the option is unset by default. */
+        @Deprecated("The option is unset by default; capture reports the limit. See CAPTURE_AI_STARTING_MAX_EVENT_BYTES.")
         public const val DEFAULT_CAPTURE_AI_MAX_EVENT_BYTES: Int = 8 * 1024 * 1024 + 64 * 1024
 
         public const val DEFAULT_US_HOST: String = "https://us.i.posthog.com"

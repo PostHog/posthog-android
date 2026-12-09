@@ -8,6 +8,7 @@ import com.posthog.shutdownAndAwaitTermination
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -49,6 +50,8 @@ internal class PostHogQueueByteLimitsTest {
         maxQueueBytes: Long? = null,
         flushAt: Int = 50,
         maxQueueSize: Int = 1000,
+        sizeLimit: Long? = null,
+        failSends: Boolean = false,
     ): PostHogQueue<String> {
         storagePrefix = tmpDir.newFolder().absolutePath
         config =
@@ -72,9 +75,12 @@ internal class PostHogQueueByteLimitsTest {
                 describe = { record -> "blob ${record.trimEnd('x')}" },
                 send = { records ->
                     sent.add(records.map { it.trimEnd('x') })
+                    if (failSends) throw IOException("offline")
                     SendResult()
                 },
                 isRetriableStatusCode = { false },
+                sizeLimitBytes = sizeLimit?.let { limit -> { limit } },
+                fitToSizeLimit = sizeLimit?.let { limit -> { record -> if (record.length > limit) record.take(60) else record } },
                 maxBatchBytes = maxBatchBytes,
                 maxQueueBytes = maxQueueBytes,
             )
@@ -227,16 +233,20 @@ internal class PostHogQueueByteLimitsTest {
     }
 
     @Test
-    fun `the AI event limit can only be lowered and non-positive settings use the defaults`() {
+    fun `the AI event limit starts at 12 MB, can be lowered or raised by the option, and a non-positive option leaves it unset`() {
         val config = PostHogConfig(PROJECT_TOKEN)
         val api = PostHogApi(config)
+        val headroom = 64L * 1024
 
+        assertEquals(12_000_000L + headroom, api.aiEventLimit.maxEventBytes)
         config.captureAiMaxEventBytes = 1024
-        assertEquals(1024L, config.captureAiMaxStoredEventBytes)
-        config.captureAiMaxEventBytes = 16 * 1024 * 1024
-        assertEquals(8L * 1024 * 1024 + 64 * 1024, config.captureAiMaxStoredEventBytes)
+        assertEquals(1024L + headroom, api.aiEventLimit.maxEventBytes)
+        config.captureAiMaxEventBytes = 30_000_000
+        assertEquals(30_000_000L + headroom, api.aiEventLimit.maxEventBytes)
+        config.captureAiMaxEventBytes = 50_000_000
+        assertEquals(48_000_000L + headroom, api.aiEventLimit.maxEventBytes)
         config.captureAiMaxEventBytes = 0
-        assertEquals(8L * 1024 * 1024 + 64 * 1024, config.captureAiMaxStoredEventBytes)
+        assertEquals(12_000_000L + headroom, api.aiEventLimit.maxEventBytes)
 
         config.captureAiMaxQueueSize = 0
         assertEquals(100, EndpointSpec.ai(config, api, null).maxQueueSize(config))
@@ -247,5 +257,22 @@ internal class PostHogQueueByteLimitsTest {
         assertEquals(60, config.effectiveCaptureAiTimeoutSeconds)
         config.captureAiTimeout = 5
         assertEquals(5, config.effectiveCaptureAiTimeoutSeconds)
+    }
+
+    @Test
+    fun `a record over the size limit is shrunk on disk and counted with its new size, one under it is left alone`() {
+        val sut = queue(maxBatchBytes = 1000, sizeLimit = 100, failSends = true)
+        connected = false
+        sut.add(record("a", 40))
+        sut.add(record("b", 200))
+        executor.awaitExecution()
+        connected = true
+
+        sut.flush()
+        executor.awaitExecution()
+
+        assertEquals(listOf(40L, 60L), sut.dequeList.map { it.length() })
+        assertEquals(100L, sut.queuedBytesForTesting)
+        assertTrue(sut.dequeList.none { it.name.endsWith(".tmp") })
     }
 }
