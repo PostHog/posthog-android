@@ -11,6 +11,7 @@ public class PostHogFake : PostHogInterface, PostHogPushSubscriptionReceiver {
     public var event: String? = null
     public var screenTitle: String? = null
     public var properties: Map<String, Any>? = null
+    public var timestamp: Date? = null
     public var captures: Int = 0
     public var flushes: Int = 0
     public var remoteConfigReloads: Int = 0
@@ -51,6 +52,7 @@ public class PostHogFake : PostHogInterface, PostHogPushSubscriptionReceiver {
     ) {
         this.event = event
         this.properties = properties
+        this.timestamp = timestamp
         captures++
     }
 

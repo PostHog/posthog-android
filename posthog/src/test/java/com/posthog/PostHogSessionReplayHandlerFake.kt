@@ -2,6 +2,7 @@ package com.posthog
 
 import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.replay.PostHogSessionReplayHandler
+import com.posthog.internal.replay.RREvent
 
 public class PostHogSessionReplayHandlerFake(private var isActive: Boolean) : PostHogIntegration, PostHogSessionReplayHandler {
     public var stopCalled: Boolean = false
@@ -99,5 +100,15 @@ public class PostHogSessionReplayHandlerFake(private var isActive: Boolean) : Po
 
     override fun onFeatureFlagsLoaded() {
         onFeatureFlagsLoadedCalled = true
+    }
+
+    // true models the Android replay integration, which batches plugin records itself
+    public var batchesReplayEvents: Boolean = false
+    public val replayEvents: MutableList<RREvent> = java.util.Collections.synchronizedList(mutableListOf())
+
+    override fun captureReplayEvents(events: List<RREvent>): Boolean {
+        if (!batchesReplayEvents) return false
+        replayEvents.addAll(events)
+        return true
     }
 }

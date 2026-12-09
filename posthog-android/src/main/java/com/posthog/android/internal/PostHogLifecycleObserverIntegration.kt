@@ -9,6 +9,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
 import com.posthog.android.PostHogAndroidConfig
+import com.posthog.android.replay.PostHogReplayIntegration
 import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.replay.PostHogSessionReplayHandler
 import java.util.Timer
@@ -115,6 +116,7 @@ internal class PostHogLifecycleObserverIntegration(
         // this after setAppInBackground(true) would no-op.
         PostHogSessionManager.touchSession()
         PostHogSessionManager.setAppInBackground(true)
+        config.integrations.filterIsInstance<PostHogReplayIntegration>().forEach { it.onAppBackgrounded() }
         if (config.captureApplicationLifecycleEvents) {
             postHog?.capture("Application Backgrounded")
         }

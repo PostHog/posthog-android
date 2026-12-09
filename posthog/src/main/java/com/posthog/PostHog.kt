@@ -42,6 +42,7 @@ import com.posthog.internal.fillLibraryIdentity
 import com.posthog.internal.logIntegrationFailure
 import com.posthog.internal.personPropertiesContext
 import com.posthog.internal.replay.PostHogSessionReplayHandler
+import com.posthog.internal.replay.RREvent
 import com.posthog.internal.serializedSize
 import com.posthog.internal.sortMapRecursively
 import com.posthog.internal.surveys.PostHogSurveysHandler
@@ -3376,6 +3377,9 @@ public class PostHog private constructor(
         return sessionReplayHandler?.isActive() == true && isSessionActive()
     }
 
+    // For the network interceptor: hands replay plugin records to the replay handler to batch.
+    internal fun captureReplayEvents(events: List<RREvent>): Boolean = sessionReplayHandler?.captureReplayEvents(events) == true
+
     private fun shouldRecordSession(): Boolean {
         val sessionId = PostHogSessionManager.getActiveSessionId()?.toString()
         if (sessionId != null) {
@@ -3868,6 +3872,8 @@ public class PostHog private constructor(
         override fun isSessionReplayActive(): Boolean {
             return shared.isSessionReplayActive()
         }
+
+        internal fun captureReplayEvents(events: List<RREvent>): Boolean = (shared as? PostHog)?.captureReplayEvents(events) == true
 
         override fun startSessionReplay(resumeCurrent: Boolean) {
             shared.startSessionReplay(resumeCurrent)

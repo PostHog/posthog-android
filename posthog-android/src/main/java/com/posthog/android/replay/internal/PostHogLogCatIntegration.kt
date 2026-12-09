@@ -4,6 +4,7 @@ import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
 import com.posthog.PostHogVisibleForTesting
 import com.posthog.android.PostHogAndroidConfig
+import com.posthog.android.replay.PostHogReplayIntegration
 import com.posthog.internal.interruptSafely
 import com.posthog.internal.replay.RRPluginEvent
 import com.posthog.internal.replay.capture
@@ -43,6 +44,8 @@ internal class PostHogLogCatIntegration(private val config: PostHogAndroidConfig
         logcatThread?.interruptSafely()
         logcatThread =
             Thread {
+                // Lines are batched with the replay's other records.
+                val replay = config.integrations.filterIsInstance<PostHogReplayIntegration>().firstOrNull()
                 var process: Process? = null
                 try {
                     process = Runtime.getRuntime().exec(cmd.toTypedArray())
@@ -74,8 +77,9 @@ internal class PostHogLogCatIntegration(private val config: PostHogAndroidConfig
                                     props["payload"] = listOf("$tag: $content")
                                     val time = log.time?.time?.time ?: config.dateProvider.currentTimeMillis()
                                     val event = RRPluginEvent("rrweb/console@1", props, time)
-                                    // TODO: batch events
-                                    listOf(event).capture(postHog)
+                                    if (replay?.captureReplayEvents(listOf(event)) != true) {
+                                        listOf(event).capture(postHog)
+                                    }
                                 }
                             } catch (e: Throwable) {
                                 // ignore

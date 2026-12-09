@@ -101,8 +101,18 @@ public class PostHogOkHttpInterceptor(
 
         val events = listOf(RRPluginEvent("rrweb/network@1", payload, end))
 
-        // its not guaranteed that the posthog instance is set
-        events.capture(postHog)
+        // Batched with the replay's other records when the client's replay handler takes them.
+        val batched =
+            when (val client = postHog) {
+                // PostHog itself (the companion) is the shared instance, as the default is.
+                null, PostHog -> PostHog.captureReplayEvents(events)
+                is PostHog -> client.captureReplayEvents(events)
+                else -> false
+            }
+        if (!batched) {
+            // its not guaranteed that the posthog instance is set
+            events.capture(postHog)
+        }
     }
 }
 

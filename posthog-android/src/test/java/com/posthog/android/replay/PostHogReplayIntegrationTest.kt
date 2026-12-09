@@ -48,16 +48,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.posthog.PostHog
 import com.posthog.PostHogEvent
+import com.posthog.PostHogEventName
 import com.posthog.PostHogFake
 import com.posthog.PostHogInterface
+import com.posthog.android.FakeLifecycle
 import com.posthog.android.PROJECT_TOKEN
 import com.posthog.android.PostHogAndroidConfig
 import com.posthog.android.createPostHogFake
 import com.posthog.android.internal.MainHandler
+import com.posthog.android.internal.PostHogLifecycleObserverIntegration
 import com.posthog.android.internal.webpBase64
 import com.posthog.android.replay.PostHogMaskModifier.postHogMask
 import com.posthog.android.replay.PostHogMaskModifier.postHogUnmask
@@ -86,6 +91,7 @@ import com.posthog.internal.replay.RRIncrementalMouseInteractionEvent
 import com.posthog.internal.replay.RRIncrementalMutationData
 import com.posthog.internal.replay.RRMetaEvent
 import com.posthog.internal.replay.RRMouseInteraction
+import com.posthog.internal.replay.RRPluginEvent
 import com.posthog.internal.replay.RRWireframe
 import curtains.Curtains
 import curtains.DispatchState
@@ -119,6 +125,7 @@ import org.robolectric.shadows.ShadowPixelCopy
 import org.robolectric.util.ReflectionHelpers
 import java.lang.ref.Reference
 import java.lang.ref.WeakReference
+import java.time.Duration
 import java.util.Collections
 import java.util.Date
 import java.util.UUID
@@ -1156,31 +1163,655 @@ internal class PostHogReplayIntegrationTest {
 
     @Test
     fun `captureTouches enabled by default records touch start and end coordinates`() {
+        withTouchBatching { h ->
+            assertTrue(h.config.sessionReplayConfig.captureTouches)
+            h.touch(MotionEvent.ACTION_DOWN)
+            h.touch(MotionEvent.ACTION_UP)
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            val touches = h.sentTouches()
+            assertEquals(listOf(RRMouseInteraction.TouchStart, RRMouseInteraction.TouchEnd), touches.map { it.type })
+            touches.forEach {
+                assertEquals(42, it.x)
+                assertEquals(73, it.y)
+            }
+        }
+    }
+
+    private class SteppingDateProvider(
+        @Volatile var nowMs: Long,
+    ) : PostHogDateProvider {
+        override fun currentTimeMillis(): Long = nowMs
+
+        override fun currentDate(): Date = Date(nowMs)
+
+        override fun addSecondsToCurrentDate(seconds: Int): Date = Date(nowMs + seconds * 1000L)
+
+        override fun nanoTime(): Long = nowMs * 1_000_000
+    }
+
+    // Touches are recorded on a real replay executor; batch timers run on the paused main looper.
+    private inner class TouchBatchHarness(
+        val sut: PostHogReplayIntegration,
+        val fake: PostHogFake,
+        val config: PostHogAndroidConfig,
+        val executor: ExecutorService,
+        private val clock: SteppingDateProvider,
+    ) {
+        fun touch(action: Int = MotionEvent.ACTION_DOWN): Long {
+            val timestamp = clock.nowMs
+            dispatchTouch(sut, action)
+            awaitReplayExecutors()
+            return timestamp
+        }
+
+        fun elapse(ms: Long) {
+            clock.nowMs += ms
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+            awaitReplayExecutors()
+        }
+
+        fun sentTouches(): List<RRIncrementalMouseInteractionData> =
+            (fake.properties!!["\$snapshot_data"] as List<*>).map {
+                (it as RRIncrementalMouseInteractionEvent).data as RRIncrementalMouseInteractionData
+            }
+
+        fun sentTimestamps(): List<Long> = (fake.properties!!["\$snapshot_data"] as List<*>).map { (it as RREvent).timestamp }
+    }
+
+    private class RecordingQueue : PostHogQueueInterface<PostHogEvent> {
+        val records = Collections.synchronizedList(mutableListOf<PostHogEvent>())
+        override val size: Int
+            get() = records.size
+
+        @Volatile
+        var flushes = 0
+
+        override fun add(record: PostHogEvent) {
+            records.add(record)
+        }
+
+        override fun flush() {
+            flushes++
+        }
+
+        override fun start() {}
+
+        override fun stop() {}
+
+        override fun clear() {
+            records.clear()
+        }
+    }
+
+    // [persisted] receives the $snapshot events a real PostHogReplayQueue lets through, as
+    // PostHog.capture hands them to it.
+    private fun withTouchBatching(
+        awaitingFirstRemoteConfig: Boolean = false,
+        persisted: RecordingQueue? = null,
+        executor: ExecutorService = createReplayExecutor(),
+        minimumDurationMs: Long? = null,
+        diskQueue: Boolean = false,
+        queueExecutor: ExecutorService = createReplayExecutor(),
+        beforeQueueWrite: (() -> Unit)? = null,
+        block: (TouchBatchHarness) -> Unit,
+    ) {
         val config = configWithSampling(flagActive = true, samplingPasses = true)
-        val executor = QueuedReplayExecutor(createReplayExecutor())
+        minimumDurationMs?.let { whenever(config.remoteConfigHolder!!.getRecordingMinimumDurationMs()).thenReturn(it) }
+        if (awaitingFirstRemoteConfig) {
+            whenever(config.remoteConfigHolder!!.hasRemoteConfigFetched()).thenReturn(false)
+        }
+        val clock = SteppingDateProvider(1_000_000L)
+        config.dateProvider = clock
+        val replayQueue =
+            if (diskQueue) {
+                // Buffer migration moves files into a disk-backed PostHogQueue only. Offline, so its
+                // flush uploads nothing.
+                config.networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                val storagePrefix = tmpDir.newFolder().absolutePath
+                val inner = PostHogQueue(config, EndpointSpec.snapshot(config, PostHogApi(config), storagePrefix), queueExecutor)
+                PostHogReplayQueue(config, inner, storagePrefix, queueExecutor)
+            } else {
+                persisted?.let { PostHogReplayQueue(config, it, tmpDir.newFolder().absolutePath, createReplayExecutor()) }
+            }
+        config.replayQueueHolder = replayQueue
         val sut = PostHogReplayIntegration(ApplicationProvider.getApplicationContext(), config, MainHandler(), executor)
         val fake = createPostHogFake()
-        sut.install(fake)
+        fake.sessionReplayActive = false
+        // The fake has no session; replay reads the client's to tell which session it records.
+        sut.install(
+            object : PostHogInterface by fake {
+                override fun getSessionId(): UUID? = PostHogSessionManager.peekSessionId()
+
+                override fun distinctId(): String = TOUCH_DISTINCT_ID
+
+                override fun capture(
+                    event: String,
+                    distinctId: String?,
+                    properties: Map<String, Any>?,
+                    userProperties: Map<String, Any>?,
+                    userPropertiesSetOnce: Map<String, Any>?,
+                    groups: Map<String, String>?,
+                    timestamp: Date?,
+                    options: Map<String, Any?>?,
+                ) {
+                    fake.capture(event, distinctId, properties, userProperties, userPropertiesSetOnce, groups, timestamp, options)
+                    beforeQueueWrite?.invoke()
+                    replayQueue?.add(PostHogEvent(event, TOUCH_DISTINCT_ID, properties?.toMutableMap(), timestamp ?: Date()))
+                }
+            },
+        )
         try {
-            sut.start(resumeCurrent = true)
+            // What the core's session listener does when a session starts.
+            PostHogSessionManager.startSession()
+            sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
             assertTrue(sut.isActive())
-            assertTrue(config.sessionReplayConfig.captureTouches)
-            listOf(
-                MotionEvent.ACTION_DOWN to RRMouseInteraction.TouchStart,
-                MotionEvent.ACTION_UP to RRMouseInteraction.TouchEnd,
-            ).forEach { (action, type) ->
-                dispatchTouch(sut, action)
-                executor.tasks.removeAt(0).run()
-                val events = fake.properties!!["\$snapshot_data"] as List<*>
-                val event = events.single() as RRIncrementalMouseInteractionEvent
-                val data = event.data as RRIncrementalMouseInteractionData
-                assertEquals(type, data.type)
-                assertEquals(42, data.x)
-                assertEquals(73, data.y)
-            }
-            assertEquals(2, fake.captures)
+            block(TouchBatchHarness(sut, fake, config, executor, clock))
         } finally {
             sut.uninstall()
+        }
+    }
+
+    @Test
+    fun `touches inside the batch window are sent as one snapshot holding every record`() {
+        withTouchBatching { h ->
+            val timestamps =
+                listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP, MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)
+                    .map { action -> h.touch(action).also { h.elapse(100) } }
+            assertEquals(0, h.fake.captures)
+
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(PostHogEventName.SNAPSHOT.event, h.fake.event)
+            assertEquals("mobile", h.fake.properties!!["\$snapshot_source"])
+            val sessionId = PostHogSessionManager.peekSessionId().toString()
+            assertEquals(sessionId, h.fake.properties!!["\$session_id"])
+            assertEquals(sessionId, h.fake.properties!!["\$window_id"])
+            assertEquals(
+                listOf(
+                    RRMouseInteraction.TouchStart,
+                    RRMouseInteraction.TouchEnd,
+                    RRMouseInteraction.TouchStart,
+                    RRMouseInteraction.TouchEnd,
+                ),
+                h.sentTouches().map { it.type },
+            )
+            assertEquals(timestamps, h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `a touch batch is sent once touches stop for the idle delay`() {
+        withTouchBatching { h ->
+            h.touch()
+            h.elapse(TOUCH_IDLE_MS - 1)
+            assertEquals(0, h.fake.captures)
+
+            h.elapse(1)
+            assertEquals(1, h.fake.captures)
+            assertEquals(1, h.sentTouches().size)
+        }
+    }
+
+    @Test
+    fun `continuous touches are still sent every two seconds`() {
+        withTouchBatching { h ->
+            // Each touch lands before the previous one's idle delay runs out.
+            val first = (0 until 5).map { h.touch().also { h.elapse(400) } }
+            assertEquals(1, h.fake.captures)
+            assertEquals(first, h.sentTimestamps())
+
+            val second = (0 until 5).map { h.touch().also { h.elapse(400) } }
+            assertEquals(2, h.fake.captures)
+            assertEquals(second, h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `a session change drops the earlier session's pending touches`() {
+        withTouchBatching { h ->
+            h.touch()
+            val newSession = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(newSession)
+            // What the core's session listener does on a rotation.
+            h.sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(h.sut.isActive())
+            val newTouch = h.touch()
+            assertEquals(0, h.fake.captures)
+
+            h.elapse(TOUCH_IDLE_MS)
+            assertEquals(1, h.fake.captures)
+            assertEquals(newSession.toString(), h.fake.properties!!["\$session_id"])
+            assertEquals(listOf(newTouch), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `stop sends the touches recorded before the stop`() {
+        val persisted = RecordingQueue()
+        withTouchBatching(persisted = persisted) { h ->
+            val session = PostHogSessionManager.peekSessionId().toString()
+            val touch = h.touch()
+            h.sut.stop()
+            awaitReplayExecutors()
+
+            assertFalse(h.sut.isActive())
+            val event = persisted.records.single()
+            assertEquals(PostHogEventName.SNAPSHOT.event, event.event)
+            assertEquals(session, event.properties!!["\$session_id"])
+            assertEquals(TOUCH_DISTINCT_ID, event.properties!!["distinct_id"])
+            assertEquals(listOf(touch), (event.properties!!["\$snapshot_data"] as List<*>).map { (it as RREvent).timestamp })
+            assertTrue(persisted.flushes > 0, "stop flushes the replay queue after sending")
+        }
+    }
+
+    @Test
+    fun `the batch a stop sends joins a replay buffer still held for the minimum duration`() {
+        withTouchBatching(diskQueue = true, minimumDurationMs = 1) { h ->
+            val replayQueue = h.config.replayQueueHolder!!
+            val session = PostHogSessionManager.peekSessionId().toString()
+            replayQueue.add(PostHogEvent(PostHogEventName.SNAPSHOT.event, TOUCH_DISTINCT_ID, mutableMapOf("\$session_id" to session)))
+            awaitReplayExecutors()
+            assertEquals(1, replayQueue.bufferDepth)
+            // The buffered window spans the 1 ms minimum only once the stop's batch joins it.
+            Thread.sleep(5)
+            h.touch()
+            h.sut.stop()
+
+            // Migrated with the window: the opening snapshot and the stop's batch are both persisted.
+            awaitCondition { replayQueue.bufferDepth == 0 && replayQueue.depth == 2 }
+        }
+    }
+
+    @Test
+    fun `a stop's batch releases no buffered recording when the flag turns off before the queue takes it`() {
+        val queueExecutor = createReplayExecutor()
+        withTouchBatching(diskQueue = true, minimumDurationMs = 1, queueExecutor = queueExecutor) { h ->
+            val replayQueue = h.config.replayQueueHolder!!
+            val session = PostHogSessionManager.peekSessionId().toString()
+            replayQueue.add(PostHogEvent(PostHogEventName.SNAPSHOT.event, TOUCH_DISTINCT_ID, mutableMapOf("\$session_id" to session)))
+            awaitReplayExecutors()
+            Thread.sleep(5)
+            h.touch()
+            val release = CountDownLatch(1)
+            queueExecutor.submit { release.await(10, TimeUnit.SECONDS) }
+            h.sut.stop()
+            // The stop's batch is sent with the flag on and waits on the queue's executor.
+            h.executor.submit {}.get(10, TimeUnit.SECONDS)
+            whenever(h.config.remoteConfigHolder!!.isSessionReplayFlagActive()).thenReturn(false)
+            release.countDown()
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertEquals(0, replayQueue.depth)
+        }
+    }
+
+    @Test
+    fun `an opt-out after a stop releases none of the buffered recording`() {
+        val queueExecutor = createReplayExecutor()
+        withTouchBatching(diskQueue = true, minimumDurationMs = 1, queueExecutor = queueExecutor) { h ->
+            val replayQueue = h.config.replayQueueHolder!!
+            val session = PostHogSessionManager.peekSessionId().toString()
+            replayQueue.add(PostHogEvent(PostHogEventName.SNAPSHOT.event, TOUCH_DISTINCT_ID, mutableMapOf("\$session_id" to session)))
+            awaitReplayExecutors()
+            Thread.sleep(5)
+            h.touch()
+            h.sut.stop()
+            // Hold the replay executor once the stop's send has run, so the migration it schedules waits.
+            val held = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            h.executor.submit {
+                held.countDown()
+                release.await(10, TimeUnit.SECONDS)
+            }
+            assertTrue(held.await(10, TimeUnit.SECONDS))
+            queueExecutor.submit {}.get(10, TimeUnit.SECONDS)
+            // What optOut() does: opt out, stop replay, then uninstall the integrations.
+            h.config.optOut = true
+            h.sut.stop()
+            h.sut.uninstall()
+            release.countDown()
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertEquals(0, replayQueue.depth)
+        }
+    }
+
+    @Test
+    fun `a stop's batch is dropped when the session rotates before it reaches the replay queue`() {
+        var rotate = false
+        lateinit var sut: PostHogReplayIntegration
+        val queueExecutor = createReplayExecutor()
+        withTouchBatching(
+            diskQueue = true,
+            minimumDurationMs = 60_000,
+            queueExecutor = queueExecutor,
+            // Where beforeSend runs: the session rotates, and its buffer clear finishes first.
+            beforeQueueWrite = {
+                if (rotate) {
+                    ReflectionHelpers.callInstanceMethod<Unit>(sut, "resetBufferingState")
+                    queueExecutor.submit {}.get(10, TimeUnit.SECONDS)
+                }
+            },
+        ) { h ->
+            sut = h.sut
+            val replayQueue = h.config.replayQueueHolder!!
+            h.touch()
+            rotate = true
+            h.sut.stop()
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertEquals(0, replayQueue.bufferDepth)
+            assertEquals(0, replayQueue.depth)
+        }
+    }
+
+    @Test
+    fun `a stop's batch held by the replay queue is written nowhere after an opt-out`() {
+        // Records every write, as the upload queue would take it.
+        val persisted = RecordingQueue()
+        withTouchBatching(persisted = persisted, minimumDurationMs = 60_000) { h ->
+            val replayQueue = h.config.replayQueueHolder!!
+            val queueExecutor = ReflectionHelpers.getField<ExecutorService>(replayQueue, "executor")
+            h.touch()
+            // Hold the replay queue's executor, so the stop's batch waits to be routed.
+            val release = CountDownLatch(1)
+            queueExecutor.submit { release.await(10, TimeUnit.SECONDS) }
+            h.sut.stop()
+            h.executor.submit {}.get(10, TimeUnit.SECONDS)
+            // What optOut() does: opt out, stop replay, then uninstall the integrations.
+            h.config.optOut = true
+            h.sut.stop()
+            h.sut.uninstall()
+            release.countDown()
+            awaitReplayExecutors()
+
+            assertEquals(0, replayQueue.bufferDepth)
+            assertTrue(persisted.records.isEmpty())
+        }
+    }
+
+    @Test
+    fun `a rotation while a stop's batch passes the minimum duration keeps the new session held`() {
+        withTouchBatching(diskQueue = true, minimumDurationMs = 1) { h ->
+            val replayQueue = h.config.replayQueueHolder!!
+            val session = PostHogSessionManager.peekSessionId().toString()
+            replayQueue.add(PostHogEvent(PostHogEventName.SNAPSHOT.event, TOUCH_DISTINCT_ID, mutableMapOf("\$session_id" to session)))
+            awaitReplayExecutors()
+            Thread.sleep(5)
+            h.touch()
+            // The stop's batch logs between checking the stopped buffer's duration and passing the
+            // hold: a startSessionReplay(resumeCurrent = false) rotation resets the hold right there.
+            h.config.logger =
+                object : PostHogLogger {
+                    override fun log(message: String) {
+                        if (message.startsWith("[Session Replay] Minimum duration met")) {
+                            ReflectionHelpers.callInstanceMethod<Unit>(h.sut, "resetBufferingState")
+                        }
+                    }
+
+                    override fun isEnabled(): Boolean = true
+                }
+            h.sut.stop()
+            awaitReplayExecutors()
+            awaitReplayExecutors()
+
+            assertFalse(ReflectionHelpers.getField<Boolean>(h.sut, "hasPassedMinimumDuration"), "the new session is still held")
+        }
+    }
+
+    @Test
+    fun `a batch timer running after a stop but before the stop's send still sends the batch`() {
+        val persisted = RecordingQueue()
+        withTouchBatching(persisted = persisted) { h ->
+            val touch = h.touch()
+            val executorBusy = CountDownLatch(1)
+            h.executor.submit { executorBusy.await(10, TimeUnit.SECONDS) }
+            // The idle timer queues its send, then stop() queues its own behind it.
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(TOUCH_IDLE_MS))
+            h.sut.stop()
+            executorBusy.countDown()
+            awaitReplayExecutors()
+
+            val event = persisted.records.single()
+            assertEquals(listOf(touch), (event.properties!!["\$snapshot_data"] as List<*>).map { (it as RREvent).timestamp })
+            assertTrue(persisted.flushes > 0, "stop flushes the replay queue even though the timer sent the batch")
+        }
+    }
+
+    @Test
+    fun `a replay buffer clear drops the pending batch and keeps a newer record`() {
+        withTouchBatching(persisted = RecordingQueue()) { h ->
+            h.touch()
+            h.config.replayQueueHolder!!.clearBuffer()
+            val newer = h.touch()
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(newer), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `touches, console logs and network requests are sent in one batch`() {
+        withTouchBatching { h ->
+            val touch = h.touch()
+            val console = RRPluginEvent("rrweb/console@1", mapOf("level" to "info"), touch + 10)
+            val network = RRPluginEvent("rrweb/network@1", mapOf("requests" to emptyList<Any>()), touch + 20)
+            assertTrue(h.sut.captureReplayEvents(listOf(console)))
+            assertTrue(h.sut.captureReplayEvents(listOf(network)))
+            awaitReplayExecutors()
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(touch, touch + 10, touch + 20), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `a batch of several records schedules one send check`() {
+        val submits = AtomicInteger(0)
+        withTouchBatching(executor = countingReplayExecutor(submits)) { h ->
+            repeat(5) {
+                h.touch()
+                h.elapse(100)
+            }
+            submits.set(0)
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(1, submits.get(), "one batch check reaches the replay executor")
+        }
+    }
+
+    @Test
+    fun `a record taken while uninstalling does not leave a batch that never sends`() {
+        withTouchBatching { h ->
+            // What an opt-out does between the record-time check and the batch taking the client.
+            val client = ReflectionHelpers.getField<PostHogInterface>(h.sut, "postHog")
+            ReflectionHelpers.setField(h.sut, "postHog", null)
+            h.touch()
+            ReflectionHelpers.setField(h.sut, "postHog", client)
+            h.elapse(TOUCH_IDLE_MS)
+            val later = h.touch()
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(later), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `a batch is sent as soon as it holds 100 records`() {
+        withTouchBatching { h ->
+            // The main looper is never advanced, so no idle or 2 s timer fires in this test.
+            fun record(i: Int) = RRPluginEvent("rrweb/console@1", mapOf("level" to "info"), 1_000L + i)
+
+            h.sut.captureReplayEvents((0 until 101).map(::record))
+            awaitReplayExecutors()
+            assertEquals(1, h.fake.captures)
+            assertEquals(101, h.sentTimestamps().size)
+
+            (0 until 99).forEach { h.sut.captureReplayEvents(listOf(record(it))) }
+            awaitReplayExecutors()
+            assertEquals(1, h.fake.captures)
+
+            h.sut.captureReplayEvents(listOf(record(99)))
+            awaitReplayExecutors()
+            assertEquals(2, h.fake.captures)
+            assertEquals(100, h.sentTimestamps().size)
+        }
+    }
+
+    @Test
+    fun `closing with a pending batch sends nothing after the uninstall`() {
+        val persisted = RecordingQueue()
+        withTouchBatching(persisted = persisted) { h ->
+            h.touch()
+            val executorBusy = CountDownLatch(1)
+            h.executor.submit { executorBusy.await(10, TimeUnit.SECONDS) }
+            // What PostHog.close() does: stop the recorder, then uninstall the integrations.
+            h.sut.stop()
+            h.sut.uninstall()
+            executorBusy.countDown()
+            h.elapse(EVENT_BATCH_MAX_MS)
+
+            assertEquals(0, h.fake.captures)
+            assertTrue(persisted.records.isEmpty())
+        }
+    }
+
+    @Test
+    fun `a batch from before a new setup is dropped although the client and session are kept`() {
+        val persisted = RecordingQueue()
+        withTouchBatching(persisted = persisted) { h ->
+            h.touch()
+            val client = ReflectionHelpers.getField<PostHogInterface>(h.sut, "postHog")
+            // close() and setup() again, with the same client and session but a new replay queue.
+            h.sut.uninstall()
+            h.config.replayQueueHolder =
+                PostHogReplayQueue(
+                    h.config,
+                    RecordingQueue(),
+                    tmpDir.newFolder().absolutePath,
+                    createReplayExecutor(),
+                )
+            h.sut.install(client)
+            h.sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(h.sut.isActive())
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
+    fun `pending touches at a stop are dropped if the session changes before the send runs`() {
+        withTouchBatching { h ->
+            h.touch()
+            val executorBusy = CountDownLatch(1)
+            h.executor.submit { executorBusy.await(10, TimeUnit.SECONDS) }
+            h.sut.stop()
+            PostHogSessionManager.setSessionId(UUID.randomUUID())
+            executorBusy.countDown()
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
+    fun `stopping after the first remote config turned replay off does not send the pending touches`() {
+        withTouchBatching(awaitingFirstRemoteConfig = true) { h ->
+            h.touch()
+            val remoteConfig = h.config.remoteConfigHolder!!
+            whenever(remoteConfig.isSessionReplayFlagActive()).thenReturn(false)
+            whenever(remoteConfig.hasRemoteConfigFetched()).thenReturn(true)
+            h.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            h.sut.stop()
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
+    fun `a replay flag turned off between a stop and its send drops the pending touches`() {
+        withTouchBatching { h ->
+            h.touch()
+            val executorBusy = CountDownLatch(1)
+            h.executor.submit { executorBusy.await(10, TimeUnit.SECONDS) }
+            h.sut.stop()
+            whenever(h.config.remoteConfigHolder!!.isSessionReplayFlagActive()).thenReturn(false)
+            executorBusy.countDown()
+            awaitReplayExecutors()
+
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
+    fun `stopping while the first remote config is pending does not send the pending touches`() {
+        withTouchBatching(awaitingFirstRemoteConfig = true) { h ->
+            h.touch()
+            h.sut.stop()
+            awaitReplayExecutors()
+
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
+    fun `pending touches are dropped when the first remote config turns replay off`() {
+        withTouchBatching(awaitingFirstRemoteConfig = true) { h ->
+            h.touch()
+            val remoteConfig = h.config.remoteConfigHolder!!
+            whenever(remoteConfig.isSessionReplayFlagActive()).thenReturn(false)
+            whenever(remoteConfig.hasRemoteConfigFetched()).thenReturn(true)
+            h.sut.onRemoteConfig()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(h.sut.isActive())
+
+            h.elapse(TOUCH_IDLE_MS)
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
+    fun `the app going to the background sends the buffered touches`() {
+        withTouchBatching { h ->
+            h.config.addIntegration(h.sut)
+            val lifecycle = PostHogLifecycleObserverIntegration(context, h.config, MainHandler(), FakeLifecycle(Lifecycle.State.STARTED))
+            val touch = h.touch()
+            lifecycle.onStop(mock<LifecycleOwner>())
+            awaitReplayExecutors()
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(touch), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `a touch batch is stamped with its first touch time`() {
+        withTouchBatching { h ->
+            val first = h.touch()
+            h.elapse(300)
+            h.touch(MotionEvent.ACTION_UP)
+            h.elapse(TOUCH_IDLE_MS)
+
+            assertEquals(Date(first), h.fake.timestamp)
         }
     }
 
@@ -9131,3 +9762,7 @@ private fun assertSolidBlack(frame: RRWireframe) {
         image.recycle()
     }
 }
+
+private const val TOUCH_IDLE_MS: Long = 500
+private const val EVENT_BATCH_MAX_MS: Long = 2_000
+private const val TOUCH_DISTINCT_ID: String = "touch-user"
