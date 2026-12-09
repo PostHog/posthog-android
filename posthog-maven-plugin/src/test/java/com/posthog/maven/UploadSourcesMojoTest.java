@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -373,6 +374,48 @@ public class UploadSourcesMojoTest {
         assertTrue(failure.getMessage(), failure.getMessage().contains("older than the compiled classes"));
         assertFalse(argsFile.exists());
         assertNull(jarEntry(UploadSourcesMojo.META_PROPERTIES_FILE));
+    }
+
+    @Test(timeout = 60_000)
+    public void classesBehindALinkDoNotMakeTheMappingOld() throws Exception {
+        assumeUnix();
+        mojo.project.addCompileSourceRoot(sourceRoot("src/main/java").getAbsolutePath());
+        mojo.hogExecutable = fakeHog(0, true, Hog.MIN_HOG_VERSION_FOR_MAPPING).getAbsolutePath();
+        mojo.requireUpload = true;
+        mojo.proguardMapping = textFile("target/proguard_map.txt", "com.acme.App -> a.a:\n");
+        mojo.proguardJar = jar("target/app.jar", false);
+        mojo.mojoExecution = execution("package");
+        File compiled = textFile("target/classes/com/acme/App.class", "compiled");
+        File newer = textFile("../elsewhere/com/acme/Other.class", "from another build");
+        assertTrue(compiled.setLastModified(mojo.proguardMapping.lastModified() - 60_000));
+        assertTrue(newer.setLastModified(mojo.proguardMapping.lastModified() + 60_000));
+        Path classesPath = classes.toPath();
+        Files.createSymbolicLink(classesPath.resolve("linked"), newer.getParentFile().toPath());
+        Files.createSymbolicLink(classesPath.resolve("Linked.class"), newer.toPath());
+        // A walk that follows links would visit the classes under every path through these two.
+        Files.createSymbolicLink(classesPath.resolve("loop-a"), classesPath);
+        Files.createSymbolicLink(classesPath.resolve("loop-b"), classesPath);
+
+        mojo.execute();
+
+        assertEquals("io.posthog.proguard.mapid=fake-id\n", jarEntry(UploadSourcesMojo.META_PROPERTIES_FILE));
+    }
+
+    @Test
+    public void theProguardMetadataCleanupRefusesAFolderBehindALink() throws Exception {
+        assumeUnix();
+        mojo.proguardMapping = textFile("target/proguard_map.txt", "com.acme.App -> a.a:\n");
+        File otherBuild =
+                textFile("../elsewhere/meta/" + UploadSourcesMojo.META_PROPERTIES_FILE, "other\n");
+        Files.createSymbolicLink(
+                new File(basedir, "target/posthog").toPath(),
+                otherBuild.getParentFile().getParentFile().toPath());
+        mojo.skip = true;
+
+        MojoExecutionException failure = assertThrows(MojoExecutionException.class, mojo::execute);
+
+        assertTrue(failure.getMessage(), failure.getMessage().contains("is a link"));
+        assertTrue(otherBuild.isFile());
     }
 
     @Test
@@ -744,7 +787,7 @@ public class UploadSourcesMojoTest {
     }
 
     @Test
-    public void resolveOnWindowsRunsTheNpmPlatformBinaryInsteadOfTheShim() throws Exception {
+    public void resolveOnWindowsRunsThePlatformBinaryOfTheShimsNpmInstallation() throws Exception {
         String binary = "@posthog/hog-windows-x64/bin/hog.exe";
         File globalPrefix = temp.newFolder("npm-global");
         executable(new File(globalPrefix, "hog.cmd"));
@@ -759,6 +802,14 @@ public class UploadSourcesMojoTest {
         assertEquals(
                 projectExe.getAbsolutePath(),
                 resolve(null, env(projectBin.getAbsolutePath()), null, true, none()));
+
+        // Outside node_modules/.bin, the parent folder belongs to no npm installation of the shim.
+        File toolsBin = temp.newFolder("tools", "bin");
+        File toolsShim = executable(new File(toolsBin, "hog.cmd"));
+        executable(new File(toolsBin.getParentFile(), binary));
+        assertEquals(
+                toolsShim.getAbsolutePath(),
+                resolve(null, env(toolsBin.getAbsolutePath()), null, true, none()));
     }
 
     @Test
@@ -840,6 +891,12 @@ public class UploadSourcesMojoTest {
         assertEquals(
                 Arrays.asList("/bin/hog", "error-tracking", "process"),
                 Hog.commandLine("/bin/hog", args, false, null));
+
+        assertEquals(
+                Collections.singletonMap("NoDefaultCurrentDirectoryInExePath", "1"),
+                Hog.cmdVariables("C:\\npm\\hog.cmd", true));
+        assertEquals(Collections.emptyMap(), Hog.cmdVariables("C:\\bin\\hog.exe", true));
+        assertEquals(Collections.emptyMap(), Hog.cmdVariables("/bin/hog", false));
     }
 
     // A module of the same build that runs this goal, with or without a source directory.
@@ -1202,6 +1259,14 @@ public class UploadSourcesMojoTest {
         assertTrue(Hog.cmdUnquotesPath("C:\\Program Files (x86)\\nodejs\\hog.cmd"));
         assertFalse(Hog.cmdUnquotesPath("C:\\Users\\Jane(Work)\\npm\\hog.cmd"));
         assertFalse(Hog.cmdUnquotesPath(spaced));
+
+        // Java quotes a value with a no-break space as it quotes one with a space.
+        assertTrue(Hog.cmdSplitsPath(spaced, Arrays.asList("--release-name=demo\u00a0app")));
+        assertTrue(
+                Hog.cmdSplitsPath(
+                        "C:\\Users\\Jane\u00a0Doe\\npm\\hog.cmd",
+                        Arrays.asList("--source", "C:\\Users\\Jane Doe\\src")));
+        assertTrue(Hog.cmdUnquotesPath("C:\\tools\u00a0(x86)\\hog.cmd"));
     }
 
     @Test

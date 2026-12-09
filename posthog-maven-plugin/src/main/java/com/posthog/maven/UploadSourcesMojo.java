@@ -8,9 +8,12 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -245,17 +248,25 @@ public class UploadSourcesMojo extends AbstractMojo {
                             + " this goal after ProGuard.");
             return;
         }
-        if (proguardMapping != null
-                && proguardMapping.lastModified() < newestClassFile(classesDirectory())) {
-            // ProGuard writes a new mapping after the compiler, so this one is from an earlier
-            // build. Its id would point this build's exceptions at the wrong names.
-            skipOrFail(
-                    "The ProGuard mapping "
-                            + proguardMapping
-                            + " is older than the compiled classes, so ProGuard hasn't run in this"
-                            + " build yet. Declare posthog-maven-plugin after the plugin that runs"
-                            + " ProGuard, in the same phase.");
-            return;
+        if (proguardMapping != null) {
+            long newestClass;
+            try {
+                newestClass = newestClassFile(classesDirectory());
+            } catch (IOException e) {
+                skipOrFail("Could not read the compiled classes in " + classesDirectory() + ".", e);
+                return;
+            }
+            if (proguardMapping.lastModified() < newestClass) {
+                // ProGuard writes a new mapping after the compiler, so this one is from an earlier
+                // build. Its id would point this build's exceptions at the wrong names.
+                skipOrFail(
+                        "The ProGuard mapping "
+                                + proguardMapping
+                                + " is older than the compiled classes, so ProGuard hasn't run in"
+                                + " this build yet. Declare posthog-maven-plugin after the plugin"
+                                + " that runs ProGuard, in the same phase.");
+                return;
+            }
         }
         if (proguardMapping != null && !proguardJar.isFile()) {
             skipOrFail(
@@ -726,11 +737,23 @@ public class UploadSourcesMojo extends AbstractMojo {
     private void deleteStaleMetaProperties() throws MojoExecutionException {
         // A build that sets proguardMapping writes the file elsewhere, but one before it may have
         // written it into the classes directory.
-        for (File stale :
-                Arrays.asList(new File(classesDirectory(), META_PROPERTIES_FILE), metaPropertiesFile())) {
-            if (stale.exists() && !stale.delete()) {
-                throw new MojoExecutionException("Could not delete the stale " + stale);
-            }
+        File inClasses = new File(classesDirectory(), META_PROPERTIES_FILE);
+        if (inClasses.exists() && !inClasses.delete()) {
+            throw new MojoExecutionException("Could not delete the stale " + inClasses);
+        }
+        if (proguardMapping == null) {
+            return;
+        }
+        // The directory holds only the file hog writes, so the whole directory goes, as in the
+        // Gradle plugin.
+        Path build = new File(project.getBuild().getDirectory()).toPath().toAbsolutePath().normalize();
+        Path meta = metaDirectory().toPath().toAbsolutePath().normalize();
+        try {
+            BuildFiles.refuseLinksBelow(build, meta);
+            BuildFiles.delete(meta);
+            Files.createDirectories(meta);
+        } catch (IOException e) {
+            throw new MojoExecutionException("Could not clear " + meta + ": " + e.getMessage(), e);
         }
     }
 
@@ -767,21 +790,40 @@ public class UploadSourcesMojo extends AbstractMojo {
         }
     }
 
-    /** When the newest .class file under {@code directory} was written, or 0 when it has none. */
-    private static long newestClassFile(File directory) {
-        File[] children = directory.listFiles();
-        if (children == null) {
+    /**
+     * When the newest .class file under {@code directory} was written, or 0 when it has none. The
+     * walk enters no link or Windows junction below {@code directory}, because the compiler writes
+     * none, and a tree with several links back to itself would have the walk visit the same
+     * folders under more and more paths.
+     */
+    static long newestClassFile(File directory) throws IOException {
+        if (!directory.isDirectory()) {
             return 0;
         }
-        long newest = 0;
-        for (File child : children) {
-            if (child.isDirectory()) {
-                newest = Math.max(newest, newestClassFile(child));
-            } else if (child.getName().endsWith(".class")) {
-                newest = Math.max(newest, child.lastModified());
-            }
-        }
-        return newest;
+        Path root = directory.toPath().toRealPath();
+        long[] newest = {0};
+        Files.walkFileTree(
+                root,
+                new SimpleFileVisitor<Path>() {
+                    @Override
+                    public FileVisitResult preVisitDirectory(
+                            Path dir, BasicFileAttributes attributes) {
+                        return attributes.isOther()
+                                ? FileVisitResult.SKIP_SUBTREE
+                                : FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
+                        if (attributes.isRegularFile()
+                                && file.getFileName().toString().endsWith(".class")) {
+                            newest[0] =
+                                    Math.max(newest[0], attributes.lastModifiedTime().toMillis());
+                        }
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
+        return newest[0];
     }
 
     // The zip file system writes the jar again when it closes, and only when an entry changed. A
@@ -826,6 +868,7 @@ public class UploadSourcesMojo extends AbstractMojo {
             builder.directory(project.getBasedir());
         }
         Map<String, String> childEnvironment = builder.environment();
+        childEnvironment.putAll(Hog.cmdVariables(executable, isWindows));
         if (dotenvFile != null) {
             childEnvironment.put(Hog.DOTENV_FILE_VARIABLE, dotenvFile.getAbsolutePath());
         }

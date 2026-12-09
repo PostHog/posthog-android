@@ -154,13 +154,21 @@ final class Hog {
      * has {@code hog-worker.exe} next to it. A global install puts the shim in the npm prefix, next
      * to {@code node_modules}. A project install puts it in {@code node_modules/.bin}. The platform
      * package sits next to the {@code hog} package, or inside it.
+     *
+     * <p>Only those two layouts are searched, so the binary always belongs to the installation of
+     * the shim. For a shim in another folder, such as {@code C:\tools\bin}, the parent folder
+     * {@code C:\tools} is not part of an npm installation, and a {@code hog.exe} there is not the
+     * one the shim starts.
      */
     static File npmInstalledExe(File shim) {
         File shimDirectory = shim.getAbsoluteFile().getParentFile();
+        File parent = shimDirectory.getParentFile();
         List<File> nodeModules = new ArrayList<>();
         nodeModules.add(new File(shimDirectory, "node_modules"));
-        if (shimDirectory.getParentFile() != null) {
-            nodeModules.add(shimDirectory.getParentFile());
+        if (parent != null
+                && shimDirectory.getName().equalsIgnoreCase(".bin")
+                && parent.getName().equalsIgnoreCase("node_modules")) {
+            nodeModules.add(parent);
         }
 
         for (File modules : nodeModules) {
@@ -222,16 +230,31 @@ final class Hog {
     }
 
     /**
-     * Whether cmd would cut a path with spaces short. Java quotes the path, and any argument that
-     * is empty or holds a space. When the line then holds more than two quotes, {@code cmd /c}
-     * removes the first and the last one, which leaves the path unquoted.
+     * The variables that hog gets when it runs through cmd. cmd looks for a bare name in its
+     * working directory before PATH, and the goal starts hog in the project directory. The npm
+     * {@code hog.cmd} shim starts a bare {@code node} when no {@code node.exe} is next to it, so a
+     * {@code node.exe} in the checkout would run with the upload credentials. With
+     * NoDefaultCurrentDirectoryInExePath set, cmd looks for a bare name on PATH only.
      */
-    static boolean cmdSplitsPath(String executable, List<String> args) {
-        if (!executable.contains(" ")) {
-            return false;
+    static Map<String, String> cmdVariables(String executable, boolean isWindows) {
+        return runsThroughCmd(executable, isWindows)
+                ? Collections.singletonMap("NoDefaultCurrentDirectoryInExePath", "1")
+                : Collections.<String, String>emptyMap();
+    }
+
+    /**
+     * Whether Java quotes {@code value} when it joins the command line on Windows. OpenJDK quotes
+     * a value that is empty or holds any space or whitespace character, such as a no-break space.
+     * Older JDK 8 builds quote only a space or a tab, so this can say yes where such a JDK does not
+     * quote. The checks that use it then refuse a command that would run, never the reverse.
+     */
+    static boolean javaQuotes(String value) {
+        if (value.isEmpty()) {
+            return true;
         }
-        for (String arg : args) {
-            if (arg.isEmpty() || arg.contains(" ") || arg.contains("\t")) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (Character.isSpaceChar(c) || Character.isWhitespace(c)) {
                 return true;
             }
         }
@@ -239,11 +262,29 @@ final class Hog {
     }
 
     /**
-     * Whether cmd would remove the quotes around a path with a space. Of the characters that make
-     * it do so, only those in {@link #CMD_UNQUOTES_PATH_WITH} pass {@link #firstUnsafeForCmd}.
+     * Whether cmd would cut a path with spaces short. Java quotes the path, and any argument, as
+     * {@link #javaQuotes} says. When the line then holds more than two quotes, {@code cmd /c}
+     * removes the first and the last one, which leaves the path unquoted.
+     */
+    static boolean cmdSplitsPath(String executable, List<String> args) {
+        if (!javaQuotes(executable)) {
+            return false;
+        }
+        for (String arg : args) {
+            if (javaQuotes(arg)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether cmd would remove the quotes around a path that Java quotes, as {@link #javaQuotes}
+     * says. Of the characters that make it do so, only those in {@link #CMD_UNQUOTES_PATH_WITH}
+     * pass {@link #firstUnsafeForCmd}.
      */
     static boolean cmdUnquotesPath(String executable) {
-        if (!executable.contains(" ")) {
+        if (!javaQuotes(executable)) {
             return false;
         }
         for (int i = 0; i < executable.length(); i++) {

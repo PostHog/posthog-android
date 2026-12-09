@@ -8,8 +8,6 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -63,8 +61,8 @@ final class Utf8Sources {
         // build directory inside it, and the walk would copy these copies into themselves.
         Path output = outputDirectory.toPath().toAbsolutePath().normalize();
         Path build = buildDirectory.toPath().toAbsolutePath().normalize();
-        refuseLinksBelow(build, output);
-        deleteRecursively(output);
+        BuildFiles.refuseLinksBelow(build, output);
+        BuildFiles.delete(output);
         List<File> copies = new ArrayList<>();
         for (int index = 0; index < roots.size(); index++) {
             Path root = roots.get(index).toPath().toAbsolutePath().normalize();
@@ -114,41 +112,11 @@ final class Utf8Sources {
         return copies;
     }
 
-    /**
-     * Fails when a folder between the build directory and the copies is a link. Through a link,
-     * such as {@code target/posthog} that points elsewhere, the cleanup would delete, and the copy
-     * would write, a folder outside the build directory.
-     */
-    private static void refuseLinksBelow(Path build, Path output) throws IOException {
-        if (!output.startsWith(build)) {
-            return;
-        }
-        for (Path path = output; !path.equals(build); path = path.getParent()) {
-            if (isLink(path)) {
-                throw new IOException(
-                        path + " is a link, so the copies could end up outside " + build + ".");
-            }
-        }
-    }
-
-    // On Windows, OpenJDK reports a directory junction as a directory that is also "other", not as
-    // a link, so a walk would enter it. Here a junction counts as a link.
-    private static boolean isLink(Path path) throws IOException {
-        BasicFileAttributes attributes;
-        try {
-            attributes =
-                    Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        } catch (NoSuchFileException e) {
-            return false;
-        }
-        return attributes.isSymbolicLink() || attributes.isOther();
-    }
-
     /** Deletes the copies that {@link #copy} wrote into {@code outputDirectory}. */
     static void delete(File outputDirectory, File buildDirectory) throws IOException {
         Path output = outputDirectory.toPath().toAbsolutePath().normalize();
-        refuseLinksBelow(buildDirectory.toPath().toAbsolutePath().normalize(), output);
-        deleteRecursively(output);
+        BuildFiles.refuseLinksBelow(buildDirectory.toPath().toAbsolutePath().normalize(), output);
+        BuildFiles.delete(output);
     }
 
     private static boolean skippedByHog(Path dir) {
@@ -181,46 +149,5 @@ final class Utf8Sources {
         } catch (CharacterCodingException e) {
             return new String(bytes, encoding).getBytes(StandardCharsets.UTF_8);
         }
-    }
-
-    /**
-     * Deletes {@code path} and everything under it. The walk deletes a link or a Windows junction
-     * itself and does not enter it.
-     */
-    private static void deleteRecursively(Path path) throws IOException {
-        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
-            return;
-        }
-        Files.walkFileTree(
-                path,
-                new SimpleFileVisitor<Path>() {
-                    @Override
-                    public FileVisitResult preVisitDirectory(
-                            Path dir, BasicFileAttributes attributes) throws IOException {
-                        if (attributes.isOther()) {
-                            // A junction. Deleting it removes only the junction, not its target.
-                            Files.delete(dir);
-                            return FileVisitResult.SKIP_SUBTREE;
-                        }
-                        return FileVisitResult.CONTINUE;
-                    }
-
-                    @Override
-                    public FileVisitResult visitFile(Path file, BasicFileAttributes attributes)
-                            throws IOException {
-                        Files.delete(file);
-                        return FileVisitResult.CONTINUE;
-                    }
-
-                    @Override
-                    public FileVisitResult postVisitDirectory(Path dir, IOException exc)
-                            throws IOException {
-                        if (exc != null) {
-                            throw exc;
-                        }
-                        Files.delete(dir);
-                        return FileVisitResult.CONTINUE;
-                    }
-                });
     }
 }
