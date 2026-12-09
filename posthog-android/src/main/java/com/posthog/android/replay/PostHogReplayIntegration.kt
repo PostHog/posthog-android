@@ -2,8 +2,10 @@ package com.posthog.android.replay
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -1249,6 +1251,43 @@ public class PostHogReplayIntegration(
         submitSendAndFlush()
     }
 
+    // Critical memory pressure can end with the system killing the app, losing the batch held in
+    // memory, so it goes to the replay queue, which keeps it on disk for the next launch. No network
+    // flush: the upload's allocations would add to the pressure, and the queue sends it later anyway.
+    // Android 14+ only reports UI_HIDDEN and BACKGROUND, which match too but find the batch backgrounding already sent.
+    private val memoryCallbacks =
+        object : ComponentCallbacks2 {
+            // The levels are deprecated in API 35 because 34+ stops sending them, not replaced.
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) submitSend()
+            }
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun onLowMemory() {
+                submitSend()
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) {}
+        }
+
+    private var memoryCallbacksContext: Context? = null
+
+    // Called on the main thread: only queues the send on the replay executor.
+    private fun submitSend() {
+        try {
+            executor.submit {
+                try {
+                    sendPendingEvents()
+                } catch (e: Throwable) {
+                    config.logger.log("Sending replay events failed: $e.")
+                }
+            }
+        } catch (e: Throwable) {
+            config.logger.log("Scheduling replay events failed: $e.")
+        }
+    }
+
     /**
      * Sends the pending batch to the replay queue before an uncaught exception ends the process, so
      * the flush that follows or the next launch delivers it. Runs on the crashing thread and waits at
@@ -1350,6 +1389,14 @@ public class PostHogReplayIntegration(
         } catch (e: Throwable) {
             config.logger.log("Session Replay setup failed: $e.")
         }
+
+        try {
+            val appContext = context.applicationContext ?: context
+            appContext.registerComponentCallbacks(memoryCallbacks)
+            memoryCallbacksContext = appContext
+        } catch (e: Throwable) {
+            config.logger.log("Registering the replay memory callbacks failed: $e.")
+        }
     }
 
     @Synchronized
@@ -1369,6 +1416,8 @@ public class PostHogReplayIntegration(
             replaySessionId = null
 
             Curtains.onRootViewsChangedListeners -= onRootViewsChangedListener
+            memoryCallbacksContext?.unregisterComponentCallbacks(memoryCallbacks)
+            memoryCallbacksContext = null
 
             // Snapshot first: clearViewListeners removes entries, which would structurally
             // modify the map mid-iteration.

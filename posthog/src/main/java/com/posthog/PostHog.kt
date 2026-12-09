@@ -41,6 +41,7 @@ import com.posthog.internal.executeSafely
 import com.posthog.internal.fillLibraryIdentity
 import com.posthog.internal.logIntegrationFailure
 import com.posthog.internal.personPropertiesContext
+import com.posthog.internal.replay.PostHogReplayCrashIntegration
 import com.posthog.internal.replay.PostHogSessionReplayHandler
 import com.posthog.internal.replay.RREvent
 import com.posthog.internal.serializedSize
@@ -223,6 +224,11 @@ public class PostHog private constructor(
 
     @Volatile
     private var sessionReplayHandler: PostHogSessionReplayHandler? = null
+
+    // Sends the replay's pending batch on a crash autocapture doesn't capture. Kept out of the
+    // integrations list so it links into the handler chain after them and unlinks before them:
+    // both handlers only unlink while on top of the chain.
+    private var replayCrashIntegration: PostHogReplayCrashIntegration? = null
 
     // Whether the app wants session replay on, so optIn restarts it: the sessionReplay config at setup,
     // then the app's own start/stop calls made while opted in. Internal stops don't change it.
@@ -497,7 +503,14 @@ public class PostHog private constructor(
                 }
 
                 config.addIntegration(sendCachedEventsIntegration)
-                config.addIntegration(PostHogErrorTrackingAutoCaptureIntegration(config))
+                val errorTrackingAutoCapture = PostHogErrorTrackingAutoCaptureIntegration(config)
+                config.addIntegration(errorTrackingAutoCapture)
+                replayCrashIntegration =
+                    if (config.sessionReplay) {
+                        PostHogReplayCrashIntegration(config, errorTrackingAutoCapture::capturesUncaughtExceptions)
+                    } else {
+                        null
+                    }
 
                 legacyPreferences(config, config.serializer)
 
@@ -630,6 +643,13 @@ public class PostHog private constructor(
                 config.logIntegrationFailure(it.javaClass.name, e)
             }
         }
+        replayCrashIntegration?.let {
+            try {
+                it.install(this)
+            } catch (e: Throwable) {
+                config.logIntegrationFailure(it.javaClass.name, e)
+            }
+        }
     }
 
     private fun cachedSurveys(): List<Survey>? =
@@ -643,6 +663,11 @@ public class PostHog private constructor(
     private fun uninstallIntegrations() {
         stopSessionReplay()
         val config = config ?: return
+        try {
+            replayCrashIntegration?.uninstall()
+        } catch (e: Throwable) {
+            config.logger.log("Integration ${PostHogReplayCrashIntegration::class.java.name} failed to uninstall: $e.")
+        }
         config.integrations.forEach {
             try {
                 it.uninstall()

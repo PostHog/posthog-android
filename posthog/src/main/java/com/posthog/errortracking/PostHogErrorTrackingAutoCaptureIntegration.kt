@@ -178,6 +178,9 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
         }
     }
 
+    // Whether an uncaught exception reaching this handler is captured, with the replay's pending batch.
+    internal fun capturesUncaughtExceptions(): Boolean = captureEnabled && captureTarget != null
+
     private fun canCapture(): Boolean = enabledGate()
 
     // Local config is the primary gate; remote config is only a kill-switch (below).
