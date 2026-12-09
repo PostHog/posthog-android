@@ -141,6 +141,7 @@ public class EndpointSpec<Record> internal constructor(
                 },
                 isRetriableStatusCode = ::isSnapshotRetriableStatusCode,
                 isFatalRecord = { it.isFatalExceptionEvent() },
+                maxBatchBytes = SNAPSHOT_MAX_BATCH_BYTES,
             )
 
         /**
@@ -203,6 +204,12 @@ internal fun isCaptureV1RetriableStatusCode(code: Int): Boolean = code in setOf(
 
 /** Soft request size for the capture v1 analytics and AI endpoints, well under their body limits. */
 internal const val CAPTURE_V1_MAX_BATCH_BYTES: Long = 5L * 1024 * 1024
+
+/**
+ * Soft request size for `/snapshot` (replay), matching posthog-js's 0.9 MiB replay buffer. Capture
+ * checks the decompressed request size, so this counts the uncompressed stored bytes.
+ */
+internal const val SNAPSHOT_MAX_BATCH_BYTES: Long = 1024L * 1024 * 9 / 10
 
 /** Disk budget for queued AI events; the oldest are dropped first. */
 internal const val AI_MAX_QUEUE_BYTES: Long = 50L * 1024 * 1024
