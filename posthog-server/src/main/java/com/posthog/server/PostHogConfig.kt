@@ -201,11 +201,17 @@ public open class PostHogConfig constructor(
     public var flagDefinitionCacheProvider: PostHogFlagDefinitionCacheProvider? = null
 
     /**
-     * Identifier attached as `map_id` to exception stack frames so PostHog can symbolicate
-     * them against an uploaded ProGuard/R8 mapping. It must match the map-id used when
-     * uploading the mapping, e.g. via
+     * Identifier attached as `map_id` to exception stack frames so PostHog can find the symbols
+     * uploaded for this build: a ProGuard/R8 mapping, or the source bundle that adds source code
+     * to the frames. It must match the id the symbols were uploaded under, e.g. via
      * `posthog-cli proguard upload --path "mapping.txt" --map-id "<releaseIdentifier>"`.
-     * Defaults to null (no `map_id` attached).
+     * When null, the SDK reads `posthog-meta.properties` on the classpath, which
+     * `hog error-tracking process --kind jvm --meta-out` (hog 1.1.0 or newer) writes at build time,
+     * also when a PostHog build plugin runs it. It takes the map id from
+     * `io.posthog.proguard.mapid`, and sends the release id in `io.posthog.release.id` as
+     * `$release_id` on exception events, so PostHog reports the build's release. Other events don't
+     * carry it. When set, the SDK reads neither. Defaults to null (no `map_id` attached when that
+     * file is absent too).
      */
     public var releaseIdentifier: String? = null
 
@@ -693,7 +699,8 @@ public open class PostHogConfig constructor(
         /**
          * Sets the identifier attached as `map_id` to exception stack frames for symbolication.
          *
-         * @param releaseIdentifier The map-id used when uploading the ProGuard/R8 mapping, or null.
+         * @param releaseIdentifier The map-id the build's symbols were uploaded under, or null to
+         * read it, and the build's release id, from `posthog-meta.properties` on the classpath.
          * @return This builder.
          */
         public fun releaseIdentifier(releaseIdentifier: String?): Builder = apply { this.releaseIdentifier = releaseIdentifier }
