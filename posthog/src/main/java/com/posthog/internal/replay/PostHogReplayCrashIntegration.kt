@@ -64,6 +64,9 @@ internal class PostHogReplayCrashIntegration(
         thread: Thread,
         throwable: Throwable,
     ) {
+        // Read before the send: a close() during its wait unlinks us and clears the delegate, and the
+        // crash must still reach the handler that ends the process.
+        val previousHandler = defaultExceptionHandler
         try {
             val client = postHog
             if (client != null && !autoCaptureHandlesCrash()) {
@@ -74,7 +77,6 @@ internal class PostHogReplayCrashIntegration(
             config.logger.log("Sending replay events before the crash failed: $e.")
         }
 
-        val previousHandler = defaultExceptionHandler
         if (previousHandler != null) {
             previousHandler.uncaughtException(thread, throwable)
         } else if (!isThreadDeath(throwable)) {

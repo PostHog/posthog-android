@@ -2244,6 +2244,26 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `the replay crash handler still delegates when the client closes during the send`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
+        var delegated = 0
+        val adapter = FakeHandlerAdapter(Thread.UncaughtExceptionHandler { _, _ -> delegated++ })
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCaptureHandlesCrash = { false }, adapter)
+        crashHandler.install(sut)
+        // A close() on another thread while the crashing thread waits on the send.
+        replay.onSendPendingReplayEvents = { crashHandler.uninstall() }
+        try {
+            crashHandler.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(1, delegated)
+        } finally {
+            sut.close()
+        }
+    }
+
+    @Test
     fun `an uninstalled replay crash handler left in the chain sends nothing but still delegates`() {
         val http = mockHttp()
         val replay = PostHogSessionReplayHandlerFake(true)

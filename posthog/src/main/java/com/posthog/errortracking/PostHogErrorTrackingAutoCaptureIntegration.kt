@@ -267,6 +267,9 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
         thread: Thread,
         throwable: Throwable,
     ) {
+        // Read before capturing: a close() during the flush unlinks us and clears the delegate, and
+        // the crash must still reach the handler that ends the process.
+        val previousHandler = defaultExceptionHandler
         if (captureEnabled) {
             captureTarget?.let { target ->
                 // Telemetry must never replace the application's own crash handling: if capture or
@@ -285,7 +288,6 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
         }
 
         // Always delegate: we may still be mid-chain even while dormant.
-        val previousHandler = defaultExceptionHandler
         if (previousHandler != null) {
             previousHandler.uncaughtException(thread, throwable)
         } else if (!isThreadDeath(throwable)) {
