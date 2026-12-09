@@ -1,5 +1,16 @@
 ## Next
 
+## 1.10.0
+
+### Minor Changes
+
+- ac52859: `com.posthog.jvm` uploads the ProGuard or R8 mapping of an obfuscated build with its sources. Set `proguardTask`, `proguardMapping` and `proguardJar`, and the upload runs after that task and writes `posthog-meta.properties` into the obfuscated jar, so PostHog deobfuscates each frame before it shows its code. Needs hog 1.2.0 or newer.
+- ac52859: Add the `com.posthog.jvm` plugin for server JVM applications. Its `uploadPostHogJvmSources` task runs `hog error-tracking process --kind jvm`, with hog 1.1.0 or newer, to upload the `main` sources and write the id they were uploaded under and the id of the build's release into `posthog-meta.properties` in the `main` output, so error tracking shows source code on the frames of exceptions `posthog-server` captures, and reports the build's release. The upload also includes the sources that annotation processors generate, and uploads UTF-8 copies of Java sources that `compileJava` reads in another encoding. By default only a CI build uploads, and not offline or in a `java-library` project, and a missing or older hog, a build that finds only `posthog-cli`, missing credentials or a failed upload only logs a warning. Set `posthog { requireUpload = true }` to upload from every build and fail it when the upload can't run, also when Gradle runs offline.
+
+### Patch Changes
+
+- ac52859: On Windows, when the upload tasks run the CLI through `cmd`, as they do for the `hog.cmd` launcher that npm installs, they refuse a CLI path or an argument that `cmd` would change, such as one with `&` and no space, one with `%NAME%` in it, or a CLI path with a space next to an argument with a space, instead of running it. A path with a space, such as a OneDrive folder named after a company with `&` in it, still runs, because `cmd` reads the characters inside its quotes as they are. A `hog.exe` runs directly and takes any argument. The tasks start `cmd.exe` from System32 by its full path, and run the `hog.exe` of the npm package behind a `hog.cmd` on `PATH`, or else that `hog.cmd` by its full path, so a `cmd.exe` or `hog.cmd` in the project directory never runs instead. They also set `NoDefaultCurrentDirectoryInExePath` for `cmd`, so the `node` that the npm launcher starts, and a CLI given by its bare name, come from `PATH` and never from the project directory.
+
 ## 1.9.0
 
 ### Minor Changes
