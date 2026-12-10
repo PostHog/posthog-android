@@ -42,6 +42,7 @@ internal class PostHogAppFunctionsTest {
         assertEquals("\$app_action_invoked", fake.event)
         val props = fake.properties!!
         assertEquals("createNote", props["\$app_action_name"])
+        assertEquals("success", props["\$app_action_outcome"])
         assertEquals(false, props["\$app_action_is_error"])
         assertEquals("app_function", props["\$app_action_surface"])
         assertNull(props["\$app_action_parameters"])
@@ -78,7 +79,9 @@ internal class PostHogAppFunctionsTest {
         assertFailsWith<CancellationException> {
             PostHogAppFunctions.captureAppFunction("deleteNote") { throw CancellationException() }
         }
-        assertEquals("cancelled", fake.properties!!["\$app_action_error_type"])
+        assertEquals("cancelled", fake.properties!!["\$app_action_outcome"])
+        assertEquals(false, fake.properties!!["\$app_action_is_error"])
+        assertNull(fake.properties!!["\$app_action_error_type"])
     }
 
     @Test
@@ -132,9 +135,27 @@ internal class PostHogAppFunctionsTest {
         PostHogAppFunctions.captureAppFunction(request("platformEcho"), "", callback).onError(error)
 
         verify(callback).onError(error)
+        assertEquals("error", fake.properties!!["\$app_action_outcome"])
         assertEquals(true, fake.properties!!["\$app_action_is_error"])
         assertEquals("invalid_argument", fake.properties!!["\$app_action_error_type"])
         assertFalse(fake.properties!!.containsKey("\$app_action_caller_package"))
+    }
+
+    @Test
+    fun `captureAppFunction with a request records a cancel once and forwards every outcome`() {
+        val callback = mock<OutcomeReceiver<ExecuteAppFunctionResponse, AppFunctionException>>()
+        val cancelled = mock<AppFunctionException> { on { errorCode } doReturn AppFunctionException.ERROR_CANCELLED }
+        val response = mock<ExecuteAppFunctionResponse>()
+
+        val captured = PostHogAppFunctions.captureAppFunction(request("platformEcho"), "", callback)
+        captured.onError(cancelled)
+        captured.onResult(response)
+
+        verify(callback).onError(cancelled)
+        verify(callback).onResult(response)
+        assertEquals(1, fake.captures)
+        assertEquals("cancelled", fake.properties!!["\$app_action_outcome"])
+        assertEquals(false, fake.properties!!["\$app_action_is_error"])
     }
 
     @Test

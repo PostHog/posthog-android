@@ -9,6 +9,7 @@ import androidx.annotation.RequiresApi
 import com.posthog.PostHog
 import com.posthog.PostHogInterface
 import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Captures `$app_action_invoked` when an agent (e.g. Gemini) or another app calls one of your
@@ -24,8 +25,9 @@ import java.util.concurrent.CancellationException
  *   code runs, so it is never recorded on this path.
  *
  * Every event carries `$app_action_surface` = `app_function`, `$app_action_name` (the function id),
- * `$app_action_is_error`, `$app_action_duration_ms`, and `$app_action_error_type` on failure, such
- * as `invalid_argument` or `cancelled`. iOS sends the same event for App Intents, so one insight
+ * `$app_action_outcome` (`success`, `error` or `cancelled`), `$app_action_is_error` (`true` only for
+ * `error`), `$app_action_duration_ms`, and for an error `$app_action_error_type`, such as
+ * `invalid_argument`. iOS sends the same event for App Intents, so one insight
  * covers both platforms. Parameters are never captured unless you pass them in, because agents put
  * user text into them. The SDK flushes after each event, since the system may kill the process
  * once the call returns.
@@ -41,7 +43,9 @@ public object PostHogAppFunctions {
      * duration (from this call to the callback),
      * whether it failed with the `AppFunctionException` error code as a label such as
      * `invalid_argument`, and on API 37+ why it was called (`$app_action_interaction_type`, such as
-     * `user_query`). Your outcome is forwarded to [callback] unchanged.
+     * `user_query`). Your outcome is forwarded to [callback] unchanged, and only the first one is
+     * captured. When the caller cancels through the `CancellationSignal`, report it with
+     * `onError(AppFunctionException(ERROR_CANCELLED, ...))` so the call is recorded as `cancelled`.
      *
      * Default: no parameters are captured. Pass the values you want in [parameters]; they're sent
      * as `$app_action_parameters`.
@@ -84,14 +88,17 @@ public object PostHogAppFunctions {
                 mapOf("\$app_action_name" to request.functionIdentifier)
             }
 
+        val captured = AtomicBoolean(false)
         return object : OutcomeReceiver<ExecuteAppFunctionResponse, AppFunctionException> {
             override fun onResult(result: ExecuteAppFunctionResponse) {
-                captureInvocation(properties, startNanos, errorType = null, postHog)
+                if (captured.compareAndSet(false, true)) captureInvocation(properties, startNanos, errorType = null, postHog)
                 callback.onResult(result)
             }
 
             override fun onError(error: AppFunctionException) {
-                captureInvocation(properties, startNanos, errorType = errorCodeName(error.errorCode), postHog)
+                if (captured.compareAndSet(false, true)) {
+                    captureInvocation(properties, startNanos, errorType = errorCodeName(error.errorCode), postHog)
+                }
                 callback.onError(error)
             }
         }
@@ -168,9 +175,16 @@ public object PostHogAppFunctions {
         try {
             val event = properties.toMutableMap()
             event["\$app_action_surface"] = "app_function"
-            event["\$app_action_is_error"] = errorType != null
+            val outcome =
+                when (errorType) {
+                    null -> "success"
+                    CANCELLED -> CANCELLED
+                    else -> "error"
+                }
+            event["\$app_action_outcome"] = outcome
+            event["\$app_action_is_error"] = outcome == "error"
             event["\$app_action_duration_ms"] = (System.nanoTime() - startNanos) / 1_000_000
-            errorType?.let { event["\$app_action_error_type"] = it }
+            if (outcome == "error") event["\$app_action_error_type"] = errorType!!
             postHog.capture(EVENT, properties = event)
             postHog.flush()
         } catch (e: Throwable) {
@@ -262,4 +276,5 @@ public object PostHogAppFunctions {
     private const val ERROR_PERMISSION_REQUIRED = 3500
     private const val ERROR_NOT_SUPPORTED = 3501
     private const val API_37 = 37
+    private const val CANCELLED = "cancelled"
 }
