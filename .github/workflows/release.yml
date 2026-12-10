@@ -100,13 +100,14 @@ jobs:
               with:
                   client-id: ${{ secrets.GH_APP_POSTHOG_ANDROID_RELEASER_APP_ID }}
                   private-key: ${{ secrets.GH_APP_POSTHOG_ANDROID_RELEASER_PRIVATE_KEY }}
+                  permission-contents: write
 
             - name: Checkout repository
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   ref: main
                   fetch-depth: 0
-                  token: ${{ steps.releaser.outputs.token }}
+                  persist-credentials: false
 
             - name: Configure Git
               run: |
@@ -153,10 +154,8 @@ jobs:
             - name: Regenerate the SDK reference
               id: reference
               continue-on-error: true
-              env:
-                  GH_TOKEN: ${{ steps.releaser.outputs.token }}
               run: |
-                  gh repo clone PostHog/sdk-specs "$RUNNER_TEMP/sdk-specs" -- --depth 1
+                  git clone --depth 1 https://github.com/PostHog/sdk-specs.git "$RUNNER_TEMP/sdk-specs"
                   python3 -m pip install --quiet -r bin/docs_scripts/requirements.txt
                   python3 bin/docs_scripts/generate_markdown.py --sdk-specs "$RUNNER_TEMP/sdk-specs"
                   # Stage the pages, so a new page shows in git status as a file, not as an untracked folder.
