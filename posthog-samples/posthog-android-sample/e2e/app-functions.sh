@@ -12,8 +12,22 @@ python3 "$DIR/mock_server.py" "$PORT" "$OUT" &
 trap 'kill $!' EXIT
 adb reverse "tcp:$PORT" "tcp:$PORT"
 
+# Boot completes before the user's credential storage unlocks, and App Functions refuse to run until then.
+for _ in $(seq 60); do
+    [ "$(adb shell getprop sys.user.0.ce_available | tr -d '\r')" = true ] && break
+    sleep 2
+done
+adb shell wm dismiss-keyguard || true
+
+# Retries while the system is still indexing a fresh install; those errors never run the function.
 call() {
-    adb shell "cmd app_function execute-app-function --package $PKG --function '$1' --parameters '$2'" || true
+    local out
+    for _ in $(seq 30); do
+        out=$(adb shell "cmd app_function execute-app-function --package $PKG --function '$1' --parameters '$2'" 2>&1 || true)
+        echo "$out"
+        echo "$out" | grep -qE "code 1003|runtimeMetadata" || return 0
+        sleep 2
+    done
 }
 
 install() {
