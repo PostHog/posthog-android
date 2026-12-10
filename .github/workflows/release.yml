@@ -332,6 +332,7 @@ jobs:
               with:
                   ref: main
                   fetch-depth: 0
+                  persist-credentials: false
 
             - name: Configure Git
               run: |
@@ -384,12 +385,13 @@ jobs:
             - name: Tag and push ${{ matrix.package.name }}
               if: steps.detect-version.outputs.has-new-version == 'true'
               env:
+                  GH_TOKEN: ${{ github.token }}
                   RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
                   RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
                   PACKAGE_NAME: ${{ matrix.package.name }}
               run: |
                   git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
-                  git push origin "$RELEASE_TAG"
+                  git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
 
             - name: Create GitHub release for ${{ matrix.package.name }}
               if: steps.detect-version.outputs.has-new-version == 'true'
