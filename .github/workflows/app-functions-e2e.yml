@@ -27,6 +27,9 @@ jobs:
     name: App Functions on an API 37 emulator
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # The build skips debug variants when CI=true; this job installs the debug sample.
+      CI: false
 
     steps:
       - name: Git checkout
