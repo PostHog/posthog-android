@@ -17,7 +17,8 @@ import java.util.concurrent.CancellationException
  * Nothing is captured automatically: the platform has no hook an SDK can observe, so you add one
  * call per service or function. Both entry points are named [captureAppFunction]:
  * - the one taking an `ExecuteAppFunctionRequest`, for a service that extends the platform
- *   `android.app.appfunctions.AppFunctionService` (API 36+). Records the calling package.
+ *   `android.app.appfunctions.AppFunctionService` (API 36+). Records the calling package on API 36;
+ *   from API 37 the platform passes an empty one, and the interaction type is recorded instead.
  * - the one taking a function id and a block, inside an `androidx.appfunctions`
  *   `@AppFunctionDeclaration` body. The androidx service drops the calling package before your
  *   code runs, so it is never recorded on this path.
@@ -36,7 +37,8 @@ public object PostHogAppFunctions {
      * Wraps the result callback of a platform `AppFunctionService.onExecuteFunction` so the call is
      * captured when you report its outcome.
      *
-     * Records the function id, the calling package, the duration (from this call to the callback),
+     * Records the function id, the calling package (API 36 only; API 37+ passes an empty one), the
+     * duration (from this call to the callback),
      * whether it failed with the `AppFunctionException` error code as a label such as
      * `invalid_argument`, and on API 37+ why it was called (`$app_action_interaction_type`, such as
      * `user_query`). Your outcome is forwarded to [callback] unchanged.
