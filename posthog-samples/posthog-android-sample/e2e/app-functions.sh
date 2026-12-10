@@ -17,15 +17,16 @@ for _ in $(seq 60); do
     [ "$(adb shell getprop sys.user.0.ce_available | tr -d '\r')" = true ] && break
     sleep 2
 done
+adb shell input keyevent 82 || true
 adb shell wm dismiss-keyguard || true
 
-# Retries while the system is still indexing a fresh install; those errors never run the function.
+# Retries while the user is still locked or a fresh install is still being indexed; those errors never run the function.
 call() {
     local out
-    for _ in $(seq 30); do
+    for _ in $(seq 60); do
         out=$(adb shell "cmd app_function execute-app-function --package $PKG --function '$1' --parameters '$2'" 2>&1 || true)
         echo "$out"
-        echo "$out" | grep -qE "code 1003|runtimeMetadata" || return 0
+        echo "$out" | grep -qE "not unlocked|code 1003|runtimeMetadata" || return 0
         sleep 2
     done
 }
