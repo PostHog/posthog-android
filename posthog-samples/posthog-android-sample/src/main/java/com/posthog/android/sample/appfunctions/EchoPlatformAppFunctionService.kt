@@ -30,7 +30,7 @@ class EchoPlatformAppFunctionService : AppFunctionService() {
                 callback,
                 parameters = message?.let { mapOf("message" to it) },
             )
-        if (request.functionIdentifier != "platformEcho" || message == "fail") {
+        if (request.functionIdentifier != "platformEcho" || message == null || message == "fail") {
             tracked.onError(AppFunctionException(AppFunctionException.ERROR_INVALID_ARGUMENT, "rejected"))
             return
         }
