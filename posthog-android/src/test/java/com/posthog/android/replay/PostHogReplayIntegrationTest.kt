@@ -1,7 +1,9 @@
 package com.posthog.android.replay
 
 import android.app.Activity
+import android.app.Application
 import android.app.Dialog
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
@@ -1861,6 +1863,22 @@ internal class PostHogReplayIntegrationTest {
             val lifecycle = PostHogLifecycleObserverIntegration(context, h.config, MainHandler(), FakeLifecycle(Lifecycle.State.STARTED))
             val touch = h.touch()
             lifecycle.onStop(mock<LifecycleOwner>())
+            awaitReplayExecutors()
+
+            assertEquals(1, h.fake.captures)
+            assertEquals(listOf(touch), h.sentTimestamps())
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun `critical memory pressure sends the pending touches to the replay queue`() {
+        withTouchBatching { h ->
+            val touch = h.touch()
+            assertEquals(0, h.fake.captures)
+
+            // The app dispatches it to the callbacks registered with it.
+            ApplicationProvider.getApplicationContext<Application>().onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
             awaitReplayExecutors()
 
             assertEquals(1, h.fake.captures)

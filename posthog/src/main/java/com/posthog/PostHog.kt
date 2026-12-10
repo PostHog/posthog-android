@@ -41,6 +41,7 @@ import com.posthog.internal.executeSafely
 import com.posthog.internal.fillLibraryIdentity
 import com.posthog.internal.logIntegrationFailure
 import com.posthog.internal.personPropertiesContext
+import com.posthog.internal.replay.PostHogReplayCrashIntegration
 import com.posthog.internal.replay.PostHogSessionReplayHandler
 import com.posthog.internal.replay.RREvent
 import com.posthog.internal.serializedSize
@@ -56,6 +57,7 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 private const val PUSH_NOTIFICATION_OPENED_EVENT = "\$push_notification_opened"
 private const val MAX_DEBUG_ERROR_LENGTH = 500
@@ -223,6 +225,11 @@ public class PostHog private constructor(
 
     @Volatile
     private var sessionReplayHandler: PostHogSessionReplayHandler? = null
+
+    // Sends the replay's pending batch on a crash autocapture doesn't capture. Kept out of the
+    // integrations list so it links into the handler chain after them and unlinks around them:
+    // both handlers only unlink while on top of the chain.
+    private var replayCrashIntegration: PostHogReplayCrashIntegration? = null
 
     // Whether the app wants session replay on, so optIn restarts it: the sessionReplay config at setup,
     // then the app's own start/stop calls made while opted in. Internal stops don't change it.
@@ -497,7 +504,14 @@ public class PostHog private constructor(
                 }
 
                 config.addIntegration(sendCachedEventsIntegration)
-                config.addIntegration(PostHogErrorTrackingAutoCaptureIntegration(config))
+                val errorTrackingAutoCapture = PostHogErrorTrackingAutoCaptureIntegration(config)
+                config.addIntegration(errorTrackingAutoCapture)
+                replayCrashIntegration =
+                    if (config.sessionReplay) {
+                        PostHogReplayCrashIntegration(config, errorTrackingAutoCapture::capturesUncaughtExceptions)
+                    } else {
+                        null
+                    }
 
                 legacyPreferences(config, config.serializer)
 
@@ -630,6 +644,13 @@ public class PostHog private constructor(
                 config.logIntegrationFailure(it.javaClass.name, e)
             }
         }
+        replayCrashIntegration?.let {
+            try {
+                it.install(this)
+            } catch (e: Throwable) {
+                config.logIntegrationFailure(it.javaClass.name, e)
+            }
+        }
     }
 
     private fun cachedSurveys(): List<Survey>? =
@@ -643,6 +664,7 @@ public class PostHog private constructor(
     private fun uninstallIntegrations() {
         stopSessionReplay()
         val config = config ?: return
+        uninstallReplayCrashIntegration(config)
         config.integrations.forEach {
             try {
                 it.uninstall()
@@ -655,6 +677,17 @@ public class PostHog private constructor(
             } catch (e: Throwable) {
                 config.logger.log("Integration ${it.javaClass.name} failed to uninstall: $e.")
             }
+        }
+        // Autocapture linked above it later (a remote config turning it on) kept it from unlinking;
+        // autocapture has unlinked now, so it's back on top.
+        uninstallReplayCrashIntegration(config)
+    }
+
+    private fun uninstallReplayCrashIntegration(config: PostHogConfig) {
+        try {
+            replayCrashIntegration?.uninstall()
+        } catch (e: Throwable) {
+            config.logger.log("Integration ${PostHogReplayCrashIntegration::class.java.name} failed to uninstall: $e.")
         }
     }
 
@@ -3388,9 +3421,20 @@ public class PostHog private constructor(
     // otherwise die with the process.
     internal fun sendPendingReplayEventsBeforeCrash() {
         if (!isEnabled()) return
+        val handler = sessionReplayHandler ?: return
         try {
-            sessionReplayHandler?.sendPendingReplayEvents(CRASH_REPLAY_SEND_TIMEOUT_MS)
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CRASH_REPLAY_SEND_TIMEOUT_MS)
+            handler.sendPendingReplayEvents(CRASH_REPLAY_SEND_TIMEOUT_MS)
+            // The send only hands the batch to the replay queue, which writes it to disk on its own
+            // executor: wait for that too, within the same budget.
+            val remainingNanos = deadline - System.nanoTime()
+            if (remainingNanos > 0) {
+                replayExecutor.submit {}.get(remainingNanos, TimeUnit.NANOSECONDS)
+            }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
         } catch (e: Throwable) {
+            // A busy queue times out; the write may still finish before the process exits.
             config?.logger?.log("Sending replay events before the crash failed: $e.")
         }
     }

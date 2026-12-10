@@ -34,6 +34,7 @@ import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.internal.errortracking.PostHogThrowable
 import com.posthog.internal.errortracking.UncaughtExceptionHandlerAdapter
+import com.posthog.internal.replay.PostHogReplayCrashIntegration
 import com.posthog.internal.surveys.PostHogSurveysHandler
 import com.posthog.surveys.Survey
 import com.posthog.vendor.uuid.TimeBasedEpochGenerator
@@ -61,6 +62,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 private const val SDK_EVENT = "\$sdk_event"
@@ -113,6 +115,7 @@ internal class PostHogTest {
         exceptionStepsEnabled: Boolean = true,
         exceptionStepsMaxBytes: Int = 32768,
         sessionReplay: Boolean = false,
+        errorTrackingAutoCapture: Boolean = false,
         disableGeoIp: Boolean = false,
         queueProvider: ((PostHogApiEndpoint) -> PostHogQueueInterface<PostHogEvent>)? = null,
     ): PostHogInterface {
@@ -148,6 +151,7 @@ internal class PostHogTest {
                 this.context = context
                 this.personProfiles = personProfiles
                 this.sessionReplay = sessionReplay
+                this.errorTrackingConfig.autoCapture = errorTrackingAutoCapture
                 this.disableGeoIp = disableGeoIp
             }
         return PostHog.withInternal(
@@ -2172,6 +2176,213 @@ internal class PostHogTest {
         } finally {
             crashHandler.uninstall()
             sut.close()
+        }
+    }
+
+    // Records the default handler the way Thread does, without touching the JVM's.
+    private class FakeHandlerAdapter(var installed: Thread.UncaughtExceptionHandler?) : UncaughtExceptionHandlerAdapter {
+        override fun getDefaultUncaughtExceptionHandler() = installed
+
+        override fun setDefaultUncaughtExceptionHandler(exceptionHandler: Thread.UncaughtExceptionHandler?) {
+            installed = exceptionHandler
+        }
+    }
+
+    @Test
+    fun `without exception autocapture, an uncaught exception sends the pending replay batch and still delegates`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
+        val calls = mutableListOf<String>()
+        val replayTimeouts = mutableListOf<Long>()
+        replay.onSendPendingReplayEvents = { timeoutMs ->
+            calls.add("replay")
+            replayTimeouts.add(timeoutMs)
+        }
+        val previous = Thread.UncaughtExceptionHandler { _, _ -> calls.add("delegate") }
+        val adapter = FakeHandlerAdapter(previous)
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCaptureHandlesCrash = { false }, adapter)
+        crashHandler.install(sut)
+        try {
+            adapter.installed!!.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(listOf("replay", "delegate"), calls)
+            assertTrue(replayTimeouts.single() in 1..1_000)
+            // Replay only: no $exception is captured.
+            assertNotEquals("\$exception", replay.lastEventName)
+        } finally {
+            crashHandler.uninstall()
+            sut.close()
+        }
+        assertSame(previous, adapter.installed)
+    }
+
+    @Test
+    fun `with exception autocapture on, an uncaught exception sends the pending replay batch once`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
+        var replaySends = 0
+        replay.onSendPendingReplayEvents = { replaySends++ }
+        var delegated = 0
+        val adapter = FakeHandlerAdapter(Thread.UncaughtExceptionHandler { _, _ -> delegated++ })
+        val autoCapture = PostHogErrorTrackingAutoCaptureIntegration(config, adapter, enabledGate = { true })
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCapture::capturesUncaughtExceptions, adapter)
+        // The order setup() installs them in: the replay handler ends up first in the chain.
+        autoCapture.install(sut)
+        crashHandler.install(sut)
+        try {
+            adapter.installed!!.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(1, replaySends)
+            assertEquals(1, delegated)
+        } finally {
+            crashHandler.uninstall()
+            autoCapture.uninstall()
+            sut.close()
+        }
+    }
+
+    @Test
+    fun `the replay crash handler still delegates when the client closes during the send`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
+        var delegated = 0
+        val adapter = FakeHandlerAdapter(Thread.UncaughtExceptionHandler { _, _ -> delegated++ })
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCaptureHandlesCrash = { false }, adapter)
+        crashHandler.install(sut)
+        // A close() on another thread while the crashing thread waits on the send.
+        replay.onSendPendingReplayEvents = { crashHandler.uninstall() }
+        try {
+            crashHandler.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(1, delegated)
+        } finally {
+            sut.close()
+        }
+    }
+
+    @Test
+    fun `the replay crash send waits for a busy replay queue to write the batch to disk`() {
+        val http = mockHttp()
+        val storagePrefix = tmpDir.newFolder().absolutePath
+        val replay = PostHogSessionReplayHandlerFake(true)
+        // A high flushAt keeps the batch on disk instead of uploading it.
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                flushAt = 100,
+                storagePrefix = storagePrefix,
+                preloadFeatureFlags = false,
+                integration = replay,
+            )
+        // What the replay integration's send does: capture the batch into the replay queue.
+        replay.onSendPendingReplayEvents = { sut.capture("\$snapshot", properties = props) }
+        val snapshotsDir = File(storagePrefix, "snapshots")
+        var filesWhenDelegated = -1
+        val adapter =
+            FakeHandlerAdapter(Thread.UncaughtExceptionHandler { _, _ -> filesWhenDelegated = snapshotsDir.walk().count { it.isFile } })
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCaptureHandlesCrash = { false }, adapter)
+        crashHandler.install(sut)
+        // Earlier work still holds the replay queue's executor.
+        replayQueueExecutor.submit { Thread.sleep(100) }
+        try {
+            adapter.installed!!.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(1, filesWhenDelegated)
+        } finally {
+            crashHandler.uninstall()
+            sut.close()
+        }
+    }
+
+    @Test
+    fun `an uninstalled replay crash handler left in the chain sends nothing but still delegates`() {
+        val http = mockHttp()
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, integration = replay)
+        var replaySends = 0
+        replay.onSendPendingReplayEvents = { replaySends++ }
+        var delegated = 0
+        val adapter = FakeHandlerAdapter(Thread.UncaughtExceptionHandler { _, _ -> delegated++ })
+        val crashHandler = PostHogReplayCrashIntegration(config, autoCaptureHandlesCrash = { false }, adapter)
+        crashHandler.install(sut)
+        // A handler installed after ours keeps it as its delegate, so uninstall can't unlink it.
+        val later = Thread.UncaughtExceptionHandler { thread, throwable -> crashHandler.uncaughtException(thread, throwable) }
+        adapter.installed = later
+        crashHandler.uninstall()
+        try {
+            assertSame(later, adapter.installed)
+            later.uncaughtException(Thread.currentThread(), RuntimeException("crash"))
+
+            assertEquals(0, replaySends)
+            assertEquals(1, delegated)
+        } finally {
+            sut.close()
+        }
+    }
+
+    @Test
+    fun `setup links the replay crash handler only when session replay is enabled, and close unlinks it`() {
+        val http = mockHttp()
+        val original = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            val withoutReplay = getSut(http.url("/").toString(), preloadFeatureFlags = false)
+            assertSame(original, Thread.getDefaultUncaughtExceptionHandler())
+            withoutReplay.close()
+
+            val withReplay = getSut(http.url("/").toString(), preloadFeatureFlags = false, sessionReplay = true)
+            assertTrue(Thread.getDefaultUncaughtExceptionHandler() is PostHogReplayCrashIntegration)
+            withReplay.close()
+            assertSame(original, Thread.getDefaultUncaughtExceptionHandler())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(original)
+        }
+    }
+
+    @Test
+    fun `with session replay and exception autocapture on, close restores the handler chain`() {
+        val http = mockHttp()
+        val original = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            val first = getSut(http.url("/").toString(), preloadFeatureFlags = false, sessionReplay = true, errorTrackingAutoCapture = true)
+            first.close()
+            assertSame(original, Thread.getDefaultUncaughtExceptionHandler())
+
+            // A client set up again still links its exception autocapture.
+            val second =
+                getSut(http.url("/").toString(), preloadFeatureFlags = false, sessionReplay = true, errorTrackingAutoCapture = true)
+            assertIs<PostHogReplayCrashIntegration>(Thread.getDefaultUncaughtExceptionHandler())
+            assertTrue(
+                config.integrations.filterIsInstance<PostHogErrorTrackingAutoCaptureIntegration>().single().capturesUncaughtExceptions(),
+            )
+            second.close()
+            assertSame(original, Thread.getDefaultUncaughtExceptionHandler())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(original)
+            PostHogErrorTrackingAutoCaptureIntegration.resetForTests()
+        }
+    }
+
+    @Test
+    fun `close restores the handler chain when exception autocapture links after the replay crash handler`() {
+        val http = mockHttp()
+        val original = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, sessionReplay = true)
+            val autoCapture = config.integrations.filterIsInstance<PostHogErrorTrackingAutoCaptureIntegration>().single()
+            // What a fresh remote config turning autocapture on does after setup.
+            config.errorTrackingConfig.autoCapture = true
+            autoCapture.install(sut)
+            assertSame(autoCapture, Thread.getDefaultUncaughtExceptionHandler())
+
+            sut.close()
+
+            assertSame(original, Thread.getDefaultUncaughtExceptionHandler())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(original)
+            PostHogErrorTrackingAutoCaptureIntegration.resetForTests()
         }
     }
 

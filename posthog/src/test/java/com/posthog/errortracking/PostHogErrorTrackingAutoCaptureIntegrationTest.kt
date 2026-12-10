@@ -189,6 +189,26 @@ internal class PostHogErrorTrackingAutoCaptureIntegrationTest {
     }
 
     @Test
+    fun `uncaughtException still delegates when the client closes during the flush`() {
+        currentHandler = mockExceptionHandler
+        val thread = Thread.currentThread()
+        val throwable = RuntimeException("Test exception")
+        val integration = getSut()
+        integration.installWith(
+            object : PostHogErrorTrackingAutoCaptureIntegration.CaptureTarget {
+                override fun capture(throwable: Throwable) {}
+
+                // A close() on another thread while the crashing thread waits on the flush.
+                override fun flush() = integration.uninstall()
+            },
+        )
+
+        integration.uncaughtException(thread, throwable)
+
+        verify(mockExceptionHandler).uncaughtException(thread, throwable)
+    }
+
+    @Test
     fun `uncaughtException still delegates to the previous handler when capture itself throws`() {
         whenever(mockConfig.remoteConfigHolder).thenReturn(mockRemoteConfig)
         whenever(mockRemoteConfig.isAutocaptureExceptionsEnabled()).thenReturn(true)
