@@ -97,8 +97,8 @@ internal class PostHogFlagDefinitionCacheTest {
             // in-flight load returns without reading again. This reload only returns once the
             // startup load is done, so the reload below can't overlap it.
             client.reloadFeatureFlags()
-            assertTrue(client.evaluateFlags("user-1").isEnabled("cached-flag"))
             val callsBeforeReload = provider.calls.toList()
+            assertTrue(client.evaluateFlags("user-1").isEnabled("cached-flag"))
             provider.data = definitions(rolloutPercentage = 0)
             client.reloadFeatureFlags()
             assertFalse(client.evaluateFlags("user-1", onlyEvaluateLocally = true).isEnabled("cached-flag"))
