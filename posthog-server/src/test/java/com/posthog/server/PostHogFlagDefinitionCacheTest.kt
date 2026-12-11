@@ -9,8 +9,6 @@ import java.io.StringReader
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -94,50 +92,16 @@ internal class PostHogFlagDefinitionCacheTest {
         val loaded = CountDownLatch(1)
         withProvider(provider, configure = { it.onFeatureFlags = PostHogOnFeatureFlags { loaded.countDown() } }) { client ->
             assertTrue(loaded.await(5, TimeUnit.SECONDS))
+            // onFeatureFlags runs before the startup load finishes, and a reload that waits for an
+            // in-flight load returns without reading again. This reload only returns once the
+            // startup load is done, so the reload below can't overlap it.
+            client.reloadFeatureFlags()
             assertTrue(client.evaluateFlags("user-1").isEnabled("cached-flag"))
+            val readsBeforeReload = provider.calls.count { it == "get" }
             provider.data = definitions(rolloutPercentage = 0)
             client.reloadFeatureFlags()
             assertFalse(client.evaluateFlags("user-1", onlyEvaluateLocally = true).isEnabled("cached-flag"))
-            assertEquals(listOf("get", "get"), provider.calls.toList())
-        }
-    }
-
-    @Test
-    fun `provider-only public reload during an in-flight load reads the cache again`() {
-        val provider = CacheProvider(definitions())
-        val initialLoadNotified = CountDownLatch(1)
-        val releaseInitialLoad = CountDownLatch(1)
-        withProvider(provider, configure = { config ->
-            config.onFeatureFlags =
-                PostHogOnFeatureFlags {
-                    if (initialLoadNotified.count > 0) {
-                        initialLoadNotified.countDown()
-                        releaseInitialLoad.await(5, TimeUnit.SECONDS)
-                    }
-                }
-        }) { client ->
-            assertTrue(initialLoadNotified.await(5, TimeUnit.SECONDS))
-            provider.data = definitions(rolloutPercentage = 0)
-            val reloadError = AtomicReference<Throwable>()
-            val reload = thread { runCatching { client.reloadFeatureFlags() }.onFailure(reloadError::set) }
-            try {
-                awaitWaiting(reload)
-            } finally {
-                releaseInitialLoad.countDown()
-            }
-            reload.join(5_000)
-            assertFalse(reload.isAlive, "reload must finish once the in-flight load completes")
-            reloadError.get()?.let { throw it }
-            assertFalse(client.evaluateFlags("user-1", onlyEvaluateLocally = true).isEnabled("cached-flag"))
-            assertEquals(listOf("get", "get"), provider.calls.toList())
-        }
-    }
-
-    private fun awaitWaiting(thread: Thread) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (thread.state != Thread.State.WAITING) {
-            assertTrue(thread.isAlive && System.nanoTime() < deadline, "reload must wait for the in-flight load")
-            Thread.sleep(1)
+            assertEquals(readsBeforeReload + 1, provider.calls.count { it == "get" })
         }
     }
 
