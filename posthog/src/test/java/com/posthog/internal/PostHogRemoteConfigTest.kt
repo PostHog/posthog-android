@@ -3778,109 +3778,15 @@ internal class PostHogRemoteConfigTest {
                 },
         )
 
-    private fun loadFlagsAndCollectCalls(
-        cachedRecording: Map<String, Any?>,
-        flagsFixture: String = enabledFlagsFixture,
-    ): List<Pair<String, Any?>> {
-        preferences.setValue(SESSION_REPLAY, cachedRecording)
-        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
-        val http = mockHttp(response = MockResponse().setBody(File(flagsFixture).readText()))
-        val sut =
-            getSut(
-                host = http.url("/").toString(),
-                featureFlagCalledProvider = { key, value -> calls.add(key to value) },
-            )
-
-        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
-        executor.shutdownAndAwaitTermination()
-
-        sut.clear()
-        http.shutdown()
-        return calls.toList()
-    }
-
     @Test
-    fun `v2 flag leg true is reported to the feature flag called provider`() {
-        val calls = loadFlagsAndCollectCalls(flagLegConfig("session-replay-flag"))
-
-        assertEquals(listOf("session-replay-flag" to (true as Any)), calls)
-    }
-
-    @Test
-    fun `v2 flag leg false is reported with the value false`() {
-        val calls =
-            loadFlagsAndCollectCalls(
-                flagLegConfig("session-replay-flag"),
-                "src/test/resources/json/basic-flags-recording-bool-linked-disabled.json",
-            )
-
-        assertEquals(listOf("session-replay-flag" to (false as Any)), calls)
-    }
-
-    @Test
-    fun `v2 flag leg variant is reported with the variant string`() {
-        val calls =
-            loadFlagsAndCollectCalls(
-                flagLegConfig("session-replay-flag"),
-                "src/test/resources/json/basic-flags-recording-bool-linked-variant-match.json",
-            )
-
-        assertEquals(listOf("session-replay-flag" to ("variant-1" as Any)), calls)
-    }
-
-    @Test
-    fun `v2 flag leg with an absent flag reports nothing`() {
-        val calls = loadFlagsAndCollectCalls(flagLegConfig("missing-flag"))
-
-        assertTrue(calls.isEmpty())
-    }
-
-    @Test
-    fun `v2 flag leg with the flag and variant form reports the real Boolean value`() {
-        val calls =
-            loadFlagsAndCollectCalls(
-                flagLegConfig(mapOf("flag" to "session-replay-flag", "variant" to "variant-1")),
-            )
-
-        assertEquals(listOf("session-replay-flag" to (true as Any)), calls)
-    }
-
-    @Test
-    fun `two v2 groups with the same flag report once per pass`() {
-        val calls = loadFlagsAndCollectCalls(flagLegConfig("session-replay-flag", "session-replay-flag"))
-
-        assertEquals(1, calls.size)
-    }
-
-    @Test
-    fun `two v2 flags report once each`() {
-        val calls = loadFlagsAndCollectCalls(flagLegConfig("session-replay-flag", "4535-funnel-bar-viz"))
-
-        assertEquals(2, calls.size)
-        assertEquals(setOf("session-replay-flag", "4535-funnel-bar-viz"), calls.map { it.first }.toSet())
-    }
-
-    @Test
-    fun `v1 linkedFlag next to v2 groups is not reported`() {
-        val calls =
-            loadFlagsAndCollectCalls(
-                flagLegConfig("4535-funnel-bar-viz") + mapOf("linkedFlag" to "session-replay-flag"),
-            )
-
-        assertEquals(listOf("4535-funnel-bar-viz" to (true as Any)), calls)
-    }
-
-    @Test
-    fun `v2 flag leg with an empty or unparseable flag reports nothing`() {
-        val calls = loadFlagsAndCollectCalls(flagLegConfig("", mapOf("variant" to "variant-1")))
-
-        assertTrue(calls.isEmpty())
-    }
-
-    @Test
-    fun `v2 flag leg is reported from the config load`() {
+    fun `v2 flag leg does not call the provider on flags load, config load, quota limit and preload`() {
+        preferences.setValue(SESSION_REPLAY, flagLegConfig("session-replay-flag"))
+        preferences.setValue(FEATURE_FLAGS, mapOf("session-replay-flag" to true))
         val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
         val http = mockHttp(response = MockResponse().setBody(File(enabledFlagsFixture).readText()))
+        http.enqueue(
+            MockResponse().setBody(File("src/test/resources/json/basic-flags-quota-limited.json").readText()),
+        )
         http.enqueue(
             MockResponse().setBody(
                 File("src/test/resources/json/remote-config-v2-trigger-groups-flag-leg.json").readText(),
@@ -3893,69 +3799,16 @@ internal class PostHogRemoteConfigTest {
             )
 
         sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
         sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
         executor.shutdownAndAwaitTermination()
 
-        assertEquals(listOf("session-replay-flag" to (true as Any)), calls.toList())
+        assertEquals(3, http.requestCount)
+        assertTrue(sut.hasSessionRecordingTriggerGroups())
+        assertTrue(calls.isEmpty())
 
         sut.clear()
         http.shutdown()
-    }
-
-    @Test
-    fun `v2 flag leg is reported when flags are quota limited`() {
-        preferences.setValue(SESSION_REPLAY, flagLegConfig("session-replay-flag"))
-        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
-        val http = mockHttp(response = MockResponse().setBody(File(enabledFlagsFixture).readText()))
-        http.enqueue(
-            MockResponse().setBody(File("src/test/resources/json/basic-flags-quota-limited.json").readText()),
-        )
-        val sut =
-            getSut(
-                host = http.url("/").toString(),
-                featureFlagCalledProvider = { key, value -> calls.add(key to value) },
-            )
-
-        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
-        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
-        executor.shutdownAndAwaitTermination()
-
-        assertEquals(
-            listOf("session-replay-flag" to (true as Any), "session-replay-flag" to (true as Any)),
-            calls.toList(),
-        )
-
-        sut.clear()
-        http.shutdown()
-    }
-
-    @Test
-    fun `v2 flag leg is reported at preload`() {
-        preferences.setValue(SESSION_REPLAY, flagLegConfig("session-replay-flag"))
-        preferences.setValue(FEATURE_FLAGS, mapOf("session-replay-flag" to true))
-        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
-
-        val sut =
-            getSut(
-                host = "http://localhost:1/",
-                featureFlagCalledProvider = { key, value -> calls.add(key to value) },
-            )
-
-        assertEquals(listOf<Pair<String, Any?>>("session-replay-flag" to true), calls.toList())
-
-        sut.clear()
-    }
-
-    @Test
-    fun `v2 flag leg is not reported under React Native`() {
-        PostHogSessionManager.isReactNative = true
-        try {
-            val calls = loadFlagsAndCollectCalls(flagLegConfig("session-replay-flag"))
-
-            assertTrue(calls.isEmpty())
-        } finally {
-            PostHogSessionManager.isReactNative = false
-        }
     }
 
     private fun v1LinkedFlagCallsAndDecision(flagsFixture: String): Pair<List<Pair<String, Any?>>, Boolean> {
@@ -3977,47 +3830,29 @@ internal class PostHogRemoteConfigTest {
         return calls.toList() to active
     }
 
-    private fun assertV1LinkedFlagNotReportedUnderReactNative(
-        flagsFixture: String,
-        expectedActive: Boolean,
-    ) {
-        PostHogSessionManager.isReactNative = true
-        try {
-            val (calls, active) = v1LinkedFlagCallsAndDecision(flagsFixture)
-
-            assertTrue(calls.isEmpty())
-            assertEquals(expectedActive, active)
-        } finally {
-            PostHogSessionManager.isReactNative = false
-        }
-    }
-
     @Test
-    fun `v1 linked flag true is not reported under React Native and the decision is unchanged`() {
-        assertV1LinkedFlagNotReportedUnderReactNative(enabledFlagsFixture, expectedActive = true)
-    }
-
-    @Test
-    fun `v1 linked flag false is not reported under React Native and the decision is unchanged`() {
-        assertV1LinkedFlagNotReportedUnderReactNative(
-            "src/test/resources/json/basic-flags-recording-bool-linked-disabled.json",
-            expectedActive = false,
-        )
-    }
-
-    @Test
-    fun `v1 linked flag variant is not reported under React Native and the decision is unchanged`() {
-        assertV1LinkedFlagNotReportedUnderReactNative(
-            "src/test/resources/json/basic-flags-recording-bool-linked-variant-match.json",
-            expectedActive = true,
-        )
-    }
-
-    @Test
-    fun `v1 linked flag is reported outside React Native with the same decision`() {
+    fun `v1 linked flag true does not call the provider and keeps the decision`() {
         val (calls, active) = v1LinkedFlagCallsAndDecision(enabledFlagsFixture)
 
-        assertEquals(listOf<Pair<String, Any?>>("session-replay-flag" to true), calls)
+        assertTrue(calls.isEmpty())
+        assertTrue(active)
+    }
+
+    @Test
+    fun `v1 linked flag false does not call the provider and keeps the decision`() {
+        val (calls, active) =
+            v1LinkedFlagCallsAndDecision("src/test/resources/json/basic-flags-recording-bool-linked-disabled.json")
+
+        assertTrue(calls.isEmpty())
+        assertFalse(active)
+    }
+
+    @Test
+    fun `v1 linked flag variant does not call the provider and keeps the decision`() {
+        val (calls, active) =
+            v1LinkedFlagCallsAndDecision("src/test/resources/json/basic-flags-recording-bool-linked-variant-match.json")
+
+        assertTrue(calls.isEmpty())
         assertTrue(active)
     }
 
@@ -4034,15 +3869,14 @@ internal class PostHogRemoteConfigTest {
 
         sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
         executor.shutdownAndAwaitTermination()
-        val reported = calls.size
-        assertEquals(1, reported)
+        assertTrue(calls.isEmpty())
 
         repeat(10) {
             sut.isSessionRecordingPermittedByTriggerGroups("session-1")
             sut.onSessionRecordingTriggerEvent("session-1", "purchase", null)
         }
 
-        assertEquals(reported, calls.size)
+        assertTrue(calls.isEmpty())
 
         sut.clear()
         http.shutdown()
@@ -4768,12 +4602,6 @@ internal class PostHogRemoteConfigTest {
         }
     }
 
-    private data class LinkedFlagReport(
-        val key: String,
-        val value: Any?,
-        val flagId: Int?,
-    )
-
     private val linkedFlagFlagsBody = File("src/test/resources/json/basic-flags-v2-no-errors.json").readText()
 
     private fun linkedFlagServer(
@@ -4796,46 +4624,39 @@ internal class PostHogRemoteConfigTest {
         start()
     }
 
-    private fun linkedFlagReportingSut(
+    private fun noReportSut(
         host: String,
-        reports: MutableList<LinkedFlagReport>,
+        calls: MutableList<Pair<String, Any?>> = CopyOnWriteArrayList(),
         cachePreferences: PostHogPreferences = preferences,
-    ): PostHogRemoteConfig {
-        var sut: PostHogRemoteConfig? = null
-        sut =
-            getSut(host, cachePreferences = cachePreferences, featureFlagCalledProvider = { key, value ->
-                reports.add(LinkedFlagReport(key, value, sut?.getFlagDetails(key)?.metadata?.id))
-            })
-        return sut
-    }
+    ): PostHogRemoteConfig =
+        getSut(host, cachePreferences = cachePreferences, featureFlagCalledProvider = { key, value -> calls.add(key to value) })
 
     @Test
-    fun `quota limited flags response still reports the linked flag from the cached flags`() {
+    fun `quota limited flags response does not report the linked flag and keeps the cached flags`() {
         preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/s/", "linkedFlag" to "4535-funnel-bar-viz"))
         preferences.setValue(FEATURE_FLAGS, mapOf("4535-funnel-bar-viz" to true))
         val quotaLimited = File("src/test/resources/json/basic-flags-quota-limited.json").readText()
         val http = linkedFlagServer(flagsResponse = { MockResponse().setBody(quotaLimited) })
-        val reports = CopyOnWriteArrayList<LinkedFlagReport>()
-        val sut = linkedFlagReportingSut(http.url("/").toString(), reports)
-        sut.getFeatureFlag("4535-funnel-bar-viz")
-        reports.clear()
+        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
+        val sut = noReportSut(http.url("/").toString(), calls)
 
         sut.loadFeatureFlags("user", null, null)
         executor.awaitExecution()
 
-        assertEquals(listOf("4535-funnel-bar-viz" to true), reports.map { it.key to it.value })
+        assertTrue(calls.isEmpty())
         assertEquals(true, sut.getFeatureFlag("4535-funnel-bar-viz", defaultValue = false))
     }
 
     @Test
-    fun `preload reports the linked flag from the cached flags`() {
+    fun `preload does not report the linked flag from the cached flags`() {
         preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/s/", "linkedFlag" to "4535-funnel-bar-viz"))
         preferences.setValue(FEATURE_FLAGS, mapOf("4535-funnel-bar-viz" to true))
-        val reports = CopyOnWriteArrayList<Pair<String, Any?>>()
+        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
 
-        getSut("http://localhost/", featureFlagCalledProvider = { key, value -> reports.add(key to value) })
+        val sut = noReportSut("http://localhost/", calls)
 
-        assertEquals(listOf<Pair<String, Any?>>("4535-funnel-bar-viz" to true), reports.toList())
+        assertTrue(sut.isSessionReplayFlagActive())
+        assertTrue(calls.isEmpty())
     }
 
     private class ThrowingFlagsPreferences(
@@ -4854,25 +4675,10 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
-    fun `flags load reports the linked flag even when persisting the flags throws`() {
-        val throwing = ThrowingFlagsPreferences(PostHogMemoryPreferences())
-        throwing.setValue(SESSION_REPLAY, mapOf("endpoint" to "/s/", "linkedFlag" to "4535-funnel-bar-viz"))
-        val http = linkedFlagServer()
-        val reports = CopyOnWriteArrayList<LinkedFlagReport>()
-        val sut = linkedFlagReportingSut(http.url("/").toString(), reports, cachePreferences = throwing)
-        throwing.armed = true
-
-        sut.loadFeatureFlags("user", null, null)
-        executor.awaitExecution()
-
-        assertEquals(listOf(LinkedFlagReport("4535-funnel-bar-viz", true, 4535)), reports.toList())
-    }
-
-    @Test
     fun `flags load marks flags loaded from remote even when persisting the flags throws`() {
         val throwing = ThrowingFlagsPreferences(PostHogMemoryPreferences())
         val http = linkedFlagServer()
-        val sut = linkedFlagReportingSut(http.url("/").toString(), CopyOnWriteArrayList(), cachePreferences = throwing)
+        val sut = noReportSut(http.url("/").toString(), cachePreferences = throwing)
         throwing.armed = true
 
         sut.loadFeatureFlags("user", null, null)
@@ -4882,19 +4688,20 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
-    fun `config without flags reports the linked flag with the flag details it was decided on`() {
+    fun `config without flags does not report the linked flag`() {
         val http =
             linkedFlagServer(
                 configBody = """{"sessionRecording":{"endpoint":"/s/","linkedFlag":"4535-funnel-bar-viz"},"hasFeatureFlags":false}""",
             )
-        val reports = CopyOnWriteArrayList<LinkedFlagReport>()
-        val sut = linkedFlagReportingSut(http.url("/").toString(), reports)
+        val calls = CopyOnWriteArrayList<Pair<String, Any?>>()
+        val sut = noReportSut(http.url("/").toString(), calls)
 
         sut.loadFeatureFlags("user", null, null)
         executor.awaitExecution()
         sut.loadRemoteConfig("user", null, null)
         executor.awaitExecution()
 
-        assertEquals(listOf(LinkedFlagReport("4535-funnel-bar-viz", true, 4535)), reports.toList())
+        assertTrue(sut.isSessionReplayFlagActive())
+        assertTrue(calls.isEmpty())
     }
 }

@@ -23,21 +23,20 @@ import kotlin.test.assertEquals
 @RunWith(ParameterizedRobolectricTestRunner::class)
 internal class PostHogSurveysFlagEventTest(
     private val prefix: String,
-    private val sendFeatureFlagEvent: Boolean?,
 ) {
     companion object {
         @JvmStatic
-        @Parameters(name = "prefix={0}, sendFeatureFlagEvent={1}")
+        @Parameters(name = "prefix={0}")
         fun cases(): List<Array<Any?>> =
             listOf(
-                arrayOf("survey-targeting-", false),
-                arrayOf("", null),
-                arrayOf("custom-survey-targeting-", null),
+                arrayOf("survey-targeting-"),
+                arrayOf(""),
+                arrayOf("custom-survey-targeting-"),
             )
     }
 
     @Test
-    fun `only survey targeting prefixed flags suppress tracking and variant reads stay silent`() {
+    fun `survey eligibility and variant reads never send feature flag called`() {
         val config =
             PostHogConfig("test-api-key").apply {
                 surveys = true
@@ -73,7 +72,7 @@ internal class PostHogSurveysFlagEventTest(
         }
 
         for (key in listOf("linked-flag", "targeting-flag", "internal-flag", "extra-flag")) {
-            verify(postHog, atLeastOnce()).isFeatureEnabled(eq("$prefix$key"), any(), eq(sendFeatureFlagEvent))
+            verify(postHog, atLeastOnce()).isFeatureEnabled(eq("$prefix$key"), any(), eq(false))
         }
         verify(postHog, atLeastOnce()).getFeatureFlag(eq("${prefix}linked-flag"), eq(false))
     }
