@@ -51,6 +51,17 @@ public final class com/posthog/android/PostHogAutocaptureModifierKt {
 	public static synthetic fun postHogAutocaptureNoCapture$default (Landroidx/compose/ui/Modifier;ZILjava/lang/Object;)Landroidx/compose/ui/Modifier;
 }
 
+public final class com/posthog/android/appfunctions/PostHogAppFunctions {
+	public static final field INSTANCE Lcom/posthog/android/appfunctions/PostHogAppFunctions;
+	public static final fun captureAppFunction (Landroid/app/appfunctions/ExecuteAppFunctionRequest;Ljava/lang/String;Landroid/os/OutcomeReceiver;)Landroid/os/OutcomeReceiver;
+	public static final fun captureAppFunction (Landroid/app/appfunctions/ExecuteAppFunctionRequest;Ljava/lang/String;Landroid/os/OutcomeReceiver;Ljava/util/Map;)Landroid/os/OutcomeReceiver;
+	public static final fun captureAppFunction (Landroid/app/appfunctions/ExecuteAppFunctionRequest;Ljava/lang/String;Landroid/os/OutcomeReceiver;Ljava/util/Map;Lcom/posthog/PostHogInterface;)Landroid/os/OutcomeReceiver;
+	public final synthetic fun captureAppFunction (Ljava/lang/String;Ljava/util/Map;Lcom/posthog/PostHogInterface;Lkotlin/jvm/functions/Function0;)Ljava/lang/Object;
+	public static synthetic fun captureAppFunction$default (Landroid/app/appfunctions/ExecuteAppFunctionRequest;Ljava/lang/String;Landroid/os/OutcomeReceiver;Ljava/util/Map;Lcom/posthog/PostHogInterface;ILjava/lang/Object;)Landroid/os/OutcomeReceiver;
+	public static synthetic fun captureAppFunction$default (Lcom/posthog/android/appfunctions/PostHogAppFunctions;Ljava/lang/String;Ljava/util/Map;Lcom/posthog/PostHogInterface;Lkotlin/jvm/functions/Function0;ILjava/lang/Object;)Ljava/lang/Object;
+	public final synthetic fun captureTracked (Ljava/lang/String;Ljava/util/Map;JLjava/lang/Throwable;Lcom/posthog/PostHogInterface;)V
+}
+
 public final class com/posthog/android/errortracking/PostHogNativeCrashIntegration : com/posthog/PostHogIntegration {
 	public fun <init> (Landroid/content/Context;Lcom/posthog/android/PostHogAndroidConfig;)V
 	public fun install (Lcom/posthog/PostHogInterface;)V

@@ -93,3 +93,6 @@
 -keepnames class androidx.compose.ui.viewinterop.* extends android.view.View
 -keepnames class androidx.compose.material.ripple.RippleContainer
 -keepnames class androidx.compose.material.ripple.RippleHostView
+
+# App Functions: $app_action_error_type labels androidx.appfunctions exceptions by class name.
+-keepnames class * extends androidx.appfunctions.AppFunctionException

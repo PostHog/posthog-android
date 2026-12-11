@@ -2,6 +2,8 @@ plugins {
     id("com.android.application")
     kotlin("android")
     id("org.jetbrains.kotlin.plugin.compose")
+    // androidx.appfunctions code generation
+    id("com.google.devtools.ksp") version "2.1.21-2.0.2"
     // so we don't upload mappings from our release builds on CI
     if (!PosthogBuildConfig.isCI()) {
         id("com.posthog.android")
@@ -10,11 +12,13 @@ plugins {
 
 android {
     namespace = "com.posthog.android.sample"
+    // androidx.appfunctions declares minCompileSdk 37; see the AarMetadata note at the bottom
     compileSdk = PosthogBuildConfig.Android.COMPILE_SDK
 
     defaultConfig {
         applicationId = "com.posthog.android.sample"
-        minSdk = PosthogBuildConfig.Android.MIN_SDK
+        // androidx.appfunctions needs 24
+        minSdk = 24
         targetSdk = PosthogBuildConfig.Android.TARGET_SDK
         versionCode = 1
         versionName = "1.0"
@@ -30,6 +34,19 @@ android {
             "POSTHOG_HOST",
             "\"${System.getenv("POSTHOG_HOST") ?: ""}\"",
         )
+
+        // Override the sample's project token, e.g. to send to your own test project.
+        buildConfigField(
+            "String",
+            "POSTHOG_PROJECT_TOKEN",
+            "\"${System.getenv("POSTHOG_PROJECT_TOKEN") ?: ""}\"",
+        )
+
+        // Android binds one AppFunctionService per package, so only one App Functions path is
+        // enabled per build: androidx by default, the platform service with -PplatformAppFunctions=true.
+        val platformAppFunctions = providers.gradleProperty("platformAppFunctions").orNull.toBoolean()
+        resValue("bool", "app_functions_androidx_enabled", (!platformAppFunctions).toString())
+        resValue("bool", "app_functions_platform_enabled", platformAppFunctions.toString())
     }
 
     buildTypes {
@@ -51,6 +68,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        resValues = true
     }
     packaging {
         jniLibs {
@@ -95,7 +113,13 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation(platform("com.squareup.okhttp3:okhttp-bom:${PosthogBuildConfig.Dependencies.OKHTTP}"))
     implementation("com.squareup.okhttp3:okhttp")
+    implementation("androidx.appfunctions:appfunctions:1.0.0")
+    ksp("androidx.appfunctions:appfunctions-compiler:1.0.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     debugImplementation("com.squareup.leakcanary:leakcanary-android:2.14")
 }
+
+// androidx.appfunctions declares minAndroidGradlePluginVersion 9.1.0 and minCompileSdk 37; the repo is on 8.9.1 and 36.
+// Remove once AGP >= 9.1 and compileSdk >= 37.
+tasks.matching { it.name.endsWith("AarMetadata") }.configureEach { enabled = false }
