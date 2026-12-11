@@ -1118,8 +1118,6 @@ public class PostHogRemoteConfig(
                     isFeatureFlagsLoaded = true
                     flagsLoadedFromRemote = true
                 }
-                // After isFeatureFlagsLoaded, so a flag read while this write runs can't hydrate the stale
-                // disk cache over the fresh flags.
                 config.cachePreferences?.let { preferences ->
                     val flags = this.flags ?: mapOf()
                     preferences.setValue(FLAGS, flags)

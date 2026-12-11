@@ -451,6 +451,7 @@ public class PostHog private constructor(
                         remoteConfigExecutor,
                         PostHogDefaultPersonPropertiesProvider { getDefaultPersonProperties() },
                         onRemoteConfigLoaded,
+                        // featureFlagCalledProvider: unused, kept for binary compatibility
                         null,
                     )
 
