@@ -97,11 +97,11 @@ internal class PostHogFlagDefinitionCacheTest {
             // startup load is done, so the reload below can't overlap it.
             client.reloadFeatureFlags()
             assertTrue(client.evaluateFlags("user-1").isEnabled("cached-flag"))
-            val readsBeforeReload = provider.calls.count { it == "get" }
+            val callsBeforeReload = provider.calls.toList()
             provider.data = definitions(rolloutPercentage = 0)
             client.reloadFeatureFlags()
             assertFalse(client.evaluateFlags("user-1", onlyEvaluateLocally = true).isEnabled("cached-flag"))
-            assertEquals(readsBeforeReload + 1, provider.calls.count { it == "get" })
+            assertEquals(callsBeforeReload + "get", provider.calls.toList())
         }
     }
 
