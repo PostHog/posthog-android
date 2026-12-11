@@ -343,7 +343,7 @@ internal class PostHogTest {
         postHog.reloadFeatureFlags()
 
         // Verify that loadFeatureFlagDefinitions was called on the mock
-        verify(mockFeatureFlags).loadFeatureFlagDefinitions()
+        verify(mockFeatureFlags).loadFeatureFlagDefinitions(force = true)
     }
 
     @Test

@@ -556,8 +556,11 @@ internal class PostHogFeatureFlags(
     /**
      * Load feature flag definitions from a shared cache or from the API for local evaluation.
      * Uses ETag for conditional requests to reduce bandwidth when flags haven't changed.
+     *
+     * @param force when true, a load already in progress does not satisfy this call; it waits for
+     * that load to finish and then loads again, since the in-flight load may have read older data.
      */
-    public fun loadFeatureFlagDefinitions() {
+    public fun loadFeatureFlagDefinitions(force: Boolean = false) {
         if (!localEvaluation) {
             return
         }
@@ -580,7 +583,7 @@ internal class PostHogFeatureFlags(
                 }
             }
 
-            if (wasWaitingForLoad && flagDefinitions != null) {
+            if (!force && wasWaitingForLoad && flagDefinitions != null) {
                 config.logger.log("Definitions loaded by another thread, skipping duplicate request")
                 return
             }

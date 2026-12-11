@@ -578,7 +578,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
     }
 
     override fun reloadFeatureFlags() {
-        (featureFlags as? PostHogFeatureFlags)?.loadFeatureFlagDefinitions()
+        (featureFlags as? PostHogFeatureFlags)?.loadFeatureFlagDefinitions(force = true)
     }
 
     override fun getRemoteConfigPayload(key: String): Any? {
