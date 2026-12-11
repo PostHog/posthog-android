@@ -92,6 +92,7 @@ internal class PostHogFlagDefinitionCacheTest {
         val loaded = CountDownLatch(1)
         withProvider(provider, configure = { it.onFeatureFlags = PostHogOnFeatureFlags { loaded.countDown() } }) { client ->
             assertTrue(loaded.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf("get"), provider.calls.toList())
             // onFeatureFlags runs before the startup load finishes, and a reload that waits for an
             // in-flight load returns without reading again. This reload only returns once the
             // startup load is done, so the reload below can't overlap it.
