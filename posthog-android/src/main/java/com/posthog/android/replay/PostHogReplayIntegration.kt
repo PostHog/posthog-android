@@ -118,6 +118,7 @@ import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.Date
 import java.util.IdentityHashMap
+import java.util.Locale
 import java.util.WeakHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
@@ -192,12 +193,60 @@ public class PostHogReplayIntegration(
         val keyboardEvent: RRCustomEvent?,
     )
 
-    private val textPasswordVariations =
+    // Text variations that hold passwords or personal data, masked even with maskAllTextInputs off, as on iOS and Flutter.
+    private val sensitiveTextVariations =
         setOf(
             InputType.TYPE_TEXT_VARIATION_PASSWORD,
             InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
             InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+            InputType.TYPE_TEXT_VARIATION_PERSON_NAME,
+            InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS,
+            InputType.TYPE_TEXT_VARIATION_URI,
         )
+
+    // View.AUTOFILL_HINT_* and androidx.autofill HintConstants values for passwords, card details,
+    // one-time codes and personal data, lowercased.
+    private val sensitiveAutofillHints =
+        setOf(
+            "password",
+            "newpassword",
+            "passwordauto",
+            "credential",
+            "username",
+            "newusername",
+            "emailaddress",
+            "phone",
+            "phonenumber",
+            "phonenumberdevice",
+            "phonecountrycode",
+            "phonenational",
+            "name",
+            "personname",
+            "persongivenname",
+            "personfamilyname",
+            "personmiddlename",
+            "personmiddleinitial",
+            "personnameprefix",
+            "personnamesuffix",
+            "postaladdress",
+            "postalcode",
+            "streetaddress",
+            "extendedaddress",
+            "extendedpostalcode",
+            "addresscountry",
+            "addressregion",
+            "addresslocality",
+            "gender",
+            "birthdatefull",
+            "birthdateday",
+            "birthdatemonth",
+            "birthdateyear",
+        )
+
+    // creditCardNumber, creditCardSecurityCode, ..., and smsOTPCode plus its per-digit smsOTPCode1-8
+    private val sensitiveAutofillHintPrefixes = listOf("creditcard", "smsotpcode")
 
     internal constructor(
         context: Context,
@@ -1907,19 +1956,27 @@ public class PostHogReplayIntegration(
     }
 
     private fun TextView.shouldMaskTextView(ancestorUnmasked: Boolean = false): Boolean {
-        return this.isTextInputSensitive(ancestorUnmasked) || isPasswordInputType()
+        return this.isTextInputSensitive(ancestorUnmasked) || isSensitiveInputType() || hasSensitiveAutofillHint()
     }
 
     // inputType packs a class, a variation and flags, so compare the class and variation only.
-    private fun TextView.isPasswordInputType(): Boolean {
+    private fun TextView.isSensitiveInputType(): Boolean {
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         return when (inputType and InputType.TYPE_MASK_CLASS) {
-            // URI fields are masked on purpose, matching iOS and Flutter, until the wider sensitive-input check (#1039) lands.
-            InputType.TYPE_CLASS_TEXT ->
-                variation in textPasswordVariations || variation == InputType.TYPE_TEXT_VARIATION_URI
+            InputType.TYPE_CLASS_TEXT -> variation in sensitiveTextVariations
             InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            InputType.TYPE_CLASS_PHONE -> true
             else -> false
         }
+    }
+
+    // Autofill hints (API 26+) tag fields whose input type says nothing, such as a card number or a one-time code.
+    private fun View.hasSensitiveAutofillHint(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        return autofillHints?.any { hint ->
+            val normalized = hint.lowercase(Locale.ROOT)
+            normalized in sensitiveAutofillHints || sensitiveAutofillHintPrefixes.any { normalized.startsWith(it) }
+        } == true
     }
 
     // poisoned = the rect list may be incomplete (a rendered view had unknowable geometry, or

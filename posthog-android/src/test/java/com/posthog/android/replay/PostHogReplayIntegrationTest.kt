@@ -314,6 +314,86 @@ internal class PostHogReplayIntegrationTest {
         }
     }
 
+    @Test
+    fun `fields tagged as personal data stay masked with text masking off`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val config = PostHogAndroidConfig(PROJECT_TOKEN).apply { sessionReplayConfig.maskAllTextInputs = false }
+        val sut = PostHogReplayIntegration(activity, config, MainHandler())
+
+        fun ruleFor(
+            type: Int,
+            vararg hints: String,
+            setUp: EditText.() -> Unit = {},
+        ) = with(sut) {
+            EditText(activity).apply {
+                inputType = type
+                if (hints.isNotEmpty()) setAutofillHints(*hints)
+                setText("1234")
+                setUp()
+            }.maskRule()
+        }
+
+        val text = InputType.TYPE_CLASS_TEXT
+        val number = InputType.TYPE_CLASS_NUMBER
+        val noSuggestions = InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        listOf(
+            text or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            text or InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS or noSuggestions,
+            text or InputType.TYPE_TEXT_VARIATION_PERSON_NAME,
+            text or InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS,
+            text or InputType.TYPE_TEXT_VARIATION_URI,
+            InputType.TYPE_CLASS_PHONE,
+        ).forEach {
+            assertEquals(PostHogReplayIntegration.MaskRule.MASK_TEXT, ruleFor(it), "inputType 0x${it.toString(16)}")
+        }
+        listOf(
+            View.AUTOFILL_HINT_CREDIT_CARD_NUMBER,
+            View.AUTOFILL_HINT_CREDIT_CARD_SECURITY_CODE,
+            View.AUTOFILL_HINT_EMAIL_ADDRESS,
+            View.AUTOFILL_HINT_PHONE,
+            View.AUTOFILL_HINT_POSTAL_ADDRESS,
+            View.AUTOFILL_HINT_NAME,
+            View.AUTOFILL_HINT_USERNAME,
+            // androidx.autofill HintConstants, which are plain strings
+            "smsOTPCode",
+            "smsOTPCode3",
+            "newPassword",
+            "personGivenName",
+            "birthDateFull",
+            "CREDITCARDNUMBER",
+        ).forEach {
+            assertEquals(PostHogReplayIntegration.MaskRule.MASK_TEXT, ruleFor(number, it), "autofill hint $it")
+        }
+        assertEquals(
+            PostHogReplayIntegration.MaskRule.MASK_TEXT,
+            ruleFor(text, "notApplicable", View.AUTOFILL_HINT_CREDIT_CARD_NUMBER),
+            "one sensitive hint among others",
+        )
+
+        listOf(
+            text,
+            number,
+            text or InputType.TYPE_TEXT_VARIATION_FILTER,
+            InputType.TYPE_CLASS_DATETIME,
+        ).forEach {
+            assertEquals(PostHogReplayIntegration.MaskRule.NONE, ruleFor(it), "inputType 0x${it.toString(16)}")
+        }
+        assertEquals(PostHogReplayIntegration.MaskRule.NONE, ruleFor(text, "notApplicable"), "autofill hint notApplicable")
+        assertEquals(PostHogReplayIntegration.MaskRule.NONE, ruleFor(text, "promoCode"), "autofill hint promoCode")
+
+        // an explicit unmask still wins
+        assertEquals(
+            PostHogReplayIntegration.MaskRule.NONE,
+            ruleFor(InputType.TYPE_CLASS_PHONE) { tag = "ph-no-mask" },
+            "unmasked phone field",
+        )
+        assertEquals(
+            PostHogReplayIntegration.MaskRule.NONE,
+            ruleFor(number, View.AUTOFILL_HINT_CREDIT_CARD_NUMBER) { tag = "ph-no-mask" },
+            "unmasked card field",
+        )
+    }
+
     // While the soft keyboard is open in adjustPan mode, the window content is drawn shifted
     // up by ViewRootImpl.mCurScrollY. Masks must follow the shifted pixels.
     @Test

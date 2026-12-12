@@ -47,8 +47,8 @@ internal class PostHogReplayMaskingSnapshotsTest {
         snapshot("native-defaults", "Default text and image masking") { }
 
     @Test
-    fun `password remains masked when global text and image masking are disabled`() =
-        snapshot("globals-disabled", "Global masks off; password still masked") {
+    fun `password and email fields remain masked when global text and image masking are disabled`() =
+        snapshot("globals-disabled", "Global masks off; password and email still masked") {
             config.sessionReplayConfig.maskAllTextInputs = false
             config.sessionReplayConfig.maskAllImages = false
         }
