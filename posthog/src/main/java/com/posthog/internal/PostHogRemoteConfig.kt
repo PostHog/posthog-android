@@ -1583,6 +1583,8 @@ public class PostHogRemoteConfig(
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
     ): Map<String, Any>? {
+        loadFeatureFlagsFromCacheIfNeeded()
+
         var flags: Map<String, Any>?
         synchronized(featureFlagsLock) {
             flags = featureFlags?.toMap()
@@ -1601,6 +1603,8 @@ public class PostHogRemoteConfig(
      * the value side of the map.
      */
     public fun getActiveFeatureFlagKeys(): List<String>? {
+        loadFeatureFlagsFromCacheIfNeeded()
+
         val keys: MutableList<String> =
             synchronized(featureFlagsLock) {
                 val flags = featureFlags ?: return null

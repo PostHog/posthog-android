@@ -3574,6 +3574,24 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
+    fun `the bulk getter reads the persisted flags before the first load`() {
+        preferences.setValue(FEATURE_FLAGS, mapOf("cached-flag" to true, "cached-variant" to "blue"))
+        val http = mockHttp()
+        val sut = getSut(host = http.url("/").toString())
+
+        assertEquals(mapOf<String, Any>("cached-flag" to true, "cached-variant" to "blue"), sut.getFeatureFlags())
+    }
+
+    @Test
+    fun `the active keys getter reads the persisted flags before the first load`() {
+        preferences.setValue(FEATURE_FLAGS, mapOf("cached-flag" to true, "cached-variant" to "blue", "off-flag" to false))
+        val http = mockHttp()
+        val sut = getSut(host = http.url("/").toString())
+
+        assertEquals(listOf("cached-flag", "cached-variant"), sut.getActiveFeatureFlagKeys())
+    }
+
+    @Test
     fun `a failed first load reports the persisted flags`() {
         preferences.setValue(FEATURE_FLAGS, mapOf("cached-flag" to true))
         val http = mockHttp(response = MockResponse().setResponseCode(500))
