@@ -210,6 +210,7 @@ internal class PostHogRemoteConfigTest {
         val sut = getSut(host = "http://localhost/", cachePreferences = prefs)
 
         assertFalse(FLAGS in prefs.readKeys)
+        assertFalse(FEATURE_FLAGS in prefs.readKeys)
         assertTrue(sut.isSessionReplayFlagActive())
     }
 

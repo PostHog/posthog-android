@@ -1273,20 +1273,23 @@ public class PostHogRemoteConfig(
                 @Suppress("UNCHECKED_CAST")
                 val sessionRecording = preferences.getValue(SESSION_REPLAY) as? Map<String, Any?>
 
-                @Suppress("UNCHECKED_CAST")
-                val flags = preferences.getValue(FEATURE_FLAGS) as? Map<String, Any>
-
                 if (sessionRecording != null) {
                     val triggerGroups = applyTriggerGroupsConfig(sessionRecording, groupsLoaded = true)
                     val decisionConfig = linkedFlagFreeConfig(sessionRecording, triggerGroups)
 
                     sessionReplayLinkedFlagConfigured = decisionConfig["linkedFlag"] != null
-                    // Only a linked flag needs the flag details, which can be large: skip reading them on
-                    // the setup thread otherwise.
-                    val details =
-                        if (sessionReplayLinkedFlagConfigured) preferences.getValue(FLAGS) as? Map<*, *> else null
-                    val successfulFlags = flags?.filterKeys { !isFailedFlag(details?.get(it)) }.orEmpty()
-                    sessionReplayFlagActive = isRecordingActive(successfulFlags, decisionConfig)
+                    // Only a linked flag needs the cached flags, and the flag details can be large: skip
+                    // reading them on the setup thread otherwise.
+                    sessionReplayFlagActive =
+                        if (sessionReplayLinkedFlagConfigured) {
+                            @Suppress("UNCHECKED_CAST")
+                            val flags = preferences.getValue(FEATURE_FLAGS) as? Map<String, Any>
+                            val details = preferences.getValue(FLAGS) as? Map<*, *>
+                            val successfulFlags = flags?.filterKeys { !isFailedFlag(details?.get(it)) }.orEmpty()
+                            isRecordingActive(successfulFlags, decisionConfig)
+                        } else {
+                            true
+                        }
 
                     config.snapshotEndpoint = sessionRecording["endpoint"] as? String
                         ?: config.snapshotEndpoint
