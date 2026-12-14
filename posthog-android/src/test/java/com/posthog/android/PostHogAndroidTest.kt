@@ -208,6 +208,8 @@ internal class PostHogAndroidTest {
     @Test
     fun `setup does not open the flag cache file when cached replay has no linked flag`() {
         val appContext = ApplicationProvider.getApplicationContext<Context>()
+        // background flag hydration may open the flag file; only the setup thread's reads count
+        val setupThread = Thread.currentThread()
         val openedFiles = CopyOnWriteArrayList<String>()
         val recordingContext =
             object : ContextWrapper(appContext) {
@@ -217,7 +219,7 @@ internal class PostHogAndroidTest {
                     name: String?,
                     mode: Int,
                 ): SharedPreferences {
-                    if (name != null) openedFiles.add(name)
+                    if (name != null && Thread.currentThread() === setupThread) openedFiles.add(name)
                     return super.getSharedPreferences(name, mode)
                 }
             }
@@ -237,6 +239,11 @@ internal class PostHogAndroidTest {
                 replayStoragePrefix = tmpDir.newFolder().absolutePath
                 logsStoragePrefix = tmpDir.newFolder().absolutePath
                 aiStoragePrefix = tmpDir.newFolder().absolutePath
+                // offline, so no live remote config request is sent
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
             }
 
         val instance = PostHogAndroid.with(recordingContext, config)
