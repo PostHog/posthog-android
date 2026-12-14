@@ -274,7 +274,9 @@ jobs:
         needs: [version-bump, notify-approval-needed]
         runs-on: ubuntu-latest
         if: always() && needs.version-bump.outputs.committed == 'true'
-        environment: 'Release'
+        # TODO: Once publishing runs in the approved version-bump job, move the GPG and Sonatype
+        # secrets to Release (https://github.com/PostHog/posthog-android/settings/environments).
+        # Using Release on this sequential matrix could prompt for approval for each package.
         permissions:
             contents: write
         strategy:

@@ -57,9 +57,9 @@ Tags are created automatically by the release workflow:
 
 ## Maven Central credentials
 
-The `publish` job uses the protected `Release` environment, just like `version-bump`. GitHub checks environment protection rules before each matrix job starts, so watch for additional approval requests even for packages that turn out to be unchanged.
+Store the GPG key, passphrase and Sonatype token in [Actions repository secrets](https://github.com/PostHog/posthog-android/settings/secrets/actions). Only `version-bump` uses the protected `Release` environment. The separate `publish` matrix does not inherit that approval, so the repository secrets themselves are not approval-gated.
 
-Manage the credentials under [Settings > Environments](https://github.com/PostHog/posthog-android/settings/environments) > **Release** > **Environment secrets**. When rotating credentials shared with [posthog-kmp](https://github.com/PostHog/posthog-kmp/settings/environments), update both repositories separately and verify a signed publication from each before retiring the old credentials.
+When rotating shared credentials, also update the [KMP `Release` environment](https://github.com/PostHog/posthog-kmp/settings/environments). Verify a signed publication from each repository before retiring the old credentials.
 
 ## Rotating Sonatype User Token
 
@@ -71,7 +71,7 @@ The release workflow uses a Sonatype user token for authentication when publishi
    - Generate a new user token
    - Copy the username and password values
 
-2. **Update the `Release` environment secrets**: Set `SONATYPE_USERNAME` and `SONATYPE_PASSWORD` to the new values.
+2. **Update the repository secrets**: Set `SONATYPE_USERNAME` and `SONATYPE_PASSWORD` to the new values.
 
 3. **Revoke the old token (previous owner)**:
    - Go to [Maven Central Repository](https://central.sonatype.com/usertoken)
@@ -108,7 +108,7 @@ The release workflow uses a GPG key to sign artifacts when publishing to Maven C
    - Visit the keyserver URL and confirm email
    - Export the private key (ASCII armored) — `gpg --export-secret-keys --armor $ID`
 
-2. **Update the `Release` environment secrets**: Set `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` to the new values.
+2. **Update the repository secrets**: Set `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` to the new values.
 
 3. **Revoke the old GPG key (previous owner)**:
    - Go to [GPG Keychain](https://gpgtools.org/)
