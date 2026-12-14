@@ -274,13 +274,9 @@ jobs:
         needs: [version-bump, notify-approval-needed]
         runs-on: ubuntu-latest
         if: always() && needs.version-bump.outputs.committed == 'true'
+        environment: 'Release'
         permissions:
             contents: write
-        env:
-            SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
-            SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
-            GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-            GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         strategy:
             # If any package fails to publish, stop immediately — don't publish dependents against a broken/missing dependency
             fail-fast: true
@@ -376,10 +372,18 @@ jobs:
 
             - name: Dry release ${{ matrix.package.name }}
               if: steps.detect-version.outputs.has-new-version == 'true'
+              env:
+                  GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+                  GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
               run: make ${{ matrix.package.make_dry_target }}
 
             - name: Release ${{ matrix.package.name }}
               if: steps.detect-version.outputs.has-new-version == 'true'
+              env:
+                  SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+                  SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+                  GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+                  GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
               run: make ${{ matrix.package.make_release_target }}
 
             - name: Tag and push ${{ matrix.package.name }}

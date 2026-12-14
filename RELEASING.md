@@ -55,6 +55,12 @@ Tags are created automatically by the release workflow:
 - `server-v1.0.1` → posthog-server module
 - `androidPlugin-v1.0.1` → posthog-android-gradle-plugin module
 
+## Maven Central credentials
+
+The `publish` job uses the protected `Release` environment, just like `version-bump`. GitHub checks environment protection rules before each matrix job starts, so watch for additional approval requests even for packages that turn out to be unchanged.
+
+Manage the credentials under [Settings > Environments](https://github.com/PostHog/posthog-android/settings/environments) > **Release** > **Environment secrets**. When rotating credentials shared with [posthog-kmp](https://github.com/PostHog/posthog-kmp/settings/environments), update both repositories separately and verify a signed publication from each before retiring the old credentials.
+
 ## Rotating Sonatype User Token
 
 The release workflow uses a Sonatype user token for authentication when publishing to Maven Central.
@@ -65,10 +71,7 @@ The release workflow uses a Sonatype user token for authentication when publishi
    - Generate a new user token
    - Copy the username and password values
 
-2. **Update GitHub org secrets**:
-   - Request temporary access if needed
-   - Go to [Org Settings > Secrets and variables > Actions](https://github.com/organizations/PostHog/settings/secrets/actions) — target the desired repository only
-   - Update `SONATYPE_USERNAME` and `SONATYPE_PASSWORD` from previous step
+2. **Update the `Release` environment secrets**: Set `SONATYPE_USERNAME` and `SONATYPE_PASSWORD` to the new values.
 
 3. **Revoke the old token (previous owner)**:
    - Go to [Maven Central Repository](https://central.sonatype.com/usertoken)
@@ -105,10 +108,7 @@ The release workflow uses a GPG key to sign artifacts when publishing to Maven C
    - Visit the keyserver URL and confirm email
    - Export the private key (ASCII armored) — `gpg --export-secret-keys --armor $ID`
 
-2. **Update GitHub org secrets**:
-   - Request temporary access if needed
-   - Go to [Org Settings > Secrets and variables > Actions](https://github.com/organizations/PostHog/settings/secrets/actions) — target the desired repository only
-   - Update `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` from previous step
+2. **Update the `Release` environment secrets**: Set `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` to the new values.
 
 3. **Revoke the old GPG key (previous owner)**:
    - Go to [GPG Keychain](https://gpgtools.org/)
