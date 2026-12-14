@@ -3089,8 +3089,6 @@ internal class PostHogTest {
         val pending = integration.screenCaptureInFlightOnSessionIdChanged
 
         PostHogSessionManager.setDateProvider(com.posthog.internal.PostHogDeviceDateProvider())
-        sut.close()
-        http.shutdown()
         return pending
     }
 
