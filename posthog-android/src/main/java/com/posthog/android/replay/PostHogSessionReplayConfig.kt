@@ -65,7 +65,6 @@ public class PostHogSessionReplayConfig
          * Defaults to false. Windows with a Compose root always use the verified path regardless
          * of this flag, so setting it to false does not disable verification for them.
          */
-        @PostHogExperimental
         public var verifyScreenshotMaskAlignment: Boolean = false
 
         /**
