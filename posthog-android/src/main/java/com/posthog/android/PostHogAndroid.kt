@@ -53,6 +53,9 @@ public class PostHogAndroid private constructor() {
         @Volatile
         private var androidDateProvider: PostHogDateProvider? = null
 
+        // Guards only the creation of androidDateProvider, so with() never waits on setup()'s lock.
+        private val dateProviderLock = Any()
+
         /**
          * Retained so a host can hand the SDK a launch intent after setup; see
          * [capturePushNotificationOpened]. Never cleared in production — a `close()` leaves the last
@@ -216,7 +219,7 @@ public class PostHogAndroid private constructor() {
                 if (config.dateProvider is PostHogDeviceDateProvider) {
                     var created = false
                     val dateProvider =
-                        androidDateProvider ?: synchronized(lock) {
+                        androidDateProvider ?: synchronized(dateProviderLock) {
                             androidDateProvider ?: PostHogAndroidDateProvider().also {
                                 androidDateProvider = it
                                 created = true
@@ -224,7 +227,7 @@ public class PostHogAndroid private constructor() {
                         }
                     if (created) {
                         // Starts the first network-time sample now, so it usually lands before setup() starts
-                        // the session. Outside the lock: off the main thread this is a Binder IPC.
+                        // the session. Outside dateProviderLock: off the main thread this is a Binder IPC.
                         dateProvider.currentTimeMillis()
                     }
                     config.dateProvider = dateProvider
