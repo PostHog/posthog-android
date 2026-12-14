@@ -15,7 +15,7 @@ import com.posthog.android.internal.PostHogAndroidNetworkStatusIntegration
 import com.posthog.android.internal.PostHogAppInstallIntegration
 import com.posthog.android.internal.PostHogLifecycleObserverIntegration
 import com.posthog.android.internal.PostHogPushSubscriptionIntegration
-import com.posthog.android.internal.PostHogSharedPreferences
+import com.posthog.android.internal.PostHogSplitPreferences
 import com.posthog.internal.PostHogLogger
 import com.posthog.internal.PostHogMemoryPreferences
 import com.posthog.internal.PostHogNetworkStatus
@@ -196,7 +196,7 @@ internal class PostHogAndroidTest {
 
         PostHogAndroid.setup(context, config)
 
-        assertTrue(config.cachePreferences is PostHogSharedPreferences)
+        assertTrue(config.cachePreferences is PostHogSplitPreferences)
     }
 
     @Test

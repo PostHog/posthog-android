@@ -187,6 +187,43 @@ internal class PostHogRemoteConfigTest {
         )
     }
 
+    private class ReadRecordingPreferences(
+        private val delegate: PostHogPreferences = PostHogMemoryPreferences(),
+    ) : PostHogPreferences by delegate {
+        val readKeys = CopyOnWriteArrayList<String>()
+
+        override fun getValue(
+            key: String,
+            defaultValue: Any?,
+        ): Any? {
+            readKeys.add(key)
+            return delegate.getValue(key, defaultValue)
+        }
+    }
+
+    @Test
+    fun `cached replay config without a linked flag does not read flag details at setup`() {
+        val prefs = ReadRecordingPreferences()
+        prefs.setValue(SESSION_REPLAY, mapOf("endpoint" to "/b/"))
+        prefs.setValue(FLAGS, mapOf("checkout" to mapOf("key" to "checkout", "enabled" to true)))
+
+        val sut = getSut(host = "http://localhost/", cachePreferences = prefs)
+
+        assertFalse(FLAGS in prefs.readKeys)
+        assertTrue(sut.isSessionReplayFlagActive())
+    }
+
+    @Test
+    fun `cached failed linked flag keeps replay inactive at setup`() {
+        preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/b/", "linkedFlag" to "replay-flag"))
+        preferences.setValue(FEATURE_FLAGS, mapOf("replay-flag" to true))
+        preferences.setValue(FLAGS, mapOf("replay-flag" to mapOf("key" to "replay-flag", "enabled" to false, "failed" to true)))
+
+        val sut = getSut(host = "http://localhost/")
+
+        assertFalse(sut.isSessionReplayFlagActive())
+    }
+
     @Test
     fun `re-arms session replay after reset on a flags reload`() {
         // /config cached the recording config; production /flags omits it.

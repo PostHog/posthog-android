@@ -22,6 +22,7 @@ import com.posthog.android.internal.PostHogLifecycleObserverIntegration
 import com.posthog.android.internal.PostHogMetaPropertiesApplier
 import com.posthog.android.internal.PostHogPushSubscriptionIntegration
 import com.posthog.android.internal.PostHogSharedPreferences
+import com.posthog.android.internal.PostHogSplitPreferences
 import com.posthog.android.internal.PostHogTouchActivityIntegration
 import com.posthog.android.internal.appContext
 import com.posthog.android.internal.getPackageInfo
@@ -202,7 +203,11 @@ public class PostHogAndroid private constructor() {
             config.replayStoragePrefix = config.replayStoragePrefix ?: File(cacheDir, "posthog-disk-replay-queue").absolutePath
             config.logsStoragePrefix = config.logsStoragePrefix ?: File(cacheDir, "posthog-disk-logs-queue").absolutePath
             config.aiStoragePrefix = config.aiStoragePrefix ?: File(cacheDir, "posthog-disk-ai-queue").absolutePath
-            val preferences = config.cachePreferences ?: PostHogSharedPreferences(context, config)
+            val preferences =
+                config.cachePreferences ?: PostHogSplitPreferences(
+                    main = PostHogSharedPreferences(context, config),
+                    flagCache = PostHogSharedPreferences(context, config, fileName = "posthog-android-${config.projectToken}-flags"),
+                )
             config.cachePreferences = preferences
             // Defaults to PostHogDeviceDateProvider when api < 33
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

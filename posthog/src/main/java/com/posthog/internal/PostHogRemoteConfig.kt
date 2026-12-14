@@ -1281,7 +1281,10 @@ public class PostHogRemoteConfig(
                     val decisionConfig = linkedFlagFreeConfig(sessionRecording, triggerGroups)
 
                     sessionReplayLinkedFlagConfigured = decisionConfig["linkedFlag"] != null
-                    val details = preferences.getValue(FLAGS) as? Map<*, *>
+                    // Only a linked flag needs the flag details, which can be large: skip reading them on
+                    // the setup thread otherwise.
+                    val details =
+                        if (sessionReplayLinkedFlagConfigured) preferences.getValue(FLAGS) as? Map<*, *> else null
                     val successfulFlags = flags?.filterKeys { !isFailedFlag(details?.get(it)) }.orEmpty()
                     sessionReplayFlagActive = isRecordingActive(successfulFlags, decisionConfig)
 
