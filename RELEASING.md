@@ -17,19 +17,24 @@ A changeset file will be generated in the `.changeset/` directory — commit it 
 
 When a PR with a changeset is merged to `main`, the release workflow will automatically run on the push to `main` and:
 
-1. Bump versions based on changesets
-2. Update changelogs in each package subfolder (e.g. `posthog/CHANGELOG.md`, `posthog-android/CHANGELOG.md`)
-3. Commit version updates directly to `main`
-4. Publish packages to Maven Central
-5. Create Git tags and GitHub releases
+1. Bump versions and update changelogs in each package subfolder (e.g. `posthog/CHANGELOG.md`, `posthog-android/CHANGELOG.md`), without any release credentials
+2. Upload the result as a `release-patch-<attempt>` artifact and show the version, `gradle.properties` and changelog changes in the `Prepare release` job summary
+3. Wait for approval of the `Release packages` job in the protected `Release` environment
+4. Apply the approved patch and commit version updates directly to `main`
+5. Publish packages to Maven Central
+6. Create Git tags and GitHub releases
+
+Steps 4 to 6 run in a single job, so each release needs one approval. Review the `Prepare release` job summary before approving.
+
+If the release fails after approval, re-run the failed jobs. If `main` already contains the release patch, the rerun skips the commit and only publishes packages whose tags are still missing. If the patch no longer applies to `main`, the rerun fails; use the latest release run for `main` instead.
 
 All of this happens automatically when the PR is merged — no release label, manual tagging, or manual release creation needed!
 
 ## Failed or cancelled release
 
-The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed main-branch release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. It also alerts when the run failed without any failed job and the `Publish packages` job never ran. The workflow still alerts if the packages are published but the released Slack notification was skipped. Once all packages are published, alerts describe follow-up problems rather than claiming the release failed.
+The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed main-branch release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. It also alerts when the run failed without any failed job and the `Release packages` job never ran. The workflow still alerts if the packages are published but the released Slack notification was skipped. Once all packages are published, alerts describe follow-up problems rather than claiming the release failed.
 
-Cancelled runs with no jobs are ignored, including superseded queued runs and manual cancellations before any job is created. A version-bump failure before any steps ran is also ignored when the rejection-reply step confirms an explicit rejection in the same attempt and no other job failed.
+Cancelled runs with no jobs are ignored, including superseded queued runs and manual cancellations before any job is created. A `Release packages` failure before any steps ran is also ignored when the rejection-reply step confirms an explicit rejection in the same attempt and no other job failed.
 
 Job inspection retries transient GitHub API failures up to three times. If inspection still fails, it logs the HTTP status or error type and message, then posts a fallback alert with the overall run status and logs link so the release can be checked manually. Error diagnostics stay in the run log, not in the Slack message.
 
@@ -44,7 +49,7 @@ Packages are released sequentially in the following order to respect transitive 
 3. **posthog-server** — depends on posthog core
 4. **posthog-android-gradle-plugin**
 
-If `posthog-android` or `posthog-server` have pending changes, ensure `posthog` (core) is released first (or has no pending changes). The release workflow handles this by running packages sequentially with `max-parallel: 1`.
+If `posthog-android` or `posthog-server` have pending changes, ensure `posthog` (core) is released first (or has no pending changes). The `Release packages` job publishes packages one after another and stops at the first failure.
 
 ## Tag naming convention
 
@@ -57,7 +62,7 @@ Tags are created automatically by the release workflow:
 
 ## Maven Central credentials
 
-Store the GPG key, passphrase and Sonatype token in [Actions repository secrets](https://github.com/PostHog/posthog-android/settings/secrets/actions). Only `version-bump` uses the protected `Release` environment. The separate `publish` matrix does not inherit that approval, so the repository secrets themselves are not approval-gated.
+Store the GPG key, passphrase and Sonatype token as secrets of the protected [`Release` environment](https://github.com/PostHog/posthog-android/settings/environments), not as repository secrets. Only the approved `Release packages` job can read them.
 
 When rotating shared credentials, also update the [KMP `Release` environment](https://github.com/PostHog/posthog-kmp/settings/environments). Verify a signed publication from each repository before retiring the old credentials.
 
@@ -71,7 +76,7 @@ The release workflow uses a Sonatype user token for authentication when publishi
    - Generate a new user token
    - Copy the username and password values
 
-2. **Update the repository secrets**: Set `SONATYPE_USERNAME` and `SONATYPE_PASSWORD` to the new values.
+2. **Update the `Release` environment secrets**: Set `SONATYPE_USERNAME` and `SONATYPE_PASSWORD` to the new values.
 
 3. **Revoke the old token (previous owner)**:
    - Go to [Maven Central Repository](https://central.sonatype.com/usertoken)
@@ -108,7 +113,7 @@ The release workflow uses a GPG key to sign artifacts when publishing to Maven C
    - Visit the keyserver URL and confirm email
    - Export the private key (ASCII armored) — `gpg --export-secret-keys --armor $ID`
 
-2. **Update the repository secrets**: Set `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` to the new values.
+2. **Update the `Release` environment secrets**: Set `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` to the new values.
 
 3. **Revoke the old GPG key (previous owner)**:
    - Go to [GPG Keychain](https://gpgtools.org/)

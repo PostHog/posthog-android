@@ -2,7 +2,7 @@ const { readdirSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
 const unsuccessful = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale']);
-const publishJobs = ['Publish packages'];
+const publishJobs = ['Release packages'];
 
 const isJob = (job, name) => job.name === name || job.name.startsWith(`${name} (`);
 
@@ -59,9 +59,9 @@ module.exports = async function releaseFailureNotification({ github, context, ch
     }
 
     const failedJobs = jobs.filter(job => unsuccessful.has(job.conclusion));
-    const versionBump = jobs.find(job => job.name === 'Bump versions and commit to main');
+    const releaseJob = jobs.find(job => job.name === 'Release packages');
     if (run.conclusion === 'failure' && failedJobs.length === 1
-        && versionBump?.conclusion === 'failure' && versionBump.steps?.length === 0
+        && releaseJob?.conclusion === 'failure' && releaseJob.steps?.length === 0
         && jobs.some(job => job.name === 'Notify Slack - Rejected'
             && job.steps?.some(step => step.name === 'Notify Slack - Rejected' && step.conclusion === 'success'))) {
         return null;

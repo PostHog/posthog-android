@@ -41,70 +41,27 @@ jobs:
                     echo "has-changesets=true" >> "$GITHUB_OUTPUT"
                   fi
 
-    notify-approval-needed:
-        name: Notify Slack - Approval Needed
+    # Runs every credential-free step before approval and saves the result as a patch artifact,
+    # so approvers can review the exact version and changelog changes.
+    prepare-release:
+        name: Prepare release
         needs: check-changesets
         if: needs.check-changesets.outputs.has-changesets == 'true'
-        uses: PostHog/.github/.github/workflows/notify-approval-needed.yml@5ba5d24966f2c416ca792654638e4ce6f19f545b
-        with:
-            slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
-            slack_user_group_id: ${{ vars.GROUP_CLIENT_LIBRARIES_SLACK_GROUP_ID }}
-        secrets:
-            slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
-            posthog_project_api_key: ${{ secrets.POSTHOG_PROJECT_API_KEY }}
-
-    preserve-slack-thread:
-        name: Preserve Slack thread
-        needs: notify-approval-needed
-        if: needs.notify-approval-needed.outputs.slack_ts != ''
         runs-on: ubuntu-latest
-        timeout-minutes: 5
-        continue-on-error: true
-        steps:
-            - name: Save approval thread timestamp
-              env:
-                  THREAD_TS: ${{ needs.notify-approval-needed.outputs.slack_ts }}
-              run: printf '%s' "$THREAD_TS" > thread-ts.txt
-
-            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              with:
-                  name: release-slack-thread-${{ github.run_attempt }}
-                  path: thread-ts.txt
-                  retention-days: 30
-                  if-no-files-found: error
-
-    version-bump:
-        name: Bump versions and commit to main
-        needs: [check-changesets, notify-approval-needed]
-        runs-on: ubuntu-latest
-        if: always() && needs.check-changesets.outputs.has-changesets == 'true'
-        environment: 'Release'
         permissions:
             contents: read
         outputs:
-            committed: ${{ steps.commit-version-bump.outputs.commit-hash != '' }}
+            changed: ${{ steps.patch.outputs.changed }}
+            source: ${{ steps.patch.outputs.source }}
+            patch-sha256: ${{ steps.patch.outputs.patch_sha256 }}
+            artifact: release-patch-${{ github.run_attempt }}
         steps:
-            - name: Notify Slack - Approved
-              continue-on-error: true
-              uses: PostHog/.github/.github/actions/slack-thread-reply@cb0979b67dcd585828b61ac45927eef4da8f6287 # main
-              with:
-                  slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
-                  slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
-                  thread_ts: ${{ needs.notify-approval-needed.outputs.slack_ts }}
-                  message: '✅ Release approved! Version bump in progress...'
-                  emoji_reaction: 'white_check_mark'
-
             - name: Checkout repository
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   ref: main
                   fetch-depth: 0
                   persist-credentials: false
-
-            - name: Configure Git
-              run: |
-                  git config user.name "github-actions[bot]"
-                  git config user.email "github-actions[bot]@users.noreply.github.com"
 
             - name: Setup environment
               uses: ./.github/actions/setup
@@ -150,63 +107,46 @@ jobs:
                   git clone --depth 1 https://github.com/PostHog/sdk-specs.git "$RUNNER_TEMP/sdk-specs"
                   python3 -m pip install --quiet --require-hashes -r bin/docs_scripts/requirements.txt
                   python3 bin/docs_scripts/generate_markdown.py --sdk-specs "$RUNNER_TEMP/sdk-specs"
-                  # Stage the pages, so a new page shows in git status as a file, not as an untracked folder.
-                  git add references
 
             - name: Warn if the SDK reference didn't regenerate
               if: steps.reference.outcome == 'failure'
               run: echo "::warning::The SDK reference didn't regenerate. Run generate-references.yml to retry."
 
-            - name: Check for version bump changes
-              id: check-changes
-              run: |
-                if [ -z "$(git status --porcelain)" ]; then
-                  echo "No changes to commit"
-                  echo "committed=false" >> "$GITHUB_OUTPUT"
-                else
-                  echo "committed=true" >> "$GITHUB_OUTPUT"
-                fi
-
-            # Minted after every install and build step, so dependency code never runs while the token exists.
-            - name: Get GitHub App token
-              id: releaser
-              uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-              with:
-                  client-id: ${{ secrets.GH_APP_POSTHOG_ANDROID_RELEASER_APP_ID }}
-                  private-key: ${{ secrets.GH_APP_POSTHOG_ANDROID_RELEASER_PRIVATE_KEY }}
-                  permission-contents: write
-
-            - name: Commit version bump
-              id: commit-version-bump
-              if: steps.check-changes.outputs.committed == 'true'
-              uses: planetscale/ghcommit-action@a6b150b81dca5dd027baa898604418eec9e11465 # v0.2.22
-              with:
-                commit_message: "chore: update versions and changelogs [version bump] [skip ci]"
-                repo: ${{ github.repository }}
-                branch: main
-              env:
-                GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
-            - name: Resolve release failure metadata
-              id: release-failure-metadata
-              if: ${{ failure() }}
+            - name: Create release patch
+              id: patch
               run: |
                   set -euo pipefail
-                  package_name=""
-                  package_version=""
-                  separator=""
-                  for package_json in posthog/package.json posthog-android/package.json posthog-android-surveys-compose/package.json posthog-server/package.json posthog-server-openfeature/package.json posthog-maven-plugin/package.json posthog-android-gradle-plugin/package.json; do
-                    if [ -f "$package_json" ]; then
-                      package_name_part=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("name", ""))' "$package_json")
-                      version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version", ""))' "$package_json")
-                      if [ -n "$package_name_part" ] && [ -n "$version" ]; then
-                        package_name="${package_name}${separator}${package_name_part}"
-                        package_version="${package_version}${separator}${package_name_part}@v${version}"
-                        separator=", "
-                      fi
-                    fi
-                  done
-                  echo "package_name=$package_name" >> "$GITHUB_OUTPUT"
-                  echo "package_version=$package_version" >> "$GITHUB_OUTPUT"
+                  mkdir -p "$RUNNER_TEMP/release"
+                  git add -A
+                  git diff --cached --binary > "$RUNNER_TEMP/release/release.patch"
+                  echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+                  if [ ! -s "$RUNNER_TEMP/release/release.patch" ]; then
+                    echo "No changes to release"
+                    echo "changed=false" >> "$GITHUB_OUTPUT"
+                    exit 0
+                  fi
+                  echo "changed=true" >> "$GITHUB_OUTPUT"
+                  echo "patch_sha256=$(sha256sum "$RUNNER_TEMP/release/release.patch" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+                  {
+                    echo '## Release patch'
+                    echo
+                    echo '```'
+                    git diff --cached --stat
+                    echo '```'
+                    echo
+                    echo '```diff'
+                    git diff --cached -- '*/package.json' '*gradle.properties' '*/CHANGELOG.md'
+                    echo '```'
+                  } >> "$GITHUB_STEP_SUMMARY"
+
+            - name: Upload release patch
+              if: steps.patch.outputs.changed == 'true'
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: release-patch-${{ github.run_attempt }}
+                  path: ${{ runner.temp }}/release/release.patch
+                  retention-days: 30
+                  if-no-files-found: error
 
             - name: Send failure event to PostHog
               if: ${{ failure() }}
@@ -222,19 +162,288 @@ jobs:
                         "ref": "${{ github.ref }}",
                         "repository": "${{ github.repository }}",
                         "sdk": "posthog-android",
-                        "jobName": "version-bump",
-                        "packageName": "${{ steps.release-failure-metadata.outputs.package_name || 'unknown' }}",
-                        "packageVersion": "${{ steps.release-failure-metadata.outputs.package_version || 'unknown' }}",
+                        "jobName": "prepare-release",
+                        "packageName": "unknown",
+                        "packageVersion": "unknown",
                         "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
                         "alertText": ":rotating_light: Failed to prepare release for posthog-android :rotating_light:",
-                        "alertContext": "The version bump/changelog step failed before packages were published."
+                        "alertContext": "The version bump/changelog step failed before approval."
+                      }
+
+    notify-approval-needed:
+        name: Notify Slack - Approval Needed
+        needs: prepare-release
+        if: needs.prepare-release.outputs.changed == 'true'
+        uses: PostHog/.github/.github/workflows/notify-approval-needed.yml@5ba5d24966f2c416ca792654638e4ce6f19f545b
+        with:
+            slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
+            slack_user_group_id: ${{ vars.GROUP_CLIENT_LIBRARIES_SLACK_GROUP_ID }}
+        secrets:
+            slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
+            posthog_project_api_key: ${{ secrets.POSTHOG_PROJECT_API_KEY }}
+
+    preserve-slack-thread:
+        name: Preserve Slack thread
+        needs: notify-approval-needed
+        if: needs.notify-approval-needed.outputs.slack_ts != ''
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        continue-on-error: true
+        steps:
+            - name: Save approval thread timestamp
+              env:
+                  THREAD_TS: ${{ needs.notify-approval-needed.outputs.slack_ts }}
+              run: printf '%s' "$THREAD_TS" > thread-ts.txt
+
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: release-slack-thread-${{ github.run_attempt }}
+                  path: thread-ts.txt
+                  retention-days: 30
+                  if-no-files-found: error
+
+    # The only job that uses the Release environment, so a release needs one approval.
+    # Release secrets are only available after that approval.
+    release:
+        name: Release packages
+        needs: [prepare-release, notify-approval-needed]
+        runs-on: ubuntu-latest
+        if: always() && !cancelled() && needs.prepare-release.result == 'success' && needs.prepare-release.outputs.changed == 'true'
+        environment: 'Release'
+        permissions:
+            contents: write
+        steps:
+            - name: Notify Slack - Approved
+              continue-on-error: true
+              uses: PostHog/.github/.github/actions/slack-thread-reply@cb0979b67dcd585828b61ac45927eef4da8f6287 # main
+              with:
+                  slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
+                  slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
+                  thread_ts: ${{ needs.notify-approval-needed.outputs.slack_ts }}
+                  message: '✅ Release approved! Committing versions and publishing packages...'
+                  emoji_reaction: 'white_check_mark'
+
+            - name: Checkout repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: main
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - name: Configure Git
+              run: |
+                  git config user.name "github-actions[bot]"
+                  git config user.email "github-actions[bot]@users.noreply.github.com"
+
+            - name: Download release patch
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+              with:
+                  name: ${{ needs.prepare-release.outputs.artifact }}
+                  path: ${{ runner.temp }}/release
+
+            # A rerun after a partial publication finds the patch already on main, so it skips the
+            # commit and publishes only the packages whose tags are still missing.
+            - name: Apply the approved release patch
+              id: apply
+              env:
+                  PATCH_FILE: ${{ runner.temp }}/release/release.patch
+                  EXPECTED_PATCH_SHA256: ${{ needs.prepare-release.outputs.patch-sha256 }}
+                  SOURCE: ${{ needs.prepare-release.outputs.source }}
+              run: |
+                  set -euo pipefail
+                  echo "$EXPECTED_PATCH_SHA256  $PATCH_FILE" | sha256sum --check --strict
+                  if git apply --index --check "$PATCH_FILE"; then
+                    if [ "$(git rev-parse HEAD)" != "$SOURCE" ]; then
+                      echo "::notice::main moved from $SOURCE to $(git rev-parse HEAD) after the patch was prepared; the patch still applies cleanly."
+                    fi
+                    git apply --index "$PATCH_FILE"
+                    echo "commit=true" >> "$GITHUB_OUTPUT"
+                  elif git apply --reverse --check "$PATCH_FILE"; then
+                    echo "::notice::main already contains the release patch; publishing any missing packages."
+                    echo "commit=false" >> "$GITHUB_OUTPUT"
+                  else
+                    echo "::error::The release patch no longer applies to main. Use the latest release run for main instead of re-running this one."
+                    exit 1
+                  fi
+
+            # Revoked before any Gradle step, so dependency code never runs while the token exists.
+            - name: Get GitHub App token
+              id: releaser
+              if: steps.apply.outputs.commit == 'true'
+              uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+              with:
+                  client-id: ${{ secrets.GH_APP_POSTHOG_ANDROID_RELEASER_APP_ID }}
+                  private-key: ${{ secrets.GH_APP_POSTHOG_ANDROID_RELEASER_PRIVATE_KEY }}
+                  permission-contents: write
+                  skip-token-revoke: true # zizmor: ignore[github-app] revoked explicitly before any Gradle step
+
+            - name: Commit version bump
+              id: commit-version-bump
+              if: steps.apply.outputs.commit == 'true'
+              uses: planetscale/ghcommit-action@a6b150b81dca5dd027baa898604418eec9e11465 # v0.2.22
+              with:
+                commit_message: "chore: update versions and changelogs [version bump] [skip ci]"
+                repo: ${{ github.repository }}
+                branch: main
+              env:
+                GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
+
+            - name: Revoke GitHub App token
+              if: always() && steps.releaser.outputs.token != ''
+              env:
+                  GH_TOKEN: ${{ steps.releaser.outputs.token }}
+              run: gh api --method DELETE /installation/token
+
+            - name: Check out the version bump commit
+              if: steps.apply.outputs.commit == 'true'
+              env:
+                  COMMIT: ${{ steps.commit-version-bump.outputs.commit-hash }}
+              run: |
+                  set -euo pipefail
+                  test -n "$COMMIT"
+                  git fetch --no-tags origin "$COMMIT"
+                  git diff --cached --exit-code "$COMMIT"
+                  git reset --hard "$COMMIT"
+
+            - name: 'Set up Java 17'
+              uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+              with:
+                  java-version: '17'
+                  distribution: 'temurin'
+
+            - name: Setup environment
+              uses: ./.github/actions/setup
+              with:
+                  install: false
+
+            # Order matters: posthog (core) must be released before posthog-android and posthog-server,
+            # and posthog-server must be released before posthog-server-openfeature.
+            # A failure stops the remaining packages, so dependents never publish against a missing dependency.
+            - name: Publish posthog
+              uses: ./.github/actions/publish-package
+              with:
+                  name: posthog
+                  tag-prefix: core
+                  dry-target: dryReleaseCore
+                  release-target: releaseCore
+                  changelog: posthog/CHANGELOG.md
+                  sonatype-username: ${{ secrets.SONATYPE_USERNAME }}
+                  sonatype-password: ${{ secrets.SONATYPE_PASSWORD }}
+                  gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+                  gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+                  github-token: ${{ github.token }}
+
+            - name: Publish posthog-android
+              uses: ./.github/actions/publish-package
+              with:
+                  name: posthog-android
+                  tag-prefix: android
+                  dry-target: dryReleaseAndroid
+                  release-target: releaseAndroid
+                  changelog: posthog-android/CHANGELOG.md
+                  sonatype-username: ${{ secrets.SONATYPE_USERNAME }}
+                  sonatype-password: ${{ secrets.SONATYPE_PASSWORD }}
+                  gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+                  gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+                  github-token: ${{ github.token }}
+
+            - name: Publish posthog-android-surveys-compose
+              uses: ./.github/actions/publish-package
+              with:
+                  name: posthog-android-surveys-compose
+                  tag-prefix: surveysCompose
+                  dry-target: dryReleaseSurveysCompose
+                  release-target: releaseSurveysCompose
+                  changelog: posthog-android-surveys-compose/CHANGELOG.md
+                  sonatype-username: ${{ secrets.SONATYPE_USERNAME }}
+                  sonatype-password: ${{ secrets.SONATYPE_PASSWORD }}
+                  gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+                  gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+                  github-token: ${{ github.token }}
+
+            - name: Publish posthog-server
+              uses: ./.github/actions/publish-package
+              with:
+                  name: posthog-server
+                  tag-prefix: server
+                  dry-target: dryReleaseServer
+                  release-target: releaseServer
+                  changelog: posthog-server/CHANGELOG.md
+                  sonatype-username: ${{ secrets.SONATYPE_USERNAME }}
+                  sonatype-password: ${{ secrets.SONATYPE_PASSWORD }}
+                  gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+                  gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+                  github-token: ${{ github.token }}
+
+            - name: Publish posthog-server-openfeature
+              uses: ./.github/actions/publish-package
+              with:
+                  name: posthog-server-openfeature
+                  tag-prefix: serverOpenFeature
+                  dry-target: dryReleaseServerOpenFeature
+                  release-target: releaseServerOpenFeature
+                  changelog: posthog-server-openfeature/CHANGELOG.md
+                  sonatype-username: ${{ secrets.SONATYPE_USERNAME }}
+                  sonatype-password: ${{ secrets.SONATYPE_PASSWORD }}
+                  gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+                  gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+                  github-token: ${{ github.token }}
+
+            - name: Publish posthog-maven-plugin
+              uses: ./.github/actions/publish-package
+              with:
+                  name: posthog-maven-plugin
+                  tag-prefix: mavenPlugin
+                  dry-target: dryReleaseMavenPlugin
+                  release-target: releaseMavenPlugin
+                  changelog: posthog-maven-plugin/CHANGELOG.md
+                  sonatype-username: ${{ secrets.SONATYPE_USERNAME }}
+                  sonatype-password: ${{ secrets.SONATYPE_PASSWORD }}
+                  gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+                  gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+                  github-token: ${{ github.token }}
+
+            - name: Publish posthog-android-gradle-plugin
+              uses: ./.github/actions/publish-package
+              with:
+                  name: posthog-android-gradle-plugin
+                  tag-prefix: androidPlugin
+                  dry-target: dryReleaseAndroidPlugin
+                  release-target: releaseAndroidPlugin
+                  changelog: posthog-android-gradle-plugin/CHANGELOG.md
+                  sonatype-username: ${{ secrets.SONATYPE_USERNAME }}
+                  sonatype-password: ${{ secrets.SONATYPE_PASSWORD }}
+                  gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+                  gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+                  github-token: ${{ github.token }}
+
+            - name: Send failure event to PostHog
+              if: ${{ failure() }}
+              continue-on-error: true
+              uses: PostHog/posthog-github-action@e2b4660315e1cdf938f7917358f25e47f566535e # v2.0.0
+              with:
+                  posthog-token: '${{ secrets.POSTHOG_PROJECT_API_KEY }}'
+                  event: 'posthog-sdk-github-release-workflow-failure'
+                  properties: >-
+                      {
+                        "commitSha": "${{ github.sha }}",
+                        "jobStatus": "${{ job.status }}",
+                        "ref": "${{ github.ref }}",
+                        "repository": "${{ github.repository }}",
+                        "sdk": "posthog-android",
+                        "jobName": "release",
+                        "packageName": "${{ env.RELEASE_PACKAGE_NAME || 'unknown' }}",
+                        "packageVersion": "${{ env.RELEASE_PACKAGE_VERSION || 'unknown' }}",
+                        "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+                        "alertText": ":rotating_light: Failed to release ${{ env.RELEASE_PACKAGE_NAME || 'posthog-android' }}@${{ env.RELEASE_PACKAGE_VERSION || 'unknown' }} :rotating_light:",
+                        "alertContext": "The version bump commit or a package publish step failed after approval."
                       }
 
     notify-rejected:
         name: Notify Slack - Rejected
-        needs: [version-bump, notify-approval-needed]
+        needs: [release, notify-approval-needed]
         runs-on: ubuntu-latest
-        if: always() && needs.version-bump.result == 'failure' && needs.notify-approval-needed.outputs.slack_ts != ''
+        if: always() && needs.release.result == 'failure' && needs.notify-approval-needed.outputs.slack_ts != ''
         steps:
             - name: Check for rejection
               id: check-rejection
@@ -270,195 +479,11 @@ jobs:
                   message: '${{ steps.check-rejection.outputs.message }}'
                   emoji_reaction: 'no_entry_sign'
 
-    publish:
-        name: Publish packages
-        needs: [version-bump, notify-approval-needed]
-        runs-on: ubuntu-latest
-        if: always() && needs.version-bump.outputs.committed == 'true'
-        # TODO: Once publishing runs in the approved version-bump job, move the GPG and Sonatype
-        # secrets to Release (https://github.com/PostHog/posthog-android/settings/environments).
-        # Using Release on this sequential matrix could prompt for approval for each package.
-        permissions:
-            contents: write
-        strategy:
-            # If any package fails to publish, stop immediately — don't publish dependents against a broken/missing dependency
-            fail-fast: true
-            # Order matters: posthog (core) must be released before posthog-android and posthog-server,
-            # and posthog-server must be released before posthog-server-openfeature
-            # since they are transitive dependencies. We use max-parallel: 1 to enforce sequential execution.
-            max-parallel: 1
-            matrix:
-                package:
-                    - name: posthog
-                      tag_prefix: core
-                      make_dry_target: dryReleaseCore
-                      make_release_target: releaseCore
-                      changelog: posthog/CHANGELOG.md
-                    - name: posthog-android
-                      tag_prefix: android
-                      make_dry_target: dryReleaseAndroid
-                      make_release_target: releaseAndroid
-                      changelog: posthog-android/CHANGELOG.md
-                    - name: posthog-android-surveys-compose
-                      tag_prefix: surveysCompose
-                      make_dry_target: dryReleaseSurveysCompose
-                      make_release_target: releaseSurveysCompose
-                      changelog: posthog-android-surveys-compose/CHANGELOG.md
-                    - name: posthog-server
-                      tag_prefix: server
-                      make_dry_target: dryReleaseServer
-                      make_release_target: releaseServer
-                      changelog: posthog-server/CHANGELOG.md
-                    - name: posthog-server-openfeature
-                      tag_prefix: serverOpenFeature
-                      make_dry_target: dryReleaseServerOpenFeature
-                      make_release_target: releaseServerOpenFeature
-                      changelog: posthog-server-openfeature/CHANGELOG.md
-                    - name: posthog-maven-plugin
-                      tag_prefix: mavenPlugin
-                      make_dry_target: dryReleaseMavenPlugin
-                      make_release_target: releaseMavenPlugin
-                      changelog: posthog-maven-plugin/CHANGELOG.md
-                    - name: posthog-android-gradle-plugin
-                      tag_prefix: androidPlugin
-                      make_dry_target: dryReleaseAndroidPlugin
-                      make_release_target: releaseAndroidPlugin
-                      changelog: posthog-android-gradle-plugin/CHANGELOG.md
-
-        steps:
-            - name: Checkout repository
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              with:
-                  ref: main
-                  fetch-depth: 0
-                  persist-credentials: false
-
-            - name: Configure Git
-              run: |
-                  git config user.name "github-actions[bot]"
-                  git config user.email "github-actions[bot]@users.noreply.github.com"
-
-            - name: 'Set up Java 17'
-              uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-              with:
-                  java-version: '17'
-                  distribution: 'temurin'
-
-            - name: Setup environment
-              uses: ./.github/actions/setup
-              with:
-                  install: false
-
-            - name: Detect version change for ${{ matrix.package.name }}
-              id: detect-version
-              run: |
-                  # Get the current version from the package's package.json (source of truth for changesets)
-                  CURRENT_VERSION=$(node -p "require('./${{ matrix.package.name }}/package.json').version")
-                  if [ -z "$CURRENT_VERSION" ]; then
-                    echo "Could not determine current version for ${{ matrix.package.name }}"
-                    echo "has-new-version=false" >> "$GITHUB_OUTPUT"
-                    exit 0
-                  fi
-
-                  TAG="${{ matrix.package.tag_prefix }}-v${CURRENT_VERSION}"
-
-                  # Check if this tag already exists
-                  if git rev-parse "$TAG" >/dev/null 2>&1; then
-                    echo "Tag $TAG already exists - no new version to release"
-                    echo "has-new-version=false" >> "$GITHUB_OUTPUT"
-                  else
-                    echo "Tag $TAG does not exist - new version detected: $CURRENT_VERSION"
-                    echo "has-new-version=true" >> "$GITHUB_OUTPUT"
-                    echo "version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
-                    echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-                  fi
-
-            - name: Dry release ${{ matrix.package.name }}
-              if: steps.detect-version.outputs.has-new-version == 'true'
-              env:
-                  GRADLE_OPTS: -Dorg.gradle.daemon=false
-                  GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-                  GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-              run: make ${{ matrix.package.make_dry_target }}
-
-            - name: Release ${{ matrix.package.name }}
-              if: steps.detect-version.outputs.has-new-version == 'true'
-              env:
-                  GRADLE_OPTS: -Dorg.gradle.daemon=false
-                  SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
-                  SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
-                  GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-                  GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-              run: make ${{ matrix.package.make_release_target }}
-
-            - name: Tag and push ${{ matrix.package.name }}
-              if: steps.detect-version.outputs.has-new-version == 'true'
-              env:
-                  GH_TOKEN: ${{ github.token }}
-                  RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
-                  RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
-                  PACKAGE_NAME: ${{ matrix.package.name }}
-              run: |
-                  git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
-                  git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
-
-            - name: Create GitHub release for ${{ matrix.package.name }}
-              if: steps.detect-version.outputs.has-new-version == 'true'
-              env:
-                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-                  RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
-                  CHANGELOG_FILE: ${{ matrix.package.changelog }}
-              run: |
-                  # Read the latest changelog entry, skipping "## Next" and the version header line
-                  # e.g. given: ## Next\n\n# 3.32.1 - 2026-02-19\n\n- no user facing changes\n\n## 3.31.0 ...
-                  # it extracts: - no user facing changes
-                  LAST_CHANGELOG_ENTRY=$(awk -v defText="see CHANGELOG.md" '
-                    /^## Next/ { next }
-                    /^#+ [0-9]/ { if (found_version) exit; found_version=1; next }
-                    found_version && /^## / { exit }
-                    found_version { print }
-                    END { if (!found_version) print defText }
-                  ' "$CHANGELOG_FILE" | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac)
-                  gh api \
-                    --method POST \
-                    -H "Accept: application/vnd.github+json" \
-                    -H "X-GitHub-Api-Version: 2022-11-28" \
-                    /repos/${{ github.repository }}/releases \
-                    -f tag_name="$RELEASE_TAG" \
-                    -f target_commitish='main' \
-                    -f name="$RELEASE_TAG" \
-                    -f body="$LAST_CHANGELOG_ENTRY" \
-                    -F draft=false \
-                    -F prerelease=false \
-                    -F generate_release_notes=false
-
-            - name: Send failure event to PostHog
-              if: ${{ failure() }}
-              continue-on-error: true
-              uses: PostHog/posthog-github-action@e2b4660315e1cdf938f7917358f25e47f566535e # v2.0.0
-              with:
-                  posthog-token: '${{ secrets.POSTHOG_PROJECT_API_KEY }}'
-                  event: 'posthog-sdk-github-release-workflow-failure'
-                  properties: >-
-                      {
-                        "commitSha": "${{ github.sha }}",
-                        "jobStatus": "${{ job.status }}",
-                        "ref": "${{ github.ref }}",
-                        "repository": "${{ github.repository }}",
-                        "sdk": "posthog-android",
-                        "jobName": "publish",
-                        "packageName": "${{ matrix.package.name }}",
-                        "packageVersion": "${{ steps.detect-version.outputs.version || 'unknown' }}",
-                        "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
-                        "alertText": ":rotating_light: Failed to release ${{ matrix.package.name }}@${{ steps.detect-version.outputs.version }} :rotating_light:",
-                        "alertContext": "The package publish step failed."
-                      }
-
     notify-released:
         name: Notify Slack - Released
-        needs: [notify-approval-needed, publish]
+        needs: [notify-approval-needed, release]
         runs-on: ubuntu-latest
-        if: always() && needs.publish.result == 'success' && needs.notify-approval-needed.outputs.slack_ts != ''
+        if: always() && needs.release.result == 'success' && needs.notify-approval-needed.outputs.slack_ts != ''
         steps:
             - name: Checkout repository
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
