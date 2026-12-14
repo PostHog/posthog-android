@@ -68,7 +68,7 @@ internal class PostHogAndroidDateProvider(
 
     override fun currentTimeMillis(): Long {
         val clock = networkClock ?: return System.currentTimeMillis()
-        val elapsed = elapsedRealtimeMs()
+        var elapsed = elapsedRealtimeMs()
         val current = anchor
         val anchorStale = current == null || elapsed - current.elapsedMs >= refreshIntervalMs
         val lastAttempt = lastAttemptElapsedMs
@@ -90,6 +90,8 @@ internal class PostHogAndroidDateProvider(
             // Background callers may persist the time (e.g. the native crash clock offset), so they
             // take the first sample themselves, or wait for it, rather than get the device clock.
             takeQueuedSample(clock)
+            // the sample, or the wait for it, may have blocked: derive time from now, not from before
+            elapsed = elapsedRealtimeMs()
         }
         val latest = anchor
         return if (latest != null) latest.networkMs + (elapsed - latest.elapsedMs) else System.currentTimeMillis()

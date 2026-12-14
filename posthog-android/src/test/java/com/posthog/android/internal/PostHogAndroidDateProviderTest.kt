@@ -88,6 +88,42 @@ internal class PostHogAndroidDateProviderTest {
     }
 
     @Test
+    fun `background caller taking a slow queued first sample returns post-sample time`() {
+        var elapsed = 100L
+        var mainThread = true
+        val pending = mutableListOf<Runnable>()
+        val clock =
+            object : Clock() {
+                override fun millis(): Long {
+                    elapsed += 5_000L
+                    return 1_000_000L + elapsed
+                }
+
+                override fun instant(): Instant = Instant.ofEpochMilli(millis())
+
+                override fun getZone(): ZoneId = ZoneOffset.UTC
+
+                override fun withZone(zone: ZoneId?): Clock = this
+            }
+        val sut =
+            PostHogAndroidDateProvider(
+                networkClock = clock,
+                elapsedRealtimeMs = { elapsed },
+                refreshIntervalMs = 60_000L,
+                isMainThread = { mainThread },
+                refreshExecutor = { pending.add(it) },
+            )
+
+        sut.currentTimeMillis()
+        mainThread = false
+        val now = sut.currentTimeMillis()
+
+        // the sample advanced elapsed by 5s; the result reflects the moment it returned
+        assertEquals(1_005_100L, now)
+        assertEquals(1_000_000L + elapsed, now)
+    }
+
+    @Test
     fun `failing clock is throttled for background callers while the first main thread sample is queued`() {
         val clock = ThrowingClock()
         var mainThread = true
