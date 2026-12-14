@@ -5,10 +5,13 @@ import android.app.appfunctions.ExecuteAppFunctionRequest
 import android.app.appfunctions.ExecuteAppFunctionResponse
 import android.os.OutcomeReceiver
 import com.posthog.PostHog
+import com.posthog.PostHogConfig
 import com.posthog.PostHogInterface
 import com.posthog.android.createPostHogFake
+import com.posthog.internal.PostHogDateProvider
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
+import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.doThrow
 import org.mockito.kotlin.eq
@@ -108,6 +111,19 @@ internal class PostHogAppFunctionsTest {
             other,
         ).capture(eq("\$app_action_invoked"), anyOrNull(), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
         assertNull(fake.event)
+    }
+
+    @Test
+    fun `captureAppFunction times the call with the configured date provider`() {
+        val dateProvider = mock<PostHogDateProvider> { on { nanoTime() } doReturn 1_000_000_000L doReturn 1_250_000_000L }
+        val config = PostHogConfig("key").apply { this.dateProvider = dateProvider }
+        val other = mock<PostHogInterface> { on { getConfig<PostHogConfig>() } doReturn config }
+
+        PostHogAppFunctions.captureAppFunction("createNote", postHog = other) { }
+
+        val props = argumentCaptor<Map<String, Any>>()
+        verify(other).capture(any(), anyOrNull(), props.capture(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(250L, props.firstValue["\$app_action_duration_ms"])
     }
 
     @Test

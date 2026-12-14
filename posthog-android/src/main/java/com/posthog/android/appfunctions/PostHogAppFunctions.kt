@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.OutcomeReceiver
 import androidx.annotation.RequiresApi
 import com.posthog.PostHog
+import com.posthog.PostHogConfig
 import com.posthog.PostHogInterface
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -80,7 +81,7 @@ public object PostHogAppFunctions {
         parameters: Map<String, Any>? = null,
         postHog: PostHogInterface = PostHog,
     ): OutcomeReceiver<ExecuteAppFunctionResponse, AppFunctionException> {
-        val startNanos = System.nanoTime()
+        val startNanos = nanoTime(postHog)
         val properties =
             try {
                 requestProperties(request, callingPackage, parameters)
@@ -139,7 +140,7 @@ public object PostHogAppFunctions {
         postHog: PostHogInterface = PostHog,
         block: () -> T,
     ): T {
-        val startNanos = System.nanoTime()
+        val startNanos = nanoTime(postHog)
         var error: Throwable? = null
         try {
             return block()
@@ -166,6 +167,16 @@ public object PostHogAppFunctions {
         captureInvocation(properties, startNanos, error?.let { errorTypeName(it) }, postHog)
     }
 
+    // Called from the inlined captureAppFunction, so its signature is part of the public ABI.
+    @PublishedApi
+    @JvmSynthetic
+    internal fun nanoTime(postHog: PostHogInterface): Long =
+        try {
+            postHog.getConfig<PostHogConfig>()?.dateProvider?.nanoTime()
+        } catch (e: Throwable) {
+            null
+        } ?: System.nanoTime()
+
     internal fun captureInvocation(
         properties: Map<String, Any>,
         startNanos: Long,
@@ -183,7 +194,7 @@ public object PostHogAppFunctions {
                 }
             event["\$app_action_outcome"] = outcome
             event["\$app_action_is_error"] = outcome == "error"
-            event["\$app_action_duration_ms"] = (System.nanoTime() - startNanos) / 1_000_000
+            event["\$app_action_duration_ms"] = (nanoTime(postHog) - startNanos) / 1_000_000
             if (outcome == "error") event["\$app_action_error_type"] = errorType!!
             postHog.capture(EVENT, properties = event)
             postHog.flush()

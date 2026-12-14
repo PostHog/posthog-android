@@ -60,6 +60,7 @@ public final class com/posthog/android/appfunctions/PostHogAppFunctions {
 	public static synthetic fun captureAppFunction$default (Landroid/app/appfunctions/ExecuteAppFunctionRequest;Ljava/lang/String;Landroid/os/OutcomeReceiver;Ljava/util/Map;Lcom/posthog/PostHogInterface;ILjava/lang/Object;)Landroid/os/OutcomeReceiver;
 	public static synthetic fun captureAppFunction$default (Lcom/posthog/android/appfunctions/PostHogAppFunctions;Ljava/lang/String;Ljava/util/Map;Lcom/posthog/PostHogInterface;Lkotlin/jvm/functions/Function0;ILjava/lang/Object;)Ljava/lang/Object;
 	public final synthetic fun captureTracked (Ljava/lang/String;Ljava/util/Map;JLjava/lang/Throwable;Lcom/posthog/PostHogInterface;)V
+	public final synthetic fun nanoTime (Lcom/posthog/PostHogInterface;)J
 }
 
 public final class com/posthog/android/errortracking/PostHogNativeCrashIntegration : com/posthog/PostHogIntegration {
