@@ -10,7 +10,8 @@ import android.os.Build
 import android.os.CancellationSignal
 import android.os.OutcomeReceiver
 import androidx.annotation.RequiresApi
-import com.posthog.android.appfunctions.PostHogAppFunctions
+import com.posthog.PostHog
+import com.posthog.android.appfunctions.captureAppFunction
 
 /** Platform path: implements the framework service directly, so the calling package is visible. */
 @RequiresApi(Build.VERSION_CODES.BAKLAVA)
@@ -24,7 +25,7 @@ class EchoPlatformAppFunctionService : AppFunctionService() {
     ) {
         val message = request.parameters.getPropertyString("message")
         val tracked =
-            PostHogAppFunctions.captureAppFunction(
+            PostHog.captureAppFunction(
                 request,
                 callingPackage,
                 callback,
