@@ -51,7 +51,7 @@ jobs:
       - name: Generate references
         id: changes
         run: |
-          python3 -m pip install --quiet -r bin/docs_scripts/requirements.txt
+          python3 -m pip install --quiet --require-hashes -r bin/docs_scripts/requirements.txt
           python3 bin/docs_scripts/generate_markdown.py --sdk-specs .sdk-specs
           git add references
           git diff --cached --quiet || echo "changed=true" >> "$GITHUB_OUTPUT"
