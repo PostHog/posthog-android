@@ -1,5 +1,11 @@
 ## Next
 
+## 4.3.6
+
+### Patch Changes
+
+- c04a13f: Session replay keeps password fields masked when `maskAllTextInputs` is off, including number password fields (`numberPassword`, typical for PINs) and password fields that also carry flags such as `textNoSuggestions`. The check now reads the input class and variation from `inputType` instead of comparing `inputType - 1` against the password variations, which only matched text passwords without flags.
+
 ## 4.3.5
 
 ### Patch Changes
