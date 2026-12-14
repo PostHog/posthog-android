@@ -19,11 +19,30 @@ internal class PostHogSplitPreferences(
     // Serializes the move of a legacy value against writes, so a stale value can't overwrite a fresh one.
     private val lock = Any()
 
+    // The flag cache buffers writes made while the device is locked (Direct Boot) until it is next
+    // accessed. Replay them once storage is available, or a reset could leave the previous user's flags
+    // on disk when the process exits before the next flag read.
+    @Volatile
+    private var flagCacheHasPendingOps = false
+
+    private fun noteFlagCacheOp() {
+        if (!flagCache.isAvailable()) {
+            flagCacheHasPendingOps = true
+        }
+    }
+
+    private fun replayFlagCacheIfPending() {
+        if (flagCacheHasPendingOps && main.isAvailable() && flagCache.isAvailable()) {
+            flagCacheHasPendingOps = false
+        }
+    }
+
     override fun getValue(
         key: String,
         defaultValue: Any?,
     ): Any? {
         if (key !in FLAG_CACHE_KEYS) {
+            replayFlagCacheIfPending()
             return main.getValue(key, defaultValue)
         }
         synchronized(lock) {
@@ -41,12 +60,14 @@ internal class PostHogSplitPreferences(
         value: Any,
     ) {
         if (key !in FLAG_CACHE_KEYS) {
+            replayFlagCacheIfPending()
             main.setValue(key, value)
             return
         }
         synchronized(lock) {
             flagCache.setValue(key, value)
             main.remove(key)
+            noteFlagCacheOp()
         }
     }
 
@@ -54,25 +75,34 @@ internal class PostHogSplitPreferences(
         synchronized(lock) {
             main.clear(except)
             flagCache.clear(except)
+            noteFlagCacheOp()
         }
     }
 
     override fun remove(key: String) {
         if (key !in FLAG_CACHE_KEYS) {
+            replayFlagCacheIfPending()
             main.remove(key)
             return
         }
         synchronized(lock) {
             flagCache.remove(key)
             main.remove(key)
+            noteFlagCacheOp()
         }
     }
 
     // The flag cache only holds internal keys, which getAll() leaves out.
-    override fun getAll(): Map<String, Any> = main.getAll()
+    override fun getAll(): Map<String, Any> {
+        replayFlagCacheIfPending()
+        return main.getAll()
+    }
 
     // Both stores live in the same credential encrypted storage.
-    override fun isAvailable(): Boolean = main.isAvailable()
+    override fun isAvailable(): Boolean {
+        replayFlagCacheIfPending()
+        return main.isAvailable()
+    }
 
     private companion object {
         private val FLAG_CACHE_KEYS = setOf(FLAGS, FEATURE_FLAGS_PAYLOAD)

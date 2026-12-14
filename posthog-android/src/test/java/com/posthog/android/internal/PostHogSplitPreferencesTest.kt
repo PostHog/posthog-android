@@ -1,6 +1,7 @@
 package com.posthog.android.internal
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -128,5 +129,39 @@ internal class PostHogSplitPreferencesTest {
         assertEquals(flagDetails, sut.getValue(FLAGS))
         assertEquals(0, flagCacheReads)
         assertFalse(rawFile(mainFileName).contains(FLAGS))
+    }
+
+    @Test
+    fun `a reset while the device is locked clears the flag file once storage unlocks`() {
+        getSut().apply {
+            setValue(ANONYMOUS_ID, "user-a")
+            setValue(FLAGS, flagDetails)
+            setValue(FEATURE_FLAGS_PAYLOAD, mapOf("checkout" to "user-a-payload"))
+        }
+        var locked = true
+        val directBootContext =
+            object : ContextWrapper(context) {
+                override fun getSharedPreferences(
+                    name: String?,
+                    mode: Int,
+                ): SharedPreferences {
+                    if (locked) throw IllegalStateException("Direct Boot locked")
+                    return super.getSharedPreferences(name, mode)
+                }
+            }
+        val afterReboot =
+            PostHogSplitPreferences(
+                main = PostHogSharedPreferences(directBootContext, config),
+                flagCache = PostHogSharedPreferences(directBootContext, config, fileName = flagFileName),
+            )
+
+        afterReboot.clear(emptyList())
+        locked = false
+        afterReboot.setValue(ANONYMOUS_ID, "user-b")
+
+        val nextLaunch = getSut()
+        assertEquals("user-b", nextLaunch.getValue(ANONYMOUS_ID))
+        assertEquals(null, nextLaunch.getValue(FLAGS))
+        assertEquals(null, nextLaunch.getValue(FEATURE_FLAGS_PAYLOAD))
     }
 }
