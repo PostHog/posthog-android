@@ -7,6 +7,8 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.test.Test
@@ -83,6 +85,95 @@ internal class PostHogAndroidDateProviderTest {
 
         assertEquals(1_000_000L, sut.currentTimeMillis())
         assertEquals(1, clock.millisCalls.get())
+    }
+
+    @Test
+    fun `failing clock is throttled for background callers while the first main thread sample is queued`() {
+        val clock = ThrowingClock()
+        var mainThread = true
+        val pending = mutableListOf<Runnable>()
+        val sut =
+            PostHogAndroidDateProvider(
+                networkClock = clock,
+                elapsedRealtimeMs = { 100L },
+                isMainThread = { mainThread },
+                refreshExecutor = { pending.add(it) },
+            )
+
+        sut.currentTimeMillis()
+        mainThread = false
+        repeat(50) { sut.currentTimeMillis() }
+        pending.forEach { it.run() }
+
+        assertEquals(1, clock.millisCalls.get())
+    }
+
+    @Test
+    fun `queued main thread sample is skipped after a background caller takes it`() {
+        val clock = CountingClock(1_000_000L)
+        var mainThread = true
+        val pending = mutableListOf<Runnable>()
+        val sut =
+            PostHogAndroidDateProvider(
+                networkClock = clock,
+                elapsedRealtimeMs = { 100L },
+                isMainThread = { mainThread },
+                refreshExecutor = { pending.add(it) },
+            )
+
+        sut.currentTimeMillis()
+        mainThread = false
+        assertEquals(1_000_000L, sut.currentTimeMillis())
+        pending.forEach { it.run() }
+
+        assertEquals(1, clock.millisCalls.get())
+    }
+
+    @Test
+    fun `background callers refresh an existing anchor in the background`() {
+        val clock = CountingClock(1_000_000L)
+        var elapsed = 100L
+        val pending = mutableListOf<Runnable>()
+        val sut =
+            PostHogAndroidDateProvider(
+                networkClock = clock,
+                elapsedRealtimeMs = { elapsed },
+                isMainThread = { false },
+                refreshExecutor = { pending.add(it) },
+            )
+
+        sut.currentTimeMillis()
+        elapsed = 60_100L
+
+        assertEquals(1_060_000L, sut.currentTimeMillis())
+        assertEquals(1, clock.millisCalls.get())
+        assertEquals(1, pending.size)
+    }
+
+    @Test
+    fun `main thread sample runs on the network time thread by default`() {
+        val sampled = CountDownLatch(1)
+        var threadName: String? = null
+        val clock =
+            object : Clock() {
+                override fun millis(): Long {
+                    threadName = Thread.currentThread().name
+                    sampled.countDown()
+                    return 1_000_000L
+                }
+
+                override fun instant(): Instant = Instant.ofEpochMilli(millis())
+
+                override fun getZone(): ZoneId = ZoneOffset.UTC
+
+                override fun withZone(zone: ZoneId?): Clock = this
+            }
+        val sut = PostHogAndroidDateProvider(networkClock = clock, elapsedRealtimeMs = { 100L }, isMainThread = { true })
+
+        sut.currentTimeMillis()
+
+        assertTrue(sampled.await(5, TimeUnit.SECONDS))
+        assertTrue(threadName!!.startsWith("PostHogNetworkTimeThread"))
     }
 
     @Test
@@ -176,6 +267,7 @@ internal class PostHogAndroidDateProviderTest {
                 isMainThread = { false },
                 elapsedRealtimeMs = { elapsed },
                 refreshIntervalMs = 60_000L,
+                refreshExecutor = { it.run() },
             )
 
         sut.currentTimeMillis()
@@ -262,6 +354,7 @@ internal class PostHogAndroidDateProviderTest {
                 isMainThread = { false },
                 elapsedRealtimeMs = { elapsed },
                 refreshIntervalMs = 60_000L,
+                refreshExecutor = { it.run() },
             )
 
         assertEquals(1_000_000L, sut.currentTimeMillis())
