@@ -16,6 +16,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -449,20 +450,18 @@ internal class PostHogBootstrapTest {
     @Test
     fun `onFeatureFlags delivers bootstrapped flags before a reload an integration starts`() {
         val release = CountDownLatch(1)
-        val http = MockWebServer()
-        http.dispatcher =
-            object : Dispatcher() {
-                override fun dispatch(request: RecordedRequest): MockResponse {
-                    if (request.path!!.contains("/flags")) {
-                        release.await(10, TimeUnit.SECONDS)
-                        return MockResponse().setBody("""{"featureFlags":{"beta-ui":false}}""")
-                    }
-                    return MockResponse().setBody("""{"hasFeatureFlags":true}""")
-                }
-            }
-        http.start()
+        val http = heldFlagsServer(release)
+        val defaultProvider = PostHogConfig(PROJECT_TOKEN).remoteConfigProvider
+        lateinit var setupExecutor: ExecutorService
         val config =
-            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+            PostHogConfig(
+                PROJECT_TOKEN,
+                http.url("/").toString(),
+                remoteConfigProvider = { config, api, executor, properties, loaded, called ->
+                    setupExecutor = executor
+                    defaultProvider(config, api, executor, properties, loaded, called)
+                },
+            ).apply {
                 storagePrefix = tmpDir.newFolder().absolutePath
                 cachePreferences = PostHogMemoryPreferences()
                 bootstrap = PostHogBootstrapConfig(featureFlags = mapOf("beta-ui" to true))
@@ -479,22 +478,25 @@ internal class PostHogBootstrapTest {
 
         try {
             PostHog.setup(config)
+            try {
+                // The bootstrap listener runs on the same thread, before the held integration request.
+                assertEquals("/flags/", http.takeRequest(5, TimeUnit.SECONDS)?.requestUrl?.encodedPath)
+                val bootstrap = updates.poll()
+                assertEquals(mapOf<String, Any>("beta-ui" to true), bootstrap?.variants)
+                assertFalse(bootstrap!!.errorsLoading)
+            } finally {
+                release.countDown()
+                // Drain both the integration reload and setup's config load before closing the server.
+                setupExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            }
 
-            // the integration's /flags request is held, so this can only be the bootstrap delivery
-            val loaded = updates.poll(5, TimeUnit.SECONDS)
-            assertEquals(mapOf<String, Any>("beta-ui" to true), loaded?.variants)
-            assertFalse(loaded!!.errorsLoading)
-
-            // close() doesn't wait for the integration's reload or setup's /config and /flags.
-            // Let both finish before another test can reuse this server's port.
-            release.countDown()
-            repeat(2) {
-                val update = updates.poll(5, TimeUnit.SECONDS)
-                assertEquals(false, update?.errorsLoading)
+            assertTrue(updates.isNotEmpty())
+            updates.forEach { update ->
+                assertFalse(update.errorsLoading)
+                assertEquals(mapOf<String, Any>("beta-ui" to "test"), update.variants)
             }
         } finally {
             subscription.unsubscribe()
-            release.countDown()
             PostHog.close()
             http.shutdown()
         }
