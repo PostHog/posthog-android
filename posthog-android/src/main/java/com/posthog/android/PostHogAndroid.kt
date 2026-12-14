@@ -29,6 +29,7 @@ import com.posthog.android.internal.versionCodeCompat
 import com.posthog.android.replay.PostHogReplayIntegration
 import com.posthog.android.replay.internal.PostHogLogCatIntegration
 import com.posthog.android.surveys.PostHogSurveysIntegration
+import com.posthog.internal.PostHogDateProvider
 import com.posthog.internal.PostHogDeviceDateProvider
 import com.posthog.internal.PostHogNoOpLogger
 import com.posthog.internal.PostHogSessionManager
@@ -46,6 +47,11 @@ import java.util.concurrent.Executor
 public class PostHogAndroid private constructor() {
     public companion object {
         private val lock = Any()
+
+        // One per process, like the session and UUID clocks it is installed into: a later setup() or
+        // with() reuses the sampled network time instead of starting over on the device clock.
+        @Volatile
+        private var androidDateProvider: PostHogDateProvider? = null
 
         /**
          * Retained so a host can hand the SDK a launch intent after setup; see
@@ -207,7 +213,14 @@ public class PostHogAndroid private constructor() {
             // Defaults to PostHogDeviceDateProvider when api < 33
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 if (config.dateProvider is PostHogDeviceDateProvider) {
-                    val dateProvider = PostHogAndroidDateProvider()
+                    val dateProvider =
+                        androidDateProvider ?: synchronized(lock) {
+                            androidDateProvider ?: PostHogAndroidDateProvider().also {
+                                // Starts the first network-time sample now, so it usually lands before setup() starts the session.
+                                it.currentTimeMillis()
+                                androidDateProvider = it
+                            }
+                        }
                     config.dateProvider = dateProvider
                     TimeBasedEpochGenerator.setDateProvider(dateProvider)
                     PostHogSessionManager.setDateProvider(dateProvider)

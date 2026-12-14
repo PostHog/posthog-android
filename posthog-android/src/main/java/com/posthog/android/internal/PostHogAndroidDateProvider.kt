@@ -1,11 +1,17 @@
 package com.posthog.android.internal
 
 import android.os.Build
+import android.os.Looper
 import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import com.posthog.internal.PostHogDateProvider
+import com.posthog.internal.PostHogThreadFactory
 import java.time.Clock
 import java.util.Date
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Provides the current time, corrected to network time when available.
@@ -20,6 +26,9 @@ import java.util.Date
  * Once a sample has succeeded, later sampling failures extend the existing anchor rather than
  * falling back to the system wall clock: the platform's network clock derives time the same way,
  * and the anchor stays immune to user changes of the device clock.
+ *
+ * The main thread never makes the IPC: when a sample is due there, it is taken on [refreshExecutor]
+ * and the call returns the current anchor, or the system wall clock until the first sample lands.
  */
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 internal class PostHogAndroidDateProvider(
@@ -27,6 +36,8 @@ internal class PostHogAndroidDateProvider(
         runCatching { SystemClock.currentNetworkTimeClock() }.getOrNull(),
     private val elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime,
     private val refreshIntervalMs: Long = REFRESH_INTERVAL_MS,
+    private val isMainThread: () -> Boolean = { Looper.myLooper() == Looper.getMainLooper() },
+    private val refreshExecutor: Executor = defaultRefreshExecutor(),
 ) : PostHogDateProvider {
     // A network-time sample and the elapsedRealtime at which it was taken, published together as a
     // single immutable value so readers never observe a mixed (torn) anchor.
@@ -58,16 +69,25 @@ internal class PostHogAndroidDateProvider(
         val mayAttempt = lastAttempt == null || elapsed - lastAttempt >= refreshIntervalMs
         if (anchorStale && mayAttempt) {
             lastAttemptElapsedMs = elapsed
-            val networkNow = runCatching { clock.millis() }.getOrNull()
-            if (networkNow != null) {
-                // re-read the monotonic clock: the sample corresponds to the moment millis()
-                // returned, and the IPC itself may have blocked long enough to skew the anchor
-                anchor = Anchor(networkNow, elapsedRealtimeMs())
-                return networkNow
+            if (isMainThread()) {
+                // a rejected or failed submit is retried after refreshIntervalMs, like a failed sample
+                runCatching { refreshExecutor.execute { sampleNetworkTime(clock) } }
+            } else {
+                sampleNetworkTime(clock)?.let { return it }
             }
         }
         val latest = anchor
         return if (latest != null) latest.networkMs + (elapsed - latest.elapsedMs) else System.currentTimeMillis()
+    }
+
+    private fun sampleNetworkTime(clock: Clock): Long? {
+        val networkNow = runCatching { clock.millis() }.getOrNull()
+        if (networkNow != null) {
+            // re-read the monotonic clock: the sample corresponds to the moment millis()
+            // returned, and the IPC itself may have blocked long enough to skew the anchor
+            anchor = Anchor(networkNow, elapsedRealtimeMs())
+        }
+        return networkNow
     }
 
     override fun nanoTime(): Long {
@@ -76,5 +96,9 @@ internal class PostHogAndroidDateProvider(
 
     private companion object {
         private const val REFRESH_INTERVAL_MS = 60_000L
+
+        // At most one thread, which exits when idle: a sample is due at most once per refreshIntervalMs.
+        private fun defaultRefreshExecutor(): Executor =
+            ThreadPoolExecutor(0, 1, 10, TimeUnit.SECONDS, LinkedBlockingQueue(), PostHogThreadFactory("PostHogNetworkTimeThread"))
     }
 }

@@ -2685,7 +2685,9 @@ public class PostHogReplayIntegration(
 
     private val isComposeAvailable by lazy(LazyThreadSafetyMode.PUBLICATION) {
         try {
-            Class.forName(ANDROID_COMPOSE_VIEW_CLASS_NAME)
+            // initialize = false: only check the class exists. Initializing AndroidComposeView runs its
+            // static initializers on the main thread during the first draw.
+            Class.forName(ANDROID_COMPOSE_VIEW_CLASS_NAME, false, PostHogReplayIntegration::class.java.classLoader)
             true
         } catch (e: Throwable) {
             config.logger.log("Compose not available: $e.")
