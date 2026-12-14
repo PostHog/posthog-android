@@ -375,6 +375,7 @@ jobs:
             - name: Dry release ${{ matrix.package.name }}
               if: steps.detect-version.outputs.has-new-version == 'true'
               env:
+                  GRADLE_OPTS: -Dorg.gradle.daemon=false
                   GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
                   GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
               run: make ${{ matrix.package.make_dry_target }}
@@ -382,6 +383,7 @@ jobs:
             - name: Release ${{ matrix.package.name }}
               if: steps.detect-version.outputs.has-new-version == 'true'
               env:
+                  GRADLE_OPTS: -Dorg.gradle.daemon=false
                   SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
                   SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
                   GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
