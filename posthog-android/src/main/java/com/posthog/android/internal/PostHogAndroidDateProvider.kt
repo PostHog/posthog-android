@@ -52,6 +52,9 @@ internal class PostHogAndroidDateProvider(
     @Volatile
     private var lastAttemptElapsedMs: Long? = null
 
+    @Volatile
+    private var sampleQueued = false
+
     override fun currentDate(): Date {
         return Date(currentTimeMillis())
     }
@@ -67,14 +70,28 @@ internal class PostHogAndroidDateProvider(
         val anchorStale = current == null || elapsed - current.elapsedMs >= refreshIntervalMs
         val lastAttempt = lastAttemptElapsedMs
         val mayAttempt = lastAttempt == null || elapsed - lastAttempt >= refreshIntervalMs
+        val onMainThread = isMainThread()
         if (anchorStale && mayAttempt) {
             lastAttemptElapsedMs = elapsed
-            if (isMainThread()) {
+            if (onMainThread) {
+                sampleQueued = true
                 // a rejected or failed submit is retried after refreshIntervalMs, like a failed sample
-                runCatching { refreshExecutor.execute { sampleNetworkTime(clock) } }
+                runCatching {
+                    refreshExecutor.execute {
+                        try {
+                            sampleNetworkTime(clock)
+                        } finally {
+                            sampleQueued = false
+                        }
+                    }
+                }.onFailure { sampleQueued = false }
             } else {
                 sampleNetworkTime(clock)?.let { return it }
             }
+        } else if (!onMainThread && current == null && sampleQueued) {
+            // Background callers may persist the time (e.g. the native crash clock offset), so they
+            // take the first sample themselves rather than get the device clock while it is queued.
+            sampleNetworkTime(clock)?.let { return it }
         }
         val latest = anchor
         return if (latest != null) latest.networkMs + (elapsed - latest.elapsedMs) else System.currentTimeMillis()

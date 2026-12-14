@@ -66,6 +66,26 @@ internal class PostHogAndroidDateProviderTest {
     }
 
     @Test
+    fun `background thread samples the network clock while the first main thread sample is queued`() {
+        val clock = CountingClock(1_000_000L)
+        var mainThread = true
+        val pending = mutableListOf<Runnable>()
+        val sut =
+            PostHogAndroidDateProvider(
+                networkClock = clock,
+                elapsedRealtimeMs = { 100L },
+                isMainThread = { mainThread },
+                refreshExecutor = { pending.add(it) },
+            )
+
+        sut.currentTimeMillis()
+        mainThread = false
+
+        assertEquals(1_000_000L, sut.currentTimeMillis())
+        assertEquals(1, clock.millisCalls.get())
+    }
+
+    @Test
     fun `adds seconds to the current date`() {
         val clock = CountingClock(1_000_000L)
         val sut = PostHogAndroidDateProvider(networkClock = clock, isMainThread = { false }, elapsedRealtimeMs = { 100L })
