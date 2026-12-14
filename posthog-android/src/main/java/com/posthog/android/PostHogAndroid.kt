@@ -64,6 +64,7 @@ public class PostHogAndroid private constructor() {
         @PostHogVisibleForTesting
         internal fun resetAndroidConfig() {
             androidConfig = null
+            androidDateProvider = null
         }
 
         /**

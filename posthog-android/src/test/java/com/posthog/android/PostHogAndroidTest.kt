@@ -9,6 +9,7 @@ import com.posthog.PostHog
 import com.posthog.android.errortracking.PostHogNativeCrashIntegration
 import com.posthog.android.internal.PostHogActivityLifecycleCallbackIntegration
 import com.posthog.android.internal.PostHogAndroidContext
+import com.posthog.android.internal.PostHogAndroidDateProvider
 import com.posthog.android.internal.PostHogAndroidLogger
 import com.posthog.android.internal.PostHogAndroidNetworkStatus
 import com.posthog.android.internal.PostHogAndroidNetworkStatusIntegration
@@ -108,6 +109,26 @@ internal class PostHogAndroidTest {
 
         assertEquals("probe", activePrefs.getValue(PUSH_OPENED_MESSAGE_IDS))
         assertNull(rejectedPrefs.getValue(PUSH_OPENED_MESSAGE_IDS))
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `setup and with share one network-time date provider`() {
+        mockContextAppStart(context, tmpDir)
+        val first = PostHogAndroidConfig(PROJECT_TOKEN).apply { cachePreferences = PostHogMemoryPreferences() }
+        PostHogAndroid.setup(context, first)
+        PostHog.close()
+        val second = PostHogAndroidConfig(PROJECT_TOKEN).apply { cachePreferences = PostHogMemoryPreferences() }
+        PostHogAndroid.setup(context, second)
+        val other = PostHogAndroidConfig(API_KEY_2).apply { cachePreferences = PostHogMemoryPreferences() }
+        val secondary = PostHogAndroid.with(context, other)
+        try {
+            assertTrue(first.dateProvider is PostHogAndroidDateProvider)
+            assertSame(first.dateProvider, second.dateProvider)
+            assertSame(first.dateProvider, other.dateProvider)
+        } finally {
+            secondary.close()
+        }
     }
 
     @Test
