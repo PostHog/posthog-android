@@ -9123,4 +9123,31 @@ internal class PostHogTest {
         assertEquals(1, http.requestCount)
         assertNull(sut.getFeatureFlag("other-flag", null))
     }
+
+    @Test
+    fun `a reset during the flags cache write leaves no flags on disk`() {
+        val http = heldFlagsServer(AtomicBoolean(false), CountDownLatch(1), CountDownLatch(1))
+        val inner = PostHogMemoryPreferences()
+        val resetDone = AtomicBoolean(false)
+        var sut: PostHogInterface? = null
+        val prefs =
+            object : PostHogPreferences by inner {
+                override fun setValue(
+                    key: String,
+                    value: Any,
+                ) {
+                    if (key == FEATURE_FLAGS && resetDone.compareAndSet(false, true)) {
+                        thread { sut!!.reset() }.join()
+                    }
+                    inner.setValue(key, value)
+                }
+            }
+        sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, reloadFeatureFlags = false, cachePreferences = prefs)
+
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.awaitExecution()
+
+        assertTrue(resetDone.get())
+        assertNull(inner.getValue(FEATURE_FLAGS))
+    }
 }

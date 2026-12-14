@@ -1179,6 +1179,19 @@ public class PostHogRemoteConfig(
                     } else {
                         preferences.remove(MINIMAL_FLAG_CALLED_EVENTS)
                     }
+
+                    // The writes run outside featureFlagsLock, so a reset() during them may already have
+                    // cleared the cache; undo them rather than leave the previous identity's flags on disk.
+                    synchronized(featureFlagsLock) {
+                        if (requestGeneration != featureFlagsGeneration) {
+                            removeCachedFlags(preferences)
+                            stale = true
+                        }
+                    }
+                }
+                if (stale) {
+                    config.logger.log("Dropping a feature flags response requested before reset.")
+                    return@let
                 }
                 errorsLoading = false
 
@@ -1861,15 +1874,17 @@ public class PostHogRemoteConfig(
         this.errorsWhileComputingFlags = false
         this.minimalFlagCalledEvents = false
 
-        config.cachePreferences?.let { preferences ->
-            preferences.remove(FLAGS)
-            preferences.remove(FEATURE_FLAGS)
-            preferences.remove(FEATURE_FLAGS_PAYLOAD)
-            preferences.remove(FEATURE_FLAG_REQUEST_ID)
-            preferences.remove(FEATURE_FLAG_EVALUATED_AT)
-            preferences.remove(ERRORS_WHILE_COMPUTING_FLAGS)
-            preferences.remove(MINIMAL_FLAG_CALLED_EVENTS)
-        }
+        config.cachePreferences?.let { removeCachedFlags(it) }
+    }
+
+    private fun removeCachedFlags(preferences: PostHogPreferences) {
+        preferences.remove(FLAGS)
+        preferences.remove(FEATURE_FLAGS)
+        preferences.remove(FEATURE_FLAGS_PAYLOAD)
+        preferences.remove(FEATURE_FLAG_REQUEST_ID)
+        preferences.remove(FEATURE_FLAG_EVALUATED_AT)
+        preferences.remove(ERRORS_WHILE_COMPUTING_FLAGS)
+        preferences.remove(MINIMAL_FLAG_CALLED_EVENTS)
     }
 
     // Drops host-provided bootstrap entries Gson can't serialize (NaN/Infinity, non-JSON objects),
