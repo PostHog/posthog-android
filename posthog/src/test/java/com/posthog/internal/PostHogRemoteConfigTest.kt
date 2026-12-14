@@ -4742,4 +4742,49 @@ internal class PostHogRemoteConfigTest {
         assertTrue(sut.isSessionReplayFlagActive())
         assertTrue(calls.isEmpty())
     }
+
+    private fun loadFlagsAcrossClear(heldResponse: MockResponse): Int {
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        responseGates.add(release)
+        val http =
+            servers.create().apply {
+                dispatcher =
+                    object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse {
+                            arrived.countDown()
+                            release.await(5, TimeUnit.SECONDS)
+                            return heldResponse
+                        }
+                    }
+                start()
+            }
+        val notifyCount = AtomicInteger(0)
+        val sut = getSut(host = http.url("/").toString(), onRemoteConfigLoaded = { notifyCount.incrementAndGet() })
+        val loaded = CountDownLatch(1)
+
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { loaded.countDown() },
+        )
+        assertTrue(arrived.await(5, TimeUnit.SECONDS))
+        sut.clear()
+        release.countDown()
+        assertTrue(loaded.await(5, TimeUnit.SECONDS))
+
+        assertFalse(sut.hasRemoteConfigFetched())
+        return notifyCount.get()
+    }
+
+    @Test
+    fun `an empty flags response requested before clear does not resolve the remote config`() {
+        assertEquals(0, loadFlagsAcrossClear(MockResponse().setBody("")))
+    }
+
+    @Test
+    fun `a failed flags request made before clear does not resolve the remote config`() {
+        assertEquals(0, loadFlagsAcrossClear(MockResponse().setResponseCode(400)))
+    }
 }
