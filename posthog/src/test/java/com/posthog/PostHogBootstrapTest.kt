@@ -353,7 +353,7 @@ internal class PostHogBootstrapTest {
 
         sut.reloadFeatureFlags()
         remoteConfigExecutor.shutdownAndAwaitTermination()
-        http.takeRequest() // drop the /flags request
+        assertEquals("/flags/", http.takeRequest(5, TimeUnit.SECONDS)?.requestUrl?.encodedPath)
 
         val value = sut.getFeatureFlag("4535-funnel-bar-viz", sendFeatureFlagEvent = true)
         assertEquals(true, value) // loaded value wins over the bootstrapped one
@@ -484,6 +484,14 @@ internal class PostHogBootstrapTest {
             val loaded = updates.poll(5, TimeUnit.SECONDS)
             assertEquals(mapOf<String, Any>("beta-ui" to true), loaded?.variants)
             assertFalse(loaded!!.errorsLoading)
+
+            // close() doesn't wait for the integration's reload or setup's /config and /flags.
+            // Let both finish before another test can reuse this server's port.
+            release.countDown()
+            repeat(2) {
+                val update = updates.poll(5, TimeUnit.SECONDS)
+                assertEquals(false, update?.errorsLoading)
+            }
         } finally {
             subscription.unsubscribe()
             release.countDown()
