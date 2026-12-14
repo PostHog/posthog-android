@@ -31,10 +31,7 @@ internal class PostHogSplitPreferences(
             // value in the main store, so it is the newer one.
             val legacy = main.getValue(key) ?: return flagCache.getValue(key) ?: defaultValue
             flagCache.setValue(key, legacy)
-            // Keep the legacy copy if the flag cache couldn't store it.
-            if (flagCache.getValue(key) != null) {
-                main.remove(key)
-            }
+            main.remove(key)
             return legacy
         }
     }

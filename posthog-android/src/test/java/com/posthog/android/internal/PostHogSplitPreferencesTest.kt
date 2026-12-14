@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.posthog.android.PostHogAndroidConfig
+import com.posthog.internal.PostHogPreferences
 import com.posthog.internal.PostHogPreferences.Companion.ANONYMOUS_ID
 import com.posthog.internal.PostHogPreferences.Companion.FEATURE_FLAGS_PAYLOAD
 import com.posthog.internal.PostHogPreferences.Companion.FLAGS
@@ -104,5 +105,28 @@ internal class PostHogSplitPreferencesTest {
         assertFalse(rawFile(flagFileName).contains(FLAGS))
         assertFalse(rawFile(flagFileName).contains(FEATURE_FLAGS_PAYLOAD))
         assertEquals(null, getSut().getValue(FLAGS))
+    }
+
+    @Test
+    fun `migrating a legacy value does not read it back from the flag file`() {
+        var flagCacheReads = 0
+        val realFlagCache = PostHogSharedPreferences(context, config, fileName = flagFileName)
+        val countingFlagCache =
+            object : PostHogPreferences by realFlagCache {
+                override fun getValue(
+                    key: String,
+                    defaultValue: Any?,
+                ): Any? {
+                    flagCacheReads++
+                    return realFlagCache.getValue(key, defaultValue)
+                }
+            }
+        mainStore().setValue(FLAGS, flagDetails)
+
+        val sut = PostHogSplitPreferences(main = mainStore(), flagCache = countingFlagCache)
+
+        assertEquals(flagDetails, sut.getValue(FLAGS))
+        assertEquals(0, flagCacheReads)
+        assertFalse(rawFile(mainFileName).contains(FLAGS))
     }
 }
