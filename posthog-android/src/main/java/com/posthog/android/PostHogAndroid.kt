@@ -213,14 +213,19 @@ public class PostHogAndroid private constructor() {
             // Defaults to PostHogDeviceDateProvider when api < 33
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 if (config.dateProvider is PostHogDeviceDateProvider) {
+                    var created = false
                     val dateProvider =
                         androidDateProvider ?: synchronized(lock) {
                             androidDateProvider ?: PostHogAndroidDateProvider().also {
-                                // Starts the first network-time sample now, so it usually lands before setup() starts the session.
-                                it.currentTimeMillis()
                                 androidDateProvider = it
+                                created = true
                             }
                         }
+                    if (created) {
+                        // Starts the first network-time sample now, so it usually lands before setup() starts
+                        // the session. Outside the lock: off the main thread this is a Binder IPC.
+                        dateProvider.currentTimeMillis()
+                    }
                     config.dateProvider = dateProvider
                     TimeBasedEpochGenerator.setDateProvider(dateProvider)
                     PostHogSessionManager.setDateProvider(dateProvider)
