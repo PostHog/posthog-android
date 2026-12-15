@@ -10,18 +10,28 @@ import android.net.NetworkCapabilities.TRANSPORT_BLUETOOTH
 import android.net.NetworkCapabilities.TRANSPORT_CELLULAR
 import android.net.NetworkCapabilities.TRANSPORT_WIFI
 import android.os.Build
+import androidx.annotation.RequiresApi
 import com.posthog.internal.PostHogNetworkStatus
+import com.posthog.internal.PostHogThreadFactory
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Checks if there's an active network enabled and observes network availability changes.
  *
  * Network state is maintained from [ConnectivityManager.NetworkCallback] so event capture only
  * reads an in-memory snapshot. API 23 and callback registration failures refresh that snapshot
- * when [isConnected] runs on an SDK worker.
+ * when [isConnected] runs on an SDK worker, as does the time until the callback is registered.
  *
  * @property context the App Context
+ * @property registrationExecutor registers the callback, off the thread that calls [start]
  */
-internal class PostHogAndroidNetworkStatus(private val context: Context) : PostHogNetworkStatus {
+internal class PostHogAndroidNetworkStatus(
+    private val context: Context,
+    private val registrationExecutor: Executor = defaultRegistrationExecutor(),
+) : PostHogNetworkStatus {
     private data class Snapshot(
         val network: Network?,
         val connected: Boolean,
@@ -78,28 +88,68 @@ internal class PostHogAndroidNetworkStatus(private val context: Context) : PostH
         }
 
         val manager = context.connectivityManager() ?: return
-        synchronized(lock) {
-            if (started) {
-                return
-            }
-            started = true
-            generation++
-            connectivityManager = manager
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                val callback = createNetworkCallback()
-                try {
-                    manager.registerDefaultNetworkCallback(callback)
-                    networkCallback = callback
-                    usesSynchronousFallback = false
-                } catch (ignored: Throwable) {
-                    // SecurityException, callback limit, or another platform error. Connectivity
-                    // will be refreshed by isConnected() on an SDK worker instead.
-                    usesSynchronousFallback = true
+        val callback =
+            synchronized(lock) {
+                if (started) {
+                    return
                 }
-            } else {
-                // API 23 cannot observe the default network.
-                usesSynchronousFallback = true
+                started = true
+                generation++
+                connectivityManager = manager
+
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+                    // API 23 cannot observe the default network.
+                    return
+                }
+                createNetworkCallback().also { networkCallback = it }
+            }
+
+        try {
+            registrationExecutor.execute { registerCallback(manager, callback) }
+        } catch (ignored: Throwable) {
+            synchronized(lock) {
+                if (networkCallback === callback) {
+                    networkCallback = null
+                }
+            }
+        }
+    }
+
+    // Without a Handler, registering waits for the system's ConnectivityThread to start, which can
+    // take seconds while the app launches, so this never runs on the main thread.
+    @RequiresApi(Build.VERSION_CODES.N)
+    private fun registerCallback(
+        manager: ConnectivityManager,
+        callback: ConnectivityManager.NetworkCallback,
+    ) {
+        val registered =
+            try {
+                manager.registerDefaultNetworkCallback(callback)
+                true
+            } catch (ignored: Throwable) {
+                // SecurityException, callback limit, or another platform error. Connectivity
+                // will be refreshed by isConnected() on an SDK worker instead.
+                false
+            }
+
+        val unregisteredMeanwhile =
+            synchronized(lock) {
+                if (networkCallback !== callback) {
+                    registered
+                } else {
+                    if (registered) {
+                        usesSynchronousFallback = false
+                    } else {
+                        networkCallback = null
+                    }
+                    false
+                }
+            }
+
+        if (unregisteredMeanwhile) {
+            try {
+                manager.unregisterNetworkCallback(callback)
+            } catch (ignored: Throwable) {
             }
         }
     }
@@ -108,6 +158,8 @@ internal class PostHogAndroidNetworkStatus(private val context: Context) : PostH
         return networkProperties
     }
 
+    // A delivered callback means registration succeeded, so a synchronous snapshot read before it
+    // must not overwrite it.
     private fun createNetworkCallback(): ConnectivityManager.NetworkCallback {
         return object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -116,6 +168,7 @@ internal class PostHogAndroidNetworkStatus(private val context: Context) : PostH
                         if (networkCallback !== this) {
                             return
                         }
+                        usesSynchronousFallback = false
                         if (activeNetwork != network) {
                             activeNetwork = network
                             networkProperties = emptyMap()
@@ -134,6 +187,7 @@ internal class PostHogAndroidNetworkStatus(private val context: Context) : PostH
                     if (networkCallback !== this) {
                         return
                     }
+                    usesSynchronousFallback = false
                     if (network == activeNetwork) {
                         connected = true
                         networkProperties = capabilities.toNetworkProperties()
@@ -146,6 +200,7 @@ internal class PostHogAndroidNetworkStatus(private val context: Context) : PostH
                     if (networkCallback !== this) {
                         return
                     }
+                    usesSynchronousFallback = false
                     if (network == activeNetwork) {
                         activeNetwork = null
                         connected = false
@@ -215,5 +270,10 @@ internal class PostHogAndroidNetworkStatus(private val context: Context) : PostH
         } catch (ignored: Throwable) {
             // IllegalArgumentException if the callback was not registered.
         }
+    }
+
+    private companion object {
+        fun defaultRegistrationExecutor(): Executor =
+            ThreadPoolExecutor(0, 1, 10, TimeUnit.SECONDS, LinkedBlockingQueue(), PostHogThreadFactory("PostHogNetworkStatusThread"))
     }
 }

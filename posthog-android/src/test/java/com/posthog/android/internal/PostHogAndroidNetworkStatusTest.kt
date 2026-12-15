@@ -10,6 +10,7 @@ import com.posthog.android.mockPermission
 import org.junit.runner.RunWith
 import org.mockito.kotlin.any
 import org.mockito.kotlin.argumentCaptor
+import org.mockito.kotlin.inOrder
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.times
@@ -17,6 +18,9 @@ import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyNoInteractions
 import org.mockito.kotlin.whenever
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -26,8 +30,8 @@ import kotlin.test.assertTrue
 internal class PostHogAndroidNetworkStatusTest {
     private val context = mock<Context>()
 
-    private fun getSut(): PostHogAndroidNetworkStatus {
-        return PostHogAndroidNetworkStatus(context)
+    private fun getSut(registrationExecutor: Executor = Executor { it.run() }): PostHogAndroidNetworkStatus {
+        return PostHogAndroidNetworkStatus(context, registrationExecutor)
     }
 
     private fun mockCapabilities(
@@ -256,5 +260,117 @@ internal class PostHogAndroidNetworkStatusTest {
 
         verify(connectivityManager).unregisterNetworkCallback(callbackCaptor.firstValue)
         assertTrue(sut.getNetworkProperties().isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `registers the callback on the registration executor, not the caller`() {
+        val pending = mutableListOf<Runnable>()
+        val sut = getSut { pending.add(it) }
+        val connectivityManager = mockPermission(context)
+
+        sut.register {}
+
+        verify(connectivityManager, never()).registerDefaultNetworkCallback(any())
+        assertFalse(sut.isConnected())
+        verify(connectivityManager).activeNetwork
+
+        pending.single().run()
+
+        verify(connectivityManager).registerDefaultNetworkCallback(any())
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `unregister before the pending registration runs leaves no callback registered`() {
+        val pending = mutableListOf<Runnable>()
+        val sut = getSut { pending.add(it) }
+        val connectivityManager = mockPermission(context)
+        val callbackCaptor = argumentCaptor<ConnectivityManager.NetworkCallback>()
+        var availableCalls = 0
+        sut.register { availableCalls++ }
+
+        sut.unregister()
+        pending.single().run()
+
+        inOrder(connectivityManager) {
+            verify(connectivityManager).registerDefaultNetworkCallback(callbackCaptor.capture())
+            verify(connectivityManager).unregisterNetworkCallback(callbackCaptor.firstValue)
+        }
+        callbackCaptor.firstValue.onAvailable(mock())
+        assertEquals(0, availableCalls)
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `restart while the first registration is pending keeps only the new callback`() {
+        val pending = mutableListOf<Runnable>()
+        val sut = getSut { pending.add(it) }
+        val connectivityManager = mockPermission(context)
+        val callbackCaptor = argumentCaptor<ConnectivityManager.NetworkCallback>()
+        var availableCalls = 0
+        sut.register {}
+        sut.unregister()
+        sut.register { availableCalls++ }
+
+        pending.toList().forEach { it.run() }
+
+        verify(connectivityManager, times(2)).registerDefaultNetworkCallback(callbackCaptor.capture())
+        verify(connectivityManager, never()).unregisterNetworkCallback(callbackCaptor.secondValue)
+        callbackCaptor.firstValue.onAvailable(mock())
+        assertEquals(0, availableCalls)
+        callbackCaptor.secondValue.onAvailable(mock())
+        assertEquals(1, availableCalls)
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `onAvailable delivered during registration reaches listeners`() {
+        val sut = getSut()
+        val connectivityManager = mockPermission(context)
+        var availableCalls = 0
+        whenever(connectivityManager.registerDefaultNetworkCallback(any())).then {
+            it.getArgument<ConnectivityManager.NetworkCallback>(0).onAvailable(mock())
+        }
+
+        sut.register { availableCalls++ }
+
+        assertEquals(1, availableCalls)
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `snapshot read before the first callback does not overwrite it`() {
+        val sut = getSut()
+        val connectivityManager = mockPermission(context)
+        whenever(connectivityManager.registerDefaultNetworkCallback(any())).then {
+            val callback = it.getArgument<ConnectivityManager.NetworkCallback>(0)
+            whenever(connectivityManager.activeNetwork).then {
+                callback.onAvailable(mock())
+                null
+            }
+            sut.isConnected()
+        }
+
+        sut.register {}
+
+        assertTrue(sut.isConnected())
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `default executor registers on PostHogNetworkStatusThread`() {
+        val connectivityManager = mockPermission(context)
+        val registered = CountDownLatch(1)
+        var threadName: String? = null
+        whenever(connectivityManager.registerDefaultNetworkCallback(any())).then {
+            threadName = Thread.currentThread().name
+            registered.countDown()
+        }
+
+        PostHogAndroidNetworkStatus(context).register {}
+
+        assertTrue(registered.await(5, TimeUnit.SECONDS))
+        assertEquals("PostHogNetworkStatusThread", threadName)
     }
 }
