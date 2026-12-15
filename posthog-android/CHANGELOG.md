@@ -1,5 +1,11 @@
 ## Next
 
+## 4.3.8
+
+### Patch Changes
+
+- df398aa: Fix slow `setup()` and ANRs on Android when many feature flag payloads are cached, unless setup reads a flag for session replay (a linked flag or v2 trigger groups) or a cached survey
+
 ## 4.3.7
 
 ### Patch Changes
