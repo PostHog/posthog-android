@@ -8,4 +8,4 @@
 'posthog-android-gradle-plugin': patch
 ---
 
-no user facing changes
+testing release
