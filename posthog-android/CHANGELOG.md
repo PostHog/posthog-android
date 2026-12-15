@@ -1,5 +1,11 @@
 ## Next
 
+## 4.3.10
+
+### Patch Changes
+
+- b6763d6: Fix an ANR on Android where `setup()` waited on the main thread while registering for network changes
+
 ## 4.3.9
 
 ### Patch Changes
