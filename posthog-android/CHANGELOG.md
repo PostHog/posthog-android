@@ -1,5 +1,12 @@
 ## Next
 
+## 4.3.7
+
+### Patch Changes
+
+- e5fa4de: Fix ANRs on Android 13+ where reading network time blocked the main thread during `setup()` and touch handling
+- e5fa4de: Fix an ANR in session replay where the first draw initialized Jetpack Compose classes on the main thread
+
 ## 4.3.6
 
 ### Patch Changes
