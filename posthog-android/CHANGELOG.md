@@ -1,5 +1,24 @@
 ## Next
 
+## 4.3.8
+
+### Patch Changes
+
+- df398aa: Fix slow `setup()` and ANRs on Android when many feature flag payloads are cached, unless setup reads a flag for session replay (a linked flag or v2 trigger groups) or a cached survey
+
+## 4.3.7
+
+### Patch Changes
+
+- e5fa4de: Fix ANRs on Android 13+ where reading network time blocked the main thread during `setup()` and touch handling
+- e5fa4de: Fix an ANR in session replay where the first draw initialized Jetpack Compose classes on the main thread
+
+## 4.3.6
+
+### Patch Changes
+
+- c04a13f: Session replay keeps password fields masked when `maskAllTextInputs` is off, including number password fields (`numberPassword`, typical for PINs) and password fields that also carry flags such as `textNoSuggestions`. The check now reads the input class and variation from `inputType` instead of comparing `inputType - 1` against the password variations, which only matched text passwords without flags.
+
 ## 4.3.5
 
 ### Patch Changes

@@ -11,7 +11,7 @@ import com.posthog.internal.PostHogPreferences.Companion.STRINGIFIED_KEYS
 
 /**
  * Reads and writes to the SDKs shared preferences
- * The shared pref is called "posthog-android-$projectToken"
+ * The shared pref is called "posthog-android-$projectToken" unless [fileName] says otherwise
  *
  * The underlying [SharedPreferences] is resolved lazily: in Direct Boot mode (after a reboot,
  * before the user first unlocks the device) credential encrypted storage is unavailable and
@@ -22,11 +22,13 @@ import com.posthog.internal.PostHogPreferences.Companion.STRINGIFIED_KEYS
  * @property context the App Context
  * @property config the Config
  * @param sharedPreferences The SharedPreferences, defaults to context.getSharedPreferences(...)
+ * @param fileName The SharedPreferences file name
  */
 internal class PostHogSharedPreferences(
     private val context: Context,
     private val config: PostHogAndroidConfig,
     sharedPreferences: SharedPreferences? = null,
+    private val fileName: String = "posthog-android-${config.projectToken}",
 ) :
     PostHogPreferences {
     private val lock = Any()
@@ -49,7 +51,7 @@ internal class PostHogSharedPreferences(
             sharedPreferences?.let { return it }
             val prefs =
                 try {
-                    context.getSharedPreferences("posthog-android-${config.projectToken}", MODE_PRIVATE)
+                    context.getSharedPreferences(fileName, MODE_PRIVATE)
                 } catch (e: IllegalStateException) {
                     config.logger.log("Shared preferences are not available until the device is unlocked (Direct Boot): $e.")
                     return null
