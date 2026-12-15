@@ -19,6 +19,7 @@ import org.mockito.kotlin.whenever
 import org.robolectric.annotation.Config
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -401,5 +402,23 @@ internal class PostHogAndroidNetworkStatusTest {
         pending.single().run()
 
         assertTrue(sut.getNetworkProperties().isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `falls back to synchronous queries when the registration executor rejects work`() {
+        val sut = getSut { throw RejectedExecutionException("rejected") }
+        val connectivityManager = mockPermission(context)
+        val network = mock<Network>()
+        whenever(connectivityManager.activeNetwork).thenReturn(network)
+        val capabilities = mockCapabilities(wifi = true)
+        whenever(connectivityManager.getNetworkCapabilities(network)).thenReturn(capabilities)
+
+        sut.register {}
+
+        assertTrue(sut.isConnected())
+        assertEquals(true, sut.getNetworkProperties()["\$network_wifi"])
+        sut.unregister()
+        verify(connectivityManager, never()).unregisterNetworkCallback(any<ConnectivityManager.NetworkCallback>())
     }
 }
