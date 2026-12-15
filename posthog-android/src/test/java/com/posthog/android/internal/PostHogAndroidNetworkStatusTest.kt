@@ -384,4 +384,22 @@ internal class PostHogAndroidNetworkStatusTest {
         assertTrue(registered.await(5, TimeUnit.SECONDS))
         assertEquals("PostHogNetworkStatusThread", threadName)
     }
+
+    @Test
+    @Config(sdk = [34])
+    fun `online fallback snapshot does not outlive registration without a callback`() {
+        val pending = mutableListOf<Runnable>()
+        val sut = getSut { pending.add(it) }
+        val connectivityManager = mockPermission(context)
+        val network = mock<Network>()
+        val capabilities = mockCapabilities(wifi = true)
+        whenever(connectivityManager.activeNetwork).thenReturn(network)
+        whenever(connectivityManager.getNetworkCapabilities(network)).thenReturn(capabilities)
+        sut.register {}
+        assertTrue(sut.isConnected())
+
+        pending.single().run()
+
+        assertTrue(sut.getNetworkProperties().isEmpty())
+    }
 }

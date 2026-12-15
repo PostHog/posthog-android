@@ -146,6 +146,13 @@ internal class PostHogAndroidNetworkStatus(
                 } else {
                     if (registered) {
                         callbackRegistered = true
+                        // No callback yet: an online fallback snapshot may be stale, and if there's
+                        // no default network now the system won't call onLost to clear it.
+                        if (usesSynchronousFallback && activeNetwork != null) {
+                            activeNetwork = null
+                            connected = null
+                            networkProperties = emptyMap()
+                        }
                         usesSynchronousFallback = false
                     } else {
                         networkCallback = null
