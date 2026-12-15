@@ -4865,4 +4865,82 @@ internal class PostHogRemoteConfigTest {
         assertNull(preferences.getValue(FEATURE_FLAGS))
         http.shutdown()
     }
+
+    private fun gatedRemoteConfigServer(
+        arrived: CountDownLatch,
+        release: CountDownLatch,
+        response: () -> MockResponse,
+    ) = servers.create().apply {
+        responseGates.add(release)
+        dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path?.contains("/config") != true) return MockResponse().setBody(responseFlagsApi)
+                    arrived.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    return response()
+                }
+            }
+        start()
+    }
+
+    @Test
+    fun `a failed remote config load that crosses clear does not resolve the remote config`() {
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val http = gatedRemoteConfigServer(arrived, release) { MockResponse().setResponseCode(500) }
+        val notifyCount = AtomicInteger(0)
+        val sut = getSut(host = http.url("/").toString(), onRemoteConfigLoaded = { notifyCount.incrementAndGet() })
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        assertTrue(arrived.await(5, TimeUnit.SECONDS))
+        sut.clear()
+        release.countDown()
+        executor.shutdownAndAwaitTermination()
+
+        assertEquals(0, notifyCount.get())
+        assertTrue(sut.shouldRetryRemoteConfig())
+    }
+
+    @Test
+    fun `an offline remote config load queued before clear does not resolve the remote config`() {
+        val http = mockHttp()
+        lateinit var sut: PostHogRemoteConfig
+        val notifyCount = AtomicInteger(0)
+        sut =
+            getSut(
+                host = http.url("/").toString(),
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean {
+                            sut.clear()
+                            return false
+                        }
+                    },
+                onRemoteConfigLoaded = { notifyCount.incrementAndGet() },
+            )
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertEquals(0, notifyCount.get())
+        http.shutdown()
+    }
+
+    @Test
+    fun `a remote config load that crosses clear is requested again`() {
+        val remoteConfigResponse = File("src/test/resources/json/basic-remote-config.json").readText()
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val http = gatedRemoteConfigServer(arrived, release) { MockResponse().setBody(remoteConfigResponse) }
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        assertTrue(arrived.await(5, TimeUnit.SECONDS))
+        sut.clear()
+        release.countDown()
+        executor.shutdownAndAwaitTermination()
+
+        assertTrue(sut.shouldRetryRemoteConfig())
+    }
 }

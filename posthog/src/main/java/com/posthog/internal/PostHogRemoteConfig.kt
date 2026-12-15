@@ -349,6 +349,13 @@ public class PostHogRemoteConfig(
         }
     }
 
+    private fun resolveFailedRemoteConfig(requestGeneration: Int) {
+        markRemoteConfigFailed()
+        if (!remoteConfigHasFetched.get() && featureFlagsGeneration == requestGeneration) {
+            notifyRemoteConfigResolved()
+        }
+    }
+
     private fun markRemoteConfigFailed() {
         synchronized(remoteConfigRetryLock) {
             if (!remoteConfigLoadedSinceSetup) {
@@ -373,10 +380,7 @@ public class PostHogRemoteConfig(
                     onFeatureFlags = onFeatureFlags,
                     errorsLoading = true,
                 )
-                markRemoteConfigFailed()
-                if (!remoteConfigHasFetched.get()) {
-                    notifyRemoteConfigResolved()
-                }
+                resolveFailedRemoteConfig(requestGeneration)
                 return@executeSafely
             }
 
@@ -459,14 +463,17 @@ public class PostHogRemoteConfig(
                         )
                     }
 
-                    synchronized(remoteConfigRetryLock) {
-                        remoteConfigLoadedSinceSetup = true
-                        remoteConfigRetryPending = false
-                    }
-                    // A reset() during this load re-armed the gate for the new identity, whose own reload resolves it.
                     if (featureFlagsGeneration == requestGeneration) {
+                        synchronized(remoteConfigRetryLock) {
+                            remoteConfigLoadedSinceSetup = true
+                            remoteConfigRetryPending = false
+                        }
                         remoteConfigHasFetched.set(true)
                         shouldNotifyRemoteConfigLoaded = true
+                    } else {
+                        // A reset() during this load re-armed the gate for the new identity, whose own reload
+                        // resolves it; keep /config pending so its settings still reach the integrations.
+                        markRemoteConfigFailed()
                     }
                 } ?: run {
                     runOnFeatureFlagsCallbacks(
@@ -474,10 +481,7 @@ public class PostHogRemoteConfig(
                         onFeatureFlags = onFeatureFlags,
                         errorsLoading = true,
                     )
-                    markRemoteConfigFailed()
-                    if (!remoteConfigHasFetched.get()) {
-                        notifyRemoteConfigResolved()
-                    }
+                    resolveFailedRemoteConfig(requestGeneration)
                 }
 
                 if (shouldNotifyRemoteConfigLoaded) {
@@ -490,10 +494,7 @@ public class PostHogRemoteConfig(
                     errorsLoading = true,
                 )
                 config.logger.log("Loading remote config failed: $e")
-                markRemoteConfigFailed()
-                if (!remoteConfigHasFetched.get()) {
-                    notifyRemoteConfigResolved()
-                }
+                resolveFailedRemoteConfig(requestGeneration)
             } finally {
                 isLoadingRemoteConfig.set(false)
             }
