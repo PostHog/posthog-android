@@ -459,13 +459,15 @@ public class PostHogRemoteConfig(
                         )
                     }
 
-                    // mark to notify below
-                    remoteConfigHasFetched.set(true)
                     synchronized(remoteConfigRetryLock) {
                         remoteConfigLoadedSinceSetup = true
                         remoteConfigRetryPending = false
                     }
-                    shouldNotifyRemoteConfigLoaded = true
+                    // A reset() during this load re-armed the gate for the new identity, whose own reload resolves it.
+                    if (featureFlagsGeneration == requestGeneration) {
+                        remoteConfigHasFetched.set(true)
+                        shouldNotifyRemoteConfigLoaded = true
+                    }
                 } ?: run {
                     runOnFeatureFlagsCallbacks(
                         internalOnFeatureFlags = internalOnFeatureFlags,
@@ -1181,10 +1183,11 @@ public class PostHogRemoteConfig(
                     }
 
                     // The writes run outside featureFlagsLock, so a reset() during them may already have
-                    // cleared the cache; undo them rather than leave the previous identity's flags on disk.
+                    // cleared the cache; undo them, and drop whatever a flag read hydrated from them meanwhile.
                     synchronized(featureFlagsLock) {
                         if (requestGeneration != featureFlagsGeneration) {
-                            removeCachedFlags(preferences)
+                            clearFlags()
+                            isFeatureFlagsLoaded = false
                             stale = true
                         }
                     }

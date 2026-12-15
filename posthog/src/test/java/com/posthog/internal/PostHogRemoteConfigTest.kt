@@ -4787,4 +4787,82 @@ internal class PostHogRemoteConfigTest {
     fun `a failed flags request made before clear does not resolve the remote config`() {
         assertEquals(0, loadFlagsAcrossClear(MockResponse().setResponseCode(400)))
     }
+
+    @Test
+    fun `a remote config load whose nested flags request crosses clear does not resolve the remote config`() {
+        val remoteConfigResponse = File("src/test/resources/json/basic-remote-config.json").readText()
+        val flagsArrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        responseGates.add(release)
+        val http =
+            servers.create().apply {
+                dispatcher =
+                    object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse {
+                            if (request.path?.contains("/flags") != true) return MockResponse().setBody(remoteConfigResponse)
+                            flagsArrived.countDown()
+                            release.await(5, TimeUnit.SECONDS)
+                            return MockResponse().setBody(responseFlagsApi)
+                        }
+                    }
+                start()
+            }
+        val notifyCount = AtomicInteger(0)
+        val sut = getSut(host = http.url("/").toString(), onRemoteConfigLoaded = { notifyCount.incrementAndGet() })
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        assertTrue(flagsArrived.await(5, TimeUnit.SECONDS))
+        sut.clear()
+        release.countDown()
+        executor.shutdownAndAwaitTermination()
+
+        assertFalse(sut.hasRemoteConfigFetched())
+        assertEquals(0, notifyCount.get())
+    }
+
+    @Test
+    fun `a flag read between a stale cache write and its undo doesn't keep the previous identity's flags`() {
+        val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
+        lateinit var sut: PostHogRemoteConfig
+        var armed = false
+        var resetting = false
+        // stands in for reset() landing before the cache writes and a flag getter hydrating from them
+        val prefs =
+            object : PostHogPreferences by preferences {
+                override fun setValue(
+                    key: String,
+                    value: Any,
+                ) {
+                    if (armed && key == FEATURE_FLAGS_PAYLOAD) {
+                        armed = false
+                        resetting = true
+                        sut.clear()
+                        resetting = false
+                        preferences.setValue(key, value)
+                        sut.getFeatureFlag("4535-funnel-bar-viz")
+                        return
+                    }
+                    preferences.setValue(key, value)
+                }
+
+                override fun remove(key: String) {
+                    if (!resetting) preferences.remove(key)
+                }
+            }
+        sut = getSut(host = http.url("/").toString(), cachePreferences = prefs)
+        armed = true
+
+        val loaded = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { loaded.countDown() },
+        )
+        assertTrue(loaded.await(5, TimeUnit.SECONDS))
+
+        assertNull(sut.getFeatureFlag("4535-funnel-bar-viz"))
+        assertNull(preferences.getValue(FEATURE_FLAGS))
+        http.shutdown()
+    }
 }
