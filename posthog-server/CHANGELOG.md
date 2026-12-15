@@ -1,5 +1,11 @@
 ## Next
 
+## 2.30.1
+
+### Patch Changes
+
+- e43eb5a: testing release
+
 ## 2.30.0
 
 ### Minor Changes

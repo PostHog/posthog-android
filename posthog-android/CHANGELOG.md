@@ -1,5 +1,11 @@
 ## Next
 
+## 4.3.9
+
+### Patch Changes
+
+- e43eb5a: testing release
+
 ## 4.3.8
 
 ### Patch Changes

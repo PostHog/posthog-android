@@ -1,5 +1,11 @@
 ## Next
 
+## 7.4.7
+
+### Patch Changes
+
+- e43eb5a: testing release
+
 ## 7.4.6
 
 ### Patch Changes
