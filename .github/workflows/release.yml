@@ -241,8 +241,9 @@ jobs:
                   name: ${{ needs.prepare-release.outputs.artifact }}
                   path: ${{ runner.temp }}/release
 
-            # A rerun after a partial publication finds the patch already on main, so it skips the
-            # commit and publishes only the packages whose tags are still missing.
+            # A rerun after a partial publication finds the version bump commit already on main. It then
+            # publishes the missing packages from that commit, not from later main commits, so every
+            # package in the release is built from the same approved source.
             - name: Apply the approved release patch
               id: apply
               env:
@@ -258,13 +259,29 @@ jobs:
                     fi
                     git apply --index "$PATCH_FILE"
                     echo "commit=true" >> "$GITHUB_OUTPUT"
-                  elif git apply --reverse --check "$PATCH_FILE"; then
-                    echo "::notice::main already contains the release patch; publishing any missing packages."
-                    echo "commit=false" >> "$GITHUB_OUTPUT"
-                  else
-                    echo "::error::The release patch no longer applies to main. Use the latest release run for main instead of re-running this one."
-                    exit 1
+                    exit 0
                   fi
+
+                  stale() {
+                    echo "::error::$1 Use the latest release run for main instead of re-running this one."
+                    exit 1
+                  }
+                  git merge-base --is-ancestor "$SOURCE" HEAD || stale "main no longer contains $SOURCE, the commit this release was prepared from."
+                  # The version bump commit is the first commit after SOURCE whose tree equals its parent plus the patch.
+                  export GIT_INDEX_FILE="$RUNNER_TEMP/release-index"
+                  RELEASE_COMMIT=""
+                  for commit in $(git rev-list --first-parent --reverse "$SOURCE..HEAD"); do
+                    git read-tree "$commit^"
+                    if git apply --cached "$PATCH_FILE" 2>/dev/null && [ "$(git write-tree)" = "$(git rev-parse "$commit^{tree}")" ]; then
+                      RELEASE_COMMIT="$commit"
+                      break
+                    fi
+                  done
+                  rm -f "$GIT_INDEX_FILE"
+                  [ -n "$RELEASE_COMMIT" ] || stale "The release patch doesn't apply to main and no version bump commit for it was found after $SOURCE."
+                  echo "::notice::main already contains the release patch in $RELEASE_COMMIT; publishing any missing packages from that commit."
+                  echo "commit=false" >> "$GITHUB_OUTPUT"
+                  echo "release-commit=$RELEASE_COMMIT" >> "$GITHUB_OUTPUT"
 
             # Revoked before any Gradle step, so dependency code never runs while the token exists.
             - name: Get GitHub App token
@@ -295,14 +312,16 @@ jobs:
               run: gh api --method DELETE /installation/token
 
             - name: Check out the version bump commit
-              if: steps.apply.outputs.commit == 'true'
               env:
-                  COMMIT: ${{ steps.commit-version-bump.outputs.commit-hash }}
+                  COMMITTED: ${{ steps.apply.outputs.commit }}
+                  COMMIT: ${{ steps.apply.outputs.commit == 'true' && steps.commit-version-bump.outputs.commit-hash || steps.apply.outputs.release-commit }}
               run: |
                   set -euo pipefail
                   test -n "$COMMIT"
-                  git fetch --no-tags origin "$COMMIT"
-                  git diff --cached --exit-code "$COMMIT"
+                  if [ "$COMMITTED" = true ]; then
+                    git fetch --no-tags origin "$COMMIT"
+                    git diff --cached --exit-code "$COMMIT"
+                  fi
                   git reset --hard "$COMMIT"
 
             - name: 'Set up Java 17'
