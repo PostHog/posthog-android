@@ -43,6 +43,7 @@ internal class PostHogAndroidNetworkStatus(
 
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var callbackRegistered = false
     private var activeNetwork: Network? = null
     private var started = false
     private var usesSynchronousFallback = true
@@ -122,6 +123,12 @@ internal class PostHogAndroidNetworkStatus(
         manager: ConnectivityManager,
         callback: ConnectivityManager.NetworkCallback,
     ) {
+        synchronized(lock) {
+            if (networkCallback !== callback) {
+                return
+            }
+        }
+
         val registered =
             try {
                 manager.registerDefaultNetworkCallback(callback)
@@ -138,6 +145,7 @@ internal class PostHogAndroidNetworkStatus(
                     registered
                 } else {
                     if (registered) {
+                        callbackRegistered = true
                         usesSynchronousFallback = false
                     } else {
                         networkCallback = null
@@ -248,7 +256,9 @@ internal class PostHogAndroidNetworkStatus(
         val registration =
             synchronized(lock) {
                 val currentManager = connectivityManager
-                val currentCallback = networkCallback
+                // A registration still in flight unregisters its own callback when it returns.
+                val currentCallback = networkCallback.takeIf { callbackRegistered }
+                callbackRegistered = false
                 generation++
                 connectivityManager = null
                 networkCallback = null

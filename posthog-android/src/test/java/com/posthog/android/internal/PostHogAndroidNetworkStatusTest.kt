@@ -10,7 +10,6 @@ import com.posthog.android.mockPermission
 import org.junit.runner.RunWith
 import org.mockito.kotlin.any
 import org.mockito.kotlin.argumentCaptor
-import org.mockito.kotlin.inOrder
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.times
@@ -282,23 +281,37 @@ internal class PostHogAndroidNetworkStatusTest {
 
     @Test
     @Config(sdk = [34])
-    fun `unregister before the pending registration runs leaves no callback registered`() {
+    fun `unregister before the pending registration runs skips ConnectivityManager calls`() {
         val pending = mutableListOf<Runnable>()
         val sut = getSut { pending.add(it) }
         val connectivityManager = mockPermission(context)
-        val callbackCaptor = argumentCaptor<ConnectivityManager.NetworkCallback>()
-        var availableCalls = 0
-        sut.register { availableCalls++ }
+        sut.register {}
 
         sut.unregister()
         pending.single().run()
 
-        inOrder(connectivityManager) {
-            verify(connectivityManager).registerDefaultNetworkCallback(callbackCaptor.capture())
-            verify(connectivityManager).unregisterNetworkCallback(callbackCaptor.firstValue)
+        verify(connectivityManager, never()).registerDefaultNetworkCallback(any())
+        verify(connectivityManager, never()).unregisterNetworkCallback(any<ConnectivityManager.NetworkCallback>())
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `unregister during in-flight registration defers cleanup to the registration worker`() {
+        val sut = getSut()
+        val connectivityManager = mockPermission(context)
+        val events = mutableListOf<String>()
+        whenever(connectivityManager.unregisterNetworkCallback(any<ConnectivityManager.NetworkCallback>())).then {
+            events.add("unregister")
         }
-        callbackCaptor.firstValue.onAvailable(mock())
-        assertEquals(0, availableCalls)
+        whenever(connectivityManager.registerDefaultNetworkCallback(any())).then {
+            events.add("register-start")
+            sut.unregister()
+            events.add("register-end")
+        }
+
+        sut.register {}
+
+        assertEquals(listOf("register-start", "register-end", "unregister"), events)
     }
 
     @Test
@@ -315,11 +328,9 @@ internal class PostHogAndroidNetworkStatusTest {
 
         pending.toList().forEach { it.run() }
 
-        verify(connectivityManager, times(2)).registerDefaultNetworkCallback(callbackCaptor.capture())
-        verify(connectivityManager, never()).unregisterNetworkCallback(callbackCaptor.secondValue)
+        verify(connectivityManager).registerDefaultNetworkCallback(callbackCaptor.capture())
+        verify(connectivityManager, never()).unregisterNetworkCallback(any<ConnectivityManager.NetworkCallback>())
         callbackCaptor.firstValue.onAvailable(mock())
-        assertEquals(0, availableCalls)
-        callbackCaptor.secondValue.onAvailable(mock())
         assertEquals(1, availableCalls)
     }
 
