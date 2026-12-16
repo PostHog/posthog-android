@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   test-android-sdk:
-    uses: PostHog/posthog-sdk-test-harness/.github/workflows/test-sdk-action.yml@950feed3d67ae0df45e46ebaffedc05c8c1cd816
+    uses: PostHog/posthog-sdk-test-harness/.github/workflows/test-sdk-action.yml@22e9a090fce78926bc365f3a4f2738b26e2e444c
     with:
       adapter-dockerfile: sdk_compliance_adapter/Dockerfile
       adapter-context: .

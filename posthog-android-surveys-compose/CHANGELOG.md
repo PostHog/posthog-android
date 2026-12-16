@@ -1,5 +1,11 @@
 # posthog-android-surveys-compose
 
+## 1.2.1
+
+### Patch Changes
+
+- e43eb5a: testing release
+
 ## 1.2.0
 
 ### Minor Changes

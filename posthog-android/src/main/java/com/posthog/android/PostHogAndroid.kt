@@ -22,6 +22,7 @@ import com.posthog.android.internal.PostHogLifecycleObserverIntegration
 import com.posthog.android.internal.PostHogMetaPropertiesApplier
 import com.posthog.android.internal.PostHogPushSubscriptionIntegration
 import com.posthog.android.internal.PostHogSharedPreferences
+import com.posthog.android.internal.PostHogSplitPreferences
 import com.posthog.android.internal.PostHogTouchActivityIntegration
 import com.posthog.android.internal.appContext
 import com.posthog.android.internal.getPackageInfo
@@ -29,6 +30,7 @@ import com.posthog.android.internal.versionCodeCompat
 import com.posthog.android.replay.PostHogReplayIntegration
 import com.posthog.android.replay.internal.PostHogLogCatIntegration
 import com.posthog.android.surveys.PostHogSurveysIntegration
+import com.posthog.internal.PostHogDateProvider
 import com.posthog.internal.PostHogDeviceDateProvider
 import com.posthog.internal.PostHogNoOpLogger
 import com.posthog.internal.PostHogSessionManager
@@ -47,6 +49,14 @@ public class PostHogAndroid private constructor() {
     public companion object {
         private val lock = Any()
 
+        // One per process, like the session and UUID clocks it is installed into: a later setup() or
+        // with() reuses the sampled network time instead of starting over on the device clock.
+        @Volatile
+        private var androidDateProvider: PostHogDateProvider? = null
+
+        // Guards only the creation of androidDateProvider, so with() never waits on setup()'s lock.
+        private val dateProviderLock = Any()
+
         /**
          * Retained so a host can hand the SDK a launch intent after setup; see
          * [capturePushNotificationOpened]. Never cleared in production — a `close()` leaves the last
@@ -58,6 +68,7 @@ public class PostHogAndroid private constructor() {
         @PostHogVisibleForTesting
         internal fun resetAndroidConfig() {
             androidConfig = null
+            androidDateProvider = null
         }
 
         /**
@@ -202,12 +213,28 @@ public class PostHogAndroid private constructor() {
             config.replayStoragePrefix = config.replayStoragePrefix ?: File(cacheDir, "posthog-disk-replay-queue").absolutePath
             config.logsStoragePrefix = config.logsStoragePrefix ?: File(cacheDir, "posthog-disk-logs-queue").absolutePath
             config.aiStoragePrefix = config.aiStoragePrefix ?: File(cacheDir, "posthog-disk-ai-queue").absolutePath
-            val preferences = config.cachePreferences ?: PostHogSharedPreferences(context, config)
+            val preferences =
+                config.cachePreferences ?: PostHogSplitPreferences(
+                    main = PostHogSharedPreferences(context, config),
+                    flagCache = PostHogSharedPreferences(context, config, fileName = "posthog-android-${config.projectToken}-flags"),
+                )
             config.cachePreferences = preferences
             // Defaults to PostHogDeviceDateProvider when api < 33
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 if (config.dateProvider is PostHogDeviceDateProvider) {
-                    val dateProvider = PostHogAndroidDateProvider()
+                    var created = false
+                    val dateProvider =
+                        androidDateProvider ?: synchronized(dateProviderLock) {
+                            androidDateProvider ?: PostHogAndroidDateProvider().also {
+                                androidDateProvider = it
+                                created = true
+                            }
+                        }
+                    if (created) {
+                        // Starts the first network-time sample now, so it usually lands before setup() starts
+                        // the session. Outside dateProviderLock: off the main thread this is a Binder IPC.
+                        dateProvider.currentTimeMillis()
+                    }
                     config.dateProvider = dateProvider
                     TimeBasedEpochGenerator.setDateProvider(dateProvider)
                     PostHogSessionManager.setDateProvider(dateProvider)

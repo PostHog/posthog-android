@@ -1,7 +1,9 @@
 package com.posthog.android
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.SharedPreferences
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -9,6 +11,7 @@ import com.posthog.PostHog
 import com.posthog.android.errortracking.PostHogNativeCrashIntegration
 import com.posthog.android.internal.PostHogActivityLifecycleCallbackIntegration
 import com.posthog.android.internal.PostHogAndroidContext
+import com.posthog.android.internal.PostHogAndroidDateProvider
 import com.posthog.android.internal.PostHogAndroidLogger
 import com.posthog.android.internal.PostHogAndroidNetworkStatus
 import com.posthog.android.internal.PostHogAndroidNetworkStatusIntegration
@@ -16,9 +19,11 @@ import com.posthog.android.internal.PostHogAppInstallIntegration
 import com.posthog.android.internal.PostHogLifecycleObserverIntegration
 import com.posthog.android.internal.PostHogPushSubscriptionIntegration
 import com.posthog.android.internal.PostHogSharedPreferences
+import com.posthog.android.internal.PostHogSplitPreferences
 import com.posthog.internal.PostHogLogger
 import com.posthog.internal.PostHogMemoryPreferences
 import com.posthog.internal.PostHogNetworkStatus
+import com.posthog.internal.PostHogPreferences.Companion.FLAGS
 import com.posthog.internal.PostHogPreferences.Companion.PUSH_OPENED_MESSAGE_IDS
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
@@ -26,10 +31,12 @@ import org.junit.runner.RunWith
 import org.mockito.kotlin.mock
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -108,6 +115,26 @@ internal class PostHogAndroidTest {
 
         assertEquals("probe", activePrefs.getValue(PUSH_OPENED_MESSAGE_IDS))
         assertNull(rejectedPrefs.getValue(PUSH_OPENED_MESSAGE_IDS))
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `setup and with share one network-time date provider`() {
+        mockContextAppStart(context, tmpDir)
+        val first = PostHogAndroidConfig(PROJECT_TOKEN).apply { cachePreferences = PostHogMemoryPreferences() }
+        PostHogAndroid.setup(context, first)
+        PostHog.close()
+        val second = PostHogAndroidConfig(PROJECT_TOKEN).apply { cachePreferences = PostHogMemoryPreferences() }
+        PostHogAndroid.setup(context, second)
+        val other = PostHogAndroidConfig(API_KEY_2).apply { cachePreferences = PostHogMemoryPreferences() }
+        val secondary = PostHogAndroid.with(context, other)
+        try {
+            assertTrue(first.dateProvider is PostHogAndroidDateProvider)
+            assertSame(first.dateProvider, second.dateProvider)
+            assertSame(first.dateProvider, other.dateProvider)
+        } finally {
+            secondary.close()
+        }
     }
 
     @Test
@@ -196,7 +223,57 @@ internal class PostHogAndroidTest {
 
         PostHogAndroid.setup(context, config)
 
-        assertTrue(config.cachePreferences is PostHogSharedPreferences)
+        assertTrue(config.cachePreferences is PostHogSplitPreferences)
+    }
+
+    @Test
+    fun `setup does not open the flag cache file when cached replay has no linked flag`() {
+        val appContext = ApplicationProvider.getApplicationContext<Context>()
+        // background flag hydration may open the flag file; only the setup thread's reads count
+        val setupThread = Thread.currentThread()
+        val openedFiles = CopyOnWriteArrayList<String>()
+        val recordingContext =
+            object : ContextWrapper(appContext) {
+                override fun getApplicationContext(): Context = this
+
+                override fun getSharedPreferences(
+                    name: String?,
+                    mode: Int,
+                ): SharedPreferences {
+                    if (name != null && Thread.currentThread() === setupThread) openedFiles.add(name)
+                    return super.getSharedPreferences(name, mode)
+                }
+            }
+        val token = "setup-no-flag-file-test"
+        val seedConfig = PostHogAndroidConfig(token)
+        PostHogSplitPreferences(
+            main = PostHogSharedPreferences(appContext, seedConfig),
+            flagCache = PostHogSharedPreferences(appContext, seedConfig, fileName = "posthog-android-$token-flags"),
+        ).apply {
+            setValue("sessionReplay", mapOf("endpoint" to "/b/"))
+            setValue(FLAGS, mapOf("checkout" to mapOf("key" to "checkout", "enabled" to true)))
+        }
+        val config =
+            PostHogAndroidConfig(token).apply {
+                preloadFeatureFlags = false
+                storagePrefix = tmpDir.newFolder().absolutePath
+                replayStoragePrefix = tmpDir.newFolder().absolutePath
+                logsStoragePrefix = tmpDir.newFolder().absolutePath
+                aiStoragePrefix = tmpDir.newFolder().absolutePath
+                // offline, so no live remote config request is sent
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+            }
+
+        val instance = PostHogAndroid.with(recordingContext, config)
+        try {
+            assertTrue("posthog-android-$token" in openedFiles)
+            assertFalse("posthog-android-$token-flags" in openedFiles)
+        } finally {
+            instance.close()
+        }
     }
 
     @Test

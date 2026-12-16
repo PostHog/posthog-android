@@ -1,5 +1,11 @@
 ## Next
 
+## 1.10.1
+
+### Patch Changes
+
+- e43eb5a: testing release
+
 ## 1.10.0
 
 ### Minor Changes

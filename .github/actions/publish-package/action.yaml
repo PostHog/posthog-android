@@ -1,0 +1,126 @@
+name: "Publish package"
+description: "Publishes one package to Maven Central, then tags it and creates its GitHub release, unless its tag already exists"
+
+inputs:
+  name:
+    description: "Package directory, which holds the package.json version"
+    required: true
+  tag-prefix:
+    description: "Git tag prefix"
+    required: true
+  dry-target:
+    description: "Make target for the dry release"
+    required: true
+  release-target:
+    description: "Make target for the release"
+    required: true
+  changelog:
+    description: "Changelog file for the GitHub release notes"
+    required: true
+  sonatype-username:
+    required: true
+  sonatype-password:
+    required: true
+  gpg-private-key:
+    required: true
+  gpg-passphrase:
+    required: true
+  github-token:
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Detect version change for ${{ inputs.name }}
+      id: detect-version
+      shell: bash
+      env:
+        PACKAGE_NAME: ${{ inputs.name }}
+        TAG_PREFIX: ${{ inputs.tag-prefix }}
+      run: |
+        CURRENT_VERSION=$(node -p "require('./${PACKAGE_NAME}/package.json').version")
+        {
+          echo "RELEASE_PACKAGE_NAME=$PACKAGE_NAME"
+          echo "RELEASE_PACKAGE_VERSION=${CURRENT_VERSION:-unknown}"
+        } >> "$GITHUB_ENV"
+        if [ -z "$CURRENT_VERSION" ]; then
+          echo "Could not determine current version for $PACKAGE_NAME"
+          echo "has-new-version=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        TAG="${TAG_PREFIX}-v${CURRENT_VERSION}"
+        if git rev-parse "$TAG" >/dev/null 2>&1; then
+          echo "Tag $TAG already exists - no new version to release"
+          echo "has-new-version=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "Tag $TAG does not exist - new version detected: $CURRENT_VERSION"
+          echo "has-new-version=true" >> "$GITHUB_OUTPUT"
+          echo "version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Dry release ${{ inputs.name }}
+      if: steps.detect-version.outputs.has-new-version == 'true'
+      shell: bash
+      env:
+        GRADLE_OPTS: -Dorg.gradle.daemon=false
+        GPG_PRIVATE_KEY: ${{ inputs.gpg-private-key }}
+        GPG_PASSPHRASE: ${{ inputs.gpg-passphrase }}
+        MAKE_TARGET: ${{ inputs.dry-target }}
+      run: make "$MAKE_TARGET"
+
+    - name: Release ${{ inputs.name }}
+      if: steps.detect-version.outputs.has-new-version == 'true'
+      shell: bash
+      env:
+        GRADLE_OPTS: -Dorg.gradle.daemon=false
+        SONATYPE_USERNAME: ${{ inputs.sonatype-username }}
+        SONATYPE_PASSWORD: ${{ inputs.sonatype-password }}
+        GPG_PRIVATE_KEY: ${{ inputs.gpg-private-key }}
+        GPG_PASSPHRASE: ${{ inputs.gpg-passphrase }}
+        MAKE_TARGET: ${{ inputs.release-target }}
+      run: make "$MAKE_TARGET"
+
+    - name: Tag and push ${{ inputs.name }}
+      if: steps.detect-version.outputs.has-new-version == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
+        RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
+        PACKAGE_NAME: ${{ inputs.name }}
+      run: |
+        git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
+        git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
+
+    - name: Create GitHub release for ${{ inputs.name }}
+      if: steps.detect-version.outputs.has-new-version == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
+        CHANGELOG_FILE: ${{ inputs.changelog }}
+      run: |
+        # Read the latest changelog entry, skipping "## Next" and the version header line
+        # e.g. given: ## Next\n\n# 3.32.1 - 2026-02-19\n\n- no user facing changes\n\n## 3.31.0 ...
+        # it extracts: - no user facing changes
+        LAST_CHANGELOG_ENTRY=$(awk -v defText="see CHANGELOG.md" '
+          /^## Next/ { next }
+          /^#+ [0-9]/ { if (found_version) exit; found_version=1; next }
+          found_version && /^## / { exit }
+          found_version { print }
+          END { if (!found_version) print defText }
+        ' "$CHANGELOG_FILE" | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac)
+        gh api \
+          --method POST \
+          -H "Accept: application/vnd.github+json" \
+          -H "X-GitHub-Api-Version: 2022-11-28" \
+          "/repos/${GITHUB_REPOSITORY}/releases" \
+          -f tag_name="$RELEASE_TAG" \
+          -f target_commitish='main' \
+          -f name="$RELEASE_TAG" \
+          -f body="$LAST_CHANGELOG_ENTRY" \
+          -F draft=false \
+          -F prerelease=false \
+          -F generate_release_notes=false

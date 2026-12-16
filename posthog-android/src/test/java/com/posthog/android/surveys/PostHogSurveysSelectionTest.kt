@@ -130,7 +130,7 @@ internal class PostHogSurveysSelectionTest {
                 surveysConfig.surveysDelegate = mock<PostHogSurveysDelegate>()
             }
         val postHog = mock<PostHogInterface>()
-        whenever(postHog.isFeatureEnabled(flag, sendFeatureFlagEvent = null)).thenReturn(true)
+        whenever(postHog.isFeatureEnabled(flag, sendFeatureFlagEvent = false)).thenReturn(true)
         val integration = PostHogSurveysIntegration(ApplicationProvider.getApplicationContext<Context>(), config)
         integration.install(postHog)
         try {
@@ -140,7 +140,7 @@ internal class PostHogSurveysSelectionTest {
 
             integration.onEvent(event, null)
             assertEquals(listOf(survey.id), integration.getActiveMatchingSurveys().map { it.id })
-            verify(postHog, atLeastOnce()).isFeatureEnabled(flag, sendFeatureFlagEvent = null)
+            verify(postHog, atLeastOnce()).isFeatureEnabled(flag, sendFeatureFlagEvent = false)
         } finally {
             integration.uninstall()
         }
