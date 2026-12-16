@@ -1324,12 +1324,9 @@ public class PostHogRemoteConfig(
                     mapOf<String, Any>(),
                 ) as? Map<String, Any> ?: mapOf()
 
+            // absent stays null ("not loaded"), unlike a persisted empty map ("the server has no flags")
             @Suppress("UNCHECKED_CAST")
-            val featureFlags =
-                preferences.getValue(
-                    FEATURE_FLAGS,
-                    mapOf<String, Any>(),
-                ) as? Map<String, Any> ?: mapOf()
+            val featureFlags = preferences.getValue(FEATURE_FLAGS) as? Map<String, Any>
 
             @Suppress("UNCHECKED_CAST")
             val cachedPayloads =
@@ -1356,7 +1353,7 @@ public class PostHogRemoteConfig(
                     return
                 }
                 this.flags = flags
-                this.featureFlags = featureFlags.filterKeys { it !in failedKeys }
+                this.featureFlags = featureFlags?.filterKeys { it !in failedKeys }
                 this.featureFlagPayloads = payloads.filterKeys { it !in failedKeys }
                 this.errorsWhileComputingFlags = cachedErrorsWhileComputingFlags
                 this.requestId = cachedRequestId
