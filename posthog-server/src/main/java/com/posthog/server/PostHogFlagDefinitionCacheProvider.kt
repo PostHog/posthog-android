@@ -4,7 +4,7 @@ import com.posthog.internal.PostHogThreadFactory
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.Future
-import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -69,20 +69,16 @@ public interface PostHogFlagDefinitionCacheProvider {
  * implement [PostHogFlagDefinitionCacheProvider] directly and return their own
  * [CompletionStage] values.
  *
- * The blocking methods run on daemon threads owned by this provider, so the SDK's provider
- * timeout applies to them. When a call times out, the SDK interrupts its thread. Idle threads
- * end after a minute, and the threads never keep the JVM from exiting.
+ * The blocking methods run one at a time, in order, on a daemon thread owned by this provider,
+ * so the SDK's provider timeout applies to them. When a call times out, the SDK interrupts it.
+ * A call that ignores the interrupt keeps the thread busy, and later calls wait behind it and
+ * time out, so a stuck backend can't start more threads or let an older write finish after a
+ * newer one. [shutdownBlocking] runs on a separate thread so it still runs while a call is stuck.
+ * The threads end after a minute idle and never keep the JVM from exiting.
  */
 public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDefinitionCacheProvider {
-    private val executor =
-        ThreadPoolExecutor(
-            0,
-            Int.MAX_VALUE,
-            IDLE_THREAD_KEEP_ALIVE_SECONDS,
-            TimeUnit.SECONDS,
-            SynchronousQueue(),
-            PostHogThreadFactory("PostHogFlagDefinitionCacheProvider"),
-        )
+    private val executor = singleThreadExecutor("PostHogFlagDefinitionCacheProvider")
+    private val shutdownExecutor = singleThreadExecutor("PostHogFlagDefinitionCacheProviderShutdown")
 
     /**
      * Return cached flag definitions, or null when the cache is empty or unavailable.
@@ -117,12 +113,15 @@ public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDe
         }
 
     public final override fun shutdown(): CompletionStage<Void?> =
-        runBlocking {
+        runBlocking(shutdownExecutor) {
             shutdownBlocking()
             null
         }
 
-    private fun <T> runBlocking(call: () -> T): CompletionStage<T> {
+    private fun <T> runBlocking(
+        executor: ThreadPoolExecutor = this.executor,
+        call: () -> T,
+    ): CompletionStage<T> {
         val result = InterruptibleFuture<T>()
         val worker =
             executor.submit {
@@ -133,6 +132,11 @@ public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDe
                 }
             }
         result.setWorker(worker)
+        result.whenComplete { _, _ ->
+            if (result.isCancelled) {
+                executor.purge()
+            }
+        }
         return result
     }
 
@@ -159,5 +163,15 @@ public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDe
 
     private companion object {
         private const val IDLE_THREAD_KEEP_ALIVE_SECONDS: Long = 60
+
+        private fun singleThreadExecutor(name: String): ThreadPoolExecutor =
+            ThreadPoolExecutor(
+                1,
+                1,
+                IDLE_THREAD_KEEP_ALIVE_SECONDS,
+                TimeUnit.SECONDS,
+                LinkedBlockingQueue(),
+                PostHogThreadFactory(name),
+            ).apply { allowCoreThreadTimeOut(true) }
     }
 }

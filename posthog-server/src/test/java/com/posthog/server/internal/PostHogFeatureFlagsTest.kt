@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -4405,6 +4406,53 @@ internal class PostHogFeatureFlagsTest {
 
         assertEquals(1, shutdownCalls.get(), "shutdownBlocking must run while an earlier call is still stuck")
         assertTrue(elapsedMs < 2_000, "shutdown must not wait for the stuck call, took ${elapsedMs}ms")
+    }
+
+    @Test
+    fun `blocking provider runs calls one at a time while a call ignores interrupts`() {
+        val releaseFirst = gate()
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        val order = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val threads = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val provider =
+            object : PostHogBlockingFlagDefinitionCacheProvider() {
+                override fun getFlagDefinitionsBlocking(): Map<String, Any?>? = null
+
+                override fun shouldFetchFlagDefinitionsBlocking(): Boolean = true
+
+                override fun onFlagDefinitionsReceivedBlocking(data: Map<String, Any?>) {
+                    val running = active.incrementAndGet()
+                    maxActive.accumulateAndGet(running) { a, b -> maxOf(a, b) }
+                    threads.add(Thread.currentThread().name)
+                    val version = data["version"] as Int
+                    if (version == 1) {
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                        while (releaseFirst.count > 0 && System.nanoTime() < deadline) {
+                            try {
+                                releaseFirst.await(50, TimeUnit.MILLISECONDS)
+                            } catch (e: InterruptedException) {
+                                // Simulates a backend client that swallows interrupts.
+                            }
+                        }
+                    }
+                    order.add(version)
+                    active.decrementAndGet()
+                }
+            }
+
+        val first = provider.onFlagDefinitionsReceived(mapOf("version" to 1)).toCompletableFuture()
+        assertFailsWith<java.util.concurrent.TimeoutException> { first.get(100, TimeUnit.MILLISECONDS) }
+        first.cancel(true)
+        val second = provider.onFlagDefinitionsReceived(mapOf("version" to 2)).toCompletableFuture()
+        assertFailsWith<java.util.concurrent.TimeoutException> { second.get(100, TimeUnit.MILLISECONDS) }
+
+        releaseFirst.countDown()
+        second.get(5, TimeUnit.SECONDS)
+
+        assertEquals(listOf(1, 2), order.toList(), "a newer write must not finish before a stuck older one")
+        assertEquals(1, maxActive.get())
+        assertEquals(1, threads.size, "a stuck call must not cause more threads to start")
     }
 
     @Test
