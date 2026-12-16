@@ -63,6 +63,7 @@ internal class PostHogFeatureFlags(
         val groupTypeMapping: Map<String, String>?,
         val cohorts: Map<String, PropertyGroup>?,
         val evaluator: FlagEvaluator,
+        val minimalFlagCalledEvents: Boolean,
         // Definition models use identity equality; compare their normalized endpoint data instead.
         val cacheData: Map<String, Any?>?,
     )
@@ -846,6 +847,7 @@ internal class PostHogFeatureFlags(
                                 response.groupTypeMapping,
                                 response.cohorts,
                                 FlagEvaluator(config, response.propertyMatchingVersion),
+                                response.minimalFlagCalledEvents == true,
                                 cacheData,
                             )
                         cache = PostHogFeatureFlagCache(maxSize = cacheMaxSize, maxAgeMs = cacheMaxAgeMs)
@@ -1541,6 +1543,8 @@ internal class PostHogFeatureFlags(
     private fun isLocallyEvaluated(flag: FeatureFlag): Boolean {
         return flag.reason?.code == LOCAL_EVALUATION_REASON_CODE
     }
+
+    override fun isMinimalFlagCalledEventsEnabled(): Boolean = definitionSnapshot?.minimalFlagCalledEvents == true
 
     override fun getFeatureFlagError(
         key: String,
