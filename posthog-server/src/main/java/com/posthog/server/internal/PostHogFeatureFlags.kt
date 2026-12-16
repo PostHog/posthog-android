@@ -584,6 +584,11 @@ internal class PostHogFeatureFlags(
         var wasWaitingForLoad = false
 
         synchronized(loadLock) {
+            // Another load may have succeeded after this read saw no definitions.
+            if (isReadRetry && !isLoading && (flagDefinitions != null || definitionsLoaded)) {
+                return
+            }
+
             if (isReadRetry && !isLoading && config.dateProvider.currentTimeMillis() < nextReadRetryAtMillis) {
                 config.logger.log("Flag definitions load skipped, waiting for the retry backoff after a failed load")
                 return

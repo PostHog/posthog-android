@@ -5183,6 +5183,23 @@ internal class PostHogFeatureFlagsTest {
     }
 
     @Test
+    fun `polling disabled read retry that passed the unloaded check skips the load once another load succeeded`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+        run.definitionsAvailable.set(true)
+        run.featureFlags.loadFeatureFlagDefinitions()
+        assertEquals(2, run.definitionRequests)
+        run.clock.nowMillis += 5_000
+
+        // A read that saw no definitions just before the load above succeeded reaches this path afterwards.
+        PostHogFeatureFlags::class.java
+            .getDeclaredMethod("loadFeatureFlagDefinitions", Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+            .invoke(run.featureFlags, true)
+
+        assertEquals(2, run.definitionRequests, "a read retry must not fetch once definitions are loaded")
+    }
+
+    @Test
     fun `polling enabled keeps retrying a failed initial load on every read`() {
         val run = readRetryRun(pollIntervalSeconds = 30)
 
