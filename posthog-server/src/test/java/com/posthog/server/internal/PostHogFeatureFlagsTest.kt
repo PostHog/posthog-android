@@ -4456,6 +4456,82 @@ internal class PostHogFeatureFlagsTest {
     }
 
     @Test
+    fun `interrupting a load cancels the blocking provider call`() {
+        val logger = TestLogger()
+        val config = createTestConfig(logger)
+        val getStarted = CountDownLatch(1)
+        val getInterrupted = CountDownLatch(1)
+        val provider =
+            object : PostHogBlockingFlagDefinitionCacheProvider() {
+                override fun getFlagDefinitionsBlocking(): Map<String, Any?>? {
+                    getStarted.countDown()
+                    try {
+                        Thread.sleep(TimeUnit.SECONDS.toMillis(30))
+                    } catch (e: InterruptedException) {
+                        getInterrupted.countDown()
+                    }
+                    return null
+                }
+
+                override fun shouldFetchFlagDefinitionsBlocking(): Boolean = false
+
+                override fun onFlagDefinitionsReceivedBlocking(data: Map<String, Any?>) {}
+            }
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = null,
+                pollerEnabled = false,
+                flagDefinitionCacheProvider = provider,
+                flagDefinitionCacheProviderTimeoutMs = 30_000,
+            )
+
+        val loader = Thread { featureFlags.loadFeatureFlagDefinitions() }
+        loader.start()
+        assertTrue(getStarted.await(5, TimeUnit.SECONDS))
+        loader.interrupt()
+
+        assertTrue(getInterrupted.await(5, TimeUnit.SECONDS), "the provider call must be interrupted with its caller")
+        loader.join(5_000)
+        featureFlags.shutDown()
+    }
+
+    @Test
+    fun `non-interrupting cancel leaves a running blocking provider call alone`() {
+        val started = CountDownLatch(1)
+        val release = gate()
+        val interrupted = AtomicBoolean(false)
+        val provider =
+            object : PostHogBlockingFlagDefinitionCacheProvider() {
+                override fun getFlagDefinitionsBlocking(): Map<String, Any?>? {
+                    started.countDown()
+                    try {
+                        release.await(5, TimeUnit.SECONDS)
+                    } catch (e: InterruptedException) {
+                        interrupted.set(true)
+                    }
+                    return null
+                }
+
+                override fun shouldFetchFlagDefinitionsBlocking(): Boolean = false
+
+                override fun onFlagDefinitionsReceivedBlocking(data: Map<String, Any?>) {}
+            }
+
+        val future = provider.getFlagDefinitions().toCompletableFuture()
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        future.cancel(false)
+        release.countDown()
+        provider.shouldFetchFlagDefinitions().toCompletableFuture().get(5, TimeUnit.SECONDS)
+
+        assertFalse(interrupted.get())
+    }
+
+    @Test
     fun `keyless cold cache miss does not try the API or log key messages`() {
         val logger = TestLogger()
         val mockServer = MockWebServer()

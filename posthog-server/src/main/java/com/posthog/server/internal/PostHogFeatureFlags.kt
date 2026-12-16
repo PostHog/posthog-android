@@ -754,6 +754,7 @@ internal class PostHogFeatureFlags(
         return try {
             FlagDefinitionCacheProviderResult(future.get(flagDefinitionCacheProviderTimeoutMs, TimeUnit.MILLISECONDS))
         } catch (e: InterruptedException) {
+            future.cancel(true)
             Thread.currentThread().interrupt()
             config.logger.logWarning("$errorDescription: interrupted")
             null

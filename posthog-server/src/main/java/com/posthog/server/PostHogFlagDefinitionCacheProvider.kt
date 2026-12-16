@@ -145,17 +145,21 @@ public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDe
         @Volatile
         private var worker: Future<*>? = null
 
+        @Volatile
+        private var interruptOnCancel = false
+
         fun setWorker(worker: Future<*>) {
             this.worker = worker
             if (isCancelled) {
-                worker.cancel(true)
+                worker.cancel(interruptOnCancel)
             }
         }
 
         override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
+            interruptOnCancel = mayInterruptIfRunning
             val cancelled = super.cancel(mayInterruptIfRunning)
             if (cancelled) {
-                worker?.cancel(true)
+                worker?.cancel(mayInterruptIfRunning)
             }
             return cancelled
         }
