@@ -89,6 +89,10 @@ internal class PostHogFeatureFlags(
 
     private val loadLock = Object()
 
+    // Guarded by loadLock. Throttles read-triggered loads while polling is disabled and no load has succeeded.
+    private var readRetryBackoffMs = READ_RETRY_INITIAL_BACKOFF_MS
+    private var nextReadRetryAtMillis = 0L
+
     /**
      * ETag for conditional requests to reduce bandwidth when polling for feature flags.
      * When flags haven't changed, the server returns 304 Not Modified instead of the full payload.
@@ -208,10 +212,7 @@ internal class PostHogFeatureFlags(
         }
 
         if (localEvaluation) {
-            if (flagDefinitions == null && !definitionsLoaded) {
-                config.logger.log("Flag definitions not loaded, loading now")
-                loadFeatureFlagDefinitions()
-            }
+            loadFlagDefinitionsForRead()
 
             val snapshot = definitionSnapshot
             val flagDef = snapshot?.flagsByKey?.get(key)
@@ -335,10 +336,7 @@ internal class PostHogFeatureFlags(
             return null
         }
 
-        if (flagDefinitions == null && !definitionsLoaded) {
-            config.logger.log("Flag definitions not loaded, loading now")
-            loadFeatureFlagDefinitions()
-        }
+        loadFlagDefinitionsForRead()
 
         val snapshot = definitionSnapshot
         val currentFlagDefinitions = snapshot?.flagsByKey
@@ -558,6 +556,23 @@ internal class PostHogFeatureFlags(
      * Uses ETag for conditional requests to reduce bandwidth when flags haven't changed.
      */
     public fun loadFeatureFlagDefinitions() {
+        loadFeatureFlagDefinitions(isReadRetry = false)
+    }
+
+    private fun loadFlagDefinitionsForRead() {
+        if (flagDefinitions != null || definitionsLoaded) {
+            return
+        }
+        config.logger.log("Flag definitions not loaded, loading now")
+        loadFeatureFlagDefinitions(isReadRetry = pollIntervalSeconds == 0)
+    }
+
+    /**
+     * @param isReadRetry when true, waits for an in-flight load instead of starting another, and
+     *   skips the load until the backoff after the last failed load has passed, so reads with
+     *   polling disabled don't send one request each during an outage.
+     */
+    private fun loadFeatureFlagDefinitions(isReadRetry: Boolean) {
         if (!localEvaluation) {
             return
         }
@@ -569,6 +584,11 @@ internal class PostHogFeatureFlags(
         var wasWaitingForLoad = false
 
         synchronized(loadLock) {
+            if (isReadRetry && !isLoading && config.dateProvider.currentTimeMillis() < nextReadRetryAtMillis) {
+                config.logger.log("Flag definitions load skipped, waiting for the retry backoff after a failed load")
+                return
+            }
+
             while (isLoading) {
                 wasWaitingForLoad = true
                 try {
@@ -580,7 +600,8 @@ internal class PostHogFeatureFlags(
                 }
             }
 
-            if (wasWaitingForLoad && flagDefinitions != null) {
+            // A read retry waits for an in-flight load but never starts another one after it.
+            if (wasWaitingForLoad && (flagDefinitions != null || isReadRetry)) {
                 config.logger.log("Definitions loaded by another thread, skipping duplicate request")
                 return
             }
@@ -665,6 +686,10 @@ internal class PostHogFeatureFlags(
             config.logger.log("Unexpected error loading feature flags: ${e.message}")
         } finally {
             synchronized(loadLock) {
+                if (!definitionsLoaded) {
+                    nextReadRetryAtMillis = config.dateProvider.currentTimeMillis() + readRetryBackoffMs
+                    readRetryBackoffMs = minOf(readRetryBackoffMs * 2, READ_RETRY_MAX_BACKOFF_MS)
+                }
                 isLoading = false
                 loadLock.notifyAll()
             }
@@ -1551,6 +1576,8 @@ internal class PostHogFeatureFlags(
         private const val FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_MS: Long = 10_000
         private const val MISSING_FLAG_PROBE_WAIT_TIMEOUT_MS: Long = 10_000
         private const val DEFAULT_MISSING_FLAG_KEYS_MAX_SIZE: Int = 1_000
+        private const val READ_RETRY_INITIAL_BACKOFF_MS: Long = 5_000
+        private const val READ_RETRY_MAX_BACKOFF_MS: Long = 60_000
 
         private val EMPTY_PROPERTIES: Map<String, Any?> = emptyMap()
         private val EMPTY_COHORT_PROPERTIES: Map<String, PropertyGroup> = emptyMap()

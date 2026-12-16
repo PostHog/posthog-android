@@ -1,6 +1,7 @@
 package com.posthog.server.internal
 
 import com.posthog.internal.PostHogApi
+import com.posthog.internal.PostHogDateProvider
 import com.posthog.server.CountingDispatcher
 import com.posthog.server.PostHogBlockingFlagDefinitionCacheProvider
 import com.posthog.server.PostHogFlagDefinitionCacheProvider
@@ -29,6 +30,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import java.io.StringReader
 import java.io.StringWriter
 import java.util.Collections
+import java.util.Date
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.CountDownLatch
@@ -5063,5 +5065,128 @@ internal class PostHogFeatureFlagsTest {
         // Removed keys are forgotten, so the warning history stays bounded by the loaded definitions.
         repeat(2) { featureFlags.loadFeatureFlagDefinitions() }
         assertEquals(2, logger.unresolvableWarnings("checkout", PostHogUnresolvedFlagReason.EXPERIENCE_CONTINUITY))
+    }
+
+    private class ReadRetryClock(var nowMillis: Long = 1_000_000L) : PostHogDateProvider {
+        override fun currentDate(): Date = Date(nowMillis)
+
+        override fun addSecondsToCurrentDate(seconds: Int): Date = Date(nowMillis + seconds * 1000L)
+
+        override fun currentTimeMillis(): Long = nowMillis
+
+        override fun nanoTime(): Long = nowMillis * 1_000_000L
+    }
+
+    private class ReadRetryRun(
+        val featureFlags: PostHogFeatureFlags,
+        val dispatcher: CountingDispatcher,
+        val clock: ReadRetryClock,
+        val definitionsAvailable: AtomicBoolean,
+    ) {
+        private var reads = 0
+
+        fun read(): Any? = featureFlags.getFeatureFlag("beta-ui", defaultValue = "default", distinctId = "user-${reads++}")
+
+        fun advanceAndRead(millis: Long): Any? {
+            clock.nowMillis += millis
+            return read()
+        }
+
+        val definitionRequests: Int get() = dispatcher.localEvaluationCalls.get()
+    }
+
+    // The poller is off so the initial load runs synchronously here, as the poller's startup load would.
+    private fun readRetryRun(pollIntervalSeconds: Int): ReadRetryRun {
+        val definitionsAvailable = AtomicBoolean(false)
+        val dispatcher =
+            CountingDispatcher(
+                {
+                    if (definitionsAvailable.get()) {
+                        jsonResponse(createLocalEvaluationResponse("beta-ui"))
+                    } else {
+                        errorResponse(503)
+                    }
+                },
+                { jsonResponse(createFlagsResponse("beta-ui", enabled = false)) },
+            )
+        val mockServer = MockWebServer()
+        mockServer.dispatcher = dispatcher
+        mockServer.start()
+        cleanup.add { mockServer.shutdown() }
+        val clock = ReadRetryClock()
+        val config = createTestConfig(host = mockServer.url("/").toString()).apply { dateProvider = clock }
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollIntervalSeconds = pollIntervalSeconds,
+                pollerEnabled = false,
+            ).also { cleanup.add { it.shutDown() } }
+        featureFlags.loadFeatureFlagDefinitions()
+        assertEquals(1, dispatcher.localEvaluationCalls.get(), "initial load must fail once")
+        return ReadRetryRun(featureFlags, dispatcher, clock, definitionsAvailable)
+    }
+
+    @Test
+    fun `polling disabled retries a failed initial load on reads with a doubling backoff capped at 60s`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+
+        repeat(20) { assertEquals(false, run.read()) }
+        assertEquals(1, run.definitionRequests, "reads during the 5s backoff must not request definitions")
+
+        run.advanceAndRead(5_000)
+        assertEquals(2, run.definitionRequests)
+        run.advanceAndRead(5_000)
+        assertEquals(2, run.definitionRequests, "backoff doubles to 10s")
+        run.advanceAndRead(5_000)
+        assertEquals(3, run.definitionRequests)
+
+        run.advanceAndRead(20_000)
+        assertEquals(4, run.definitionRequests)
+        run.advanceAndRead(40_000)
+        assertEquals(5, run.definitionRequests)
+        run.advanceAndRead(60_000)
+        assertEquals(6, run.definitionRequests)
+        run.advanceAndRead(59_999)
+        assertEquals(6, run.definitionRequests, "backoff is capped at 60s")
+        run.advanceAndRead(1)
+        assertEquals(7, run.definitionRequests)
+    }
+
+    @Test
+    fun `polling disabled stops read retries once a retry succeeds`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+        run.definitionsAvailable.set(true)
+
+        assertEquals(true, run.advanceAndRead(5_000))
+        assertEquals(2, run.definitionRequests)
+        assertEquals(0, run.dispatcher.flagsCalls.get(), "the flag must evaluate locally")
+
+        assertEquals(true, run.advanceAndRead(30 * 60 * 1000L))
+        assertEquals(2, run.definitionRequests)
+    }
+
+    @Test
+    fun `polling disabled manual reload ignores the read retry backoff and its success ends retries`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+        run.definitionsAvailable.set(true)
+
+        run.featureFlags.loadFeatureFlagDefinitions()
+        assertEquals(2, run.definitionRequests, "manual reload must fetch during the backoff")
+
+        assertEquals(true, run.advanceAndRead(60_000))
+        assertEquals(2, run.definitionRequests)
+    }
+
+    @Test
+    fun `polling enabled keeps retrying a failed initial load on every read`() {
+        val run = readRetryRun(pollIntervalSeconds = 30)
+
+        repeat(3) { run.read() }
+        assertEquals(4, run.definitionRequests)
     }
 }

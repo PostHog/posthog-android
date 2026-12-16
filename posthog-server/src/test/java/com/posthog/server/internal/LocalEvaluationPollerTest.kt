@@ -73,8 +73,10 @@ internal class LocalEvaluationPollerTest {
         val run = startPoller(pollIntervalSeconds = 0)
 
         assertEquals(1, run.executions.get())
-        assertTrue(run.logger.warnings.isEmpty())
-        assertTrue(run.logger.containsLog("polling disabled"))
+        // A warning, so it shows without debug logging.
+        val warning = run.logger.warnings.single()
+        assertTrue(warning.contains("polling is disabled"))
+        assertTrue(warning.contains("reloadFeatureFlags()"))
     }
 
     @Test

@@ -41,7 +41,10 @@ internal class LocalEvaluationPoller(
             }
 
         if (pollIntervalSeconds == 0) {
-            config.logger.log("LocalEvaluationPoller polling disabled, loading flag definitions once")
+            config.logger.logWarning(
+                "Automatic flag definition polling is disabled (pollIntervalSeconds = 0). " +
+                    "Flag definitions load once at startup and refresh only through reloadFeatureFlags().",
+            )
             executor.execute(task)
             return
         }
