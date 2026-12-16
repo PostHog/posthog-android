@@ -16,6 +16,8 @@ public data class LocalEvaluationResponse
         val cohorts: Map<String, PropertyGroup>?,
         @SerializedName("property_matching_version")
         val propertyMatchingVersion: Int? = null,
+        @SerializedName("minimal_flag_called_events")
+        val minimalFlagCalledEvents: Boolean? = null,
     )
 
 /**
