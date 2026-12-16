@@ -9115,13 +9115,15 @@ internal class PostHogTest {
 
         sut.reloadFeatureFlags()
         assertTrue(arrived.await(5, TimeUnit.SECONDS))
-        sut.reloadFeatureFlags()
+        var errorsLoading: Boolean? = null
+        sut.reloadFeatureFlags { errorsLoading = it.errorsLoading }
         sut.reset()
         release.countDown()
         remoteConfigExecutor.awaitExecution()
 
         assertEquals(1, http.requestCount)
         assertNull(sut.getFeatureFlag("other-flag", null))
+        assertEquals(true, errorsLoading)
     }
 
     @Test
@@ -9149,5 +9151,57 @@ internal class PostHogTest {
 
         assertTrue(resetDone.get())
         assertNull(inner.getValue(FEATURE_FLAGS))
+    }
+
+    @Test
+    fun `a flags request that read its groups before reset is not served after it`() {
+        val http =
+            httpServers.create().apply {
+                dispatcher =
+                    object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse {
+                            if (request.path?.startsWith("/flags") != true) return MockResponse().setBody("")
+                            val body = request.body.unGzip().reader().readText()
+                            return if (body.contains("acme")) {
+                                MockResponse().setBody("""{"featureFlags":{"a-flag":true}}""")
+                            } else {
+                                MockResponse().setBody("""{"featureFlags":{"b-flag":true}}""")
+                            }
+                        }
+                    }
+                start()
+            }
+        val inner = PostHogMemoryPreferences()
+        val racerParked = CountDownLatch(1)
+        val racerRelease = CountDownLatch(1)
+        val racerName = "flags-groups-racer"
+        val prefs =
+            object : PostHogPreferences by inner {
+                override fun getValue(
+                    key: String,
+                    defaultValue: Any?,
+                ): Any? {
+                    val value = inner.getValue(key, defaultValue)
+                    if (key == GROUPS && Thread.currentThread().name == racerName) {
+                        racerParked.countDown()
+                        racerRelease.await(10, TimeUnit.SECONDS)
+                    }
+                    return value
+                }
+            }
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, reloadFeatureFlags = true, cachePreferences = prefs)
+        sut.group("company", "acme")
+        remoteConfigExecutor.awaitExecution()
+
+        val racer = thread(name = racerName) { sut.reloadFeatureFlags() }
+        assertTrue(racerParked.await(5, TimeUnit.SECONDS))
+        sut.reset()
+        remoteConfigExecutor.awaitExecution()
+        racerRelease.countDown()
+        racer.join(5000)
+        remoteConfigExecutor.awaitExecution()
+
+        assertNull(sut.getFeatureFlag("a-flag", null))
+        assertEquals(true, sut.getFeatureFlag("b-flag", null))
     }
 }

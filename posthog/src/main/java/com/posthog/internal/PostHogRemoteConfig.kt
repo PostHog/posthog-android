@@ -349,6 +349,8 @@ public class PostHogRemoteConfig(
         }
     }
 
+    internal fun currentFeatureFlagsGeneration(): Int = featureFlagsGeneration
+
     private fun resolveFailedRemoteConfig(requestGeneration: Int) {
         markRemoteConfigFailed()
         if (!remoteConfigHasFetched.get() && featureFlagsGeneration == requestGeneration) {
@@ -371,7 +373,18 @@ public class PostHogRemoteConfig(
         internalOnFeatureFlags: ((errorsLoading: Boolean) -> Unit)? = null,
         onFeatureFlags: PostHogFeatureFlagsCallback? = null,
     ) {
-        val requestGeneration = featureFlagsGeneration
+        loadRemoteConfig(distinctId, anonymousId, groups, internalOnFeatureFlags, onFeatureFlags, featureFlagsGeneration)
+    }
+
+    /** See the internal [loadFeatureFlags] overload for [requestGeneration]. */
+    internal fun loadRemoteConfig(
+        distinctId: String,
+        anonymousId: String?,
+        groups: Map<String, String>?,
+        internalOnFeatureFlags: ((errorsLoading: Boolean) -> Unit)?,
+        onFeatureFlags: PostHogFeatureFlagsCallback?,
+        requestGeneration: Int,
+    ) {
         executor.executeSafely {
             if (config.networkStatus?.isConnected() == false) {
                 config.logger.log("Network isn't connected.")
@@ -845,7 +858,10 @@ public class PostHogRemoteConfig(
             }
 
         pushAppIds = appIds
-        val newlyRegisterable = appIds?.toSet().orEmpty() - previous
+        val currentSet = appIds?.toSet().orEmpty()
+        // Keep ids the push manager hasn't drained yet: a /config retry after reset() sees no transition
+        // against the in-memory list, but those ids still need the marker cleared before the cache advances.
+        val newlyRegisterable = (currentSet - previous) + (newlyRegisterablePushAppIds intersect currentSet)
 
         // When an app_id becomes registerable, the cached list must not advance until the delivered
         // marker is durably cleared. Otherwise a crash in that window leaves the next launch preloading
@@ -961,7 +977,7 @@ public class PostHogRemoteConfig(
                 onFeatureFlags = onFeatureFlags,
                 errorsLoading = true,
             )
-            if (notifyRemoteConfigLoaded && !remoteConfigHasFetched.get()) {
+            if (notifyRemoteConfigLoaded && !remoteConfigHasFetched.get() && featureFlagsGeneration == requestGeneration) {
                 notifyRemoteConfigResolved()
             }
             return
@@ -970,13 +986,29 @@ public class PostHogRemoteConfig(
         // Claiming the in-flight slot and queuing behind it must happen under one lock, or a reload can
         // observe "already loading" after the in-flight request has drained, and strand itself.
         val queued: Boolean
+        var superseded: PendingFeatureFlagsRequest? = null
         synchronized(pendingFeatureFlagsLock) {
             queued = isLoadingFeatureFlags
             isLoadingFeatureFlags = true
-            if (queued) {
+            val displaced = pendingFeatureFlagsRequest
+            if (queued && displaced != null && displaced.generation > requestGeneration) {
+                // Only a multi-threaded executor can deliver a pre-reset request after a post-reset one;
+                // it must not replace the newer reload, and its callers get an error like a skipped request.
+                superseded =
+                    PendingFeatureFlagsRequest(
+                        distinctId = distinctId,
+                        anonymousId = anonymousId,
+                        groups = groups,
+                        internalOnFeatureFlags = listOfNotNull(internalOnFeatureFlags),
+                        onFeatureFlags = listOfNotNull(onFeatureFlags),
+                        generation = requestGeneration,
+                    )
+            } else if (queued) {
                 // Newest parameters win; displaced callers' callbacks are carried over so none is
-                // lost. The internal callback can repeat here, so it must stay idempotent.
-                val displaced = pendingFeatureFlagsRequest
+                // lost. The internal callback can repeat here, so it must stay idempotent. Callbacks of
+                // a displaced request from another generation are not carried onto this one.
+                val carried = displaced?.takeIf { it.generation == requestGeneration }
+                superseded = displaced?.takeIf { it.generation != requestGeneration }
                 pendingFeatureFlagsRequest =
                     PendingFeatureFlagsRequest(
                         distinctId = distinctId,
@@ -986,10 +1018,10 @@ public class PostHogRemoteConfig(
                         // so appending each queued reload would fire them once per coalesced reload
                         // instead of once per response.
                         internalOnFeatureFlags =
-                            (displaced?.internalOnFeatureFlags.orEmpty() + listOfNotNull(internalOnFeatureFlags))
+                            (carried?.internalOnFeatureFlags.orEmpty() + listOfNotNull(internalOnFeatureFlags))
                                 .distinct(),
                         onFeatureFlags =
-                            (displaced?.onFeatureFlags.orEmpty() + listOfNotNull(onFeatureFlags)).distinct(),
+                            (carried?.onFeatureFlags.orEmpty() + listOfNotNull(onFeatureFlags)).distinct(),
                         generation = requestGeneration,
                     )
             }
@@ -997,6 +1029,13 @@ public class PostHogRemoteConfig(
         if (queued) {
             // Queuing rather than dropping keeps identify()'s $anon_distinct_id request alive
             config.logger.log("Feature flags are being loaded already, queuing reload.")
+            superseded?.let { request ->
+                runOnFeatureFlagsCallbacks(
+                    internalOnFeatureFlags = request.internalOnFeatureFlags.asSingleCallback(),
+                    onFeatureFlags = request.onFeatureFlags.asSingleCallback(),
+                    errorsLoading = true,
+                )
+            }
             return
         }
 
@@ -1035,7 +1074,7 @@ public class PostHogRemoteConfig(
                 synchronized(featureFlagsLock) {
                     if (requestGeneration != featureFlagsGeneration) {
                         stale = true
-                        return@let
+                        return@synchronized
                     }
                     if (it.quotaLimited?.contains("feature_flags") == true) {
                         config.logger.log(
@@ -1269,7 +1308,21 @@ public class PostHogRemoteConfig(
         internalOnFeatureFlags: ((errorsLoading: Boolean) -> Unit)? = null,
         onFeatureFlags: PostHogFeatureFlagsCallback? = null,
     ) {
-        val requestGeneration = featureFlagsGeneration
+        loadFeatureFlags(distinctId, anonymousId, groups, internalOnFeatureFlags, onFeatureFlags, featureFlagsGeneration)
+    }
+
+    /**
+     * Takes a [requestGeneration] read with [currentFeatureFlagsGeneration] before the caller read the
+     * identity, so a reset() between those reads marks the request stale.
+     */
+    internal fun loadFeatureFlags(
+        distinctId: String,
+        anonymousId: String?,
+        groups: Map<String, String>?,
+        internalOnFeatureFlags: ((errorsLoading: Boolean) -> Unit)?,
+        onFeatureFlags: PostHogFeatureFlagsCallback?,
+        requestGeneration: Int,
+    ) {
         executor.executeSafely {
             executeFeatureFlags(
                 distinctId,
