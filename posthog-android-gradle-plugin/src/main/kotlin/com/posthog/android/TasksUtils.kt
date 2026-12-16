@@ -18,13 +18,13 @@ import org.gradle.api.tasks.TaskProvider
 
 internal fun TaskProvider<out Task>.hookWithMinifyTasks(
     project: Project,
-    variantName: String,
+    variant: ApplicationVariant,
     generateMapIdTask: TaskProvider<PostHogGenerateMapIdTask>? = null,
 ) {
     // we need to wait for project evaluation to have all tasks available, otherwise the new
     // AndroidComponentsExtension is configured too early to look up for the tasks
     project.afterEvaluate {
-        val minifyTask = getMinifyTask(project, variantName)
+        val minifyTask = getMinifyTask(project, variant.name)
 
         minifyTask?.let { minify ->
             minify.configure {
@@ -34,11 +34,10 @@ internal fun TaskProvider<out Task>.hookWithMinifyTasks(
                 dependsOn(minify)
             }
             generateMapIdTask?.configure {
-                val mappingFiles =
-                    minify.map { minifyTask ->
-                        minifyTask.outputs.files.filter { it.name == "mapping.txt" }
-                    }
-                this.proguardMappingFiles.setFrom(mappingFiles)
+                val mappingFile = variant.artifacts.get(SingleArtifact.OBFUSCATION_MAPPING_FILE)
+                proguardMappingFiles.setFrom(mappingFile)
+                // proguardMappingFiles is @Internal, so Gradle infers no dependency on the mapping's producer.
+                dependsOn(mappingFile)
             }
         }
     }

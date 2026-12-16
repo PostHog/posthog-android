@@ -35,8 +35,16 @@ public abstract class PostHogGenerateMapIdTask : PropertiesFileOutputTask() {
         val outputDir = output.get().asFile
         outputDir.mkdirs()
 
-        val proguardMappingFileHash =
-            proguardMappingFiles.files.joinToString { if (it.isFile) it.contentHash() else STATIC_HASH }
+        val mappingFiles = proguardMappingFiles.files
+        if (mappingFiles.isEmpty()) {
+            error("[PostHog] No R8/ProGuard mapping file was found, $UNUSABLE_MAPPING")
+        }
+        mappingFiles.firstOrNull { !it.isFile || it.length() == 0L }?.let { mappingFile ->
+            val problem = if (mappingFile.isFile) "is empty" else "is missing"
+            error("[PostHog] The R8/ProGuard mapping file ${mappingFile.absolutePath} $problem, $UNUSABLE_MAPPING")
+        }
+
+        val proguardMappingFileHash = mappingFiles.joinToString { it.contentHash() }
         val uuid = UUID.nameUUIDFromBytes(proguardMappingFileHash.toByteArray())
         outputFile.get().asFile.writer().use { writer ->
             writer.appendLine("$POSTHOG_PROGUARD_MAPPING_MAP_ID_PROPERTY=$uuid")
@@ -46,7 +54,8 @@ public abstract class PostHogGenerateMapIdTask : PropertiesFileOutputTask() {
     }
 
     internal companion object {
-        const val STATIC_HASH = "<hash>"
+        private const val UNUSABLE_MAPPING =
+            "so no map id can be generated and crashes from this build could not be deobfuscated."
         const val POSTHOG_MAP_ID_OUTPUT = "posthog-proguard-map-id.properties"
         const val POSTHOG_PROGUARD_MAPPING_MAP_ID_PROPERTY = "io.posthog.proguard.mapid"
 
