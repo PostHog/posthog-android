@@ -1,5 +1,11 @@
 ## Next
 
+## 7.4.8
+
+### Patch Changes
+
+- 510c518: Drop a `/flags` response that was still in flight when `reset()` ran, so the new identity is no longer served or persisted the previous identity's flags. A reload queued before `reset()` is also skipped.
+
 ## 7.4.7
 
 ### Patch Changes
