@@ -1518,12 +1518,25 @@ public class PostHogRemoteConfig(
         groupProperties: Map<String, Map<String, Any?>>?,
     ): Map<String, Any>? {
         loadFeatureFlagsFromCacheIfNeeded()
+        return getLoadedFeatureFlags()
+    }
 
-        var flags: Map<String, Any>?
+    // For the capture path, which must not open the flag cache file on the caller's thread: setup() loads
+    // the cache on the remote config thread instead (preloadFeatureFlagsFromCache).
+    internal fun getLoadedFeatureFlags(): Map<String, Any>? =
         synchronized(featureFlagsLock) {
-            flags = featureFlags?.toMap()
+            featureFlags?.toMap()
         }
-        return flags
+
+    internal fun preloadFeatureFlagsFromCache() {
+        try {
+            loadFeatureFlagsFromCacheIfNeeded()
+        } catch (e: Throwable) {
+            try {
+                config.logger.log("Loading the cached feature flags failed: $e")
+            } catch (ignored: Throwable) {
+            }
+        }
     }
 
     /**
@@ -1537,8 +1550,6 @@ public class PostHogRemoteConfig(
      * the value side of the map.
      */
     public fun getActiveFeatureFlagKeys(): List<String>? {
-        loadFeatureFlagsFromCacheIfNeeded()
-
         val keys: MutableList<String> =
             synchronized(featureFlagsLock) {
                 val flags = featureFlags ?: return null

@@ -1560,6 +1560,28 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `an event captured after the background cache load carries the cached flags before the first flags reply`() {
+        val http = mockHttp()
+        val cache =
+            PostHogMemoryPreferences().apply {
+                setValue(FEATURE_FLAGS, mapOf("cached-flag" to true, "cached-variant" to "blue", "off-flag" to false))
+            }
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, cachePreferences = cache)
+        remoteConfigExecutor.awaitExecution()
+
+        sut.capture("event")
+        queueExecutor.awaitExecution()
+
+        val request = assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
+        val batch = serializer.deserialize<PostHogBatchEvent>(request.body.unGzip().reader())
+        val props = batch.batch.single { it.event == "event" }.properties.orEmpty()
+        assertEquals(true, props["\$feature/cached-flag"])
+        assertEquals("blue", props["\$feature/cached-variant"])
+        assertEquals(false, props["\$feature/off-flag"])
+        assertEquals(setOf("cached-flag", "cached-variant"), (props["\$active_feature_flags"] as List<*>).toSet())
+    }
+
+    @Test
     fun `scalar reads safely track failed metadata from JSON`() {
         assertFailedMetadataReads(structuredFirst = false, reopen = false)
     }

@@ -3621,10 +3621,14 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
-    fun `the active keys getter reads the persisted flags before the first load`() {
+    fun `the active keys getter reads only the flags already loaded from the cache`() {
         preferences.setValue(FEATURE_FLAGS, mapOf("cached-flag" to true, "cached-variant" to "blue", "off-flag" to false))
         val http = mockHttp()
         val sut = getSut(host = http.url("/").toString())
+
+        assertNull(sut.getActiveFeatureFlagKeys())
+
+        sut.preloadFeatureFlagsFromCache()
 
         assertEquals(listOf("cached-flag", "cached-variant"), sut.getActiveFeatureFlagKeys())
     }
