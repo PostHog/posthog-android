@@ -140,18 +140,24 @@ internal class PostHogMemoryQueue(
     private fun nonFatalVictimIndexLocked(): Int = events.indexOfFirst { !it.isFatalExceptionEvent() }
 
     override fun flush() {
-        flush(ignoreRetryPause = false)
+        flush(isShutdown = false)
     }
 
     override fun flushForShutdown() {
-        flush(ignoreRetryPause = true)
+        flush(isShutdown = true)
     }
 
-    private fun flush(ignoreRetryPause: Boolean) {
-        if (isFlushing.getAndSet(true)) {
+    private fun flush(isShutdown: Boolean) {
+        val mustWait = isFlushing.getAndSet(true)
+        if (mustWait) {
             config.logger.log("Queue is flushing.")
-            return
+            if (!isShutdown || !awaitFlushInProgress()) {
+                return
+            }
         }
+
+        // A flush that failed while we waited was the one attempt, so its retry pause counts.
+        val ignoreRetryPause = isShutdown && !mustWait
 
         // dispatch on the executor so this is ordered after any in-flight add() calls
         // rather than racing ahead of them and seeing an empty queue
@@ -164,6 +170,18 @@ internal class PostHogMemoryQueue(
                 isFlushing.set(false)
             }
         }
+    }
+
+    private fun awaitFlushInProgress(): Boolean {
+        while (isFlushing.getAndSet(true)) {
+            try {
+                Thread.sleep(FLUSH_POLL_MS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return true
     }
 
     /**
@@ -222,7 +240,7 @@ internal class PostHogMemoryQueue(
             if (isFlushing.getAndSet(true)) {
                 config.logger.log("Queue is flushing.")
                 try {
-                    Thread.sleep(FATAL_DRAIN_POLL_MS)
+                    Thread.sleep(FLUSH_POLL_MS)
                 } catch (e: InterruptedException) {
                     // the executor is being shut down; an escaping exception on this thread would
                     // land in the default uncaught handler — us
@@ -459,7 +477,7 @@ internal class PostHogMemoryQueue(
         // bounded panic-hook flush. Bounded so telemetry can never hang a dying process.
         internal const val FATAL_FLUSH_TIMEOUT_MS = 2_000L
 
-        // How often the fatal drain re-checks a flush held by another thread.
-        private const val FATAL_DRAIN_POLL_MS = 10L
+        // How often the fatal drain and a shutdown flush re-check a flush held by another thread.
+        private const val FLUSH_POLL_MS = 10L
     }
 }

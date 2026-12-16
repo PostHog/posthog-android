@@ -778,4 +778,70 @@ internal class PostHogMemoryQueueTest {
         http.shutdown()
         executor.shutdownAndAwaitTermination()
     }
+
+    private class GatedHttp(
+        val server: MockWebServer,
+        val firstRequestReceived: CountDownLatch,
+        val release: CountDownLatch,
+    )
+
+    private fun gatedHttp(firstResponseCode: Int): GatedHttp {
+        val gated = GatedHttp(MockWebServer().also { servers.add(it) }, CountDownLatch(1), CountDownLatch(1).also { gates.add(it) })
+        val requests = AtomicInteger(0)
+        gated.server.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (requests.getAndIncrement() > 0) {
+                        return MockResponse().setBody("{}")
+                    }
+                    gated.firstRequestReceived.countDown()
+                    gated.release.await(5, TimeUnit.SECONDS)
+                    return MockResponse().setResponseCode(firstResponseCode).setBody("{}")
+                }
+            }
+        gated.server.start()
+        return gated
+    }
+
+    private fun flushForShutdownBehindAnotherFlush(firstResponseCode: Int): Int {
+        val http = gatedHttp(firstResponseCode)
+        val sut = getSut(http.server.url("/").toString(), flushAt = 100, maxBatchSize = 1)
+        repeat(3) { sut.add(generateEvent("event_$it")) }
+        executor.awaitExecution()
+
+        worker { sut.flush() }.start()
+        assertTrue(http.firstRequestReceived.await(5, TimeUnit.SECONDS))
+        val closer = worker { sut.flushForShutdown() }
+        closer.start()
+        closer.join(200)
+        assertTrue("Expected flushForShutdown to wait for the flush in progress", closer.isAlive)
+
+        http.release.countDown()
+        closer.join(5_000)
+        assertFalse(closer.isAlive)
+        return http.server.requestCount
+    }
+
+    @Test
+    fun `flushForShutdown waits for a flush in progress and sends the rest`() {
+        assertEquals(3, flushForShutdownBehindAnotherFlush(firstResponseCode = 200))
+    }
+
+    @Test
+    fun `flushForShutdown does not try again when the flush it waited for failed`() {
+        assertEquals(1, flushForShutdownBehindAnotherFlush(firstResponseCode = 500))
+    }
+
+    @Test
+    fun `flushForShutdown ignores the retry pause of an earlier flush`() {
+        val http = createMockHttp(MockResponse().setResponseCode(500), MockResponse().setBody("{}"))
+        val sut = getSut(http.url("/").toString(), flushAt = 100)
+        sut.add(generateEvent())
+        sut.flush()
+
+        sut.flush()
+        assertEquals(1, http.requestCount)
+        sut.flushForShutdown()
+        assertEquals(2, http.requestCount)
+    }
 }
