@@ -29,7 +29,7 @@ mavenPlugin {
 
 // Maven supplies its own API at runtime, so these stay off the published POM. The plugin has no
 // runtime dependencies of its own, which keeps it free of version clashes with the build it runs in.
-val mavenVersion = "3.10.2"
+val mavenVersion = "3.10.3"
 val mavenPluginToolsVersion = "3.16.0"
 
 dependencies {
