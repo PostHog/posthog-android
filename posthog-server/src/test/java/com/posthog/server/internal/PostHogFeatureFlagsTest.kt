@@ -5199,6 +5199,62 @@ internal class PostHogFeatureFlagsTest {
         assertEquals(2, run.definitionRequests, "a read retry must not fetch once definitions are loaded")
     }
 
+    private fun pollingDisabledRunWithoutStartupLoad(definitionsAvailable: Boolean): ReadRetryRun {
+        val dispatcher =
+            CountingDispatcher(
+                {
+                    if (definitionsAvailable) {
+                        jsonResponse(createLocalEvaluationResponse("beta-ui"))
+                    } else {
+                        errorResponse(503)
+                    }
+                },
+                { jsonResponse(createFlagsResponse("beta-ui", enabled = false)) },
+            )
+        val mockServer = MockWebServer()
+        mockServer.dispatcher = dispatcher
+        mockServer.start()
+        cleanup.add { mockServer.shutdown() }
+        val clock = ReadRetryClock()
+        val config = createTestConfig(host = mockServer.url("/").toString()).apply { dateProvider = clock }
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollIntervalSeconds = 0,
+                pollerEnabled = false,
+            ).also { cleanup.add { it.shutDown() } }
+        return ReadRetryRun(featureFlags, dispatcher, clock, AtomicBoolean(definitionsAvailable))
+    }
+
+    @Test
+    fun `polling disabled startup load after a failed read waits for the retry backoff`() {
+        val run = pollingDisabledRunWithoutStartupLoad(definitionsAvailable = false)
+
+        // The read wins the race with the asynchronous startup task and fails.
+        assertEquals(false, run.read())
+        assertEquals(1, run.definitionRequests)
+
+        run.featureFlags.loadFlagDefinitionsForPoller()
+        assertEquals(1, run.definitionRequests, "the startup load must respect the backoff after the failed read")
+    }
+
+    @Test
+    fun `polling disabled startup load after a successful read does not fetch again`() {
+        val run = pollingDisabledRunWithoutStartupLoad(definitionsAvailable = true)
+
+        // The read wins the race with the asynchronous startup task and loads the definitions.
+        assertEquals(true, run.read())
+        assertEquals(1, run.definitionRequests)
+
+        run.featureFlags.loadFlagDefinitionsForPoller()
+        assertEquals(1, run.definitionRequests, "the startup load must skip once definitions are loaded")
+    }
+
     @Test
     fun `polling enabled keeps retrying a failed initial load on every read`() {
         val run = readRetryRun(pollIntervalSeconds = 30)

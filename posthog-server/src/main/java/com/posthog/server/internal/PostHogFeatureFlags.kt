@@ -559,6 +559,12 @@ internal class PostHogFeatureFlags(
         loadFeatureFlagDefinitions(isReadRetry = false)
     }
 
+    // With polling disabled, the asynchronous startup load can race a read-triggered load, so it
+    // takes the same guarded path as read retries.
+    internal fun loadFlagDefinitionsForPoller() {
+        loadFeatureFlagDefinitions(isReadRetry = pollIntervalSeconds == 0)
+    }
+
     private fun loadFlagDefinitionsForRead() {
         if (flagDefinitions != null || definitionsLoaded) {
             return
@@ -568,7 +574,8 @@ internal class PostHogFeatureFlags(
     }
 
     /**
-     * @param isReadRetry when true, waits for an in-flight load instead of starting another, and
+     * @param isReadRetry when true (read retries and the startup load with polling disabled), skips
+     *   the load once definitions are loaded, waits for an in-flight load instead of starting another, and
      *   skips the load until the backoff after the last failed load has passed, so reads with
      *   polling disabled don't send one request each during an outage.
      */
@@ -1014,7 +1021,7 @@ internal class PostHogFeatureFlags(
                     LocalEvaluationPoller(
                         config = config,
                         pollIntervalSeconds = pollIntervalSeconds,
-                        execute = { loadFeatureFlagDefinitions() },
+                        execute = { loadFlagDefinitionsForPoller() },
                     )
                 poller?.start()
             }
