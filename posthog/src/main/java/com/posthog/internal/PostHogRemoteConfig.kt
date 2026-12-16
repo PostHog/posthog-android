@@ -1422,12 +1422,9 @@ public class PostHogRemoteConfig(
                     mapOf<String, Any>(),
                 ) as? Map<String, Any> ?: mapOf()
 
+            // absent stays null ("not loaded"), unlike a persisted empty map ("the server has no flags")
             @Suppress("UNCHECKED_CAST")
-            val featureFlags =
-                preferences.getValue(
-                    FEATURE_FLAGS,
-                    mapOf<String, Any>(),
-                ) as? Map<String, Any> ?: mapOf()
+            val featureFlags = preferences.getValue(FEATURE_FLAGS) as? Map<String, Any>
 
             @Suppress("UNCHECKED_CAST")
             val cachedPayloads =
@@ -1454,7 +1451,7 @@ public class PostHogRemoteConfig(
                     return
                 }
                 this.flags = flags
-                this.featureFlags = featureFlags.filterKeys { it !in failedKeys }
+                this.featureFlags = featureFlags?.filterKeys { it !in failedKeys }
                 this.featureFlagPayloads = payloads.filterKeys { it !in failedKeys }
                 this.errorsWhileComputingFlags = cachedErrorsWhileComputingFlags
                 this.requestId = cachedRequestId
@@ -1618,11 +1615,26 @@ public class PostHogRemoteConfig(
         personProperties: Map<String, Any?>?,
         groupProperties: Map<String, Map<String, Any?>>?,
     ): Map<String, Any>? {
-        var flags: Map<String, Any>?
+        loadFeatureFlagsFromCacheIfNeeded()
+        return getLoadedFeatureFlags()
+    }
+
+    // For the capture path, which must not open the flag cache file on the caller's thread: setup() loads
+    // the cache on the remote config thread instead (preloadFeatureFlagsFromCache).
+    internal fun getLoadedFeatureFlags(): Map<String, Any>? =
         synchronized(featureFlagsLock) {
-            flags = featureFlags?.toMap()
+            featureFlags?.toMap()
         }
-        return flags
+
+    internal fun preloadFeatureFlagsFromCache() {
+        try {
+            loadFeatureFlagsFromCacheIfNeeded()
+        } catch (e: Throwable) {
+            try {
+                config.logger.log("Loading the cached feature flags failed: $e")
+            } catch (ignored: Throwable) {
+            }
+        }
     }
 
     /**

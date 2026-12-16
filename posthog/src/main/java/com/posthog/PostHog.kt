@@ -499,6 +499,9 @@ public class PostHog private constructor(
                 if (featureFlags is PostHogRemoteConfig) {
                     config.remoteConfigHolder = featureFlags
                     loader = featureFlags
+                    // Queued before integrations install and the remote config request, so events
+                    // captured soon after setup carry the cached flags.
+                    remoteConfigExecutor.executeSafely { featureFlags.preloadFeatureFlagsFromCache() }
                 }
 
                 config.addIntegration(sendCachedEventsIntegration)
@@ -955,7 +958,7 @@ public class PostHog private constructor(
             }
 
             if (config?.sendFeatureFlagEvent == true) {
-                remoteConfig?.getFeatureFlags()?.let {
+                remoteConfig?.getLoadedFeatureFlags()?.let {
                     if (it.isNotEmpty()) {
                         val keys = mutableListOf<String>()
                         for (entry in it.entries) {
