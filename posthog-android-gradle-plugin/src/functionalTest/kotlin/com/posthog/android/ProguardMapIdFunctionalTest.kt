@@ -6,6 +6,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.security.MessageDigest
 import java.util.Properties
 import java.util.UUID
 import java.util.zip.ZipFile
@@ -25,7 +26,6 @@ internal class ProguardMapIdFunctionalTest {
     companion object {
         private const val AGP_VERSION = "9.4.1"
         private const val MAP_ID_PROPERTY = "io.posthog.proguard.mapid"
-        private const val PG_MAP_HASH_PREFIX = "# pg_map_hash: SHA-256 "
         private const val GENERATE_TASK = ":app:postHogGenerateMapIdTaskRelease"
         private const val NOT_DEOBFUSCATED = "crashes from this build could not be deobfuscated"
 
@@ -163,10 +163,7 @@ internal class ProguardMapIdFunctionalTest {
 
     private fun expectedMapIdFromFinalMapping(): String {
         val mapping = File(projectDir.root, "app/build/outputs/mapping/release/mapping.txt")
-        val hash =
-            mapping.useLines { lines ->
-                lines.take(20).firstOrNull { it.startsWith(PG_MAP_HASH_PREFIX) }?.removePrefix(PG_MAP_HASH_PREFIX)
-            } ?: error("no pg_map_hash in ${mapping.absolutePath}")
+        val hash = MessageDigest.getInstance("MD5").digest(mapping.readBytes()).joinToString("") { "%02x".format(it) }
         return UUID.nameUUIDFromBytes(hash.toByteArray()).toString()
     }
 
