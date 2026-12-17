@@ -138,7 +138,7 @@ public open class PostHogConfig constructor(
     personalApiKey: String? = null,
     /**
      * Interval in seconds for polling feature flag definitions for local evaluation
-     * Values below 5 (including negative values) are raised to 5 seconds and a warning is logged.
+     * Non-zero values below 5 (including negative values) are raised to 5 seconds and a warning is logged.
      * Set to 0 to disable recurring polling: definitions are still loaded once at startup and
      * can be refreshed manually with reloadFeatureFlags().
      * Defaults to 30 seconds
@@ -676,7 +676,7 @@ public open class PostHogConfig constructor(
         /**
          * Sets how often local evaluation flag definitions are polled.
          *
-         * Values below 5 (including negative values) are raised to 5 seconds and a warning is logged.
+         * Non-zero values below 5 (including negative values) are raised to 5 seconds and a warning is logged.
          * Use 0 to disable recurring polling; definitions are still loaded once at startup.
          *
          * @param pollIntervalSeconds Poll interval in seconds.
