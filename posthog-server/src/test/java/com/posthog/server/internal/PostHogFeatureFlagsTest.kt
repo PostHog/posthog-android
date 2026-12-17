@@ -5110,7 +5110,11 @@ internal class PostHogFeatureFlagsTest {
     }
 
     // The poller is off so the initial load runs synchronously here, as the poller's startup load would.
-    private fun readRetryRun(pollIntervalSeconds: Int): ReadRetryRun {
+    // With loadAtStartup false, no initial load runs, as when a read wins the race with the startup task.
+    private fun readRetryRun(
+        pollIntervalSeconds: Int,
+        loadAtStartup: Boolean = true,
+    ): ReadRetryRun {
         val definitionsAvailable = AtomicBoolean(false)
         val dispatcher =
             CountingDispatcher(
@@ -5140,8 +5144,10 @@ internal class PostHogFeatureFlagsTest {
                 pollIntervalSeconds = pollIntervalSeconds,
                 pollerEnabled = false,
             ).also { cleanup.add { it.shutDown() } }
-        featureFlags.loadFeatureFlagDefinitions()
-        assertEquals(1, dispatcher.localEvaluationCalls.get(), "initial load must fail once")
+        if (loadAtStartup) {
+            featureFlags.loadFeatureFlagDefinitions()
+            assertEquals(1, dispatcher.localEvaluationCalls.get(), "initial load must fail once")
+        }
         return ReadRetryRun(featureFlags, dispatcher, clock, definitionsAvailable)
     }
 
@@ -5241,49 +5247,14 @@ internal class PostHogFeatureFlagsTest {
         run.clock.nowMillis += 5_000
 
         // A read that saw no definitions just before the load above succeeded reaches this path afterwards.
-        PostHogFeatureFlags::class.java
-            .getDeclaredMethod("loadFeatureFlagDefinitions", Boolean::class.javaPrimitiveType)
-            .apply { isAccessible = true }
-            .invoke(run.featureFlags, true)
+        run.featureFlags.loadFlagDefinitionsForPoller()
 
         assertEquals(2, run.definitionRequests, "a read retry must not fetch once definitions are loaded")
     }
 
-    private fun pollingDisabledRunWithoutStartupLoad(definitionsAvailable: Boolean): ReadRetryRun {
-        val dispatcher =
-            CountingDispatcher(
-                {
-                    if (definitionsAvailable) {
-                        jsonResponse(createLocalEvaluationResponse("beta-ui"))
-                    } else {
-                        errorResponse(503)
-                    }
-                },
-                { jsonResponse(createFlagsResponse("beta-ui", enabled = false)) },
-            )
-        val mockServer = MockWebServer()
-        mockServer.dispatcher = dispatcher
-        mockServer.start()
-        cleanup.add { mockServer.shutdown() }
-        val clock = ReadRetryClock()
-        val config = createTestConfig(host = mockServer.url("/").toString()).apply { dateProvider = clock }
-        val featureFlags =
-            PostHogFeatureFlags(
-                config,
-                PostHogApi(config),
-                60000,
-                100,
-                localEvaluation = true,
-                personalApiKey = "test-personal-key",
-                pollIntervalSeconds = 0,
-                pollerEnabled = false,
-            ).also { cleanup.add { it.shutDown() } }
-        return ReadRetryRun(featureFlags, dispatcher, clock, AtomicBoolean(definitionsAvailable))
-    }
-
     @Test
     fun `polling disabled startup load after a failed read waits for the retry backoff`() {
-        val run = pollingDisabledRunWithoutStartupLoad(definitionsAvailable = false)
+        val run = readRetryRun(pollIntervalSeconds = 0, loadAtStartup = false)
 
         // The read wins the race with the asynchronous startup task and fails.
         assertEquals(false, run.read())
@@ -5295,7 +5266,8 @@ internal class PostHogFeatureFlagsTest {
 
     @Test
     fun `polling disabled startup load after a successful read does not fetch again`() {
-        val run = pollingDisabledRunWithoutStartupLoad(definitionsAvailable = true)
+        val run = readRetryRun(pollIntervalSeconds = 0, loadAtStartup = false)
+        run.definitionsAvailable.set(true)
 
         // The read wins the race with the asynchronous startup task and loads the definitions.
         assertEquals(true, run.read())

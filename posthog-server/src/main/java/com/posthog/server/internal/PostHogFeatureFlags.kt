@@ -72,6 +72,8 @@ internal class PostHogFeatureFlags(
     private val flagDefinitions: Map<String, FlagDefinition>?
         get() = definitionSnapshot?.flagsByKey
 
+    private val isPollingDisabled: Boolean = pollIntervalSeconds == 0
+
     @Volatile
     private var poller: LocalEvaluationPoller? = null
 
@@ -556,13 +558,14 @@ internal class PostHogFeatureFlags(
      * Uses ETag for conditional requests to reduce bandwidth when flags haven't changed.
      */
     public fun loadFeatureFlagDefinitions() {
-        loadFeatureFlagDefinitions(isReadRetry = false)
+        loadFeatureFlagDefinitions(throttleAutomaticLoad = false)
     }
 
     // With polling disabled, the asynchronous startup load can race a read-triggered load, so it
-    // takes the same guarded path as read retries.
+    // also skips the load once definitions exist, waits for an in-flight load instead of starting
+    // another, and honors the retry backoff.
     internal fun loadFlagDefinitionsForPoller() {
-        loadFeatureFlagDefinitions(isReadRetry = pollIntervalSeconds == 0)
+        loadFeatureFlagDefinitions(throttleAutomaticLoad = isPollingDisabled)
     }
 
     private fun loadFlagDefinitionsForRead() {
@@ -570,16 +573,16 @@ internal class PostHogFeatureFlags(
             return
         }
         config.logger.log("Flag definitions not loaded, loading now")
-        loadFeatureFlagDefinitions(isReadRetry = pollIntervalSeconds == 0)
+        loadFeatureFlagDefinitions(throttleAutomaticLoad = isPollingDisabled)
     }
 
     /**
-     * @param isReadRetry when true (read retries and the startup load with polling disabled), skips
+     * @param throttleAutomaticLoad when true (read retries and the startup load with polling disabled), skips
      *   the load once definitions are loaded, waits for an in-flight load instead of starting another, and
      *   skips the load until the backoff after the last failed load has passed, so reads with
      *   polling disabled don't send one request each during an outage.
      */
-    private fun loadFeatureFlagDefinitions(isReadRetry: Boolean) {
+    private fun loadFeatureFlagDefinitions(throttleAutomaticLoad: Boolean) {
         if (!localEvaluation) {
             return
         }
@@ -592,11 +595,11 @@ internal class PostHogFeatureFlags(
 
         synchronized(loadLock) {
             // Another load may have succeeded after this read saw no definitions.
-            if (isReadRetry && !isLoading && (flagDefinitions != null || definitionsLoaded)) {
+            if (throttleAutomaticLoad && !isLoading && (flagDefinitions != null || definitionsLoaded)) {
                 return
             }
 
-            if (isReadRetry && !isLoading && config.dateProvider.currentTimeMillis() < nextReadRetryAtMillis) {
+            if (throttleAutomaticLoad && !isLoading && config.dateProvider.currentTimeMillis() < nextReadRetryAtMillis) {
                 config.logger.log("Flag definitions load skipped, waiting for the retry backoff after a failed load")
                 return
             }
@@ -612,12 +615,12 @@ internal class PostHogFeatureFlags(
                 }
             }
 
-            // A read retry waits for an in-flight load but never starts another one after it.
+            // A throttled automatic load waits for an in-flight load but never starts another one after it.
             if (wasWaitingForLoad && flagDefinitions != null) {
                 config.logger.log("Definitions loaded by another thread, skipping duplicate request")
                 return
             }
-            if (wasWaitingForLoad && isReadRetry) {
+            if (wasWaitingForLoad && throttleAutomaticLoad) {
                 config.logger.log("In-flight definitions load failed, skipping duplicate request")
                 return
             }
@@ -1256,7 +1259,7 @@ internal class PostHogFeatureFlags(
             )
         // With polling disabled, reads are the only automatic recovery after a failed initial load,
         // so the backoff-guarded retry runs before a cached entry can end the call.
-        if (pollIntervalSeconds == 0 && localEvaluationEnabled()) {
+        if (isPollingDisabled && localEvaluationEnabled()) {
             loadFlagDefinitionsForRead()
         }
         // Without definitions there is nothing to evaluate locally, so an existing entry ends the

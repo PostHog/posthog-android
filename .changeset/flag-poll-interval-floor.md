@@ -6,5 +6,5 @@ Local evaluation `pollIntervalSeconds` now has a 5 second minimum: lower and neg
 
 **Breaking changes:**
 
-- `pollIntervalSeconds = 0`, or a negative value, used to make the poller fail to start, so definitions never loaded automatically. `0` now loads definitions once and disables recurring polling. A negative value is raised to 5 seconds.
+- `pollIntervalSeconds = 0`, or a negative value, used to make the poller fail to start, so definitions loaded on the first flag read instead. `0` now loads definitions at startup in the background, disables recurring polling, and retries a failed load on flag reads after a backoff of 5 to 60 seconds. A negative value is raised to 5 seconds.
 - `pollIntervalSeconds` from 1 to 4 used to poll at that rate. It now polls every 5 seconds and logs a warning.
