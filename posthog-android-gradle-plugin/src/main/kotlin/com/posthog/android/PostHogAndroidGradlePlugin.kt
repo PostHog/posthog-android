@@ -181,8 +181,6 @@ internal abstract class PostHogAndroidGradlePlugin
                     mappingFiles = variant.mappingFileProvider(project),
                 )
 
-            generateMapIdTask.hookWithMinifyTasks(project, variant, generateMapIdTask)
-
             uploadMapIdTask.hookWithAssembleTasks(project, variant, failureTracker)
 
             return generateMapIdTask

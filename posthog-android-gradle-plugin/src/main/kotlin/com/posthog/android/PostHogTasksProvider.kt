@@ -13,25 +13,6 @@ import org.gradle.api.tasks.TaskProvider
 
 internal object PostHogTasksProvider {
     /**
-     * Returns the minify task for the given project and variant. It could be either ProGuard, R8 or
-     * DexGuard.
-     *
-     * @return the task or null otherwise
-     */
-    @JvmStatic
-    fun getMinifyTask(
-        project: Project,
-        variantName: String,
-    ): TaskProvider<Task>? {
-        val tasks =
-            listOf(
-                "minify${variantName.capitalized}WithR8",
-                "minify${variantName.capitalized}WithProguard",
-            )
-        return project.findTask(tasks)
-    }
-
-    /**
      * Returns the merge native libs task for the given project and variant —
      * the producer of the unstripped `.so` intermediates.
      *

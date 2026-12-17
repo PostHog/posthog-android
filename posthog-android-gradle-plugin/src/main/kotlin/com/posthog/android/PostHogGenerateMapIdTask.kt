@@ -75,6 +75,8 @@ public abstract class PostHogGenerateMapIdTask : PropertiesFileOutputTask() {
                     }
                     proguardMappingFile?.let {
                         this.proguardMappingFiles.from(proguardMappingFile)
+                        // proguardMappingFiles is @Internal, so Gradle infers no dependency on the mapping's producer.
+                        dependsOn(this.proguardMappingFiles)
                     }
                     this.outputs.upToDateWhen { false }
                 }
