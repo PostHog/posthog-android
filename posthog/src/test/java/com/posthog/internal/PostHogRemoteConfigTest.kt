@@ -12,6 +12,7 @@ import com.posthog.internal.PostHogPreferences.Companion.ERROR_TRACKING
 import com.posthog.internal.PostHogPreferences.Companion.FEATURE_FLAGS
 import com.posthog.internal.PostHogPreferences.Companion.FEATURE_FLAGS_PAYLOAD
 import com.posthog.internal.PostHogPreferences.Companion.FLAGS
+import com.posthog.internal.PostHogPreferences.Companion.PUSH
 import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogPreferences.Companion.SURVEYS
 import com.posthog.shutdownAndAwaitTermination
@@ -26,6 +27,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -3612,6 +3614,28 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
+    fun `the bulk getter reads the persisted flags before the first load`() {
+        preferences.setValue(FEATURE_FLAGS, mapOf("cached-flag" to true, "cached-variant" to "blue"))
+        val http = mockHttp()
+        val sut = getSut(host = http.url("/").toString())
+
+        assertEquals(mapOf<String, Any>("cached-flag" to true, "cached-variant" to "blue"), sut.getFeatureFlags())
+    }
+
+    @Test
+    fun `the active keys getter reads only the flags already loaded from the cache`() {
+        preferences.setValue(FEATURE_FLAGS, mapOf("cached-flag" to true, "cached-variant" to "blue", "off-flag" to false))
+        val http = mockHttp()
+        val sut = getSut(host = http.url("/").toString())
+
+        assertNull(sut.getActiveFeatureFlagKeys())
+
+        sut.preloadFeatureFlagsFromCache()
+
+        assertEquals(listOf("cached-flag", "cached-variant"), sut.getActiveFeatureFlagKeys())
+    }
+
+    @Test
     fun `a failed first load reports the persisted flags`() {
         preferences.setValue(FEATURE_FLAGS, mapOf("cached-flag" to true))
         val http = mockHttp(response = MockResponse().setResponseCode(500))
@@ -4741,5 +4765,399 @@ internal class PostHogRemoteConfigTest {
 
         assertTrue(sut.isSessionReplayFlagActive())
         assertTrue(calls.isEmpty())
+    }
+
+    private fun loadFlagsAcrossClear(heldResponse: MockResponse): Int {
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        responseGates.add(release)
+        val http =
+            servers.create().apply {
+                dispatcher =
+                    object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse {
+                            arrived.countDown()
+                            release.await(5, TimeUnit.SECONDS)
+                            return heldResponse
+                        }
+                    }
+                start()
+            }
+        val notifyCount = AtomicInteger(0)
+        val sut = getSut(host = http.url("/").toString(), onRemoteConfigLoaded = { notifyCount.incrementAndGet() })
+        val loaded = CountDownLatch(1)
+
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { loaded.countDown() },
+        )
+        assertTrue(arrived.await(5, TimeUnit.SECONDS))
+        sut.clear()
+        release.countDown()
+        assertTrue(loaded.await(5, TimeUnit.SECONDS))
+
+        assertFalse(sut.hasRemoteConfigFetched())
+        return notifyCount.get()
+    }
+
+    @Test
+    fun `an empty flags response requested before clear does not resolve the remote config`() {
+        assertEquals(0, loadFlagsAcrossClear(MockResponse().setBody("")))
+    }
+
+    @Test
+    fun `a failed flags request made before clear does not resolve the remote config`() {
+        assertEquals(0, loadFlagsAcrossClear(MockResponse().setResponseCode(400)))
+    }
+
+    @Test
+    fun `a remote config load whose nested flags request crosses clear does not resolve the remote config`() {
+        val remoteConfigResponse = File("src/test/resources/json/basic-remote-config.json").readText()
+        val flagsArrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        responseGates.add(release)
+        val http =
+            servers.create().apply {
+                dispatcher =
+                    object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse {
+                            if (request.path?.contains("/flags") != true) return MockResponse().setBody(remoteConfigResponse)
+                            flagsArrived.countDown()
+                            release.await(5, TimeUnit.SECONDS)
+                            return MockResponse().setBody(responseFlagsApi)
+                        }
+                    }
+                start()
+            }
+        val notifyCount = AtomicInteger(0)
+        val sut = getSut(host = http.url("/").toString(), onRemoteConfigLoaded = { notifyCount.incrementAndGet() })
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        assertTrue(flagsArrived.await(5, TimeUnit.SECONDS))
+        sut.clear()
+        release.countDown()
+        executor.shutdownAndAwaitTermination()
+
+        assertFalse(sut.hasRemoteConfigFetched())
+        assertEquals(0, notifyCount.get())
+    }
+
+    @Test
+    fun `a flag read between a stale cache write and its undo doesn't keep the previous identity's flags`() {
+        val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
+        lateinit var sut: PostHogRemoteConfig
+        var armed = false
+        var resetting = false
+        // stands in for reset() landing before the cache writes and a flag getter hydrating from them
+        val prefs =
+            object : PostHogPreferences by preferences {
+                override fun setValue(
+                    key: String,
+                    value: Any,
+                ) {
+                    if (armed && key == FEATURE_FLAGS_PAYLOAD) {
+                        armed = false
+                        resetting = true
+                        sut.clear()
+                        resetting = false
+                        preferences.setValue(key, value)
+                        sut.getFeatureFlag("4535-funnel-bar-viz")
+                        return
+                    }
+                    preferences.setValue(key, value)
+                }
+
+                override fun remove(key: String) {
+                    if (!resetting) preferences.remove(key)
+                }
+            }
+        sut = getSut(host = http.url("/").toString(), cachePreferences = prefs)
+        armed = true
+
+        val loaded = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { loaded.countDown() },
+        )
+        assertTrue(loaded.await(5, TimeUnit.SECONDS))
+
+        assertNull(sut.getFeatureFlag("4535-funnel-bar-viz"))
+        assertNull(preferences.getValue(FEATURE_FLAGS))
+        http.shutdown()
+    }
+
+    private fun gatedRemoteConfigServer(
+        arrived: CountDownLatch,
+        release: CountDownLatch,
+        response: () -> MockResponse,
+    ) = servers.create().apply {
+        responseGates.add(release)
+        dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path?.contains("/config") != true) return MockResponse().setBody(responseFlagsApi)
+                    arrived.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    return response()
+                }
+            }
+        start()
+    }
+
+    @Test
+    fun `a failed remote config load that crosses clear does not resolve the remote config`() {
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val http = gatedRemoteConfigServer(arrived, release) { MockResponse().setResponseCode(500) }
+        val notifyCount = AtomicInteger(0)
+        val sut = getSut(host = http.url("/").toString(), onRemoteConfigLoaded = { notifyCount.incrementAndGet() })
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        assertTrue(arrived.await(5, TimeUnit.SECONDS))
+        sut.clear()
+        release.countDown()
+        executor.shutdownAndAwaitTermination()
+
+        assertEquals(0, notifyCount.get())
+        assertTrue(sut.shouldRetryRemoteConfig())
+    }
+
+    @Test
+    fun `an offline remote config load queued before clear does not resolve the remote config`() {
+        val http = mockHttp()
+        lateinit var sut: PostHogRemoteConfig
+        val notifyCount = AtomicInteger(0)
+        sut =
+            getSut(
+                host = http.url("/").toString(),
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean {
+                            sut.clear()
+                            return false
+                        }
+                    },
+                onRemoteConfigLoaded = { notifyCount.incrementAndGet() },
+            )
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertEquals(0, notifyCount.get())
+        http.shutdown()
+    }
+
+    @Test
+    fun `a remote config load that crosses clear is requested again`() {
+        val remoteConfigResponse = File("src/test/resources/json/basic-remote-config.json").readText()
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val http = gatedRemoteConfigServer(arrived, release) { MockResponse().setBody(remoteConfigResponse) }
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        assertTrue(arrived.await(5, TimeUnit.SECONDS))
+        sut.clear()
+        release.countDown()
+        executor.shutdownAndAwaitTermination()
+
+        assertTrue(sut.shouldRetryRemoteConfig())
+    }
+
+    @Test
+    fun `a remote config retry after reset preserves unconsumed newly registerable push app ids`() {
+        val body = """{"hasFeatureFlags":false,"push":{"appIds":["com.example.app"]}}"""
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val first = AtomicBoolean(true)
+        val http =
+            servers.create().apply {
+                responseGates.add(release)
+                dispatcher =
+                    object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse {
+                            if (first.compareAndSet(true, false)) {
+                                arrived.countDown()
+                                release.await(5, TimeUnit.SECONDS)
+                            }
+                            return MockResponse().setBody(body)
+                        }
+                    }
+                start()
+            }
+        var consumed: Set<String> = emptySet()
+        lateinit var sut: PostHogRemoteConfig
+        sut =
+            getSut(
+                host = http.url("/").toString(),
+                onRemoteConfigLoaded = {
+                    if (sut.hasRemoteConfigFetched()) {
+                        consumed = sut.consumeNewlyRegisterablePushAppIds()
+                    }
+                },
+            )
+
+        sut.loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        assertTrue(arrived.await(5, TimeUnit.SECONDS))
+        sut.clear()
+        release.countDown()
+        executor.awaitExecution()
+
+        assertTrue(sut.shouldRetryRemoteConfig())
+        sut.loadRemoteConfig("new_anon", anonymousId = "new_anon", emptyMap())
+        executor.awaitExecution()
+
+        assertEquals(setOf("com.example.app"), consumed)
+        assertNull(preferences.getValue(PUSH))
+    }
+
+    @Test
+    fun `an offline feature flags load queued before clear does not resolve the remote config`() {
+        val http = mockHttp()
+        lateinit var sut: PostHogRemoteConfig
+        val notifyCount = AtomicInteger(0)
+        sut =
+            getSut(
+                host = http.url("/").toString(),
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean {
+                            sut.clear()
+                            return false
+                        }
+                    },
+                onRemoteConfigLoaded = { notifyCount.incrementAndGet() },
+            )
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        executor.shutdownAndAwaitTermination()
+
+        assertEquals(0, notifyCount.get())
+        http.shutdown()
+    }
+
+    @Test
+    fun `an in flight flags response dropped by reset logs the drop`() {
+        val release = CountDownLatch(1)
+        val http = gatedFlagsServer(release)
+        val sut = getSut(host = http.url("/").toString())
+        val logs = CopyOnWriteArrayList<String>()
+        config!!.logger =
+            object : PostHogLogger {
+                override fun log(message: String) {
+                    logs.add(message)
+                }
+
+                override fun isEnabled() = true
+            }
+
+        sut.loadFeatureFlags("my_identify", anonymousId = "anonId", emptyMap())
+        assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
+        sut.clear()
+        release.countDown()
+        executor.awaitExecution()
+
+        assertTrue(sut.getFeatureFlags().isNullOrEmpty())
+        assertTrue(
+            logs.contains("Dropping a feature flags response requested before reset."),
+            "logs were: $logs",
+        )
+    }
+
+    @Test
+    fun `a stale request on a multi threaded executor does not replace a newer pending reload`() {
+        assertStaleRequestLeavesTheNewerPendingReload(staleQueuesFirst = false)
+    }
+
+    @Test
+    fun `a newer pending reload on a multi threaded executor does not carry a stale request's callbacks`() {
+        assertStaleRequestLeavesTheNewerPendingReload(staleQueuesFirst = true)
+    }
+
+    private fun assertStaleRequestLeavesTheNewerPendingReload(staleQueuesFirst: Boolean) {
+        val pool = Executors.newFixedThreadPool(3, PostHogThreadFactory("Test")).also { extraExecutors.add(it) }
+        val release = CountDownLatch(1)
+        val http = gatedFlagsServer(release)
+        val calls = AtomicInteger(0)
+        val staleEntered = CountDownLatch(1)
+        val staleRelease = CountDownLatch(1)
+        val firstQueued = CountDownLatch(1)
+        val queuedTwice = CountDownLatch(2)
+        val localConfig =
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+                cachePreferences = preferences
+                // Parks the second (pre-reset) request before it reaches the pending slot.
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean {
+                            if (calls.incrementAndGet() == 2) {
+                                staleEntered.countDown()
+                                staleRelease.await(5, TimeUnit.SECONDS)
+                            }
+                            return true
+                        }
+                    }
+                logger =
+                    object : PostHogLogger {
+                        override fun log(message: String) {
+                            if (message.contains("queuing reload")) {
+                                firstQueued.countDown()
+                                queuedTwice.countDown()
+                            }
+                        }
+
+                        override fun isEnabled() = true
+                    }
+            }
+        val sut =
+            PostHogRemoteConfig(
+                localConfig,
+                PostHogApi(localConfig),
+                executor = pool,
+                defaultPersonPropertiesProvider = { emptyMap() },
+            ).also { clients.add(it) }
+        val staleCallback = LinkedBlockingQueue<Boolean>()
+        val postResetCallback = LinkedBlockingQueue<Boolean>()
+
+        sut.loadFeatureFlags("userA", anonymousId = null, emptyMap())
+        assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
+        sut.loadFeatureFlags(
+            "userA",
+            anonymousId = null,
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { staleCallback.add(it.errorsLoading) },
+        )
+        assertTrue(staleEntered.await(5, TimeUnit.SECONDS))
+        sut.clear()
+        val loadPostReset = {
+            sut.loadFeatureFlags(
+                "userB",
+                anonymousId = null,
+                emptyMap(),
+                onFeatureFlags = PostHogFeatureFlagsCallback { postResetCallback.add(it.errorsLoading) },
+            )
+        }
+        if (staleQueuesFirst) {
+            staleRelease.countDown()
+            assertTrue(firstQueued.await(5, TimeUnit.SECONDS))
+            loadPostReset()
+        } else {
+            loadPostReset()
+            assertTrue(firstQueued.await(5, TimeUnit.SECONDS))
+            staleRelease.countDown()
+        }
+        assertTrue(queuedTwice.await(5, TimeUnit.SECONDS))
+        release.countDown()
+
+        assertEquals(true, staleCallback.poll(5, TimeUnit.SECONDS))
+        assertEquals(false, postResetCallback.poll(5, TimeUnit.SECONDS))
+        pool.shutdownAndAwaitTermination()
+        assertEquals(2, http.requestCount, "the post-reset reload must be requested")
+        assertTrue(staleCallback.isEmpty())
+        assertTrue(postResetCallback.isEmpty())
     }
 }

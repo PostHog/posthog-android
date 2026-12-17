@@ -499,6 +499,9 @@ public class PostHog private constructor(
                 if (featureFlags is PostHogRemoteConfig) {
                     config.remoteConfigHolder = featureFlags
                     loader = featureFlags
+                    // Queued before integrations install and the remote config request, so events
+                    // captured soon after setup carry the cached flags.
+                    remoteConfigExecutor.executeSafely { featureFlags.preloadFeatureFlagsFromCache() }
                 }
 
                 config.addIntegration(sendCachedEventsIntegration)
@@ -955,7 +958,7 @@ public class PostHog private constructor(
             }
 
             if (config?.sendFeatureFlagEvent == true) {
-                remoteConfig?.getFeatureFlags()?.let {
+                remoteConfig?.getLoadedFeatureFlags()?.let {
                     if (it.isNotEmpty()) {
                         val keys = mutableListOf<String>()
                         for (entry in it.entries) {
@@ -2789,6 +2792,9 @@ public class PostHog private constructor(
         internalOnFeatureFlags: (errorsLoading: Boolean) -> Unit,
         onFeatureFlags: PostHogFeatureFlagsCallback? = null,
     ) {
+        // Before the identity reads: reset() clears them before bumping the generation.
+        val requestGeneration = remoteConfig?.currentFeatureFlagsGeneration() ?: 0
+
         @Suppress("UNCHECKED_CAST")
         val groups = getPreferences().getValue(GROUPS) as? Map<String, String>
 
@@ -2812,10 +2818,13 @@ public class PostHog private constructor(
             groups,
             internalOnFeatureFlags = internalOnFeatureFlags,
             onFeatureFlags = onFeatureFlags,
+            requestGeneration = requestGeneration,
         )
     }
 
     private fun loadRemoteConfigRequest(internalOnFeatureFlags: ((errorsLoading: Boolean) -> Unit)?) {
+        val requestGeneration = remoteConfig?.currentFeatureFlagsGeneration() ?: 0
+
         @Suppress("UNCHECKED_CAST")
         val groups = getPreferences().getValue(GROUPS) as? Map<String, String>
 
@@ -2831,6 +2840,8 @@ public class PostHog private constructor(
             anonymousId = anonymousId,
             groups,
             internalOnFeatureFlags,
+            onFeatureFlags = null,
+            requestGeneration = requestGeneration,
         )
     }
 
