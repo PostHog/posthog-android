@@ -46,6 +46,8 @@ internal class LocalEvaluationPoller(
                     "Flag definitions load once at startup and refresh only through reloadFeatureFlags().",
             )
             executor.execute(task)
+            // Nothing else is scheduled, so the thread ends once the initial load completes.
+            executor.shutdown()
             return
         }
 

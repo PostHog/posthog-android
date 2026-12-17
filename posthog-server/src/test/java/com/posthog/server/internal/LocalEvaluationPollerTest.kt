@@ -6,6 +6,7 @@ import com.posthog.server.createMockHttp
 import com.posthog.server.createTestConfig
 import com.posthog.server.jsonResponse
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -77,6 +78,39 @@ internal class LocalEvaluationPollerTest {
         val warning = run.logger.warnings.single()
         assertTrue(warning.contains("polling is disabled"))
         assertTrue(warning.contains("reloadFeatureFlags()"))
+    }
+
+    @Test
+    fun `zero interval releases the poller thread after the initial load`() {
+        val poller = LocalEvaluationPoller(config = createTestConfig(TestLogger()), pollIntervalSeconds = 0, execute = {})
+        try {
+            poller.start()
+            val executor =
+                LocalEvaluationPoller::class.java
+                    .getDeclaredField("executor")
+                    .apply { isAccessible = true }
+                    .get(poller) as ExecutorService
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS), "no thread may stay parked when polling is disabled")
+        } finally {
+            poller.stop()
+        }
+    }
+
+    @Test
+    fun `interval of 4 seconds is raised to 5 seconds with a warning`() {
+        val run = startPoller(pollIntervalSeconds = 4)
+
+        assertEquals(1, run.logger.warnings.size)
+        assertTrue(run.logger.warnings.single().contains("pollIntervalSeconds (4)"))
+        assertTrue(run.logger.containsLog("Starting LocalEvaluationPoller with interval 5s"))
+    }
+
+    @Test
+    fun `interval of exactly 5 seconds is kept without a warning`() {
+        val run = startPoller(pollIntervalSeconds = 5)
+
+        assertTrue(run.logger.warnings.isEmpty())
+        assertTrue(run.logger.containsLog("Starting LocalEvaluationPoller with interval 5s"))
     }
 
     @Test
