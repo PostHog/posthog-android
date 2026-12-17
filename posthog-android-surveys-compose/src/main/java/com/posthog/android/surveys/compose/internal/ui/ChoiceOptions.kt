@@ -118,7 +118,7 @@ private fun ChoiceOption(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (isOpenChoice) "$option:" else option,
+                    text = option,
                     color = color,
                     fontWeight = fontWeight,
                 )

@@ -176,7 +176,7 @@ internal class SurveySkipButtonInteractionTest(
         if (!hasChoices) return
         show(question(isOptional = true, hasOpenChoice = true))
 
-        compose.onNodeWithText("Other:").performClick()
+        compose.onNodeWithText("Other").performClick()
         compose.onNodeWithText("Submit").assertIsNotEnabled()
         compose.onNodeWithText("Skip").assertIsDisplayed()
 
@@ -190,7 +190,7 @@ internal class SurveySkipButtonInteractionTest(
         if (!hasChoices) return
         show(question(isOptional = true, hasOpenChoice = true))
 
-        compose.onNodeWithText("Other:").performClick()
+        compose.onNodeWithText("Other").performClick()
         compose.onNode(hasSetTextAction()).performTextInput("Something else")
 
         compose.onNodeWithText("Submit").assertIsEnabled()
@@ -202,7 +202,7 @@ internal class SurveySkipButtonInteractionTest(
         if (!hasChoices) return
         show(question(isOptional = true, hasOpenChoice = true))
 
-        compose.onNodeWithText("Other:").performClick()
+        compose.onNodeWithText("Other").performClick()
         compose.onNodeWithText("Skip").performClick()
 
         compose.runOnIdle { assertEquals(listOf(emptyResponse()), responses) }
