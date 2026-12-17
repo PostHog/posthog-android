@@ -1,5 +1,11 @@
 ## Next
 
+## 4.3.13
+
+### Patch Changes
+
+- 43c7712: Fix session replay recording nothing on Compose UI 1.13 when `maskAllImages` is on
+
 ## 4.3.12
 
 ### Patch Changes
