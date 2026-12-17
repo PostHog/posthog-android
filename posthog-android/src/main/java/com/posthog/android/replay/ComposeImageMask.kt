@@ -14,12 +14,6 @@ import java.lang.reflect.Modifier
 // tree cannot find them. Walk the layout tree and find the painters instead.
 // Only call on the main thread: the caches below are not synchronized.
 
-// These internal names depend on the Compose version.
-private val layoutNodeChildrenNames = listOf("getChildren\$ui", "getChildren\$ui_release", "getChildrenInfo")
-private val layoutNodeNodesNames = listOf("getNodes\$ui", "getNodes\$ui_release")
-private val nodeChainHeadNames = listOf("getHead\$ui", "getHead\$ui_release")
-private val modifierNodeChildNames = listOf("getChild\$ui", "getChild\$ui_release")
-
 internal class NodeChainAccess(val nodes: Method, val head: Method, val child: Method)
 
 private var layoutNodeChildren: Method? = null
@@ -67,29 +61,26 @@ internal fun LayoutInfo.nodeChain(): NodeChainAccess? {
 }
 
 private fun LayoutInfo.childrenMethod(): Method =
-    layoutNodeChildren ?: javaClass.findMethod(layoutNodeChildrenNames).also { layoutNodeChildren = it }
+    layoutNodeChildren
+        ?: (javaClass.findInternalGetterOrNull("getChildren") ?: javaClass.getMethod("getChildrenInfo"))
+            .also { layoutNodeChildren = it }
 
-private fun Class<*>.findMethodOrNull(names: List<String>): Method? {
-    for (name in names) {
-        try {
-            return getMethod(name)
-        } catch (_: NoSuchMethodException) {
-        }
-    }
-    return null
-}
+// Kotlin appends the module name to internal getters, and Compose's module name changes between
+// versions: getNodes$ui_release, then getNodes$ui, then getNodes$androidx_compose_ui_ui.
+private fun Class<*>.findInternalGetterOrNull(getter: String): Method? =
+    methods.firstOrNull { it.name.startsWith("$getter\$") && it.parameterTypes.isEmpty() }
 
-private fun Class<*>.findMethod(names: List<String>): Method =
-    findMethodOrNull(names) ?: throw NoSuchMethodException("$name has none of $names")
+private fun Class<*>.findInternalGetter(getter: String): Method =
+    findInternalGetterOrNull(getter) ?: throw NoSuchMethodException("$name has no internal $getter")
 
 // Compose before 1.3 has no Modifier.Node, so painters are on the modifiers only. Once it exists,
 // a missing accessor means the internals moved, so throw to fail closed.
-private fun Class<*>.findNodeChainAccess(): NodeChainAccess? {
+internal fun Class<*>.findNodeChainAccess(): NodeChainAccess? {
     val nodes =
-        findMethodOrNull(layoutNodeNodesNames)
-            ?: if (hasModifierNode()) throw NoSuchMethodException("$name has none of $layoutNodeNodesNames") else return null
-    val head = nodes.returnType.findMethod(nodeChainHeadNames)
-    val child = head.returnType.findMethod(modifierNodeChildNames)
+        findInternalGetterOrNull("getNodes")
+            ?: if (hasModifierNode()) throw NoSuchMethodException("$name has no internal getNodes") else return null
+    val head = nodes.returnType.findInternalGetter("getHead")
+    val child = head.returnType.findInternalGetter("getChild")
     return NodeChainAccess(nodes, head, child)
 }
 

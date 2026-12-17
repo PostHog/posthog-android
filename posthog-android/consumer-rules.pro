@@ -31,19 +31,17 @@
 -keepnames class androidx.compose.ui.node.DelegatingNode
 -keepnames class androidx.compose.ui.node.NodeCoordinator
 
-# Session replay walks the Compose layout tree to mask images that have no semantics.
+# Session replay walks the Compose layout tree to mask images that have no semantics. The wildcards
+# match the Kotlin module name, which changes between Compose versions.
 -keepclassmembers class androidx.compose.ui.node.LayoutNode {
-    java.util.List getChildren$ui();
-    java.util.List getChildren$ui_release();
+    java.util.List getChildren$*();
     java.util.List getChildrenInfo();
-    *** getNodes$ui();
-    *** getNodes$ui_release();
+    *** getNodes$*();
     *** getLayoutDirection();
     *** getDensity();
 }
 -keepclassmembers class androidx.compose.ui.node.NodeChain {
-    *** getHead$ui();
-    *** getHead$ui_release();
+    *** getHead$*();
 }
 -keepnames class androidx.compose.ui.Modifier$Node
 # Session replay calls draw() with a Proxy ContentDrawScope. Pin the interface so R8 can't merge it
@@ -66,8 +64,7 @@
 }
 -keepnames class androidx.compose.ui.graphics.painter.BrushPainter
 -keepclassmembers class androidx.compose.ui.Modifier$Node {
-    *** getChild$ui();
-    *** getChild$ui_release();
+    *** getChild$*();
 }
 
 # Uncomment this to preserve the line number information for
