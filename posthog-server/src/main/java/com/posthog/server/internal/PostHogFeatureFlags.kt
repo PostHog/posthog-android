@@ -1250,6 +1250,11 @@ internal class PostHogFeatureFlags(
                 knownAbsent = knownAbsent,
                 deviceId = deviceId,
             )
+        // With polling disabled, reads are the only automatic recovery after a failed initial load,
+        // so the backoff-guarded retry runs before a cached entry can end the call.
+        if (pollIntervalSeconds == 0 && localEvaluationEnabled()) {
+            loadFlagDefinitionsForRead()
+        }
         // Without definitions there is nothing to evaluate locally, so an existing entry ends the
         // call. This keeps the cached-failure backoff, and caps the blocking `/local_evaluation`
         // attempt below: a personal API key that always fails never sets `definitionsLoaded`.

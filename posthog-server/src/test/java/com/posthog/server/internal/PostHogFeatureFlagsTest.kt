@@ -5087,6 +5087,20 @@ internal class PostHogFeatureFlagsTest {
 
         fun read(): Any? = featureFlags.getFeatureFlag("beta-ui", defaultValue = "default", distinctId = "user-${reads++}")
 
+        fun evaluateFlags(
+            distinctId: String,
+            onlyEvaluateLocally: Boolean,
+        ): EvaluateFlagsResult =
+            featureFlags.evaluateFlags(
+                distinctId = distinctId,
+                groups = null,
+                personProperties = null,
+                groupProperties = null,
+                flagKeys = null,
+                onlyEvaluateLocally = onlyEvaluateLocally,
+                disableGeoip = false,
+            )
+
         fun advanceAndRead(millis: Long): Any? {
             clock.nowMillis += millis
             return read()
@@ -5155,6 +5169,42 @@ internal class PostHogFeatureFlagsTest {
         assertEquals(6, run.definitionRequests, "backoff is capped at 60s")
         run.advanceAndRead(1)
         assertEquals(7, run.definitionRequests)
+    }
+
+    private fun assertEvaluateFlagsRetriesAfterBackoffForRepeatedDistinctId(onlyEvaluateLocally: Boolean) {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+
+        // A read during the 5s backoff falls back to /flags and caches the result for user-1.
+        run.evaluateFlags("user-1", onlyEvaluateLocally = false)
+        assertEquals(1, run.dispatcher.flagsCalls.get())
+        assertEquals(1, run.definitionRequests)
+
+        run.definitionsAvailable.set(true)
+        run.clock.nowMillis += 5_000
+
+        val recovered = run.evaluateFlags("user-1", onlyEvaluateLocally = onlyEvaluateLocally)
+        assertEquals(2, run.definitionRequests, "evaluateFlags must retry the load once the backoff passed")
+        assertEquals(true, recovered.flags["beta-ui"]?.enabled)
+        assertEquals(1, run.dispatcher.flagsCalls.get(), "the flag must evaluate locally")
+    }
+
+    @Test
+    fun `polling disabled evaluateFlags retries a failed initial load after backoff for a cached distinctId`() {
+        assertEvaluateFlagsRetriesAfterBackoffForRepeatedDistinctId(onlyEvaluateLocally = false)
+    }
+
+    @Test
+    fun `polling disabled local-only evaluateFlags retries a failed initial load after backoff for a cached distinctId`() {
+        assertEvaluateFlagsRetriesAfterBackoffForRepeatedDistinctId(onlyEvaluateLocally = true)
+    }
+
+    @Test
+    fun `polling disabled evaluateFlags does not retry the load during the backoff`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+
+        repeat(3) { run.evaluateFlags("user-1", onlyEvaluateLocally = false) }
+        assertEquals(1, run.definitionRequests)
+        assertEquals(1, run.dispatcher.flagsCalls.get(), "the cached /flags result must be reused")
     }
 
     @Test
