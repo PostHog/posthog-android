@@ -35,7 +35,6 @@ internal class SurveyShuffleInteractionTest(
     @Test
     fun `display order stays stable through selection and submits the displayed answer`() {
         val choices = listOf("A", "B", "C") + if (hasOpenChoice) listOf("Other") else emptyList()
-        val labels = choices.map { if (hasOpenChoice && it == "Other") "Other:" else it }
         val responses = mutableListOf<PostHogSurveyResponse>()
         val survey =
             PostHogDisplaySurvey(
@@ -53,15 +52,15 @@ internal class SurveyShuffleInteractionTest(
             }
         }
 
-        fun visibleOrder() = labels.sortedBy { compose.onNodeWithText(it).fetchSemanticsNode().boundsInRoot.top }
+        fun visibleOrder() = choices.sortedBy { compose.onNodeWithText(it).fetchSemanticsNode().boundsInRoot.top }
         val order = visibleOrder()
-        if (shouldShuffleOptions) assertNotEquals(labels, order) else assertEquals(labels, order)
-        if (hasOpenChoice) assertEquals("Other:", order.last())
+        if (shouldShuffleOptions) assertNotEquals(choices, order) else assertEquals(choices, order)
+        if (hasOpenChoice) assertEquals("Other", order.last())
 
         compose.onNodeWithText("B").performClick()
         assertEquals(order, visibleOrder())
         if (hasOpenChoice) {
-            compose.onNodeWithText("Other:").performClick()
+            compose.onNodeWithText("Other").performClick()
             compose.onNode(hasSetTextAction()).performTextInput("Custom answer")
             assertEquals(order, visibleOrder())
         }
