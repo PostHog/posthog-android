@@ -67,8 +67,11 @@ private fun LayoutInfo.childrenMethod(): Method =
 
 // Kotlin appends the module name to internal getters, and Compose's module name changes between
 // versions: getNodes$ui_release, then getNodes$ui, then getNodes$androidx_compose_ui_ui.
+// Skip static methods: Kotlin adds a static getNodes$annotations() when the property is annotated.
 private fun Class<*>.findInternalGetterOrNull(getter: String): Method? =
-    methods.firstOrNull { it.name.startsWith("$getter\$") && it.parameterTypes.isEmpty() }
+    methods.firstOrNull {
+        it.name.startsWith("$getter\$") && it.parameterTypes.isEmpty() && !Modifier.isStatic(it.modifiers)
+    }
 
 private fun Class<*>.findInternalGetter(getter: String): Method =
     findInternalGetterOrNull(getter) ?: throw NoSuchMethodException("$name has no internal $getter")

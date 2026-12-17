@@ -40,6 +40,20 @@ internal class ComposeNodeChainAccessTest {
         fun `getNodes$ui`() = Unit
     }
 
+    // An annotated property also compiles to a static getChild$annotations().
+    private class NodeWithAnnotatedChild {
+        @Deprecated("")
+        val child: Any? = null
+    }
+
+    private class ChainWithAnnotatedChild {
+        fun `getHead$ui`() = NodeWithAnnotatedChild()
+    }
+
+    private class LayoutWithAnnotatedChild {
+        fun `getNodes$ui`() = ChainWithAnnotatedChild()
+    }
+
     private fun Class<*>.accessorNames() = assertNotNull(findNodeChainAccess()).run { listOf(nodes.name, head.name, child.name) }
 
     @Test
@@ -63,5 +77,10 @@ internal class ComposeNodeChainAccessTest {
     fun `throws when an accessor is missing`() {
         assertFailsWith<NoSuchMethodException> { LayoutWithoutNodes::class.java.findNodeChainAccess() }
         assertFailsWith<NoSuchMethodException> { LayoutWithoutHead::class.java.findNodeChainAccess() }
+    }
+
+    @Test
+    fun `ignores the static method of an annotated property`() {
+        assertFailsWith<NoSuchMethodException> { LayoutWithAnnotatedChild::class.java.findNodeChainAccess() }
     }
 }
