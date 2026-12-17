@@ -613,8 +613,12 @@ internal class PostHogFeatureFlags(
             }
 
             // A read retry waits for an in-flight load but never starts another one after it.
-            if (wasWaitingForLoad && (flagDefinitions != null || isReadRetry)) {
+            if (wasWaitingForLoad && flagDefinitions != null) {
                 config.logger.log("Definitions loaded by another thread, skipping duplicate request")
+                return
+            }
+            if (wasWaitingForLoad && isReadRetry) {
+                config.logger.log("In-flight definitions load failed, skipping duplicate request")
                 return
             }
 

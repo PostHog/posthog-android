@@ -5306,6 +5306,54 @@ internal class PostHogFeatureFlagsTest {
     }
 
     @Test
+    fun `polling disabled read waiting on a failing in-flight load does not start another load`() {
+        val logger = TestLogger()
+        val requestStarted = CountDownLatch(1)
+        val releaseResponse = gate()
+        val dispatcher =
+            CountingDispatcher(
+                {
+                    requestStarted.countDown()
+                    check(releaseResponse.await(10, TimeUnit.SECONDS))
+                    errorResponse(503)
+                },
+                { jsonResponse(createFlagsResponse("beta-ui", enabled = false)) },
+            )
+        val mockServer = MockWebServer()
+        mockServer.dispatcher = dispatcher
+        mockServer.start()
+        cleanup.add { mockServer.shutdown() }
+        val config = createTestConfig(logger, mockServer.url("/").toString())
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollIntervalSeconds = 0,
+                pollerEnabled = false,
+            ).also { cleanup.add { it.shutDown() } }
+
+        val owner = worker { featureFlags.loadFlagDefinitionsForPoller() }.also { it.start() }
+        assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+        val reader =
+            worker {
+                assertEquals(false, featureFlags.getFeatureFlag("beta-ui", defaultValue = "default", distinctId = "user-1"))
+            }.also { it.start() }
+        awaitWaiting(reader, "loadFeatureFlagDefinitions")
+        releaseResponse.countDown()
+        listOf(owner, reader).forEach { it.join(5_000) }
+        assertFalse(owner.isAlive)
+        assertFalse(reader.isAlive)
+
+        assertEquals(1, dispatcher.localEvaluationCalls.get(), "the waiting read must not retry the failed load")
+        assertTrue(logger.containsLog("In-flight definitions load failed, skipping duplicate request"))
+        assertFalse(logger.containsLog("Definitions loaded by another thread"))
+    }
+
+    @Test
     fun `polling enabled keeps retrying a failed initial load on every read`() {
         val run = readRetryRun(pollIntervalSeconds = 30)
 
