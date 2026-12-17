@@ -7,6 +7,7 @@ import android.app.appfunctions.ExecuteAppFunctionRequest
 import android.app.appfunctions.ExecuteAppFunctionResponse
 import android.os.Build
 import android.os.OutcomeReceiver
+import android.util.Log
 import androidx.annotation.RequiresApi
 import com.posthog.PostHogConfig
 import com.posthog.PostHogInterface
@@ -44,7 +45,12 @@ internal const val APP_ACTION_INVOKED_EVENT = "\$app_action_invoked"
  * Default: no parameters are captured. Pass the values you want in [parameters]; they're sent
  * as `$app_action_parameters`.
  *
+ * Set PostHog up in `Application.onCreate`: the system can start your process for a call without
+ * opening an activity, and calls that run before setup aren't captured.
+ *
  * ```kotlin
+ * import com.posthog.android.appfunctions.captureAppFunction
+ *
  * override fun onExecuteFunction(
  *     request: ExecuteAppFunctionRequest,
  *     callingPackage: String,
@@ -110,7 +116,12 @@ public fun PostHogInterface.captureAppFunction(
  * Default: no parameters are captured. Pass [parameters] to record them under
  * `$app_action_parameters`.
  *
+ * Set PostHog up in `Application.onCreate`: the system can start your process for a call without
+ * opening an activity, and calls that run before setup aren't captured.
+ *
  * ```kotlin
+ * import com.posthog.android.appfunctions.captureAppFunction
+ *
  * @AppFunctionDeclaration
  * suspend fun createNote(title: String): Note =
  *     PostHog.captureAppFunction(NotesAppFunctionService.FUNCTION_ID_CREATE_NOTE) {
@@ -173,6 +184,14 @@ internal fun captureInvocation(
     postHog: PostHogInterface,
 ) {
     try {
+        if (postHog.getConfig<PostHogConfig>() == null) {
+            // No config means no PostHog logger yet.
+            Log.w(
+                "PostHog",
+                "${properties["\$app_action_name"]} ran before PostHog was set up, so it wasn't captured. " +
+                    "Set up the SDK in Application.onCreate.",
+            )
+        }
         val event = properties.toMutableMap()
         event["\$app_action_surface"] = "app_function"
         val outcome =
