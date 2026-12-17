@@ -24,6 +24,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 
@@ -803,7 +804,10 @@ internal class PostHogMemoryQueueTest {
         return gated
     }
 
-    private fun flushForShutdownBehindAnotherFlush(firstResponseCode: Int): Int {
+    private fun flushForShutdownBehindAnotherFlush(
+        firstResponseCode: Int,
+        interruptCloser: Boolean = false,
+    ): Int {
         val http = gatedHttp(firstResponseCode)
         val sut = getSut(http.server.url("/").toString(), flushAt = 100, maxBatchSize = 1)
         repeat(3) { sut.add(generateEvent("event_$it")) }
@@ -811,7 +815,16 @@ internal class PostHogMemoryQueueTest {
 
         worker { sut.flush() }.start()
         assertTrue(http.firstRequestReceived.await(5, TimeUnit.SECONDS))
-        val closer = worker { sut.flushForShutdown() }
+        val closer =
+            worker {
+                if (interruptCloser) {
+                    Thread.currentThread().interrupt()
+                }
+                sut.flushForShutdown()
+                if (interruptCloser) {
+                    assertTrue("Expected the interrupt flag to be restored", Thread.currentThread().isInterrupted)
+                }
+            }
         closer.start()
         closer.join(200)
         assertTrue("Expected flushForShutdown to wait for the flush in progress", closer.isAlive)
@@ -825,6 +838,39 @@ internal class PostHogMemoryQueueTest {
     @Test
     fun `flushForShutdown waits for a flush in progress and sends the rest`() {
         assertEquals(3, flushForShutdownBehindAnotherFlush(firstResponseCode = 200))
+    }
+
+    @Test
+    fun `an interrupted flushForShutdown still waits for a flush in progress and sends the rest`() {
+        assertEquals(3, flushForShutdownBehindAnotherFlush(firstResponseCode = 200, interruptCloser = true))
+    }
+
+    @Test
+    fun `an interrupted flushForShutdown on an idle queue sends everything before it returns`() {
+        val http = createMockHttp(MockResponse().setBody("{}"), MockResponse().setBody("{}"), MockResponse().setBody("{}"))
+        val sut = getSut(http.url("/").toString(), flushAt = 100, maxBatchSize = 1)
+        repeat(3) { sut.add(generateEvent("event_$it")) }
+        executor.awaitExecution()
+
+        // Parks the queue thread so the drain is still pending if flushForShutdown returns early.
+        val blocked = CountDownLatch(1).also { gates.add(it) }
+        executor.execute { blocked.await() }
+        val requestsAtReturn = AtomicInteger(-1)
+        val closer =
+            worker {
+                Thread.currentThread().interrupt()
+                sut.flushForShutdown()
+                requestsAtReturn.set(http.requestCount)
+                assertTrue("Expected the interrupt flag to be restored", Thread.currentThread().isInterrupted)
+            }
+        closer.start()
+        closer.join(200)
+        assertTrue("Expected an interrupted flushForShutdown to wait for its drain", closer.isAlive)
+
+        blocked.countDown()
+        closer.join(5_000)
+        assertFalse(closer.isAlive)
+        assertEquals(3, requestsAtReturn.get())
     }
 
     @Test
@@ -843,5 +889,44 @@ internal class PostHogMemoryQueueTest {
         assertEquals(1, http.requestCount)
         sut.flushForShutdown()
         assertEquals(2, http.requestCount)
+    }
+
+    @Test
+    fun `flushForShutdown is not held off by add traffic that keeps flushing`() {
+        val slow = AtomicBoolean(true)
+        val firstRequestReceived = CountDownLatch(1)
+        val http = MockWebServer().also { servers.add(it) }
+        http.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    firstRequestReceived.countDown()
+                    if (slow.get()) {
+                        Thread.sleep(300)
+                    }
+                    return MockResponse().setBody("{}")
+                }
+            }
+        http.start()
+        // flushAt = 1 makes every add() take the flushing flag for a whole request.
+        val sut = getSut(http.url("/").toString(), flushAt = 1, maxBatchSize = 1_000)
+        val traffic = AtomicBoolean(true)
+        val producer =
+            worker {
+                while (traffic.get()) {
+                    sut.add(generateEvent())
+                    Thread.sleep(5)
+                }
+            }
+        producer.start()
+        try {
+            assertTrue(firstRequestReceived.await(5, TimeUnit.SECONDS))
+            val closer = worker { sut.flushForShutdown() }
+            closer.start()
+            closer.join(2_500)
+            assertFalse("Expected flushForShutdown to return while add() traffic keeps flushing", closer.isAlive)
+        } finally {
+            traffic.set(false)
+            slow.set(false)
+        }
     }
 }

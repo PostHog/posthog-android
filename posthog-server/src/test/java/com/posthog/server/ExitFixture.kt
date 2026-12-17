@@ -1,5 +1,6 @@
 package com.posthog.server
 
+import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
 /** Forked-JVM fixture for [PostHogExitFlushSubprocessTest]. Args: `<ingestion host> <scenario>`. */
@@ -33,6 +34,13 @@ public object ExitFixture {
                         }
                     },
                 )
+            "exit-during-close" -> {
+                val postHog = client(host, maxBatchSize = 1)
+                postHog.captureThree()
+                thread(isDaemon = true) { postHog.close() }
+                Thread.sleep(400)
+                exitProcess(0)
+            }
             "exit-4" -> {
                 client(host).captureThree()
                 exitProcess(4)
@@ -50,9 +58,19 @@ public object ExitFixture {
         }
     }
 
-    private fun client(host: String): PostHog =
+    private fun client(
+        host: String,
+        maxBatchSize: Int = PostHogConfig.DEFAULT_MAX_BATCH_SIZE,
+    ): PostHog =
         PostHog().apply {
-            setup(PostHogConfig.builder("fixture_api_key").host(host).flushAt(100).flushIntervalSeconds(600).build())
+            setup(
+                PostHogConfig.builder("fixture_api_key")
+                    .host(host)
+                    .flushAt(100)
+                    .maxBatchSize(maxBatchSize)
+                    .flushIntervalSeconds(600)
+                    .build(),
+            )
         }
 
     private fun PostHog.captureThree() {

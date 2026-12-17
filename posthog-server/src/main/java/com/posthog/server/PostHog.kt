@@ -112,9 +112,10 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         synchronized(setupLock) {
             uncaughtExceptionIntegration?.uninstall()
             uncaughtExceptionIntegration = null
+            // The hook stays registered until close's own flush ends, so an exit during close() still flushes.
+            super.close()
             exitFlushHook?.let { removeExitFlushHook(it) }
             exitFlushHook = null
-            super.close()
         }
     }
 

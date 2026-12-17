@@ -16,7 +16,7 @@ public sealed interface PostHogInterface {
     /**
      * Sends the queued events and closes the SDK.
      *
-     * If the JVM exits and [close] was not called, the SDK still tries to send the queued events, for
+     * If the JVM exits before [close] returns, the SDK still tries to send the queued events, for
      * up to 5 seconds. This includes System.exit, SIGTERM and SIGINT, but not SIGKILL.
      */
     public fun close()

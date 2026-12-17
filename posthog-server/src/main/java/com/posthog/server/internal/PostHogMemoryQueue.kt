@@ -51,6 +51,10 @@ internal class PostHogMemoryQueue(
 
     private var isFlushing = AtomicBoolean(false)
 
+    // Set while a shutdown flush waits for the flag, so add()-driven flushes stop re-taking it.
+    @Volatile
+    private var shutdownFlushWaiting = false
+
     private val delay: Long get() = (config.flushIntervalSeconds * 1000).toLong()
 
     override val size: Int
@@ -144,7 +148,15 @@ internal class PostHogMemoryQueue(
     }
 
     override fun flushForShutdown() {
-        flush(isShutdown = true)
+        // An interrupted caller would otherwise skip the wait and the synchronous drain.
+        val wasInterrupted = Thread.interrupted()
+        try {
+            flush(isShutdown = true)
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt()
+            }
+        }
     }
 
     private fun flush(isShutdown: Boolean) {
@@ -173,15 +185,20 @@ internal class PostHogMemoryQueue(
     }
 
     private fun awaitFlushInProgress(): Boolean {
-        while (isFlushing.getAndSet(true)) {
-            try {
-                Thread.sleep(FLUSH_POLL_MS)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return false
+        shutdownFlushWaiting = true
+        try {
+            while (isFlushing.getAndSet(true)) {
+                try {
+                    Thread.sleep(FLUSH_POLL_MS)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
             }
+            return true
+        } finally {
+            shutdownFlushWaiting = false
         }
-        return true
     }
 
     /**
@@ -378,6 +395,10 @@ internal class PostHogMemoryQueue(
     }
 
     private fun flushBatch() {
+        if (shutdownFlushWaiting) {
+            return
+        }
+
         if (!canFlushBatch()) {
             config.logger.log("Cannot flush the queue.")
             return

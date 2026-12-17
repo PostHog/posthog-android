@@ -2,6 +2,7 @@ package com.posthog.server
 
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.SocketPolicy
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -68,6 +69,14 @@ internal class PostHogExitFlushSubprocessTest {
 
         assertEquals(threeEvents, run.eventNames())
         assertEquals(143, run.exitCode, "stderr was: ${run.stderr}")
+    }
+
+    @Test
+    fun `an exit during close still delivers the events close had not sent yet`() {
+        val run = run("exit-during-close", { MockResponse().setResponseCode(200).setHeadersDelay(700, TimeUnit.MILLISECONDS) })
+
+        assertEquals(threeEvents, run.eventNames())
+        assertEquals(0, run.exitCode, "stderr was: ${run.stderr}")
     }
 
     @Test
