@@ -41,6 +41,14 @@ public object ExitFixture {
                 Thread.sleep(400)
                 exitProcess(0)
             }
+            "interrupted-close" -> {
+                val postHog = client(host, maxBatchSize = 1)
+                postHog.captureThree()
+                val closer = thread { postHog.close() }
+                Thread.sleep(300)
+                closer.interrupt()
+                closer.join()
+            }
             "exit-4" -> {
                 client(host).captureThree()
                 exitProcess(4)

@@ -19,8 +19,10 @@ public sealed interface PostHogInterface {
      * If the JVM exits before [close] returns, the SDK still tries to send the queued events, for
      * up to 5 seconds. This includes System.exit, SIGTERM and SIGINT, but not SIGKILL.
      *
-     * If the calling thread is interrupted, [close] still sends the queued events and then
-     * restores the interrupt flag.
+     * If the calling thread is already interrupted, [close] still sends the queued events and the
+     * thread keeps its interrupt flag. An interrupt while [close] waits stops the wait, logs a
+     * warning and keeps the flag set. The SDK then tries to send the remaining events when the JVM
+     * exits.
      */
     public fun close()
 

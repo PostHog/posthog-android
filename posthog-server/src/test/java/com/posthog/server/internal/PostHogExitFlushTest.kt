@@ -71,6 +71,24 @@ internal class PostHogExitFlushTest {
     }
 
     @Test
+    fun `close on an already interrupted thread still removes the hook`() {
+        val postHog = PostHog().apply { setup(serverConfig("exit_flush_key")) }
+        val hook = assertNotNull(postHog.exitFlushHook())
+
+        var keptInterrupt = false
+        Thread.currentThread().interrupt()
+        try {
+            postHog.close()
+        } finally {
+            keptInterrupt = Thread.interrupted()
+        }
+
+        assertTrue(keptInterrupt, "Expected close to keep the interrupt flag")
+        assertFalse(Runtime.getRuntime().removeShutdownHook(hook))
+        assertNull(postHog.exitFlushHook())
+    }
+
+    @Test
     fun `a second setup keeps the one hook and a setup after close adds a new one`() {
         val postHog = PostHog().apply { setup(serverConfig("exit_flush_key")) }
         val first = postHog.exitFlushHook()

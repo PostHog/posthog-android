@@ -80,6 +80,14 @@ internal class PostHogExitFlushSubprocessTest {
     }
 
     @Test
+    fun `an interrupt during close still delivers the events close had not sent yet`() {
+        val run = run("interrupted-close", { MockResponse().setResponseCode(200).setHeadersDelay(700, TimeUnit.MILLISECONDS) })
+
+        assertEquals(threeEvents, run.eventNames())
+        assertEquals(0, run.exitCode, "stderr was: ${run.stderr}")
+    }
+
+    @Test
     fun `a crash without capture keeps its status and output and delivers the queued events`() {
         val run = run("crash")
 

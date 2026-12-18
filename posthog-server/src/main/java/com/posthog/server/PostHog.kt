@@ -112,9 +112,12 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         synchronized(setupLock) {
             uncaughtExceptionIntegration?.uninstall()
             uncaughtExceptionIntegration = null
+            val interruptedBefore = Thread.currentThread().isInterrupted
             // The hook stays registered until close's own flush ends, so an exit during close() still flushes.
             super.close()
-            exitFlushHook?.let { removeExitFlushHook(it) }
+            // An interrupt during close() cuts its flush short, so the hook stays to send the rest at exit.
+            val keepHook = !interruptedBefore && Thread.currentThread().isInterrupted
+            exitFlushHook?.let { if (!keepHook) removeExitFlushHook(it) }
             exitFlushHook = null
         }
     }

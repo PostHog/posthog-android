@@ -207,7 +207,7 @@ internal class PostHogMemoryQueue(
     }
 
     private fun warnShutdownInterrupted() {
-        config.logger.logWarning("Shutdown flush was interrupted. $size queued events may not be sent.")
+        config.logger.logWarning("Shutdown flush was interrupted, so some events may not be sent yet.")
     }
 
     private fun awaitFlushInProgress(): Boolean {

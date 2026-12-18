@@ -891,7 +891,10 @@ internal class PostHogMemoryQueueTest {
 
         closer.join(5_000)
         assertFalse(closer.isAlive)
-        assertTrue(logger.warnings.toString(), logger.warnings.any { it.startsWith("Shutdown flush was interrupted.") })
+        assertTrue(
+            logger.warnings.toString(),
+            logger.warnings.contains("Shutdown flush was interrupted, so some events may not be sent yet."),
+        )
     }
 
     @Test
@@ -908,7 +911,10 @@ internal class PostHogMemoryQueueTest {
 
         closer.join(5_000)
         assertFalse(closer.isAlive)
-        assertTrue(logger.warnings.toString(), logger.warnings.contains("Shutdown flush was interrupted. 1 queued events may not be sent."))
+        assertTrue(
+            logger.warnings.toString(),
+            logger.warnings.contains("Shutdown flush was interrupted, so some events may not be sent yet."),
+        )
     }
 
     // Starts flushForShutdown on a worker, interrupts it once it is waiting, and checks the flag survives.
