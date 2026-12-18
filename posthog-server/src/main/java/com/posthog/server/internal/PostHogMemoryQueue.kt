@@ -18,6 +18,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.schedule
 import kotlin.math.min
 
@@ -51,9 +52,8 @@ internal class PostHogMemoryQueue(
 
     private var isFlushing = AtomicBoolean(false)
 
-    // Set while a shutdown flush waits for the flag, so add()-driven flushes stop re-taking it.
-    @Volatile
-    private var shutdownFlushWaiting = false
+    // Counts shutdown flushes waiting for the flag, so add()-driven flushes stop re-taking it.
+    private val shutdownFlushWaiters = AtomicInteger(0)
 
     private val delay: Long get() = (config.flushIntervalSeconds * 1000).toLong()
 
@@ -185,7 +185,7 @@ internal class PostHogMemoryQueue(
     }
 
     private fun awaitFlushInProgress(): Boolean {
-        shutdownFlushWaiting = true
+        shutdownFlushWaiters.incrementAndGet()
         try {
             while (isFlushing.getAndSet(true)) {
                 try {
@@ -197,7 +197,7 @@ internal class PostHogMemoryQueue(
             }
             return true
         } finally {
-            shutdownFlushWaiting = false
+            shutdownFlushWaiters.decrementAndGet()
         }
     }
 
@@ -395,7 +395,7 @@ internal class PostHogMemoryQueue(
     }
 
     private fun flushBatch() {
-        if (shutdownFlushWaiting) {
+        if (shutdownFlushWaiters.get() > 0) {
             return
         }
 

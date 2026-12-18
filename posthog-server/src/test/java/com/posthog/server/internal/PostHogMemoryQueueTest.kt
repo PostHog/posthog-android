@@ -893,6 +893,26 @@ internal class PostHogMemoryQueueTest {
 
     @Test
     fun `flushForShutdown is not held off by add traffic that keeps flushing`() {
+        withAddTraffic { sut ->
+            val closer = worker { sut.flushForShutdown() }
+            closer.start()
+            closer.join(2_500)
+            assertFalse("Expected flushForShutdown to return while add() traffic keeps flushing", closer.isAlive)
+        }
+    }
+
+    @Test
+    fun `two concurrent flushForShutdown calls are not held off by add traffic`() {
+        withAddTraffic { sut ->
+            val closers = List(2) { worker { sut.flushForShutdown() } }
+            closers.forEach { it.start() }
+            val deadline = System.currentTimeMillis() + 3_000
+            closers.forEach { it.join(maxOf(1, deadline - System.currentTimeMillis())) }
+            assertTrue("Expected both shutdown flushes to return while add() traffic keeps flushing", closers.none { it.isAlive })
+        }
+    }
+
+    private fun withAddTraffic(block: (PostHogMemoryQueue) -> Unit) {
         val slow = AtomicBoolean(true)
         val firstRequestReceived = CountDownLatch(1)
         val http = MockWebServer().also { servers.add(it) }
@@ -920,10 +940,7 @@ internal class PostHogMemoryQueueTest {
         producer.start()
         try {
             assertTrue(firstRequestReceived.await(5, TimeUnit.SECONDS))
-            val closer = worker { sut.flushForShutdown() }
-            closer.start()
-            closer.join(2_500)
-            assertFalse("Expected flushForShutdown to return while add() traffic keeps flushing", closer.isAlive)
+            block(sut)
         } finally {
             traffic.set(false)
             slow.set(false)
