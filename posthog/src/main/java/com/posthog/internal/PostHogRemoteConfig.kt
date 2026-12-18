@@ -177,7 +177,7 @@ public class PostHogRemoteConfig(
     private var consoleLogRecordingEnabled = true
 
     @Volatile
-    private var captureNetworkTiming = true
+    private var captureNetworkTiming = false
 
     /**
      * The sample rate for session recording, a value between 0 and 1.
@@ -778,55 +778,38 @@ public class PostHogRemoteConfig(
         processErrorTrackingConfig(errorTracking, persist = false)
     }
 
-    private fun clearCapturePerformance() {
-        captureNetworkTiming = false
-        config.cachePreferences?.remove(CAPTURE_PERFORMANCE)
-    }
+    private fun isNetworkTimingOn(capturePerformance: Any?): Boolean =
+        when (capturePerformance) {
+            is Boolean -> capturePerformance
+            is Map<*, *> -> capturePerformance["network_timing"] == true
+            else -> false
+        }
 
     private fun processCapturePerformanceConfig(
         capturePerformance: Any?,
         persist: Boolean = true,
     ) {
+        captureNetworkTiming = isNetworkTimingOn(capturePerformance)
+        if (!persist) return
+        // A missing cache entry reads as off, so dropping an invalid value keeps it off after a relaunch.
         when (capturePerformance) {
-            is Boolean -> {
-                // if capturePerformance is a Boolean, it's always false (disabled)
-                clearCapturePerformance()
-            }
-            is Map<*, *> -> {
-                @Suppress("UNCHECKED_CAST")
-                (capturePerformance as? Map<String, Any?>)?.let {
-                    val networkTiming = it["network_timing"]
-                    captureNetworkTiming = networkTiming as? Boolean ?: false
-                    if (persist) {
-                        config.cachePreferences?.setValue(CAPTURE_PERFORMANCE, it)
-                    }
-                }
-            }
-            else -> {
-                // do nothing
-            }
+            is Boolean, is Map<*, *> -> config.cachePreferences?.setValue(CAPTURE_PERFORMANCE, capturePerformance)
+            else -> config.cachePreferences?.remove(CAPTURE_PERFORMANCE)
         }
     }
 
     private fun preloadCapturePerformanceConfig() {
         synchronized(remoteConfigLock) {
-            config.cachePreferences?.let { preferences ->
-                @Suppress("UNCHECKED_CAST")
-                val capturePerformance = preferences.getValue(CAPTURE_PERFORMANCE) as? Map<String, Any?>
-                if (capturePerformance != null) {
-                    val networkTiming = capturePerformance["network_timing"]
-                    captureNetworkTiming = networkTiming as? Boolean ?: false
-                }
-            }
+            captureNetworkTiming = isNetworkTimingOn(config.cachePreferences?.getValue(CAPTURE_PERFORMANCE))
         }
     }
 
-    // Restores capture performance config from cache (survives reset); re-armed on a /flags reload.
+    // Re-applies the cached capture performance config on a /flags reload; a flags response never changes it.
     // capturePerformance is read from the cache by the caller (off featureFlagsLock, since that read
     // can hit disk); this only re-evaluates it in memory.
     private fun reevaluateCapturePerformanceFromCachedConfig(capturePerformance: Any?) {
         if (capturePerformance == null) {
-            config.logger.log("No cached capture performance config to re-evaluate; network timing stays disabled.")
+            config.logger.log("No cached capture performance config to re-evaluate; network timing keeps its current value.")
             return
         }
         processCapturePerformanceConfig(capturePerformance, persist = false)
@@ -955,6 +938,7 @@ public class PostHogRemoteConfig(
 
     /**
      * Returns whether network timing capture is enabled.
+     * Off until a remote config, cached or new, is loaded.
      * Both remote config (capturePerformance.network_timing) AND local config must be enabled.
      * The local config is on PostHogOkHttpInterceptor.captureNetworkTelemetry.
      * This method only checks the remote side; callers should AND with their local config.
@@ -2174,10 +2158,9 @@ public class PostHogRemoteConfig(
         remoteConfigHasFetched.set(false)
 
         synchronized(remoteConfigLock) {
-            // Zero error tracking / capture performance in memory (cache kept so a reload re-arms them).
-            // Surveys are kept entirely — they don't depend on flags, so no re-arm is needed.
+            // Zero error tracking in memory (cache kept so a reload re-arms it). Capture performance and
+            // surveys are kept entirely: they are project config and don't depend on flags.
             autoCaptureExceptions = false
-            captureNetworkTiming = false
         }
 
         // Clear person and group properties for flags
