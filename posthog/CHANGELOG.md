@@ -1,5 +1,17 @@
 ## Next
 
+## 7.4.9
+
+### Patch Changes
+
+- 48973ba: `getAllFeatureFlags()` now returns the flags cached from the previous session before the first flag load, and events and logs captured once that cache has loaded carry them. It returns `null` instead of an empty list when no flags are cached, and a session replay linked flag is now checked against the cached flags until the first flag load, so replay can start before it.
+
+## 7.4.8
+
+### Patch Changes
+
+- 510c518: Drop a `/flags` response that was still in flight when `reset()` ran, so the new identity is no longer served or persisted the previous identity's flags. A reload queued before `reset()` is also skipped.
+
 ## 7.4.7
 
 ### Patch Changes

@@ -277,6 +277,58 @@ internal class PostHogAndroidTest {
     }
 
     @Test
+    fun `capture before the first load does not open the flag cache file on the caller thread`() {
+        val appContext = ApplicationProvider.getApplicationContext<Context>()
+        // background flag hydration may open the flag file; only the setup thread's reads count
+        val setupThread = Thread.currentThread()
+        val openedFiles = CopyOnWriteArrayList<String>()
+        val recordingContext =
+            object : ContextWrapper(appContext) {
+                override fun getApplicationContext(): Context = this
+
+                override fun getSharedPreferences(
+                    name: String?,
+                    mode: Int,
+                ): SharedPreferences {
+                    if (name != null && Thread.currentThread() === setupThread) openedFiles.add(name)
+                    return super.getSharedPreferences(name, mode)
+                }
+            }
+        val token = "capture-no-flag-file-test"
+        val seedConfig = PostHogAndroidConfig(token)
+        PostHogSplitPreferences(
+            main = PostHogSharedPreferences(appContext, seedConfig),
+            flagCache = PostHogSharedPreferences(appContext, seedConfig, fileName = "posthog-android-$token-flags"),
+        ).apply {
+            setValue("sessionReplay", mapOf("endpoint" to "/b/"))
+            setValue(FLAGS, mapOf("checkout" to mapOf("key" to "checkout", "enabled" to true)))
+        }
+        val config =
+            PostHogAndroidConfig(token).apply {
+                preloadFeatureFlags = false
+                storagePrefix = tmpDir.newFolder().absolutePath
+                replayStoragePrefix = tmpDir.newFolder().absolutePath
+                logsStoragePrefix = tmpDir.newFolder().absolutePath
+                aiStoragePrefix = tmpDir.newFolder().absolutePath
+                // offline, so no live remote config request is sent
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+            }
+
+        val instance = PostHogAndroid.with(recordingContext, config)
+        try {
+            assertTrue("posthog-android-$token" in openedFiles)
+            assertFalse("posthog-android-$token-flags" in openedFiles)
+            instance.capture("hello")
+            assertFalse("posthog-android-$token-flags" in openedFiles, "capture opened the flags file on the caller thread")
+        } finally {
+            instance.close()
+        }
+    }
+
+    @Test
     fun `sets Android network checker`() {
         val config = PostHogAndroidConfig(PROJECT_TOKEN)
 

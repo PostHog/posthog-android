@@ -1,5 +1,23 @@
 ## Next
 
+## 4.3.13
+
+### Patch Changes
+
+- 43c7712: Fix session replay recording nothing on Compose UI 1.13 when `maskAllImages` is on
+
+## 4.3.12
+
+### Patch Changes
+
+- 48973ba: `getAllFeatureFlags()` now returns the flags cached from the previous session before the first flag load, and events and logs captured once that cache has loaded carry them. It returns `null` instead of an empty list when no flags are cached, and a session replay linked flag is now checked against the cached flags until the first flag load, so replay can start before it.
+
+## 4.3.11
+
+### Patch Changes
+
+- 510c518: Drop a `/flags` response that was still in flight when `reset()` ran, so the new identity is no longer served or persisted the previous identity's flags. A reload queued before `reset()` is also skipped.
+
 ## 4.3.10
 
 ### Patch Changes

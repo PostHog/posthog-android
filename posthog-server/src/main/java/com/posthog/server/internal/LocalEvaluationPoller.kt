@@ -6,7 +6,9 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
 /**
- * Poller for periodically fetching feature flag definitions for local evaluation
+ * Poller for periodically fetching feature flag definitions for local evaluation.
+ * A [pollIntervalSeconds] of 0 runs the initial load once without scheduling recurring polls;
+ * other values below [MIN_POLL_INTERVAL_SECONDS] are raised to it.
  */
 internal class LocalEvaluationPoller(
     private val config: PostHogConfig,
@@ -29,21 +31,39 @@ internal class LocalEvaluationPoller(
         }
 
         isStarted = true
-        config.logger.log("Starting LocalEvaluationPoller with interval ${pollIntervalSeconds}s")
-
-        // Schedule the task to run periodically
-        executor.scheduleAtFixedRate(
-            {
+        val task =
+            Runnable {
                 try {
                     execute()
                 } catch (e: Throwable) {
                     config.logger.log("Error in LocalEvaluationPoller: ${e.message}")
                 }
-            },
-            0,
-            pollIntervalSeconds.toLong(),
-            TimeUnit.SECONDS,
-        )
+            }
+
+        if (pollIntervalSeconds == 0) {
+            config.logger.logWarning(
+                "Automatic flag definition polling is disabled (pollIntervalSeconds = 0). " +
+                    "Flag definitions load once at startup and refresh only through reloadFeatureFlags().",
+            )
+            executor.execute(task)
+            // Nothing else is scheduled, so the thread ends once the initial load completes.
+            executor.shutdown()
+            return
+        }
+
+        val effectiveIntervalSeconds =
+            if (pollIntervalSeconds < MIN_POLL_INTERVAL_SECONDS) {
+                config.logger.logWarning(
+                    "pollIntervalSeconds ($pollIntervalSeconds) is below the minimum, " +
+                        "raised to ${MIN_POLL_INTERVAL_SECONDS}s. Use 0 to disable polling.",
+                )
+                MIN_POLL_INTERVAL_SECONDS
+            } else {
+                pollIntervalSeconds
+            }
+        config.logger.log("Starting LocalEvaluationPoller with interval ${effectiveIntervalSeconds}s")
+
+        executor.scheduleAtFixedRate(task, 0, effectiveIntervalSeconds.toLong(), TimeUnit.SECONDS)
     }
 
     fun stop() {
@@ -63,5 +83,9 @@ internal class LocalEvaluationPoller(
             executor.shutdownNow()
             Thread.currentThread().interrupt()
         }
+    }
+
+    internal companion object {
+        internal const val MIN_POLL_INTERVAL_SECONDS: Int = 5
     }
 }

@@ -74,6 +74,8 @@ internal class PostHogFeatureFlags(
     private val flagDefinitions: Map<String, FlagDefinition>?
         get() = definitionSnapshot?.flagsByKey
 
+    private val isPollingDisabled: Boolean = pollIntervalSeconds == 0
+
     @Volatile
     private var poller: LocalEvaluationPoller? = null
 
@@ -90,6 +92,10 @@ internal class PostHogFeatureFlags(
     private var isLoading = false
 
     private val loadLock = Object()
+
+    // Guarded by loadLock. Throttles read-triggered loads while polling is disabled and no load has succeeded.
+    private var readRetryBackoffMs = READ_RETRY_INITIAL_BACKOFF_MS
+    private var nextReadRetryAtMillis = 0L
 
     /**
      * ETag for conditional requests to reduce bandwidth when polling for feature flags.
@@ -210,10 +216,7 @@ internal class PostHogFeatureFlags(
         }
 
         if (localEvaluation) {
-            if (flagDefinitions == null && !definitionsLoaded) {
-                config.logger.log("Flag definitions not loaded, loading now")
-                loadFeatureFlagDefinitions()
-            }
+            loadFlagDefinitionsForRead()
 
             val snapshot = definitionSnapshot
             val flagDef = snapshot?.flagsByKey?.get(key)
@@ -337,10 +340,7 @@ internal class PostHogFeatureFlags(
             return null
         }
 
-        if (flagDefinitions == null && !definitionsLoaded) {
-            config.logger.log("Flag definitions not loaded, loading now")
-            loadFeatureFlagDefinitions()
-        }
+        loadFlagDefinitionsForRead()
 
         val snapshot = definitionSnapshot
         val currentFlagDefinitions = snapshot?.flagsByKey
@@ -560,6 +560,31 @@ internal class PostHogFeatureFlags(
      * Uses ETag for conditional requests to reduce bandwidth when flags haven't changed.
      */
     public fun loadFeatureFlagDefinitions() {
+        loadFeatureFlagDefinitions(throttleAutomaticLoad = false)
+    }
+
+    // With polling disabled, the asynchronous startup load can race a read-triggered load, so it
+    // also skips the load once definitions exist, waits for an in-flight load instead of starting
+    // another, and honors the retry backoff.
+    internal fun loadFlagDefinitionsForPoller() {
+        loadFeatureFlagDefinitions(throttleAutomaticLoad = isPollingDisabled)
+    }
+
+    private fun loadFlagDefinitionsForRead() {
+        if (flagDefinitions != null || definitionsLoaded) {
+            return
+        }
+        config.logger.log("Flag definitions not loaded, loading now")
+        loadFeatureFlagDefinitions(throttleAutomaticLoad = isPollingDisabled)
+    }
+
+    /**
+     * @param throttleAutomaticLoad when true (read retries and the startup load with polling disabled), skips
+     *   the load once definitions are loaded, waits for an in-flight load instead of starting another, and
+     *   skips the load until the backoff after the last failed load has passed, so reads with
+     *   polling disabled don't send one request each during an outage.
+     */
+    private fun loadFeatureFlagDefinitions(throttleAutomaticLoad: Boolean) {
         if (!localEvaluation) {
             return
         }
@@ -571,6 +596,16 @@ internal class PostHogFeatureFlags(
         var wasWaitingForLoad = false
 
         synchronized(loadLock) {
+            // Another load may have succeeded after this read saw no definitions.
+            if (throttleAutomaticLoad && !isLoading && (flagDefinitions != null || definitionsLoaded)) {
+                return
+            }
+
+            if (throttleAutomaticLoad && !isLoading && config.dateProvider.currentTimeMillis() < nextReadRetryAtMillis) {
+                config.logger.log("Flag definitions load skipped, waiting for the retry backoff after a failed load")
+                return
+            }
+
             while (isLoading) {
                 wasWaitingForLoad = true
                 try {
@@ -582,8 +617,13 @@ internal class PostHogFeatureFlags(
                 }
             }
 
+            // A throttled automatic load waits for an in-flight load but never starts another one after it.
             if (wasWaitingForLoad && flagDefinitions != null) {
                 config.logger.log("Definitions loaded by another thread, skipping duplicate request")
+                return
+            }
+            if (wasWaitingForLoad && throttleAutomaticLoad) {
+                config.logger.log("In-flight definitions load failed, skipping duplicate request")
                 return
             }
 
@@ -672,6 +712,10 @@ internal class PostHogFeatureFlags(
             config.logger.log("Unexpected error loading feature flags: ${e.message}")
         } finally {
             synchronized(loadLock) {
+                if (!definitionsLoaded) {
+                    nextReadRetryAtMillis = config.dateProvider.currentTimeMillis() + readRetryBackoffMs
+                    readRetryBackoffMs = minOf(readRetryBackoffMs * 2, READ_RETRY_MAX_BACKOFF_MS)
+                }
                 isLoading = false
                 loadLock.notifyAll()
             }
@@ -1022,7 +1066,7 @@ internal class PostHogFeatureFlags(
                     LocalEvaluationPoller(
                         config = config,
                         pollIntervalSeconds = pollIntervalSeconds,
-                        execute = { loadFeatureFlagDefinitions() },
+                        execute = { loadFlagDefinitionsForPoller() },
                     )
                 poller?.start()
             }
@@ -1251,6 +1295,11 @@ internal class PostHogFeatureFlags(
                 knownAbsent = knownAbsent,
                 deviceId = deviceId,
             )
+        // With polling disabled, reads are the only automatic recovery after a failed initial load,
+        // so the backoff-guarded retry runs before a cached entry can end the call.
+        if (isPollingDisabled && localEvaluationEnabled()) {
+            loadFlagDefinitionsForRead()
+        }
         // Without definitions there is nothing to evaluate locally, so an existing entry ends the
         // call. This keeps the cached-failure backoff, and caps the blocking `/local_evaluation`
         // attempt below: a personal API key that always fails never sets `definitionsLoaded`.
@@ -1591,6 +1640,8 @@ internal class PostHogFeatureFlags(
         private const val FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_MS: Long = 10_000
         private const val MISSING_FLAG_PROBE_WAIT_TIMEOUT_MS: Long = 10_000
         private const val DEFAULT_MISSING_FLAG_KEYS_MAX_SIZE: Int = 1_000
+        private const val READ_RETRY_INITIAL_BACKOFF_MS: Long = 5_000
+        private const val READ_RETRY_MAX_BACKOFF_MS: Long = 60_000
 
         private val EMPTY_PROPERTIES: Map<String, Any?> = emptyMap()
         private val EMPTY_COHORT_PROPERTIES: Map<String, PropertyGroup> = emptyMap()

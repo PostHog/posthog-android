@@ -73,6 +73,8 @@ internal class PostHogAndroidEventSnapshotsTest {
         // this test blocks the main thread, where listeners otherwise run
         fixture.config.featureFlagsListenerExecutor = Executor { it.run() }
         sut.onFeatureFlags { flagsLoaded.countDown() }
+        // load the cached flags now: setup() does it in the background, which would race the first event
+        assertNotNull(sut.getAllFeatureFlags())
 
         sut.capture(
             event = "checkout completed",
