@@ -6,8 +6,10 @@ import com.posthog.internal.PostHogApi
 import com.posthog.internal.PostHogApiEndpoint
 import com.posthog.internal.PostHogDateProvider
 import com.posthog.internal.PostHogDeviceDateProvider
+import com.posthog.internal.PostHogLogger
 import com.posthog.internal.PostHogNetworkStatus
 import com.posthog.internal.PostHogThreadFactory
+import com.posthog.server.TestLogger
 import com.posthog.server.awaitExecution
 import com.posthog.server.generateEvent
 import com.posthog.server.shutdownAndAwaitTermination
@@ -97,9 +99,11 @@ internal class PostHogMemoryQueueTest {
         networkStatus: PostHogNetworkStatus? = null,
         retryDelaySeconds: Int = 5,
         fatalFlushTimeoutMs: Long = 2_000L,
+        logger: PostHogLogger? = null,
     ): PostHogMemoryQueue {
         val config =
             PostHogConfig("some_api_key", host).apply {
+                logger?.let { this.logger = it }
                 this.maxQueueSize = maxQueueSize
                 this.flushAt = flushAt
                 this.networkStatus = networkStatus
@@ -871,6 +875,54 @@ internal class PostHogMemoryQueueTest {
         closer.join(5_000)
         assertFalse(closer.isAlive)
         assertEquals(3, requestsAtReturn.get())
+    }
+
+    @Test
+    fun `flushForShutdown warns and returns when interrupted while waiting for a flush in progress`() {
+        val logger = TestLogger()
+        val http = gatedHttp(firstResponseCode = 200)
+        val sut = getSut(http.server.url("/").toString(), flushAt = 100, maxBatchSize = 1, logger = logger)
+        repeat(3) { sut.add(generateEvent("event_$it")) }
+        executor.awaitExecution()
+
+        worker { sut.flush() }.start()
+        assertTrue(http.firstRequestReceived.await(5, TimeUnit.SECONDS))
+        val closer = interruptedShutdown(sut)
+
+        closer.join(5_000)
+        assertFalse(closer.isAlive)
+        assertTrue(logger.warnings.toString(), logger.warnings.any { it.startsWith("Shutdown flush was interrupted.") })
+    }
+
+    @Test
+    fun `flushForShutdown warns and returns when interrupted while its drain waits`() {
+        val logger = TestLogger()
+        val http = createMockHttp()
+        val sut = getSut(http.url("/").toString(), flushAt = 100, logger = logger)
+        sut.add(generateEvent())
+        executor.awaitExecution()
+
+        val blocked = CountDownLatch(1).also { gates.add(it) }
+        executor.execute { blocked.await() }
+        val closer = interruptedShutdown(sut)
+
+        closer.join(5_000)
+        assertFalse(closer.isAlive)
+        assertTrue(logger.warnings.toString(), logger.warnings.contains("Shutdown flush was interrupted. 1 queued events may not be sent."))
+    }
+
+    // Starts flushForShutdown on a worker, interrupts it once it is waiting, and checks the flag survives.
+    private fun interruptedShutdown(sut: PostHogMemoryQueue): Thread {
+        val closer =
+            worker {
+                sut.flushForShutdown()
+                assertTrue("Expected the interrupt flag to be restored", Thread.currentThread().isInterrupted)
+            }
+        closer.start()
+        closer.join(200)
+        assertTrue("Expected flushForShutdown to be waiting", closer.isAlive)
+        closer.interrupt()
+        return closer
     }
 
     @Test

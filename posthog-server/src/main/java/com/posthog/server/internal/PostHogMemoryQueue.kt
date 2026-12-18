@@ -178,15 +178,36 @@ internal class PostHogMemoryQueue(
 
         // dispatch on the executor so this is ordered after any in-flight add() calls
         // rather than racing ahead of them and seeing an empty queue
-        executor.submitSyncSafely {
-            try {
-                while (isAboveThreshold(1) && canFlushBatch(ignoreRetryPause) && executeBatch()) {
-                    // Keep draining eligible, successful batches until the queue is empty.
+        val drain =
+            Runnable {
+                try {
+                    while (isAboveThreshold(1) && canFlushBatch(ignoreRetryPause) && executeBatch()) {
+                        // Keep draining eligible, successful batches until the queue is empty.
+                    }
+                } finally {
+                    isFlushing.set(false)
                 }
-            } finally {
-                isFlushing.set(false)
             }
+        if (isShutdown) {
+            drainForShutdown(drain)
+        } else {
+            executor.submitSyncSafely(drain)
         }
+    }
+
+    // An interrupt is the caller's only way to cut close() short, so honor it, but say what it costs.
+    private fun drainForShutdown(drain: Runnable) {
+        try {
+            executor.submit(drain).get()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            warnShutdownInterrupted()
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    private fun warnShutdownInterrupted() {
+        config.logger.logWarning("Shutdown flush was interrupted. $size queued events may not be sent.")
     }
 
     private fun awaitFlushInProgress(): Boolean {
@@ -197,6 +218,7 @@ internal class PostHogMemoryQueue(
                     Thread.sleep(FLUSH_POLL_MS)
                 } catch (e: InterruptedException) {
                     Thread.currentThread().interrupt()
+                    warnShutdownInterrupted()
                     return false
                 }
             }
