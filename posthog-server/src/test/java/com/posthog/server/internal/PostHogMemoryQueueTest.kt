@@ -912,6 +912,30 @@ internal class PostHogMemoryQueueTest {
         }
     }
 
+    @Test
+    fun `flushForShutdown retries after a normal flush that only skipped because of an old retry pause`() {
+        val http = createMockHttp(MockResponse().setResponseCode(500), MockResponse().setBody("{}"))
+        val sut = getSut(http.url("/").toString(), flushAt = 100)
+        sut.add(generateEvent())
+        sut.flush()
+        assertEquals(1, http.requestCount)
+
+        // a normal flush takes the flag but its task waits behind the parked queue thread
+        val blocked = CountDownLatch(1).also { gates.add(it) }
+        executor.execute { blocked.await() }
+        worker { sut.flush() }.start()
+        Thread.sleep(200)
+        val closer = worker { sut.flushForShutdown() }
+        closer.start()
+        closer.join(200)
+        assertTrue("Expected flushForShutdown to wait for the flush in progress", closer.isAlive)
+
+        blocked.countDown()
+        closer.join(5_000)
+        assertFalse(closer.isAlive)
+        assertEquals(2, http.requestCount)
+    }
+
     private fun withAddTraffic(block: (PostHogMemoryQueue) -> Unit) {
         val slow = AtomicBoolean(true)
         val firstRequestReceived = CountDownLatch(1)

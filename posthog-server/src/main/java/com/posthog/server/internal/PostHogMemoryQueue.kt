@@ -19,6 +19,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.schedule
 import kotlin.math.min
 
@@ -54,6 +55,9 @@ internal class PostHogMemoryQueue(
 
     // Counts shutdown flushes waiting for the flag, so add()-driven flushes stop re-taking it.
     private val shutdownFlushWaiters = AtomicInteger(0)
+
+    // Lets a shutdown flush tell a retry pause set while it waited from one already in place.
+    private val failedAttempts = AtomicLong(0)
 
     private val delay: Long get() = (config.flushIntervalSeconds * 1000).toLong()
 
@@ -160,6 +164,7 @@ internal class PostHogMemoryQueue(
     }
 
     private fun flush(isShutdown: Boolean) {
+        val failedBefore = failedAttempts.get()
         val mustWait = isFlushing.getAndSet(true)
         if (mustWait) {
             config.logger.log("Queue is flushing.")
@@ -169,7 +174,7 @@ internal class PostHogMemoryQueue(
         }
 
         // A flush that failed while we waited was the one attempt, so its retry pause counts.
-        val ignoreRetryPause = isShutdown && !mustWait
+        val ignoreRetryPause = isShutdown && failedAttempts.get() == failedBefore
 
         // dispatch on the executor so this is ordered after any in-flight add() calls
         // rather than racing ahead of them and seeing an empty queue
@@ -426,6 +431,7 @@ internal class PostHogMemoryQueue(
 
             retry = true
             retryCount++
+            failedAttempts.incrementAndGet()
         } finally {
             calculateDelay(retry)
         }

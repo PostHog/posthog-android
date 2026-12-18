@@ -33,7 +33,8 @@ internal class PostHogExitFlushTest {
     private fun runHook(onFlush: () -> Unit) {
         val hook = assertNotNull(addExitFlushHook(FakeQueue(onFlush), config))
         removeExitFlushHook(hook)
-        hook.run()
+        hook.start()
+        hook.join()
     }
 
     private fun PostHog.exitFlushHook(): Thread? =
