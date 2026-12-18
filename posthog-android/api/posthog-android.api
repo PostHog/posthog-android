@@ -51,6 +51,16 @@ public final class com/posthog/android/PostHogAutocaptureModifierKt {
 	public static synthetic fun postHogAutocaptureNoCapture$default (Landroidx/compose/ui/Modifier;ZILjava/lang/Object;)Landroidx/compose/ui/Modifier;
 }
 
+public final class com/posthog/android/appfunctions/PostHogAppFunctions {
+	public static final fun captureAppFunction (Lcom/posthog/PostHogInterface;Landroid/app/appfunctions/ExecuteAppFunctionRequest;Ljava/lang/String;Landroid/os/OutcomeReceiver;)Landroid/os/OutcomeReceiver;
+	public static final fun captureAppFunction (Lcom/posthog/PostHogInterface;Landroid/app/appfunctions/ExecuteAppFunctionRequest;Ljava/lang/String;Landroid/os/OutcomeReceiver;Ljava/util/Map;)Landroid/os/OutcomeReceiver;
+	public static final synthetic fun captureAppFunction (Lcom/posthog/PostHogInterface;Ljava/lang/String;Ljava/util/Map;Lkotlin/jvm/functions/Function0;)Ljava/lang/Object;
+	public static synthetic fun captureAppFunction$default (Lcom/posthog/PostHogInterface;Landroid/app/appfunctions/ExecuteAppFunctionRequest;Ljava/lang/String;Landroid/os/OutcomeReceiver;Ljava/util/Map;ILjava/lang/Object;)Landroid/os/OutcomeReceiver;
+	public static synthetic fun captureAppFunction$default (Lcom/posthog/PostHogInterface;Ljava/lang/String;Ljava/util/Map;Lkotlin/jvm/functions/Function0;ILjava/lang/Object;)Ljava/lang/Object;
+	public static final synthetic fun captureTracked (Ljava/lang/String;Ljava/util/Map;JLjava/lang/Throwable;Lcom/posthog/PostHogInterface;)V
+	public static final synthetic fun nanoTime (Lcom/posthog/PostHogInterface;)J
+}
+
 public final class com/posthog/android/errortracking/PostHogNativeCrashIntegration : com/posthog/PostHogIntegration {
 	public fun <init> (Landroid/content/Context;Lcom/posthog/android/PostHogAndroidConfig;)V
 	public fun install (Lcom/posthog/PostHogInterface;)V
