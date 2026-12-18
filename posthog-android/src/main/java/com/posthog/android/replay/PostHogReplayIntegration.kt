@@ -1955,9 +1955,7 @@ public class PostHogReplayIntegration(
         return isNoCapture(maskAllTextInputsInEffect) || maskAllImagesInEffect
     }
 
-    private fun TextView.shouldMaskTextView(ancestorUnmasked: Boolean = false): Boolean {
-        return this.isTextInputSensitive(ancestorUnmasked) || isSensitiveInputType() || hasSensitiveAutofillHint()
-    }
+    private fun TextView.isSensitiveField(): Boolean = isSensitiveInputType() || hasSensitiveAutofillHint()
 
     // inputType packs a class, a variation and flags, so compare the class and variation only.
     private fun TextView.isSensitiveInputType(): Boolean {
@@ -2117,9 +2115,12 @@ public class PostHogReplayIntegration(
             // ph-no-mask has precedence, skip masking
             isUnmasked() -> MaskRule.NONE
             insideNoCapture || isNoCapture() -> MaskRule.NO_CAPTURE
-            // Only emptiness matters here; toString() would copy the text on every walk.
+            // Sensitive fields are masked even when empty, as on iOS: autofill can fill them after
+            // the rects are measured. Only emptiness matters here; toString() would copy the text on every walk.
             this is TextView ->
-                if ((text?.isNotEmpty() == true || hint?.isNotEmpty() == true) && shouldMaskTextView()) {
+                if (isSensitiveField() ||
+                    ((text?.isNotEmpty() == true || hint?.isNotEmpty() == true) && isTextInputSensitive())
+                ) {
                     MaskRule.MASK_TEXT
                 } else {
                     MaskRule.NONE

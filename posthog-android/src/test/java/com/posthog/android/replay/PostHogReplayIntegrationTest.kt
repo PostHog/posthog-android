@@ -392,6 +392,28 @@ internal class PostHogReplayIntegrationTest {
             ruleFor(number, View.AUTOFILL_HINT_CREDIT_CARD_NUMBER) { tag = "ph-no-mask" },
             "unmasked card field",
         )
+
+        // Empty sensitive fields are masked too, as on iOS: autofill can fill them after the rects are measured.
+        val empty: EditText.() -> Unit = { setText("") }
+        assertEquals(
+            PostHogReplayIntegration.MaskRule.MASK_TEXT,
+            ruleFor(InputType.TYPE_CLASS_PHONE, setUp = empty),
+            "empty phone field",
+        )
+        assertEquals(
+            PostHogReplayIntegration.MaskRule.MASK_TEXT,
+            ruleFor(number, View.AUTOFILL_HINT_CREDIT_CARD_NUMBER, setUp = empty),
+            "empty card field",
+        )
+        assertEquals(PostHogReplayIntegration.MaskRule.NONE, ruleFor(text, setUp = empty), "empty plain field")
+        assertEquals(
+            PostHogReplayIntegration.MaskRule.NONE,
+            ruleFor(InputType.TYPE_CLASS_PHONE) {
+                tag = "ph-no-mask"
+                setText("")
+            },
+            "empty unmasked phone field",
+        )
     }
 
     // While the soft keyboard is open in adjustPan mode, the window content is drawn shifted
