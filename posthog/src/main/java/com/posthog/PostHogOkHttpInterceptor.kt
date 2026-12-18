@@ -2,9 +2,13 @@ package com.posthog
 
 import com.posthog.internal.replay.RRPluginEvent
 import com.posthog.internal.replay.capture
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
+import java.io.IOException
+import java.net.HttpURLConnection.HTTP_NOT_MODIFIED
 
 /**
  * Interceptor that captures network telemetry for session replay and, when
@@ -13,6 +17,9 @@ import okhttp3.Response
  *
  * Install this interceptor on each [okhttp3.OkHttpClient] whose requests should be captured or
  * annotated with tracing headers.
+ *
+ * Recorded requests exclude the SDK's own ingestion requests and WebSocket upgrades. The recorded
+ * URL has no user name or password.
  *
  * @param captureNetworkTelemetry Whether to capture network timing telemetry for session replay.
  * @param postHog Optional SDK instance to use; when omitted, the global [PostHog] singleton is used.
@@ -41,11 +48,49 @@ public class PostHogOkHttpInterceptor(
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = addPostHogTracingHeaders(chain.request())
 
-        val response = chain.proceed(request)
+        val config = currentPostHog.getConfig<PostHogConfig>()
+        if (!shouldRecord(request, config)) {
+            return chain.proceed(request)
+        }
 
-        captureNetworkEvent(request, response)
+        val start = currentTimeMillis(config)
+        val response =
+            try {
+                chain.proceed(request)
+            } catch (e: IOException) {
+                recordNetworkEvent(request, null, start, config)
+                throw e
+            } catch (e: RuntimeException) {
+                recordNetworkEvent(request, null, start, config)
+                throw e
+            }
+
+        recordNetworkEvent(request, response, start, config)
 
         return response
+    }
+
+    private fun currentTimeMillis(config: PostHogConfig?): Long {
+        return try {
+            config?.dateProvider?.currentTimeMillis()
+        } catch (e: Throwable) {
+            null
+        } ?: System.currentTimeMillis()
+    }
+
+    private fun shouldRecord(
+        request: Request,
+        config: PostHogConfig?,
+    ): Boolean {
+        return try {
+            captureNetworkTelemetry &&
+                !currentPostHog.isOptOut() &&
+                !request.header("Upgrade").equals("websocket", ignoreCase = true) &&
+                !isOwnIngestionRequest(request.url, config)
+        } catch (e: Throwable) {
+            config?.logger?.log("Failed to decide whether to record a network request: $e")
+            false
+        }
     }
 
     private fun addPostHogTracingHeaders(request: Request): Request {
@@ -59,37 +104,45 @@ public class PostHogOkHttpInterceptor(
         )
     }
 
+    private fun recordNetworkEvent(
+        request: Request,
+        response: Response?,
+        start: Long,
+        config: PostHogConfig?,
+    ) {
+        try {
+            captureNetworkEvent(request, response, start, currentTimeMillis(config))
+        } catch (e: Throwable) {
+            config?.logger?.log("Failed to record a network request: $e")
+        }
+    }
+
     private fun captureNetworkEvent(
         request: Request,
-        response: Response,
+        response: Response?,
+        start: Long,
+        end: Long,
     ) {
         // do not capture network events if locally or remotely disabled, or if session replay is disabled
         if (!captureNetworkTelemetry || !isNetworkCaptureEnabled || !isSessionReplayActive) {
             return
         }
-        val url = request.url.toString()
+        val url = request.url.newBuilder().username("").password("").build().toString()
         val method = request.method
-        val statusCode = response.code
-        val start = response.sentRequestAtMillis
-        val end = response.receivedResponseAtMillis
-        val transferSize = (response.body?.contentLength() ?: 0) + (request.body?.contentLength() ?: 0)
 
         val requestMap = mutableMapOf<String, Any>()
 
-        var cache = false
-        response.cacheResponse?.let {
-            cache = true
-        }
-        if (transferSize >= 0) {
-            // the UI special case if the transferSize is 0 as coming from cache
-            requestMap["transferSize"] = if (!cache) transferSize else 0
+        if (response != null) {
+            requestMap["responseStatus"] = response.code
+            transferSizeOf(request, response)?.let {
+                requestMap["transferSize"] = it
+            }
         }
 
         requestMap.putAll(
             mapOf(
                 "name" to url,
                 "method" to method,
-                "responseStatus" to statusCode,
                 "timestamp" to start,
                 "duration" to (end - start),
                 "initiatorType" to "fetch",
@@ -114,6 +167,52 @@ public class PostHogOkHttpInterceptor(
             events.capture(postHog)
         }
     }
+}
+
+private fun isOwnIngestionRequest(
+    url: HttpUrl,
+    config: PostHogConfig?,
+): Boolean {
+    val host = config?.host?.toHttpUrlOrNull() ?: return false
+    if (url.scheme != host.scheme || url.host != host.host || url.port != host.port) {
+        return false
+    }
+
+    val hostPrefix = host.encodedPath.trimEnd('/')
+    val path = url.encodedPath
+    if (path != hostPrefix && !path.startsWith("$hostPrefix/")) {
+        return false
+    }
+    val relativePath = path.removePrefix(hostPrefix)
+
+    return listOf(config.snapshotEndpoint, "/batch", "/e/", "/i/").any { isAtOrBelow(relativePath, it) }
+}
+
+private fun isAtOrBelow(
+    path: String,
+    listed: String,
+): Boolean {
+    val base = "/" + listed.trim().trim('/')
+    return base != "/" && (path == base || path.startsWith("$base/"))
+}
+
+private fun transferSizeOf(
+    request: Request,
+    response: Response,
+): Long? {
+    val network = response.networkResponse
+    if (response.cacheResponse != null && (network == null || network.code == HTTP_NOT_MODIFIED)) {
+        return 0
+    }
+
+    val requestSize = request.body?.contentLength() ?: 0
+    val responseSize = if (request.method == "HEAD") 0 else response.body?.contentLength() ?: 0
+    if (requestSize < 0 || responseSize < 0) {
+        return null
+    }
+
+    val total = requestSize + responseSize
+    return if (total > 0) total else null
 }
 
 private const val POSTHOG_DISTINCT_ID_HEADER = "X-POSTHOG-DISTINCT-ID"

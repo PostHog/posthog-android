@@ -1,21 +1,39 @@
 package com.posthog
 
+import com.posthog.internal.PostHogDateProvider
 import com.posthog.internal.PostHogMemoryPreferences
+import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
+import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogThreadFactory
+import okhttp3.Cache
 import okhttp3.Dns
+import okhttp3.HttpUrl
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
+import java.io.IOException
 import java.net.InetAddress
+import java.net.SocketTimeoutException
+import java.util.Date
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 internal class PostHogOkHttpInterceptorTest {
@@ -244,6 +262,657 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `timestamp is the clock before the request and duration includes the time inside the chain`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val start = r.clock.millis
+
+            r.withClient(inner = advancingClock(r.clock, before = 200, after = 100)) { client ->
+                client.fetch(r.get("/slow"))
+            }
+
+            val item = r.items().single()
+            assertEquals(start, item.long("timestamp"))
+            assertEquals(300L, item.long("duration"))
+        }
+
+    @Test
+    fun `a cache hit records the time of this request and not the cached one`() =
+        withRecording { r ->
+            withCache { cache ->
+                r.server.enqueue(MockResponse().setHeader("Cache-Control", "max-age=3600").setBody("cached"))
+                r.withClient(httpCache = cache) { client ->
+                    client.fetch(r.get("/cached"))
+                    r.replay.replayEvents.clear()
+                    r.clock.millis += ONE_DAY_MS
+                    val secondStart = r.clock.millis
+
+                    client.fetch(r.get("/cached"))
+
+                    assertEquals(1, r.server.requestCount)
+                    val item = r.items().single()
+                    assertEquals(secondStart, item.long("timestamp"))
+                    assertEquals(0L, item.long("duration"))
+                    assertEquals(0L, item.long("transferSize"))
+                }
+            }
+        }
+
+    @Test
+    fun `a failed connection is recorded without a status or size and the exception is rethrown`() =
+        withRecording { r ->
+            val url = r.server.url("/down").newBuilder().port(closedPort()).build()
+            val start = r.clock.millis
+
+            r.withClient { client ->
+                assertFailsWith<IOException> { client.fetch(Request.Builder().url(url).build()) }
+            }
+
+            val item = r.items().single()
+            assertEquals(url.toString(), item["name"])
+            assertEquals("GET", item["method"])
+            assertEquals(start, item.long("timestamp"))
+            assertFalse(item.containsKey("responseStatus"))
+            assertFalse(item.containsKey("transferSize"))
+        }
+
+    @Test
+    fun `a timeout records the elapsed time and rethrows the same exception`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val timeout = SocketTimeoutException("timed out")
+            val failing =
+                Interceptor {
+                    r.clock.millis += 10_000
+                    throw timeout
+                }
+
+            r.withClient(inner = failing) { client ->
+                val thrown = assertFailsWith<SocketTimeoutException> { client.fetch(r.get("/slow")) }
+                assertSame(timeout, thrown)
+            }
+
+            val item = r.items().single()
+            assertEquals(10_000L, item.long("duration"))
+            assertFalse(item.containsKey("responseStatus"))
+        }
+
+    @Test
+    fun `a runtime exception from the chain is recorded and rethrown as the same object`() =
+        withRecording { r ->
+            val failure = IllegalStateException("boom")
+            val failing = Interceptor { throw failure }
+
+            r.withClient(inner = failing) { client ->
+                val thrown = assertFailsWith<IllegalStateException> { client.fetch(r.get("/boom")) }
+                assertSame(failure, thrown)
+            }
+
+            val item = r.items().single()
+            assertFalse(item.containsKey("responseStatus"))
+            assertFalse(item.containsKey("transferSize"))
+        }
+
+    @Test
+    fun `an error status is a normal item with that status`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setResponseCode(500).setBody("oops"))
+
+            r.withClient { client -> client.fetch(r.get("/error")) }
+
+            assertEquals(500, r.items().single()["responseStatus"])
+        }
+
+    @Test
+    fun `a request that fails after a followed redirect is recorded with the original url and no status`() =
+        withRecording { r ->
+            val deadUrl = r.server.url("/new").newBuilder().port(closedPort()).build()
+            r.server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", deadUrl.toString()))
+            val original = r.server.url("/old")
+
+            r.withClient { client ->
+                assertFailsWith<IOException> { client.fetch(Request.Builder().url(original).build()) }
+            }
+
+            val item = r.items().single()
+            assertEquals(original.toString(), item["name"])
+            assertFalse(item.containsKey("responseStatus"))
+            assertFalse(item.containsKey("transferSize"))
+        }
+
+    @Test
+    fun `transfer size follows the known sizes of the request and response bodies`() =
+        withRecording { r ->
+            val hundredBytes = "a".repeat(100).toRequestBody()
+            val cases =
+                listOf(
+                    SizeCase("known response size", { MockResponse().setBody("x".repeat(2048)) }, { get(it) }, 2048L),
+                    SizeCase(
+                        "request body plus response",
+                        { MockResponse().setBody("x".repeat(2048)) },
+                        { post(it, hundredBytes) },
+                        2148L,
+                    ),
+                    SizeCase(
+                        "chunked response",
+                        { MockResponse().setChunkedBody("x".repeat(100), 10) },
+                        { post(it, hundredBytes) },
+                        null,
+                    ),
+                    SizeCase("no content", { MockResponse().setResponseCode(204) }, { get(it) }, null),
+                    SizeCase(
+                        "head with announced length",
+                        { MockResponse().setHeader("Content-Length", "2048") },
+                        { Request.Builder().url(it).head().build() },
+                        null,
+                    ),
+                )
+
+            r.withClient { client ->
+                cases.forEach { case ->
+                    r.replay.replayEvents.clear()
+                    r.server.enqueue(case.response())
+
+                    client.fetch(case.request(r.server.url("/size")))
+
+                    val item = r.items().single()
+                    if (case.expected == null) {
+                        assertFalse(item.containsKey("transferSize"), case.name)
+                    } else {
+                        assertEquals(case.expected, item.long("transferSize"), case.name)
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun `a failed request with a body has no transfer size`() =
+        withRecording { r ->
+            val url = r.server.url("/down").newBuilder().port(closedPort()).build()
+
+            r.withClient { client ->
+                assertFailsWith<IOException> {
+                    client.fetch(Request.Builder().url(url).post("a".repeat(100).toRequestBody()).build())
+                }
+            }
+
+            assertFalse(r.items().single().containsKey("transferSize"))
+        }
+
+    @Test
+    fun `a conditional request answered with not modified has transfer size zero`() =
+        withRecording { r ->
+            withCache { cache ->
+                r.server.enqueue(MockResponse().setHeader("ETag", "\"v1\"").setHeader("Cache-Control", "no-cache").setBody("first"))
+                r.server.enqueue(MockResponse().setResponseCode(304).setHeader("ETag", "\"v1\""))
+                r.withClient(httpCache = cache) { client ->
+                    client.fetch(r.get("/validated"))
+                    r.replay.replayEvents.clear()
+
+                    client.fetch(r.get("/validated"))
+
+                    assertEquals(2, r.server.requestCount)
+                    assertEquals(0L, r.items().single().long("transferSize"))
+                }
+            }
+        }
+
+    @Test
+    fun `a conditional request answered with a new body has the real transfer size`() =
+        withRecording { r ->
+            withCache { cache ->
+                r.server.enqueue(MockResponse().setHeader("ETag", "\"v1\"").setHeader("Cache-Control", "no-cache").setBody("first"))
+                r.server.enqueue(
+                    MockResponse().setHeader("ETag", "\"v2\"").setHeader("Cache-Control", "no-cache").setBody("y".repeat(2048)),
+                )
+                r.withClient(httpCache = cache) { client ->
+                    client.fetch(r.get("/validated"))
+                    r.replay.replayEvents.clear()
+
+                    client.fetch(r.get("/validated"))
+
+                    assertEquals(2048L, r.items().single().long("transferSize"))
+                }
+            }
+        }
+
+    @Test
+    fun `a websocket upgrade is not recorded and a later request is`() =
+        withRecording { r ->
+            val finished = CountDownLatch(1)
+            val listener =
+                object : WebSocketListener() {
+                    override fun onOpen(
+                        webSocket: WebSocket,
+                        response: Response,
+                    ) = finished.countDown()
+
+                    override fun onFailure(
+                        webSocket: WebSocket,
+                        t: Throwable,
+                        response: Response?,
+                    ) = finished.countDown()
+                }
+            r.server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {}))
+            r.server.enqueue(MockResponse().setBody("ok"))
+
+            r.withClient { client ->
+                val socket = client.newWebSocket(Request.Builder().url(r.server.url("/socket?token=abc123")).build(), listener)
+                assertTrue(finished.await(5, TimeUnit.SECONDS))
+                socket.cancel()
+
+                client.fetch(r.get("/users"))
+            }
+
+            assertEquals(r.server.url("/users").toString(), r.items().single()["name"])
+            assertFalse("abc123" in r.recorded())
+        }
+
+    @Test
+    fun `an upgrade header in any letter case is not recorded`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            r.server.enqueue(MockResponse().setBody("ok"))
+
+            r.withClient { client ->
+                client.fetch(Request.Builder().url(r.server.url("/upgrade")).header("Upgrade", "WebSocket").build())
+                client.fetch(r.get("/users"))
+            }
+
+            assertEquals(r.server.url("/users").toString(), r.items().single()["name"])
+        }
+
+    @Test
+    fun `the query string and fragment are kept in the recorded url`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val url = r.server.url("/items").newBuilder().addQueryParameter("page", "2").fragment("top").build()
+
+            r.withClient { client -> client.fetch(Request.Builder().url(url).build()) }
+
+            assertEquals(url.toString(), r.items().single()["name"])
+            assertTrue(url.toString().endsWith("/items?page=2#top"))
+        }
+
+    @Test
+    fun `credentials are removed from the recorded url`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val plain = r.server.url("/items")
+
+            r.withClient { client ->
+                client.fetch(Request.Builder().url(plain.newBuilder().username("user").password("secret").build()).build())
+                client.fetch(Request.Builder().url(plain.newBuilder().username("TOKEN").build()).build())
+            }
+
+            assertEquals(listOf(plain.toString(), plain.toString()), r.items().map { it["name"] })
+            assertFalse("secret" in r.recorded())
+            assertFalse("TOKEN" in r.recorded())
+        }
+
+    @Test
+    fun `a followed redirect is one item with the original url the final status and both hops in the duration`() =
+        withRecording { r ->
+            val target = r.server.url("/new")
+            r.server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", target.toString()))
+            r.server.enqueue(MockResponse().setBody("ok"))
+            var hops = 0
+            val hopTimes = longArrayOf(50, 70)
+            val perHop =
+                Interceptor { chain ->
+                    val response = chain.proceed(chain.request())
+                    r.clock.millis += hopTimes[hops++]
+                    response
+                }
+            val original = r.server.url("/old")
+            val start = r.clock.millis
+
+            r.withClient(network = perHop) { client -> client.fetch(Request.Builder().url(original).build()) }
+
+            val item = r.items().single()
+            assertEquals(original.toString(), item["name"])
+            assertEquals(200, item["responseStatus"])
+            assertEquals(start, item.long("timestamp"))
+            assertEquals(120L, item.long("duration"))
+        }
+
+    @Test
+    fun `a redirect adds neither the target url nor credentials to the recording`() =
+        withRecording { r ->
+            val target = r.server.url("/b?sig=abc123").newBuilder().host(OTHER_HOST).build()
+            r.server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", target.toString()))
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val plain = r.server.url("/a")
+
+            r.withClient { client ->
+                client.fetch(Request.Builder().url(plain.newBuilder().username("user").password("secret").build()).build())
+            }
+
+            assertEquals(plain.toString(), r.items().single()["name"])
+            assertFalse("secret" in r.recorded())
+            assertFalse("abc123" in r.recorded())
+        }
+
+    @Test
+    fun `own ingestion requests are not recorded and other requests are`() =
+        withRecording(ownHost = { it.rootUrl() }) { r ->
+            val notRecorded = listOf("/batch", "/e/", "/e", "/e/?compression=gzip", "/i/", "/i/v1/analytics/events", "/s/")
+            val recorded = listOf("/batches", "/flags", "/array/x/config", "/api/surveys")
+
+            r.withClient { client ->
+                (notRecorded + recorded).forEach { path ->
+                    r.replay.replayEvents.clear()
+
+                    client.fetch(Request.Builder().url(r.server.url("/").resolve(path)!!).post("x".toRequestBody()).build())
+
+                    assertEquals(path in recorded, r.items().isNotEmpty(), path)
+                }
+            }
+        }
+
+    @Test
+    fun `a custom snapshot endpoint is not recorded`() =
+        withRecording(ownHost = { it.rootUrl() }, configure = { snapshotEndpoint = "/custom-replay/" }) { r ->
+            r.withClient { client ->
+                client.fetch(Request.Builder().url(r.server.url("/custom-replay/")).post("x".toRequestBody()).build())
+                assertTrue(r.items().isEmpty())
+
+                client.fetch(Request.Builder().url(r.server.url("/s/")).post("x".toRequestBody()).build())
+                assertEquals(1, r.items().size)
+            }
+        }
+
+    @Test
+    fun `the same path on another host or port is recorded`() =
+        withRecording(ownHost = { it.rootUrl() }) { r ->
+            val other = MockWebServer().apply { start() }
+            try {
+                other.dispatcher = okDispatcher()
+                r.withClient { client ->
+                    client.fetch(Request.Builder().url(r.server.url("/batch").newBuilder().host(OTHER_HOST).build()).build())
+                    assertEquals(1, r.items().size)
+
+                    r.replay.replayEvents.clear()
+                    client.fetch(Request.Builder().url(other.url("/batch").newBuilder().host(r.server.hostName).build()).build())
+                    assertEquals(1, r.items().size)
+                }
+            } finally {
+                other.shutdown()
+            }
+        }
+
+    @Test
+    fun `a request on another scheme than the configured host is recorded`() =
+        withRecording(ownHost = { it.rootUrl().replace("http://", "https://") }) { r ->
+            r.withClient { client -> client.fetch(r.get("/batch")) }
+
+            assertEquals(1, r.items().size)
+        }
+
+    @Test
+    fun `own ingestion respects a path prefix on the host`() =
+        withRecording(ownHost = { it.rootUrl() + "/ph" }) { r ->
+            val notRecorded = listOf("/ph/batch", "/ph/i/")
+            val recorded = listOf("/batch", "/phx/batch")
+
+            r.withClient { client ->
+                (notRecorded + recorded).forEach { path ->
+                    r.replay.replayEvents.clear()
+
+                    client.fetch(Request.Builder().url(r.server.url(path)).post("x".toRequestBody()).build())
+
+                    assertEquals(path in recorded, r.items().isNotEmpty(), path)
+                }
+            }
+        }
+
+    @Test
+    fun `the letter case of the host name makes no difference to own ingestion`() =
+        withRecording(ownHost = { it.rootUrl().replace(it.hostName, it.hostName.uppercase()) }) { r ->
+            r.withClient { client ->
+                client.fetch(Request.Builder().url(r.server.url("/batch")).post("x".toRequestBody()).build())
+            }
+
+            assertTrue(r.items().isEmpty())
+        }
+
+    @Test
+    fun `a request that starts while opted out is not recorded when opt in happens during it`() =
+        withRecording(configure = { cachePreferences?.setValue(SESSION_REPLAY, emptyMap<String, String>()) }) { r ->
+            r.postHog.startSessionReplay()
+            r.postHog.optOut()
+            r.server.enqueue(MockResponse().setBody("ok"))
+            r.server.enqueue(MockResponse().setBody("ok"))
+            var optedIn = false
+            val optInDuringRequest =
+                Interceptor { chain ->
+                    if (!optedIn) {
+                        optedIn = true
+                        r.postHog.optIn()
+                    }
+                    chain.proceed(chain.request())
+                }
+
+            r.withClient(inner = optInDuringRequest) { client ->
+                client.fetch(r.get("/first"))
+                assertTrue(r.items().isEmpty())
+                client.fetch(r.get("/second"))
+            }
+
+            assertEquals(r.server.url("/second").toString(), r.items().single()["name"])
+        }
+
+    @Test
+    fun `a request that starts opted in and then opts out is not recorded`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+
+            r.withClient(inner = Interceptor { chain -> r.postHog.optOut().let { chain.proceed(chain.request()) } }) { client ->
+                client.fetch(r.get("/first"))
+            }
+
+            assertTrue(r.items().isEmpty())
+        }
+
+    @Test
+    fun `a local option that is off records nothing`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+
+            r.withClient(captureNetworkTelemetry = false) { client -> client.fetch(r.get("/off")) }
+
+            assertTrue(r.items().isEmpty())
+        }
+
+    @Test
+    fun `a request is not recorded when replay is not active at completion`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+
+            r.withClient(inner = Interceptor { chain -> r.postHog.endSession().let { chain.proceed(chain.request()) } }) { client ->
+                client.fetch(r.get("/ended"))
+            }
+
+            assertTrue(r.items().isEmpty())
+        }
+
+    @Test
+    fun `a failing clock does not change the response`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            r.clock.failingThread = Thread.currentThread()
+
+            try {
+                r.withClient { client ->
+                    client.newCall(r.get("/clock")).execute().use { response ->
+                        assertEquals(200, response.code)
+                        assertEquals("ok", response.body?.string())
+                    }
+                }
+            } finally {
+                r.clock.failingThread = null
+            }
+        }
+
+    @Test
+    fun `a failing record path does not change the response or the exception`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val failure = IOException("network down")
+            var failing = false
+            val caller = Thread.currentThread()
+            var handlerFailures = 0
+            r.replay.onIsActive = {
+                if (failing && Thread.currentThread() === caller) {
+                    handlerFailures++
+                    throw IllegalStateException("handler failed")
+                }
+            }
+            val throwOnSecond =
+                Interceptor {
+                        chain ->
+                    if (failing && chain.request().url.encodedPath == "/fail") throw failure else chain.proceed(chain.request())
+                }
+
+            r.withClient(inner = throwOnSecond) { client ->
+                failing = true
+                client.newCall(r.get("/ok")).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("ok", response.body?.string())
+                }
+
+                val thrown = assertFailsWith<IOException> { client.fetch(r.get("/fail")) }
+                assertSame(failure, thrown)
+                failing = false
+            }
+
+            assertEquals(2, handlerFailures)
+            assertTrue(r.items().isEmpty())
+        }
+
+    private fun Recording.get(path: String): Request = Request.Builder().url(server.url(path)).build()
+
+    private fun Recording.withClient(
+        captureNetworkTelemetry: Boolean = true,
+        httpCache: Cache? = null,
+        inner: Interceptor? = null,
+        network: Interceptor? = null,
+        block: (OkHttpClient) -> Unit,
+    ) {
+        val client =
+            OkHttpClient.Builder()
+                .dns(LOOPBACK_DNS)
+                .apply { httpCache?.let { cache(it) } }
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = captureNetworkTelemetry, postHog = postHog))
+                .apply {
+                    inner?.let { addInterceptor(it) }
+                    network?.let { addNetworkInterceptor(it) }
+                }
+                .build()
+        try {
+            block(client)
+        } finally {
+            client.shutdown()
+        }
+    }
+
+    private fun OkHttpClient.fetch(request: Request): Int {
+        return newCall(request).execute().use { response ->
+            response.body?.string()
+            response.code
+        }
+    }
+
+    private fun post(
+        url: HttpUrl,
+        body: okhttp3.RequestBody,
+    ): Request = Request.Builder().url(url).post(body).build()
+
+    private fun get(url: HttpUrl): Request = Request.Builder().url(url).build()
+
+    private fun advancingClock(
+        clock: SettableDateProvider,
+        before: Long,
+        after: Long,
+    ) = Interceptor { chain ->
+        clock.millis += before
+        val response = chain.proceed(chain.request())
+        clock.millis += after
+        response
+    }
+
+    private fun withCache(block: (Cache) -> Unit) {
+        val cache = Cache(tmpDir.newFolder(), CACHE_SIZE)
+        try {
+            block(cache)
+        } finally {
+            cache.close()
+        }
+    }
+
+    private fun closedPort(): Int {
+        val server = MockWebServer().apply { start() }
+        val port = server.port
+        server.shutdown()
+        return port
+    }
+
+    private fun MockWebServer.rootUrl(): String = url("/").toString().trimEnd('/')
+
+    private fun okDispatcher() =
+        object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse().setBody("ok")
+        }
+
+    @Suppress("DEPRECATION")
+    private fun withRecording(
+        ownHost: ((MockWebServer) -> String)? = null,
+        configure: PostHogConfig.() -> Unit = {},
+        block: (Recording) -> Unit,
+    ) {
+        withServer { server ->
+            if (ownHost != null) {
+                server.dispatcher = okDispatcher()
+            }
+            val executors = TestExecutors()
+            val clock = SettableDateProvider()
+            val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+            val preferences =
+                PostHogMemoryPreferences().apply {
+                    setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                }
+            val config =
+                PostHogConfig(PROJECT_TOKEN, ownHost?.invoke(server) ?: "http://localhost").apply {
+                    this.storagePrefix = tmpDir.newFolder().absolutePath
+                    this.replayStoragePrefix = tmpDir.newFolder().absolutePath
+                    this.cachePreferences = preferences
+                    this.preloadFeatureFlags = false
+                    this.dateProvider = clock
+                    addIntegration(replay)
+                    configure()
+                }
+            val postHog =
+                PostHog.withInternal(
+                    config,
+                    executors.queue,
+                    executors.replay,
+                    executors.featureFlags,
+                    executors.cachedEvents,
+                    reloadFeatureFlags = false,
+                )
+
+            try {
+                postHog.startSession()
+                block(Recording(postHog, replay, clock, server))
+            } finally {
+                postHog.close()
+                executors.shutdown()
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun withTracingSut(
         tracingHeaders: List<String>?,
@@ -296,6 +965,8 @@ internal class PostHogOkHttpInterceptorTest {
     }
 
     private companion object {
+        private const val CACHE_SIZE = 1024L * 1024L
+        private const val ONE_DAY_MS = 24L * 60L * 60L * 1000L
         private const val PRIMARY_HOST = "api.example.com"
         private const val OTHER_HOST = "other.example.com"
         private const val SUBDOMAIN_HOST = "sub.api.example.com"
@@ -462,3 +1133,53 @@ private fun OkHttpClient.shutdown() {
     dispatcher.executorService.shutdown()
     connectionPool.evictAll()
 }
+
+private class SettableDateProvider(
+    @Volatile var millis: Long = System.currentTimeMillis(),
+) : PostHogDateProvider {
+    @Volatile
+    var failingThread: Thread? = null
+
+    override fun currentDate(): Date = Date(millis)
+
+    override fun addSecondsToCurrentDate(seconds: Int): Date = Date(millis + seconds * 1000L)
+
+    override fun currentTimeMillis(): Long {
+        if (failingThread === Thread.currentThread()) {
+            throw IllegalStateException("clock failed")
+        }
+        return millis
+    }
+
+    override fun nanoTime(): Long = millis * 1_000_000L
+}
+
+private class Recording(
+    val postHog: PostHogInterface,
+    val replay: PostHogSessionReplayHandlerFake,
+    val clock: SettableDateProvider,
+    val server: MockWebServer,
+) {
+    fun items(): List<Map<String, Any?>> {
+        return replay.replayEvents.toList().flatMap { event ->
+            val data = event.data as Map<*, *>
+            if (data["plugin"] != "rrweb/network@1") {
+                emptyList()
+            } else {
+                @Suppress("UNCHECKED_CAST")
+                ((data["payload"] as Map<*, *>)["requests"] as List<Map<String, Any?>>)
+            }
+        }
+    }
+
+    fun recorded(): String = replay.replayEvents.toList().map { it.data }.toString()
+}
+
+private class SizeCase(
+    val name: String,
+    val response: () -> MockResponse,
+    val request: (HttpUrl) -> Request,
+    val expected: Long?,
+)
+
+private fun Map<String, Any?>.long(key: String): Long = (this[key] as Number).toLong()
