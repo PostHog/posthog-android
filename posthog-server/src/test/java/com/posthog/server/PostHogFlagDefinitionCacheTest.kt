@@ -160,7 +160,7 @@ internal class PostHogFlagDefinitionCacheTest {
         val initialLoad = CountDownLatch(1)
         val refreshed = CountDownLatch(1)
         withProvider(provider, configure = { config ->
-            config.pollIntervalSeconds = 1
+            config.pollIntervalSeconds = 5
             config.onFeatureFlags =
                 PostHogOnFeatureFlags {
                     if (initialLoad.count > 0) {
@@ -172,7 +172,7 @@ internal class PostHogFlagDefinitionCacheTest {
                 }
         }) { client ->
             assertTrue(initialLoad.await(5, TimeUnit.SECONDS))
-            assertTrue(refreshed.await(5, TimeUnit.SECONDS), "poller must refresh from the provider")
+            assertTrue(refreshed.await(10, TimeUnit.SECONDS), "poller must refresh from the provider")
             assertFalse(client.evaluateFlags("user-1", onlyEvaluateLocally = true).isEnabled("cached-flag"))
             assertTrue(provider.calls.count { it == "get" } >= 2)
         }

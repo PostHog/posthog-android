@@ -31,6 +31,8 @@ internal class PostHogConfigTest {
         assertEquals(PostHogConfig.DEFAULT_FEATURE_FLAG_CACHE_SIZE, config.featureFlagCacheSize)
         assertEquals(PostHogConfig.DEFAULT_FEATURE_FLAG_CACHE_MAX_AGE_MS, config.featureFlagCacheMaxAgeMs)
         assertNull(config.flagDefinitionCacheProvider)
+        assertEquals(30, config.pollIntervalSeconds)
+        assertEquals(30, PostHogConfig.builder(TEST_PROJECT_TOKEN).build().pollIntervalSeconds)
     }
 
     @Test

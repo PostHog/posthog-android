@@ -804,7 +804,8 @@ public sealed interface PostHogInterface {
      * Reloads feature flag definitions from the server for use with local evaluation.
      * Note that feature flag definitions are automatically fetched on initialization and
      * periodically refreshed, so this method only needs to be called if you want to force
-     * an immediate refresh.
+     * an immediate refresh. When pollIntervalSeconds is 0, definitions are not refreshed
+     * periodically, and this method is the only way to refresh them.
      * Docs https://posthog.com/docs/feature-flags/local-evaluation
      */
     public fun reloadFeatureFlags()

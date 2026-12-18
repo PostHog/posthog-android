@@ -1,6 +1,7 @@
 package com.posthog.server.internal
 
 import com.posthog.internal.PostHogApi
+import com.posthog.internal.PostHogDateProvider
 import com.posthog.server.CountingDispatcher
 import com.posthog.server.PostHogBlockingFlagDefinitionCacheProvider
 import com.posthog.server.PostHogFlagDefinitionCacheProvider
@@ -29,6 +30,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import java.io.StringReader
 import java.io.StringWriter
 import java.util.Collections
+import java.util.Date
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.CountDownLatch
@@ -5063,5 +5065,271 @@ internal class PostHogFeatureFlagsTest {
         // Removed keys are forgotten, so the warning history stays bounded by the loaded definitions.
         repeat(2) { featureFlags.loadFeatureFlagDefinitions() }
         assertEquals(2, logger.unresolvableWarnings("checkout", PostHogUnresolvedFlagReason.EXPERIENCE_CONTINUITY))
+    }
+
+    private class ReadRetryClock(var nowMillis: Long = 1_000_000L) : PostHogDateProvider {
+        override fun currentDate(): Date = Date(nowMillis)
+
+        override fun addSecondsToCurrentDate(seconds: Int): Date = Date(nowMillis + seconds * 1000L)
+
+        override fun currentTimeMillis(): Long = nowMillis
+
+        override fun nanoTime(): Long = nowMillis * 1_000_000L
+    }
+
+    private class ReadRetryRun(
+        val featureFlags: PostHogFeatureFlags,
+        val dispatcher: CountingDispatcher,
+        val clock: ReadRetryClock,
+        val definitionsAvailable: AtomicBoolean,
+    ) {
+        private var reads = 0
+
+        fun read(): Any? = featureFlags.getFeatureFlag("beta-ui", defaultValue = "default", distinctId = "user-${reads++}")
+
+        fun evaluateFlags(
+            distinctId: String,
+            onlyEvaluateLocally: Boolean,
+        ): EvaluateFlagsResult =
+            featureFlags.evaluateFlags(
+                distinctId = distinctId,
+                groups = null,
+                personProperties = null,
+                groupProperties = null,
+                flagKeys = null,
+                onlyEvaluateLocally = onlyEvaluateLocally,
+                disableGeoip = false,
+            )
+
+        fun advanceAndRead(millis: Long): Any? {
+            clock.nowMillis += millis
+            return read()
+        }
+
+        val definitionRequests: Int get() = dispatcher.localEvaluationCalls.get()
+    }
+
+    // The poller is off so the initial load runs synchronously here, as the poller's startup load would.
+    // With loadAtStartup false, no initial load runs, as when a read wins the race with the startup task.
+    private fun readRetryRun(
+        pollIntervalSeconds: Int,
+        loadAtStartup: Boolean = true,
+    ): ReadRetryRun {
+        val definitionsAvailable = AtomicBoolean(false)
+        val dispatcher =
+            CountingDispatcher(
+                {
+                    if (definitionsAvailable.get()) {
+                        jsonResponse(createLocalEvaluationResponse("beta-ui"))
+                    } else {
+                        errorResponse(503)
+                    }
+                },
+                { jsonResponse(createFlagsResponse("beta-ui", enabled = false)) },
+            )
+        val mockServer = MockWebServer()
+        mockServer.dispatcher = dispatcher
+        mockServer.start()
+        cleanup.add { mockServer.shutdown() }
+        val clock = ReadRetryClock()
+        val config = createTestConfig(host = mockServer.url("/").toString()).apply { dateProvider = clock }
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollIntervalSeconds = pollIntervalSeconds,
+                pollerEnabled = false,
+            ).also { cleanup.add { it.shutDown() } }
+        if (loadAtStartup) {
+            featureFlags.loadFeatureFlagDefinitions()
+            assertEquals(1, dispatcher.localEvaluationCalls.get(), "initial load must fail once")
+        }
+        return ReadRetryRun(featureFlags, dispatcher, clock, definitionsAvailable)
+    }
+
+    @Test
+    fun `polling disabled retries a failed initial load on reads with a doubling backoff capped at 60s`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+
+        repeat(20) { assertEquals(false, run.read()) }
+        assertEquals(1, run.definitionRequests, "reads during the 5s backoff must not request definitions")
+
+        run.advanceAndRead(5_000)
+        assertEquals(2, run.definitionRequests)
+        run.advanceAndRead(5_000)
+        assertEquals(2, run.definitionRequests, "backoff doubles to 10s")
+        run.advanceAndRead(5_000)
+        assertEquals(3, run.definitionRequests)
+
+        run.advanceAndRead(20_000)
+        assertEquals(4, run.definitionRequests)
+        run.advanceAndRead(40_000)
+        assertEquals(5, run.definitionRequests)
+        run.advanceAndRead(60_000)
+        assertEquals(6, run.definitionRequests)
+        run.advanceAndRead(59_999)
+        assertEquals(6, run.definitionRequests, "backoff is capped at 60s")
+        run.advanceAndRead(1)
+        assertEquals(7, run.definitionRequests)
+    }
+
+    private fun assertEvaluateFlagsRetriesAfterBackoffForRepeatedDistinctId(onlyEvaluateLocally: Boolean) {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+
+        // A read during the 5s backoff falls back to /flags and caches the result for user-1.
+        run.evaluateFlags("user-1", onlyEvaluateLocally = false)
+        assertEquals(1, run.dispatcher.flagsCalls.get())
+        assertEquals(1, run.definitionRequests)
+
+        run.definitionsAvailable.set(true)
+        run.clock.nowMillis += 5_000
+
+        val recovered = run.evaluateFlags("user-1", onlyEvaluateLocally = onlyEvaluateLocally)
+        assertEquals(2, run.definitionRequests, "evaluateFlags must retry the load once the backoff passed")
+        assertEquals(true, recovered.flags["beta-ui"]?.enabled)
+        assertEquals(1, run.dispatcher.flagsCalls.get(), "the flag must evaluate locally")
+    }
+
+    @Test
+    fun `polling disabled evaluateFlags retries a failed initial load after backoff for a cached distinctId`() {
+        assertEvaluateFlagsRetriesAfterBackoffForRepeatedDistinctId(onlyEvaluateLocally = false)
+    }
+
+    @Test
+    fun `polling disabled local-only evaluateFlags retries a failed initial load after backoff for a cached distinctId`() {
+        assertEvaluateFlagsRetriesAfterBackoffForRepeatedDistinctId(onlyEvaluateLocally = true)
+    }
+
+    @Test
+    fun `polling disabled evaluateFlags does not retry the load during the backoff`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+
+        repeat(3) { run.evaluateFlags("user-1", onlyEvaluateLocally = false) }
+        assertEquals(1, run.definitionRequests)
+        assertEquals(1, run.dispatcher.flagsCalls.get(), "the cached /flags result must be reused")
+    }
+
+    @Test
+    fun `polling disabled stops read retries once a retry succeeds`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+        run.definitionsAvailable.set(true)
+
+        assertEquals(true, run.advanceAndRead(5_000))
+        assertEquals(2, run.definitionRequests)
+        assertEquals(0, run.dispatcher.flagsCalls.get(), "the flag must evaluate locally")
+
+        assertEquals(true, run.advanceAndRead(30 * 60 * 1000L))
+        assertEquals(2, run.definitionRequests)
+    }
+
+    @Test
+    fun `polling disabled manual reload ignores the read retry backoff and its success ends retries`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+        run.definitionsAvailable.set(true)
+
+        run.featureFlags.loadFeatureFlagDefinitions()
+        assertEquals(2, run.definitionRequests, "manual reload must fetch during the backoff")
+
+        assertEquals(true, run.advanceAndRead(60_000))
+        assertEquals(2, run.definitionRequests)
+    }
+
+    @Test
+    fun `polling disabled read retry that passed the unloaded check skips the load once another load succeeded`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+        run.definitionsAvailable.set(true)
+        run.featureFlags.loadFeatureFlagDefinitions()
+        assertEquals(2, run.definitionRequests)
+        run.clock.nowMillis += 5_000
+
+        // A read that saw no definitions just before the load above succeeded reaches this path afterwards.
+        run.featureFlags.loadFlagDefinitionsForPoller()
+
+        assertEquals(2, run.definitionRequests, "a read retry must not fetch once definitions are loaded")
+    }
+
+    @Test
+    fun `polling disabled startup load after a failed read waits for the retry backoff`() {
+        val run = readRetryRun(pollIntervalSeconds = 0, loadAtStartup = false)
+
+        // The read wins the race with the asynchronous startup task and fails.
+        assertEquals(false, run.read())
+        assertEquals(1, run.definitionRequests)
+
+        run.featureFlags.loadFlagDefinitionsForPoller()
+        assertEquals(1, run.definitionRequests, "the startup load must respect the backoff after the failed read")
+    }
+
+    @Test
+    fun `polling disabled startup load after a successful read does not fetch again`() {
+        val run = readRetryRun(pollIntervalSeconds = 0, loadAtStartup = false)
+        run.definitionsAvailable.set(true)
+
+        // The read wins the race with the asynchronous startup task and loads the definitions.
+        assertEquals(true, run.read())
+        assertEquals(1, run.definitionRequests)
+
+        run.featureFlags.loadFlagDefinitionsForPoller()
+        assertEquals(1, run.definitionRequests, "the startup load must skip once definitions are loaded")
+    }
+
+    @Test
+    fun `polling disabled read waiting on a failing in-flight load does not start another load`() {
+        val logger = TestLogger()
+        val requestStarted = CountDownLatch(1)
+        val releaseResponse = gate()
+        val dispatcher =
+            CountingDispatcher(
+                {
+                    requestStarted.countDown()
+                    check(releaseResponse.await(10, TimeUnit.SECONDS))
+                    errorResponse(503)
+                },
+                { jsonResponse(createFlagsResponse("beta-ui", enabled = false)) },
+            )
+        val mockServer = MockWebServer()
+        mockServer.dispatcher = dispatcher
+        mockServer.start()
+        cleanup.add { mockServer.shutdown() }
+        val config = createTestConfig(logger, mockServer.url("/").toString())
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollIntervalSeconds = 0,
+                pollerEnabled = false,
+            ).also { cleanup.add { it.shutDown() } }
+
+        val owner = worker { featureFlags.loadFlagDefinitionsForPoller() }.also { it.start() }
+        assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+        val reader =
+            worker {
+                assertEquals(false, featureFlags.getFeatureFlag("beta-ui", defaultValue = "default", distinctId = "user-1"))
+            }.also { it.start() }
+        awaitWaiting(reader, "loadFeatureFlagDefinitions")
+        releaseResponse.countDown()
+        listOf(owner, reader).forEach { it.join(5_000) }
+        assertFalse(owner.isAlive)
+        assertFalse(reader.isAlive)
+
+        assertEquals(1, dispatcher.localEvaluationCalls.get(), "the waiting read must not retry the failed load")
+        assertTrue(logger.containsLog("In-flight definitions load failed, skipping duplicate request"))
+        assertFalse(logger.containsLog("Definitions loaded by another thread"))
+    }
+
+    @Test
+    fun `polling enabled keeps retrying a failed initial load on every read`() {
+        val run = readRetryRun(pollIntervalSeconds = 30)
+
+        repeat(3) { run.read() }
+        assertEquals(4, run.definitionRequests)
     }
 }
