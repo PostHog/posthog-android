@@ -1,5 +1,11 @@
 ## Next
 
+## 4.4.0
+
+### Minor Changes
+
+- 7610f47: Add `PostHog.captureAppFunction`, an extension on `PostHogInterface`, to capture `$app_action_invoked` when an agent or another app calls your Android App Functions.
+
 ## 4.3.13
 
 ### Patch Changes
