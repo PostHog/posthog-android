@@ -9,6 +9,7 @@ import com.posthog.server.internal.EvaluationsHost
 import com.posthog.server.internal.KnownAbsentPropertyKeys
 import com.posthog.server.internal.POSTHOG_META_PROPERTIES_FILE
 import com.posthog.server.internal.PostHogFeatureFlags
+import com.posthog.server.internal.PostHogMemoryQueue
 import com.posthog.server.internal.PostHogUncaughtExceptionCapture
 import com.posthog.server.internal.addExitFlushHook
 import com.posthog.server.internal.loadBuildMetaFromClasspath
@@ -112,11 +113,10 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         synchronized(setupLock) {
             uncaughtExceptionIntegration?.uninstall()
             uncaughtExceptionIntegration = null
-            val interruptedBefore = Thread.currentThread().isInterrupted
             // The hook stays registered until close's own flush ends, so an exit during close() still flushes.
             super.close()
-            // An interrupt during close() cuts its flush short, so the hook stays to send the rest at exit.
-            val keepHook = !interruptedBefore && Thread.currentThread().isInterrupted
+            // An interrupt can cut close's flush short, so the hook then stays to send the rest at exit.
+            val keepHook = (queue as? PostHogMemoryQueue)?.shutdownFlushCutShort == true
             exitFlushHook?.let { if (!keepHook) removeExitFlushHook(it) }
             exitFlushHook = null
         }

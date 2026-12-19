@@ -1,5 +1,6 @@
 package com.posthog.server
 
+import java.util.concurrent.CountDownLatch
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
@@ -41,14 +42,8 @@ public object ExitFixture {
                 Thread.sleep(400)
                 exitProcess(0)
             }
-            "interrupted-close" -> {
-                val postHog = client(host, maxBatchSize = 1)
-                postHog.captureThree()
-                val closer = thread { postHog.close() }
-                Thread.sleep(300)
-                closer.interrupt()
-                closer.join()
-            }
+            "interrupted-close" -> interruptedClose(host, interruptedBefore = false)
+            "reinterrupted-close" -> interruptedClose(host, interruptedBefore = true)
             "exit-4" -> {
                 client(host).captureThree()
                 exitProcess(4)
@@ -64,6 +59,27 @@ public object ExitFixture {
         if (scenario == "sigterm") {
             Thread.sleep(60_000)
         }
+    }
+
+    private fun interruptedClose(
+        host: String,
+        interruptedBefore: Boolean,
+    ) {
+        val postHog = client(host, maxBatchSize = 1)
+        postHog.captureThree()
+        val closing = CountDownLatch(1)
+        val closer =
+            thread {
+                if (interruptedBefore) {
+                    Thread.currentThread().interrupt()
+                }
+                closing.countDown()
+                postHog.close()
+            }
+        closing.await()
+        Thread.sleep(300)
+        closer.interrupt()
+        closer.join()
     }
 
     private fun client(

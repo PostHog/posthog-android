@@ -61,6 +61,11 @@ internal class PostHogMemoryQueue(
 
     private val delay: Long get() = (config.flushIntervalSeconds * 1000).toLong()
 
+    // Lets close() keep the exit hook only when its own shutdown flush left events behind.
+    @Volatile
+    internal var shutdownFlushCutShort: Boolean = false
+        private set
+
     override val size: Int
         get() = synchronized(eventsLock) { events.size }
 
@@ -152,6 +157,7 @@ internal class PostHogMemoryQueue(
     }
 
     override fun flushForShutdown() {
+        shutdownFlushCutShort = false
         // An interrupted caller would otherwise skip the wait and the synchronous drain.
         val wasInterrupted = Thread.interrupted()
         try {
@@ -207,6 +213,7 @@ internal class PostHogMemoryQueue(
     }
 
     private fun warnShutdownInterrupted() {
+        shutdownFlushCutShort = true
         config.logger.logWarning("Shutdown flush was interrupted, so some events may not be sent yet.")
     }
 

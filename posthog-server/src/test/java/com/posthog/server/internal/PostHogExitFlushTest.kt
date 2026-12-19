@@ -2,6 +2,7 @@ package com.posthog.server.internal
 
 import com.posthog.PostHogConfig
 import com.posthog.PostHogEvent
+import com.posthog.PostHogIntegration
 import com.posthog.internal.PostHogQueueInterface
 import com.posthog.server.PostHog
 import com.posthog.server.TestLogger
@@ -84,6 +85,28 @@ internal class PostHogExitFlushTest {
         }
 
         assertTrue(keptInterrupt, "Expected close to keep the interrupt flag")
+        assertFalse(Runtime.getRuntime().removeShutdownHook(hook))
+        assertNull(postHog.exitFlushHook())
+    }
+
+    @Test
+    fun `an interrupt after the shutdown flush finished still removes the hook`() {
+        val interruptAfterFlush =
+            object : PostHogIntegration {
+                override fun uninstall() = Thread.currentThread().interrupt()
+            }
+        val postHog =
+            PostHog().apply {
+                setup(serverConfig("exit_flush_key").apply { addIntegration(interruptAfterFlush) })
+            }
+        val hook = assertNotNull(postHog.exitFlushHook())
+
+        try {
+            postHog.close()
+        } finally {
+            Thread.interrupted()
+        }
+
         assertFalse(Runtime.getRuntime().removeShutdownHook(hook))
         assertNull(postHog.exitFlushHook())
     }
