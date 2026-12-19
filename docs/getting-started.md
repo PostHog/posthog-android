@@ -74,6 +74,10 @@ Use exact hostnames, with no protocol, path, port or wildcard subdomain. Matchin
 
 The SDK declares `android.permission.INTERNET` and `android.permission.ACCESS_NETWORK_STATE`, and Android's manifest merger adds them to your app. It doesn't declare or need an Android `Service`.
 
+## Google Play Data safety form
+
+Releasing on Google Play? See [what the store asks for](https://posthog.com/docs/session-replay/mobile#app-store-and-google-play-requirements), including which data types to declare for PostHog.
+
 ## Older versions
 
 These docs cover version 4.x.x. To check your version, look at the `com.posthog:posthog-android` line in your Gradle files, or run `./gradlew dependencies` and search for `posthog-android`.
