@@ -285,6 +285,23 @@ public open class PostHogStateless protected constructor(
         groups: Map<String, String>?,
         timestamp: Date?,
     ) {
+        captureStatelessEvent(event, distinctId, properties, userProperties, userPropertiesSetOnce, groups, timestamp)
+    }
+
+    /**
+     * [captureStateless] with the minimal `$feature_flag_called` gate of the evaluation that produced
+     * the event. A null [minimalFlagCalledEvents] uses [isMinimalFlagCalledEventsEnabled].
+     */
+    private fun captureStatelessEvent(
+        event: String,
+        distinctId: String,
+        properties: Map<String, Any>?,
+        userProperties: Map<String, Any>?,
+        userPropertiesSetOnce: Map<String, Any>?,
+        groups: Map<String, String>?,
+        timestamp: Date?,
+        minimalFlagCalledEvents: Boolean? = null,
+    ) {
         try {
             if (!isEnabled()) {
                 return
@@ -309,7 +326,12 @@ public open class PostHogStateless protected constructor(
                     appendGroups = !groupIdentify,
                 )
 
-            val eventProperties = minimizeIfFeatureFlagCalled(event, mergedProperties.toMutableMap())
+            val eventProperties =
+                minimizeIfFeatureFlagCalled(
+                    event,
+                    mergedProperties.toMutableMap(),
+                    minimalFlagCalledEvents ?: isMinimalFlagCalledEventsEnabled(),
+                )
 
             val postHogEvent =
                 buildEvent(
@@ -649,8 +671,10 @@ public open class PostHogStateless protected constructor(
             details.reason?.description?.let { props["\$feature_flag_reason"] = it }
             details.metadata.hasExperiment?.let { props["\$feature_flag_has_experiment"] = it }
         }
+        val minimalFlagCalledEvents =
+            featureFlags?.isMinimalFlagCalledEventsEnabled(key, distinctId, groups, personProperties, groupProperties)
 
-        captureFeatureFlagCalledEvent(distinctId, key, value, props, groups)
+        captureFeatureFlagCalledEvent(distinctId, key, value, props, groups, minimalFlagCalledEvents)
     }
 
     /**
@@ -662,6 +686,9 @@ public open class PostHogStateless protected constructor(
      *
      * `groups` is mixed into the dedup key so group-scoped flags fire a separate event for each
      * group a user is evaluated under, instead of dedup-ing across groups.
+     *
+     * [minimalFlagCalledEvents] is the minimal-event gate of the evaluation that produced the value,
+     * or null to use [isMinimalFlagCalledEventsEnabled].
      */
     @PostHogInternal
     @JvmOverloads
@@ -671,6 +698,7 @@ public open class PostHogStateless protected constructor(
         value: Any?,
         properties: Map<String, Any>,
         groups: Map<String, String>? = null,
+        minimalFlagCalledEvents: Boolean? = null,
     ) {
         val isNewlySeen = featureFlagsCalled?.add(distinctId, key, value, groups) ?: false
         if (!isNewlySeen) return
@@ -680,7 +708,16 @@ public open class PostHogStateless protected constructor(
         props["\$feature_flag"] = key
         props["\$feature_flag_response"] = value ?: ""
 
-        captureStateless(PostHogEventName.FEATURE_FLAG_CALLED.event, distinctId, properties = props, groups = groups)
+        captureStatelessEvent(
+            PostHogEventName.FEATURE_FLAG_CALLED.event,
+            distinctId,
+            properties = props,
+            userProperties = null,
+            userPropertiesSetOnce = null,
+            groups = groups,
+            timestamp = null,
+            minimalFlagCalledEvents = minimalFlagCalledEvents,
+        )
     }
 
     /**
@@ -693,11 +730,12 @@ public open class PostHogStateless protected constructor(
     internal fun minimizeIfFeatureFlagCalled(
         event: String,
         properties: MutableMap<String, Any>,
+        minimalFlagCalledEvents: Boolean = isMinimalFlagCalledEventsEnabled(),
     ): MutableMap<String, Any> {
         if (event != PostHogEventName.FEATURE_FLAG_CALLED.event) {
             return properties
         }
-        if (!isMinimalFlagCalledEventsEnabled()) {
+        if (!minimalFlagCalledEvents) {
             return properties
         }
         if (properties["\$feature_flag_has_experiment"] != false) {

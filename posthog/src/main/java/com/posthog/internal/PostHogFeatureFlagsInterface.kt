@@ -73,4 +73,19 @@ public interface PostHogFeatureFlagsInterface {
     public fun isMinimalFlagCalledEventsEnabled(): Boolean {
         return false
     }
+
+    /**
+     * Whether the `$feature_flag_called` event for the cached [key] of this identity should be
+     * minimal, from the gate of the evaluation that produced the cached value. Defaults to
+     * [isMinimalFlagCalledEventsEnabled].
+     */
+    public fun isMinimalFlagCalledEventsEnabled(
+        key: String,
+        distinctId: String?,
+        groups: Map<String, String>?,
+        personProperties: Map<String, Any?>?,
+        groupProperties: Map<String, Map<String, Any?>>?,
+    ): Boolean {
+        return isMinimalFlagCalledEventsEnabled()
+    }
 }

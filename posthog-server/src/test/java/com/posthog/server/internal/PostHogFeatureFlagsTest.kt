@@ -3819,6 +3819,41 @@ internal class PostHogFeatureFlagsTest {
     }
 
     @Test
+    fun `loadFeatureFlagDefinitions does not republish definitions when the cache read fails on 304`() {
+        val logger = TestLogger()
+        val mockServer = MockWebServer()
+        mockServer.start()
+        mockServer.enqueue(jsonResponseWithEtag(createLocalEvaluationResponse("kept-flag"), "\"rev-1\""))
+        mockServer.enqueue(notModifiedResponse("\"rev-1\""))
+
+        val config = createTestConfig(logger, mockServer.url("/").toString())
+        val provider = TestFlagDefinitionCacheProvider(shouldFetch = true)
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollerEnabled = false,
+                flagDefinitionCacheProvider = provider,
+            )
+
+        featureFlags.loadFeatureFlagDefinitions()
+        provider.throwOnGet = true
+        featureFlags.loadFeatureFlagDefinitions()
+
+        assertEquals(2, mockServer.requestCount)
+        assertEquals(1, provider.getCalls)
+        assertEquals(1, provider.onReceivedCalls, "a failed cache read must not look like an empty cache")
+        assertFalse(logger.containsLog("republishing definitions"))
+        assertTrue(logger.warnings.any { it.contains("Error reading feature flag definitions from cache provider") })
+
+        mockServer.shutdown()
+    }
+
+    @Test
     fun `loadFeatureFlagDefinitions picks up updated cached definitions on subsequent polls`() {
         val logger = TestLogger()
         val mockServer = MockWebServer()
@@ -4168,6 +4203,23 @@ internal class PostHogFeatureFlagsTest {
                     mapOf(
                         "flags" to listOf(mapOf("id" to 1, "name" to "no-key", "active" to true, "filters" to emptyMap<String, Any>())),
                     ),
+                "flag with a blank key" to
+                    mapOf(
+                        "flags" to
+                            listOf(
+                                mapOf(
+                                    "id" to 1,
+                                    "name" to "blank-key",
+                                    "key" to "",
+                                    "active" to true,
+                                    "filters" to emptyMap<String, Any>(),
+                                ),
+                            ),
+                    ),
+                "flag without filters" to
+                    mapOf(
+                        "flags" to listOf(mapOf("id" to 1, "name" to "no-filters", "key" to "broken-flag", "active" to true)),
+                    ),
             )
         malformedCases.forEach { (name, malformed) ->
             val logger = TestLogger()
@@ -4455,6 +4507,43 @@ internal class PostHogFeatureFlagsTest {
         assertEquals(listOf(1, 2), order.toList(), "a newer write must not finish before a stuck older one")
         assertEquals(1, maxActive.get())
         assertEquals(1, threads.size, "a stuck call must not cause more threads to start")
+    }
+
+    @Test
+    fun `blocking provider removes a cancelled queued call from its queue right away`() {
+        val releaseFirst = gate()
+        val firstStarted = CountDownLatch(1)
+        val secondRan = AtomicInteger(0)
+        val provider =
+            object : PostHogBlockingFlagDefinitionCacheProvider() {
+                override fun getFlagDefinitionsBlocking(): Map<String, Any?>? = null
+
+                override fun shouldFetchFlagDefinitionsBlocking(): Boolean = true
+
+                override fun onFlagDefinitionsReceivedBlocking(data: Map<String, Any?>) {
+                    if (data["version"] == 1) {
+                        firstStarted.countDown()
+                        releaseFirst.await(5, TimeUnit.SECONDS)
+                    } else {
+                        secondRan.incrementAndGet()
+                    }
+                }
+            }
+        val executorField = PostHogBlockingFlagDefinitionCacheProvider::class.java.getDeclaredField("executor")
+        executorField.isAccessible = true
+        val executor = executorField.get(provider) as java.util.concurrent.ThreadPoolExecutor
+
+        val first = provider.onFlagDefinitionsReceived(mapOf("version" to 1)).toCompletableFuture()
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
+        val second = provider.onFlagDefinitionsReceived(mapOf("version" to 2)).toCompletableFuture()
+        assertEquals(1, executor.queue.size)
+
+        second.cancel(false)
+
+        assertEquals(0, executor.queue.size, "a cancelled call must leave the queue when it is cancelled")
+        releaseFirst.countDown()
+        first.get(5, TimeUnit.SECONDS)
+        assertEquals(0, secondRan.get())
     }
 
     @Test

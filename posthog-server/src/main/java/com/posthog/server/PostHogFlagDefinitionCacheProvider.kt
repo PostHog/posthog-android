@@ -39,7 +39,7 @@ public interface PostHogFlagDefinitionCacheProvider {
      * `/flags/definitions` endpoint: `flags`, `group_type_mapping`, `cohorts`,
      * `minimal_flag_called_events`, and `property_matching_version`. Preserve the matching version
      * with the definitions; older entries without it use legacy property matching. Data without a
-     * `flags` list, or with a flag that has no `key`, is ignored as malformed.
+     * `flags` list, or with a flag that has a blank `key` or no `filters`, is ignored as malformed.
      */
     public fun getFlagDefinitions(): CompletionStage<Map<String, Any?>?>
 
@@ -122,7 +122,7 @@ public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDe
         executor: ThreadPoolExecutor = this.executor,
         call: () -> T,
     ): CompletionStage<T> {
-        val result = InterruptibleFuture<T>()
+        val result = InterruptibleFuture<T>(executor)
         val worker =
             executor.submit {
                 try {
@@ -132,16 +132,14 @@ public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDe
                 }
             }
         result.setWorker(worker)
-        result.whenComplete { _, _ ->
-            if (result.isCancelled) {
-                executor.purge()
-            }
-        }
         return result
     }
 
-    // CompletableFuture.cancel does not interrupt the thread running the call, so this forwards it.
-    private class InterruptibleFuture<T> : CompletableFuture<T>() {
+    // CompletableFuture.cancel does not interrupt the thread running the call, so this forwards it,
+    // and purges the executor so a cancelled call still in the queue is dropped right away.
+    private class InterruptibleFuture<T>(
+        private val executor: ThreadPoolExecutor,
+    ) : CompletableFuture<T>() {
         @Volatile
         private var worker: Future<*>? = null
 
@@ -152,6 +150,7 @@ public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDe
             this.worker = worker
             if (isCancelled) {
                 worker.cancel(interruptOnCancel)
+                executor.purge()
             }
         }
 
@@ -160,6 +159,7 @@ public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDe
             val cancelled = super.cancel(mayInterruptIfRunning)
             if (cancelled) {
                 worker?.cancel(mayInterruptIfRunning)
+                executor.purge()
             }
             return cancelled
         }

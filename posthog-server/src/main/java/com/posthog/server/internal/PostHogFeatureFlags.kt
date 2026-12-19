@@ -294,6 +294,7 @@ internal class PostHogFeatureFlags(
         val needsRemote: Boolean,
         val missingDefinitionKeys: Set<String>,
         val unresolved: Map<String, PostHogUnresolvedFlagReason>,
+        val minimalFlagCalledEvents: Boolean,
     )
 
     private class MissingFlagProbe {
@@ -398,7 +399,7 @@ internal class PostHogFeatureFlags(
         }
 
         config.logger.log("Local evaluation resolved ${localFlags.size} flags, needsRemote=$needsRemote")
-        return LocalEvaluationOutcome(localFlags, needsRemote, missingDefinitionKeys, unresolved)
+        return LocalEvaluationOutcome(localFlags, needsRemote, missingDefinitionKeys, unresolved, snapshot.minimalFlagCalledEvents)
     }
 
     private fun localPersonProperties(
@@ -465,6 +466,7 @@ internal class PostHogFeatureFlags(
                     response?.requestId,
                     response?.evaluatedAt,
                     computeResponseError(response),
+                    response?.minimalFlagCalledEvents == true,
                 )
             if (response != null) {
                 reconcileReturnedFlagEvidence(responseGeneration, response)
@@ -756,8 +758,8 @@ internal class PostHogFeatureFlags(
             config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: missing flags list")
             return false
         }
-        if (hasFlagWithoutKey(flags)) {
-            config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: flag without a key")
+        if (hasMalformedFlag(flags)) {
+            config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: flag without a key or filters")
             return false
         }
 
@@ -774,7 +776,8 @@ internal class PostHogFeatureFlags(
 
     // Gson leaves non-null Kotlin fields null when the JSON omits them.
     @Suppress("SENSELESS_COMPARISON")
-    private fun hasFlagWithoutKey(flags: List<FlagDefinition>): Boolean = flags.any { it == null || it.key == null }
+    private fun hasMalformedFlag(flags: List<FlagDefinition>): Boolean =
+        flags.any { it == null || it.key.isNullOrBlank() || it.filters == null }
 
     private fun <T> awaitFlagDefinitionCacheProvider(
         errorDescription: String,
@@ -848,13 +851,13 @@ internal class PostHogFeatureFlags(
      */
     private fun republishFlagDefinitionsWhenCacheEmpty() {
         val provider = flagDefinitionCacheProvider ?: return
-        val cachedData =
-            awaitFlagDefinitionCacheProvider(
+        val cachedResult =
+            awaitFlagDefinitionCacheProviderResult(
                 errorDescription = "Error reading feature flag definitions from cache provider",
             ) {
                 provider.getFlagDefinitions()
-            }
-        if (cachedData != null) {
+            } ?: return
+        if (cachedResult.value != null) {
             return
         }
 
@@ -1318,6 +1321,7 @@ internal class PostHogFeatureFlags(
                     definitionsLoadedAt = definitionsLoadedAt,
                     responseError = entry.error,
                     unresolvedFlags = EMPTY_UNRESOLVED_FLAGS,
+                    remoteMinimalFlagCalledEvents = entry.minimalFlagCalledEvents,
                 )
             }
         }
@@ -1360,6 +1364,7 @@ internal class PostHogFeatureFlags(
                 definitionsLoadedAt = definitionsLoadedAt,
                 responseError = null,
                 unresolvedFlags = local.unresolved,
+                localMinimalFlagCalledEvents = local.minimalFlagCalledEvents,
             )
         }
 
@@ -1413,6 +1418,8 @@ internal class PostHogFeatureFlags(
             responseError = entry?.error,
             // A flag stays unresolved only when `/flags` failed or did not return it.
             unresolvedFlags = local?.unresolved?.filterKeys { it !in merged }.orEmpty(),
+            localMinimalFlagCalledEvents = local?.minimalFlagCalledEvents == true,
+            remoteMinimalFlagCalledEvents = entry?.minimalFlagCalledEvents == true,
         )
     }
 
@@ -1593,7 +1600,14 @@ internal class PostHogFeatureFlags(
         return flag.reason?.code == LOCAL_EVALUATION_REASON_CODE
     }
 
-    override fun isMinimalFlagCalledEventsEnabled(): Boolean = definitionSnapshot?.minimalFlagCalledEvents == true
+    // Only `/flags` results are cached per identity, so the cached entry holds the gate of its response.
+    override fun isMinimalFlagCalledEventsEnabled(
+        key: String,
+        distinctId: String?,
+        groups: Map<String, String>?,
+        personProperties: Map<String, Any?>?,
+        groupProperties: Map<String, Map<String, Any?>>?,
+    ): Boolean = getCacheEntry(distinctId, groups, personProperties, groupProperties)?.minimalFlagCalledEvents == true
 
     override fun getFeatureFlagError(
         key: String,
