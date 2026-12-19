@@ -836,6 +836,7 @@ internal class PostHogMemoryQueueTest {
         http.release.countDown()
         closer.join(5_000)
         assertFalse(closer.isAlive)
+        assertFalse(sut.shutdownFlushCutShort)
         return http.server.requestCount
     }
 
@@ -875,6 +876,7 @@ internal class PostHogMemoryQueueTest {
         closer.join(5_000)
         assertFalse(closer.isAlive)
         assertEquals(3, requestsAtReturn.get())
+        assertFalse(sut.shutdownFlushCutShort)
     }
 
     @Test
@@ -895,6 +897,11 @@ internal class PostHogMemoryQueueTest {
             logger.warnings.toString(),
             logger.warnings.contains("Shutdown flush was interrupted, so some events may not be sent yet."),
         )
+        assertTrue(sut.shutdownFlushCutShort)
+
+        http.release.countDown()
+        sut.flushForShutdown()
+        assertFalse("Expected a later shutdown flush that completes to clear the flag", sut.shutdownFlushCutShort)
     }
 
     @Test
@@ -915,6 +922,7 @@ internal class PostHogMemoryQueueTest {
             logger.warnings.toString(),
             logger.warnings.contains("Shutdown flush was interrupted, so some events may not be sent yet."),
         )
+        assertTrue(sut.shutdownFlushCutShort)
     }
 
     // Starts flushForShutdown on a worker, interrupts it once it is waiting, and checks the flag survives.

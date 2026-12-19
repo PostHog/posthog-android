@@ -61,7 +61,7 @@ internal class PostHogMemoryQueue(
 
     private val delay: Long get() = (config.flushIntervalSeconds * 1000).toLong()
 
-    // Lets close() keep the exit hook only when its own shutdown flush left events behind.
+    // Lets close() keep the exit hook only when an interrupt cut its own shutdown flush short.
     @Volatile
     internal var shutdownFlushCutShort: Boolean = false
         private set
