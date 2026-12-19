@@ -14,7 +14,15 @@ public sealed interface PostHogInterface {
     public fun <T : PostHogConfig> setup(config: T)
 
     /**
-     * Closes the SDK
+     * Sends the queued events and closes the SDK.
+     *
+     * If the JVM exits before [close] returns, the SDK still tries to send the queued events, for
+     * up to 5 seconds. This includes System.exit, SIGTERM and SIGINT, but not SIGKILL.
+     *
+     * If the calling thread is already interrupted, [close] still sends the queued events and the
+     * thread keeps its interrupt flag. An interrupt while [close] waits stops the wait, logs a
+     * warning and keeps the flag set. The SDK then tries to send the remaining events when the JVM
+     * exits.
      */
     public fun close()
 

@@ -9,8 +9,11 @@ import com.posthog.server.internal.EvaluationsHost
 import com.posthog.server.internal.KnownAbsentPropertyKeys
 import com.posthog.server.internal.POSTHOG_META_PROPERTIES_FILE
 import com.posthog.server.internal.PostHogFeatureFlags
+import com.posthog.server.internal.PostHogMemoryQueue
 import com.posthog.server.internal.PostHogUncaughtExceptionCapture
+import com.posthog.server.internal.addExitFlushHook
 import com.posthog.server.internal.loadBuildMetaFromClasspath
+import com.posthog.server.internal.removeExitFlushHook
 import com.posthog.server.internal.withActiveTraceContext
 
 @Suppress("DEPRECATION")
@@ -38,6 +41,8 @@ public class PostHog : PostHogStateless(), PostHogInterface {
      * enabled, retained so it can be uninstalled on [close].
      */
     private var uncaughtExceptionIntegration: PostHogErrorTrackingAutoCaptureIntegration? = null
+
+    private var exitFlushHook: Thread? = null
 
     /**
      * The release id the build wrote into posthog-meta.properties, sent as `$release_id` on
@@ -86,6 +91,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
                 return
             }
             buildMetaMessages.forEach { coreConfig.logger.log(it) }
+            exitFlushHook = queue?.let { addExitFlushHook(it, coreConfig) }
 
             // Core setup never installs integrations for the stateless base, so wire the uncaught
             // handler explicitly (all mechanics live in PostHogUncaughtExceptionCapture).
@@ -107,7 +113,12 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         synchronized(setupLock) {
             uncaughtExceptionIntegration?.uninstall()
             uncaughtExceptionIntegration = null
+            // The hook stays registered until close's own flush ends, so an exit during close() still flushes.
             super.close()
+            // An interrupt can cut close's flush short, so the hook then stays to send the rest at exit.
+            val keepHook = (queue as? PostHogMemoryQueue)?.shutdownFlushCutShort == true
+            exitFlushHook?.let { if (!keepHook) removeExitFlushHook(it) }
+            exitFlushHook = null
         }
     }
 
