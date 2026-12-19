@@ -1142,6 +1142,47 @@ internal class FlagEvaluatorTest {
         }
     }
 
+    @Test
+    internal fun testRelativeDateClampsTheDayAfterEveryMonthAndYearStep() {
+        // Each row: now, filter, and the instant just before / after the expected cutoff.
+        // March 31 minus two months goes through February 28, so the cutoff is January 28.
+        // February 29 minus any number of years is February 28, even into a leap year.
+        val rows =
+            listOf(
+                Triple("2025-03-31T12:00:00Z", "-2m", "2025-01-28T12:00:00Z"),
+                Triple("2025-05-31T12:00:00Z", "-3m", "2025-02-28T12:00:00Z"),
+                Triple("2025-03-31T12:00:00Z", "-1m", "2025-02-28T12:00:00Z"),
+                Triple("2025-03-30T12:00:00Z", "-2m", "2025-01-28T12:00:00Z"),
+                Triple("2024-02-29T12:00:00Z", "-4y", "2020-02-28T12:00:00Z"),
+                Triple("2024-02-29T12:00:00Z", "-1y", "2023-02-28T12:00:00Z"),
+                Triple("2024-03-01T12:00:00Z", "-4y", "2020-03-01T12:00:00Z"),
+            )
+        for ((now, filter, cutoff) in rows) {
+            config.dateProvider = FixedDateProvider(Date.from(Instant.parse(now)))
+            val after = FlagProperty("seen", filter, PropertyOperator.IS_DATE_AFTER, PropertyType.PERSON, false, null)
+            val cutoffInstant = Instant.parse(cutoff)
+            assertTrue(
+                "$now $filter: one second after $cutoff",
+                evaluator.matchProperty(after, mapOf("seen" to cutoffInstant.plusSeconds(1).toString())),
+            )
+            assertFalse(
+                "$now $filter: one second before $cutoff",
+                evaluator.matchProperty(after, mapOf("seen" to cutoffInstant.minusSeconds(1).toString())),
+            )
+        }
+    }
+
+    @Test
+    internal fun testSemverWildcardRejectsNonAsciiDigits() {
+        // '١' is the Arabic-Indic digit one. Char.isDigit() and toIntOrNull() accept it, so
+        // "١.*" used to read as major 1 and match 1.x, while the other SDKs treat it as invalid.
+        val property =
+            FlagProperty("version", "\u0661.*", PropertyOperator.SEMVER_WILDCARD, PropertyType.PERSON, false, null)
+        kotlin.test.assertFailsWith<InconclusiveMatchException> {
+            evaluator.matchProperty(property, mapOf("version" to "1.2.3"))
+        }
+    }
+
     private fun withDefaultTimeZone(
         zoneId: String,
         block: () -> Unit,
