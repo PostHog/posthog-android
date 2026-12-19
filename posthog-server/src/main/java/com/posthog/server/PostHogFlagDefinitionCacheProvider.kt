@@ -1,7 +1,12 @@
 package com.posthog.server
 
+import com.posthog.internal.PostHogThreadFactory
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
+import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Shared cache provider for local-evaluation feature flag definitions.
@@ -17,11 +22,13 @@ import java.util.concurrent.CompletionStage
  * Provider methods return [CompletionStage] so implementations can use either blocking
  * backends or async clients such as Reactor `Mono.toFuture()`; `Flux` should be reduced
  * to one result first, for example with `next()` or `collectList()`. The SDK waits for
- * these stages in its current synchronous flag-loading flow.
+ * these stages in its current synchronous flag-loading flow, for up to 10 seconds per call.
  *
- * Provider errors are handled defensively by the SDK: failed reads fall back to the
- * API only when no definitions are already loaded and a personal API key is configured.
- * Failed writes/shutdowns are logged without failing flag evaluation. A failed write also
+ * Provider errors are handled defensively by the SDK and logged as warnings, also when debug
+ * logging is off. Failed or timed-out calls and malformed cached data never clear definitions
+ * that are already loaded. Failed reads fall back to the API only when no definitions are
+ * loaded yet and a personal API key is configured. A failed fetch decision fetches from the API.
+ * Failed writes and shutdowns do not fail flag evaluation or SDK shutdown. A failed write also
  * makes the next fetch unconditional, so the SDK retries the write with a full set of definitions.
  */
 public interface PostHogFlagDefinitionCacheProvider {
@@ -29,9 +36,10 @@ public interface PostHogFlagDefinitionCacheProvider {
      * Return cached flag definitions, or null when the cache is empty or unavailable.
      *
      * The data should use the shared local-evaluation definitions shape returned by PostHog's
-     * `/flags/definitions` endpoint: `flags`, `group_type_mapping`, `cohorts`, and
-     * `property_matching_version`. Preserve the matching version with the definitions;
-     * older entries without it use legacy property matching.
+     * `/flags/definitions` endpoint: `flags`, `group_type_mapping`, `cohorts`,
+     * `minimal_flag_called_events`, and `property_matching_version`. Preserve the matching version
+     * with the definitions; older entries without it use legacy property matching. Data without a
+     * `flags` list, or with a flag that has a blank `key` or no `filters`, is ignored as malformed.
      */
     public fun getFlagDefinitions(): CompletionStage<Map<String, Any?>?>
 
@@ -60,8 +68,18 @@ public interface PostHogFlagDefinitionCacheProvider {
  * Extend this when your cache backend is synchronous. Async implementations should
  * implement [PostHogFlagDefinitionCacheProvider] directly and return their own
  * [CompletionStage] values.
+ *
+ * The blocking methods run one at a time, in order, on a daemon thread owned by this provider,
+ * so the SDK's provider timeout applies to them. When a call times out, the SDK interrupts it.
+ * A call that ignores the interrupt keeps the thread busy, and later calls wait behind it and
+ * time out, so a stuck backend can't start more threads or let an older write finish after a
+ * newer one. [shutdownBlocking] runs on a separate thread so it still runs while a call is stuck.
+ * The threads end after a minute idle and never keep the JVM from exiting.
  */
 public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDefinitionCacheProvider {
+    private val executor = singleThreadExecutor("PostHogFlagDefinitionCacheProvider")
+    private val shutdownExecutor = singleThreadExecutor("PostHogFlagDefinitionCacheProviderShutdown")
+
     /**
      * Return cached flag definitions, or null when the cache is empty or unavailable.
      */
@@ -84,19 +102,80 @@ public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDe
     public open fun shutdownBlocking() {
     }
 
-    public final override fun getFlagDefinitions(): CompletionStage<Map<String, Any?>?> =
-        CompletableFuture.completedFuture(getFlagDefinitionsBlocking())
+    public final override fun getFlagDefinitions(): CompletionStage<Map<String, Any?>?> = runBlocking { getFlagDefinitionsBlocking() }
 
-    public final override fun shouldFetchFlagDefinitions(): CompletionStage<Boolean> =
-        CompletableFuture.completedFuture(shouldFetchFlagDefinitionsBlocking())
+    public final override fun shouldFetchFlagDefinitions(): CompletionStage<Boolean> = runBlocking { shouldFetchFlagDefinitionsBlocking() }
 
-    public final override fun onFlagDefinitionsReceived(data: Map<String, Any?>): CompletionStage<Void?> {
-        onFlagDefinitionsReceivedBlocking(data)
-        return CompletableFuture.completedFuture<Void?>(null)
+    public final override fun onFlagDefinitionsReceived(data: Map<String, Any?>): CompletionStage<Void?> =
+        runBlocking {
+            onFlagDefinitionsReceivedBlocking(data)
+            null
+        }
+
+    public final override fun shutdown(): CompletionStage<Void?> =
+        runBlocking(shutdownExecutor) {
+            shutdownBlocking()
+            null
+        }
+
+    private fun <T> runBlocking(
+        executor: ThreadPoolExecutor = this.executor,
+        call: () -> T,
+    ): CompletionStage<T> {
+        val result = InterruptibleFuture<T>(executor)
+        val worker =
+            executor.submit {
+                try {
+                    result.complete(call())
+                } catch (e: Throwable) {
+                    result.completeExceptionally(e)
+                }
+            }
+        result.setWorker(worker)
+        return result
     }
 
-    public final override fun shutdown(): CompletionStage<Void?> {
-        shutdownBlocking()
-        return CompletableFuture.completedFuture<Void?>(null)
+    // CompletableFuture.cancel does not interrupt the thread running the call, so this forwards it,
+    // and purges the executor so a cancelled call still in the queue is dropped right away.
+    private class InterruptibleFuture<T>(
+        private val executor: ThreadPoolExecutor,
+    ) : CompletableFuture<T>() {
+        @Volatile
+        private var worker: Future<*>? = null
+
+        @Volatile
+        private var interruptOnCancel = false
+
+        fun setWorker(worker: Future<*>) {
+            this.worker = worker
+            if (isCancelled) {
+                worker.cancel(interruptOnCancel)
+                executor.purge()
+            }
+        }
+
+        override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
+            interruptOnCancel = mayInterruptIfRunning
+            val cancelled = super.cancel(mayInterruptIfRunning)
+            if (cancelled) {
+                worker?.cancel(mayInterruptIfRunning)
+                executor.purge()
+            }
+            return cancelled
+        }
+    }
+
+    private companion object {
+        private const val IDLE_THREAD_KEEP_ALIVE_SECONDS: Long = 60
+
+        private fun singleThreadExecutor(name: String): ThreadPoolExecutor =
+            ThreadPoolExecutor(
+                1,
+                1,
+                IDLE_THREAD_KEEP_ALIVE_SECONDS,
+                TimeUnit.SECONDS,
+                LinkedBlockingQueue(),
+                PostHogThreadFactory(name),
+            ).apply { allowCoreThreadTimeOut(true) }
     }
 }

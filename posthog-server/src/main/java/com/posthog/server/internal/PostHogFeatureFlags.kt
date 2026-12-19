@@ -41,6 +41,7 @@ internal class PostHogFeatureFlags(
     private val flagDefinitionCacheProvider: PostHogFlagDefinitionCacheProvider? = null,
     private val missingFlagKeysMaxSize: Int = DEFAULT_MISSING_FLAG_KEYS_MAX_SIZE,
     private val missingFlagProbeWaitTimeoutMs: Long = MISSING_FLAG_PROBE_WAIT_TIMEOUT_MS,
+    private val flagDefinitionCacheProviderTimeoutMs: Long = FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_MS,
 ) : PostHogFeatureFlagsInterface {
     @Volatile
     private var cache =
@@ -62,6 +63,7 @@ internal class PostHogFeatureFlags(
         val groupTypeMapping: Map<String, String>?,
         val cohorts: Map<String, PropertyGroup>?,
         val evaluator: FlagEvaluator,
+        val minimalFlagCalledEvents: Boolean,
         // Definition models use identity equality; compare their normalized endpoint data instead.
         val cacheData: Map<String, Any?>?,
     )
@@ -292,6 +294,7 @@ internal class PostHogFeatureFlags(
         val needsRemote: Boolean,
         val missingDefinitionKeys: Set<String>,
         val unresolved: Map<String, PostHogUnresolvedFlagReason>,
+        val minimalFlagCalledEvents: Boolean,
     )
 
     private class MissingFlagProbe {
@@ -396,7 +399,7 @@ internal class PostHogFeatureFlags(
         }
 
         config.logger.log("Local evaluation resolved ${localFlags.size} flags, needsRemote=$needsRemote")
-        return LocalEvaluationOutcome(localFlags, needsRemote, missingDefinitionKeys, unresolved)
+        return LocalEvaluationOutcome(localFlags, needsRemote, missingDefinitionKeys, unresolved, snapshot.minimalFlagCalledEvents)
     }
 
     private fun localPersonProperties(
@@ -463,6 +466,7 @@ internal class PostHogFeatureFlags(
                     response?.requestId,
                     response?.evaluatedAt,
                     computeResponseError(response),
+                    response?.minimalFlagCalledEvents == true,
                 )
             if (response != null) {
                 reconcileReturnedFlagEvidence(responseGeneration, response)
@@ -644,6 +648,11 @@ internal class PostHogFeatureFlags(
                     return
                 }
 
+                if (personalApiKey == null) {
+                    config.logger.log("Flag definition cache empty before initial load, waiting for cached definitions")
+                    return
+                }
+
                 config.logger.log("Flag definition cache empty before initial load, falling back to API")
             }
 
@@ -737,45 +746,75 @@ internal class PostHogFeatureFlags(
                 provider.getFlagDefinitions()
             } ?: return false
 
+        val response =
+            try {
+                parseFlagDefinitionCacheData(cachedData)
+            } catch (e: Throwable) {
+                config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: ${e.message}")
+                return false
+            }
+        val flags = response.flags
+        if (flags == null) {
+            config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: missing flags list")
+            return false
+        }
+        if (hasMalformedFlag(flags)) {
+            config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: flag without a key or filters")
+            return false
+        }
+
         return try {
-            val response = parseFlagDefinitionCacheData(cachedData)
             applyFlagDefinitions(response, buildFlagDefinitionCacheData(response))
-            config.logger.log("Loaded ${response.flags?.size ?: 0} feature flags from flag definition cache")
+            config.logger.log("Loaded ${flags.size} feature flags from flag definition cache")
             notifyFeatureFlagsLoaded()
             true
         } catch (e: Throwable) {
-            config.logger.log("Error loading feature flag definitions from cache provider: ${e.message}")
+            config.logger.logWarning("Error loading feature flag definitions from cache provider: ${e.message}")
             false
         }
     }
 
+    // Gson leaves non-null Kotlin fields null when the JSON omits them.
+    @Suppress("SENSELESS_COMPARISON")
+    private fun hasMalformedFlag(flags: List<FlagDefinition>): Boolean =
+        flags.any { it == null || it.key.isNullOrBlank() || it.filters == null }
+
     private fun <T> awaitFlagDefinitionCacheProvider(
         errorDescription: String,
         call: () -> CompletionStage<T>,
-    ): T? {
+    ): T? = awaitFlagDefinitionCacheProviderResult(errorDescription, call)?.value
+
+    private class FlagDefinitionCacheProviderResult<T>(val value: T)
+
+    /** Returns null when the call failed or timed out, so a successful null result stays distinguishable. */
+    private fun <T> awaitFlagDefinitionCacheProviderResult(
+        errorDescription: String,
+        call: () -> CompletionStage<T>,
+    ): FlagDefinitionCacheProviderResult<T>? {
         val future =
             try {
                 call().toCompletableFuture()
             } catch (e: Throwable) {
-                config.logger.log("$errorDescription: ${e.message}")
+                config.logger.logWarning("$errorDescription: ${e.message}")
                 return null
             }
 
         return try {
-            future.get(FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            FlagDefinitionCacheProviderResult(future.get(flagDefinitionCacheProviderTimeoutMs, TimeUnit.MILLISECONDS))
         } catch (e: InterruptedException) {
+            future.cancel(true)
             Thread.currentThread().interrupt()
-            config.logger.log("$errorDescription: interrupted")
+            config.logger.logWarning("$errorDescription: interrupted")
             null
         } catch (e: TimeoutException) {
             future.cancel(true)
-            config.logger.log("$errorDescription: timed out after ${FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_MS}ms")
+            config.logger.logWarning("$errorDescription: timed out after ${flagDefinitionCacheProviderTimeoutMs}ms")
             null
         } catch (e: ExecutionException) {
-            config.logger.log("$errorDescription: ${e.cause?.message ?: e.message}")
+            config.logger.logWarning("$errorDescription: ${e.cause?.message ?: e.message}")
             null
         } catch (e: Throwable) {
-            config.logger.log("$errorDescription: ${e.message}")
+            config.logger.logWarning("$errorDescription: ${e.message}")
             null
         }
     }
@@ -794,12 +833,13 @@ internal class PostHogFeatureFlags(
                     "group_type_mapping" to (response.groupTypeMapping ?: emptyMap<String, String>()),
                     "cohorts" to (response.cohorts ?: emptyMap<String, PropertyGroup>()),
                     "property_matching_version" to response.propertyMatchingVersion,
+                    "minimal_flag_called_events" to response.minimalFlagCalledEvents,
                 )
             val writer = StringWriter()
             config.serializer.serialize(cacheData, writer)
             config.serializer.deserialize<Map<String, Any?>>(StringReader(writer.toString()))
         } catch (e: Throwable) {
-            config.logger.log("Error preparing flag definitions for cache provider: ${e.message}")
+            config.logger.logWarning("Error preparing flag definitions for cache provider: ${e.message}")
             null
         }
     }
@@ -811,13 +851,13 @@ internal class PostHogFeatureFlags(
      */
     private fun republishFlagDefinitionsWhenCacheEmpty() {
         val provider = flagDefinitionCacheProvider ?: return
-        val cachedData =
-            awaitFlagDefinitionCacheProvider(
+        val cachedResult =
+            awaitFlagDefinitionCacheProviderResult(
                 errorDescription = "Error reading feature flag definitions from cache provider",
             ) {
                 provider.getFlagDefinitions()
-            }
-        if (cachedData != null) {
+            } ?: return
+        if (cachedResult.value != null) {
             return
         }
 
@@ -832,11 +872,11 @@ internal class PostHogFeatureFlags(
 
     private fun storeFlagDefinitionsInCache(data: Map<String, Any?>): Boolean {
         val provider = flagDefinitionCacheProvider ?: return true
-        return awaitFlagDefinitionCacheProvider(
+        return awaitFlagDefinitionCacheProviderResult(
             errorDescription = "Error storing feature flag definitions in cache provider",
         ) {
-            provider.onFlagDefinitionsReceived(data).thenApply { true }
-        } ?: false
+            provider.onFlagDefinitionsReceived(data)
+        } != null
     }
 
     private fun applyFlagDefinitions(
@@ -854,6 +894,7 @@ internal class PostHogFeatureFlags(
                                 response.groupTypeMapping,
                                 response.cohorts,
                                 FlagEvaluator(config, response.propertyMatchingVersion),
+                                response.minimalFlagCalledEvents == true,
                                 cacheData,
                             )
                         cache = PostHogFeatureFlagCache(maxSize = cacheMaxSize, maxAgeMs = cacheMaxAgeMs)
@@ -1280,6 +1321,7 @@ internal class PostHogFeatureFlags(
                     definitionsLoadedAt = definitionsLoadedAt,
                     responseError = entry.error,
                     unresolvedFlags = EMPTY_UNRESOLVED_FLAGS,
+                    remoteMinimalFlagCalledEvents = entry.minimalFlagCalledEvents,
                 )
             }
         }
@@ -1322,6 +1364,7 @@ internal class PostHogFeatureFlags(
                 definitionsLoadedAt = definitionsLoadedAt,
                 responseError = null,
                 unresolvedFlags = local.unresolved,
+                localMinimalFlagCalledEvents = local.minimalFlagCalledEvents,
             )
         }
 
@@ -1375,6 +1418,8 @@ internal class PostHogFeatureFlags(
             responseError = entry?.error,
             // A flag stays unresolved only when `/flags` failed or did not return it.
             unresolvedFlags = local?.unresolved?.filterKeys { it !in merged }.orEmpty(),
+            localMinimalFlagCalledEvents = local?.minimalFlagCalledEvents == true,
+            remoteMinimalFlagCalledEvents = entry?.minimalFlagCalledEvents == true,
         )
     }
 
@@ -1554,6 +1599,15 @@ internal class PostHogFeatureFlags(
     private fun isLocallyEvaluated(flag: FeatureFlag): Boolean {
         return flag.reason?.code == LOCAL_EVALUATION_REASON_CODE
     }
+
+    // Only `/flags` results are cached per identity, so the cached entry holds the gate of its response.
+    override fun isMinimalFlagCalledEventsEnabled(
+        key: String,
+        distinctId: String?,
+        groups: Map<String, String>?,
+        personProperties: Map<String, Any?>?,
+        groupProperties: Map<String, Map<String, Any?>>?,
+    ): Boolean = getCacheEntry(distinctId, groups, personProperties, groupProperties)?.minimalFlagCalledEvents == true
 
     override fun getFeatureFlagError(
         key: String,

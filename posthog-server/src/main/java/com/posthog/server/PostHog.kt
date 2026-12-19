@@ -23,9 +23,10 @@ public class PostHog : PostHogStateless(), PostHogInterface {
                 value: Any?,
                 properties: Map<String, Any>,
                 groups: Map<String, String>?,
+                minimalFlagCalledEvents: Boolean,
             ) {
                 if (getConfig<com.posthog.PostHogConfig>()?.sendFeatureFlagEvent == false) return
-                this@PostHog.captureFeatureFlagCalledEvent(distinctId, key, value, properties, groups)
+                this@PostHog.captureFeatureFlagCalledEvent(distinctId, key, value, properties, groups, minimalFlagCalledEvents)
             }
 
             override fun logWarning(message: String) {
@@ -550,7 +551,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             details.reason?.description?.let { props["\$feature_flag_reason"] = it }
             details.metadata.hasExperiment?.let { props["\$feature_flag_has_experiment"] = it }
         }
-        captureFeatureFlagCalledEvent(distinctId, key, value, props, groups)
+        captureFeatureFlagCalledEvent(distinctId, key, value, props, groups, entry?.minimalFlagCalledEvents == true)
     }
 
     override fun group(
@@ -793,6 +794,8 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             host = evaluationsHost,
             groups = groups,
             unresolvedFlags = result.unresolvedFlags,
+            localMinimalFlagCalledEvents = result.localMinimalFlagCalledEvents,
+            remoteMinimalFlagCalledEvents = result.remoteMinimalFlagCalledEvents,
         )
     }
 
