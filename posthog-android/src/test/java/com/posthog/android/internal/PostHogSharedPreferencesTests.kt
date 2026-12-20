@@ -123,6 +123,183 @@ internal class PostHogSharedPreferencesTests {
         }
     }
 
+    private fun capturePerformanceConfigResponse(valueJson: String): MockResponse =
+        MockResponse().setBody("""{"capturePerformance":$valueJson,"hasFeatureFlags":false,"sessionRecording":false}""")
+
+    private fun loadRemoteConfigAndWait(
+        remoteConfig: PostHogRemoteConfig,
+        executor: java.util.concurrent.ExecutorService,
+    ) {
+        remoteConfig.loadRemoteConfig("user", anonymousId = "anon", groups = null)
+        executor.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+    }
+
+    @Test
+    fun `capturePerformance map then boolean round trips through shared preferences and remote config`() {
+        val appContext = ApplicationProvider.getApplicationContext<Context>()
+        val http = MockWebServer()
+        http.enqueue(capturePerformanceConfigResponse("""{"network_timing":true}"""))
+        http.enqueue(capturePerformanceConfigResponse("false"))
+        http.enqueue(capturePerformanceConfigResponse("true"))
+        http.start()
+        val config = PostHogAndroidConfig("capture-perf-map-then-bool-test", http.url("/").toString())
+        val original = PostHogSharedPreferences(appContext, config)
+        original.clear()
+        config.cachePreferences = original
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val remoteConfig = PostHogRemoteConfig(config, PostHogApi(config), executor)
+        try {
+            loadRemoteConfigAndWait(remoteConfig, executor)
+            assertTrue(remoteConfig.isCaptureNetworkTimingEnabled())
+            val afterMapPrefs = PostHogSharedPreferences(appContext, config)
+            assertEquals(mapOf("network_timing" to true), afterMapPrefs.getValue("capturePerformance"))
+            config.cachePreferences = afterMapPrefs
+            assertTrue(PostHogRemoteConfig(config, PostHogApi(config), executor).isCaptureNetworkTimingEnabled())
+
+            config.cachePreferences = original
+            loadRemoteConfigAndWait(remoteConfig, executor)
+            assertFalse(remoteConfig.isCaptureNetworkTimingEnabled())
+            val afterFalsePrefs = PostHogSharedPreferences(appContext, config)
+            assertEquals(false, afterFalsePrefs.getValue("capturePerformance"))
+            config.cachePreferences = afterFalsePrefs
+            assertFalse(PostHogRemoteConfig(config, PostHogApi(config), executor).isCaptureNetworkTimingEnabled())
+
+            config.cachePreferences = original
+            loadRemoteConfigAndWait(remoteConfig, executor)
+            assertTrue(remoteConfig.isCaptureNetworkTimingEnabled())
+            val afterTruePrefs = PostHogSharedPreferences(appContext, config)
+            assertEquals(true, afterTruePrefs.getValue("capturePerformance"))
+            config.cachePreferences = afterTruePrefs
+            assertTrue(PostHogRemoteConfig(config, PostHogApi(config), executor).isCaptureNetworkTimingEnabled())
+        } finally {
+            executor.shutdown()
+            assertTrue(executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS))
+            remoteConfig.clear()
+            original.clear()
+            http.shutdown()
+        }
+    }
+
+    @Test
+    fun `capturePerformance boolean then map round trips through shared preferences and remote config`() {
+        val appContext = ApplicationProvider.getApplicationContext<Context>()
+        val http = MockWebServer()
+        http.enqueue(capturePerformanceConfigResponse("true"))
+        http.enqueue(capturePerformanceConfigResponse("""{"network_timing":false}"""))
+        http.enqueue(capturePerformanceConfigResponse("""{"network_timing":true}"""))
+        http.start()
+        val config = PostHogAndroidConfig("capture-perf-bool-then-map-test", http.url("/").toString())
+        val original = PostHogSharedPreferences(appContext, config)
+        original.clear()
+        config.cachePreferences = original
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val remoteConfig = PostHogRemoteConfig(config, PostHogApi(config), executor)
+        try {
+            loadRemoteConfigAndWait(remoteConfig, executor)
+            assertTrue(remoteConfig.isCaptureNetworkTimingEnabled())
+            val afterBoolPrefs = PostHogSharedPreferences(appContext, config)
+            assertEquals(true, afterBoolPrefs.getValue("capturePerformance"))
+            config.cachePreferences = afterBoolPrefs
+            assertTrue(PostHogRemoteConfig(config, PostHogApi(config), executor).isCaptureNetworkTimingEnabled())
+
+            config.cachePreferences = original
+            loadRemoteConfigAndWait(remoteConfig, executor)
+            assertFalse(remoteConfig.isCaptureNetworkTimingEnabled())
+            val afterMapFalsePrefs = PostHogSharedPreferences(appContext, config)
+            assertEquals(mapOf("network_timing" to false), afterMapFalsePrefs.getValue("capturePerformance"))
+            config.cachePreferences = afterMapFalsePrefs
+            assertFalse(PostHogRemoteConfig(config, PostHogApi(config), executor).isCaptureNetworkTimingEnabled())
+
+            config.cachePreferences = original
+            loadRemoteConfigAndWait(remoteConfig, executor)
+            assertTrue(remoteConfig.isCaptureNetworkTimingEnabled())
+            val afterMapTruePrefs = PostHogSharedPreferences(appContext, config)
+            assertEquals(mapOf("network_timing" to true), afterMapTruePrefs.getValue("capturePerformance"))
+            config.cachePreferences = afterMapTruePrefs
+            assertTrue(PostHogRemoteConfig(config, PostHogApi(config), executor).isCaptureNetworkTimingEnabled())
+        } finally {
+            executor.shutdown()
+            assertTrue(executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS))
+            remoteConfig.clear()
+            original.clear()
+            http.shutdown()
+        }
+    }
+
+    @Test
+    fun `capturePerformance removal clears cached value and stringified key after map then boolean`() {
+        val appContext = ApplicationProvider.getApplicationContext<Context>()
+        val http = MockWebServer()
+        http.enqueue(capturePerformanceConfigResponse("""{"network_timing":true}"""))
+        http.enqueue(capturePerformanceConfigResponse("true"))
+        http.enqueue(capturePerformanceConfigResponse("null"))
+        http.start()
+        val config = PostHogAndroidConfig("capture-perf-remove-test", http.url("/").toString())
+        val original = PostHogSharedPreferences(appContext, config)
+        original.clear()
+        config.cachePreferences = original
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val remoteConfig = PostHogRemoteConfig(config, PostHogApi(config), executor)
+        try {
+            loadRemoteConfigAndWait(remoteConfig, executor)
+            loadRemoteConfigAndWait(remoteConfig, executor)
+            assertTrue(remoteConfig.isCaptureNetworkTimingEnabled())
+
+            loadRemoteConfigAndWait(remoteConfig, executor)
+            assertFalse(remoteConfig.isCaptureNetworkTimingEnabled())
+
+            val reopenedPrefs = PostHogSharedPreferences(appContext, config)
+            assertNull(reopenedPrefs.getValue("capturePerformance"))
+            @Suppress("UNCHECKED_CAST")
+            val stringifiedKeys = reopenedPrefs.getValue(STRINGIFIED_KEYS) as? Set<String> ?: emptySet()
+            assertFalse("capturePerformance" in stringifiedKeys)
+
+            config.cachePreferences = reopenedPrefs
+            assertFalse(PostHogRemoteConfig(config, PostHogApi(config), executor).isCaptureNetworkTimingEnabled())
+        } finally {
+            executor.shutdown()
+            assertTrue(executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS))
+            remoteConfig.clear()
+            original.clear()
+            http.shutdown()
+        }
+    }
+
+    @Test
+    fun `capturePerformance map then boolean survives reset clear across shared preferences reopen`() {
+        val appContext = ApplicationProvider.getApplicationContext<Context>()
+        val http = MockWebServer()
+        http.enqueue(capturePerformanceConfigResponse("""{"network_timing":true}"""))
+        http.enqueue(capturePerformanceConfigResponse("true"))
+        http.start()
+        val config = PostHogAndroidConfig("capture-perf-reset-test", http.url("/").toString())
+        val original = PostHogSharedPreferences(appContext, config)
+        original.clear()
+        config.cachePreferences = original
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val remoteConfig = PostHogRemoteConfig(config, PostHogApi(config), executor)
+        try {
+            loadRemoteConfigAndWait(remoteConfig, executor)
+            loadRemoteConfigAndWait(remoteConfig, executor)
+            assertTrue(remoteConfig.isCaptureNetworkTimingEnabled())
+
+            original.clear(except = listOf("capturePerformance"))
+            remoteConfig.clear()
+            assertTrue(remoteConfig.isCaptureNetworkTimingEnabled())
+
+            val reopenedPrefs = PostHogSharedPreferences(appContext, config)
+            assertEquals(true, reopenedPrefs.getValue("capturePerformance"))
+            config.cachePreferences = reopenedPrefs
+            assertTrue(PostHogRemoteConfig(config, PostHogApi(config), executor).isCaptureNetworkTimingEnabled())
+        } finally {
+            executor.shutdown()
+            assertTrue(executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS))
+            remoteConfig.clear()
+            original.clear()
+            http.shutdown()
+        }
+    }
+
     @Test
     fun `preferences set string`() {
         val sut = getSut()
