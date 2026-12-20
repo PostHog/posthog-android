@@ -70,7 +70,7 @@ val httpClient = OkHttpClient.Builder()
 
 Use exact hostnames, with no protocol, path, port or wildcard subdomain. Matching requests include `X-POSTHOG-DISTINCT-ID` and `X-POSTHOG-SESSION-ID` only when their values are available.
 
-With session replay, the interceptor also records network timing. The SDK's own ingestion requests and WebSocket upgrades are not recorded, and the user name and password are removed from the recorded URL.
+With session replay, the interceptor also records network timing. The SDK's own ingestion requests and WebSocket upgrades are not recorded, and the user name and password are removed from the recorded URL. `duration` ends when the app has read the whole response body, so a body the app never reads or closes is never recorded.
 
 ## Permissions
 

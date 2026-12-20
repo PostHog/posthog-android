@@ -1,13 +1,16 @@
 package com.posthog
 
+import com.posthog.internal.PostHogNetworkTimingResponseBody
 import com.posthog.internal.replay.RRPluginEvent
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import java.io.IOException
 import java.net.HttpURLConnection.HTTP_NOT_MODIFIED
+import java.net.HttpURLConnection.HTTP_NO_CONTENT
 
 /**
  * Interceptor that captures network telemetry for session replay and, when
@@ -18,7 +21,9 @@ import java.net.HttpURLConnection.HTTP_NOT_MODIFIED
  * annotated with tracing headers.
  *
  * Recorded requests exclude the SDK's own ingestion requests and WebSocket upgrades. The recorded
- * URL has no user name or password.
+ * URL has no user name or password. Recorded duration ends when the response body is fully read or
+ * closed (or at the response headers when there is no body to read), so a body that is never read
+ * or closed is not recorded.
  *
  * @param captureNetworkTelemetry Whether to capture network timing telemetry for session replay.
  * @param postHog Optional SDK instance to use; when omitted, the global [PostHog] singleton is used.
@@ -65,9 +70,26 @@ public class PostHogOkHttpInterceptor(
                 throw e
             }
 
-        recordNetworkEvent(request, response, start, config, lifecycleToken)
+        val body = response.body
+        if (body == null || !hasBodyToRead(request, response, body)) {
+            recordNetworkEvent(request, response, start, config, lifecycleToken)
+            return response
+        }
 
-        return response
+        return try {
+            val wrappedBody =
+                PostHogNetworkTimingResponseBody(body) { failed ->
+                    recordNetworkEvent(request, response, start, config, lifecycleToken, failed = failed)
+                }
+            response.newBuilder().body(wrappedBody).build()
+        } catch (e: Throwable) {
+            runCatching {
+                if (isLifecycleCurrent(lifecycleToken)) {
+                    config?.logger?.log("Failed to wrap response body for network telemetry: $e")
+                }
+            }
+            response
+        }
     }
 
     private fun resolvePostHogInstance(): PostHogInterface {
@@ -136,12 +158,13 @@ public class PostHogOkHttpInterceptor(
         start: Long,
         config: PostHogConfig?,
         lifecycleToken: NetworkLifecycleToken,
+        failed: Boolean = false,
     ) {
         try {
             if (!isLifecycleCurrent(lifecycleToken) || lifecycleToken.instance.isOptOut()) {
                 return
             }
-            captureNetworkEvent(request, response, start, currentTimeMillis(config), lifecycleToken)
+            captureNetworkEvent(request, response, start, currentTimeMillis(config), lifecycleToken, failed)
         } catch (e: Throwable) {
             runCatching {
                 if (isLifecycleCurrent(lifecycleToken)) {
@@ -157,6 +180,7 @@ public class PostHogOkHttpInterceptor(
         start: Long,
         end: Long,
         lifecycleToken: NetworkLifecycleToken,
+        failed: Boolean = false,
     ) {
         if (!isLifecycleCurrent(lifecycleToken)) {
             return
@@ -174,8 +198,10 @@ public class PostHogOkHttpInterceptor(
 
         if (response != null) {
             requestMap["responseStatus"] = response.code
-            transferSizeOf(request, response)?.let {
-                requestMap["transferSize"] = it
+            if (!failed) {
+                transferSizeOf(request, response)?.let {
+                    requestMap["transferSize"] = it
+                }
             }
         }
 
@@ -263,6 +289,24 @@ private fun transferSizeOf(
 
     val total = requestSize + responseSize
     return if (total > 0) total else null
+}
+
+private fun hasBodyToRead(
+    request: Request,
+    response: Response,
+    body: ResponseBody,
+): Boolean {
+    if (request.method == "HEAD") {
+        return false
+    }
+    if (response.code in 100..199 || response.code == HTTP_NO_CONTENT || response.code == HTTP_NOT_MODIFIED) {
+        return false
+    }
+    return try {
+        body.contentLength() != 0L
+    } catch (_: Throwable) {
+        true
+    }
 }
 
 private const val POSTHOG_DISTINCT_ID_HEADER = "X-POSTHOG-DISTINCT-ID"
