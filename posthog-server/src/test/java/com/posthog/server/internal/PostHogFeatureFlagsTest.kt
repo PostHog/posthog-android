@@ -4237,6 +4237,14 @@ internal class PostHogFeatureFlagsTest {
                                 ),
                             ),
                     ),
+                "fractional property_matching_version" to
+                    mapOf(
+                        "flags" to
+                            listOf(
+                                mapOf("name" to "other", "key" to "other-flag", "active" to true, "filters" to emptyMap<String, Any>()),
+                            ),
+                        "property_matching_version" to 2.5,
+                    ),
                 "flag with a boolean key" to
                     mapOf(
                         "flags" to

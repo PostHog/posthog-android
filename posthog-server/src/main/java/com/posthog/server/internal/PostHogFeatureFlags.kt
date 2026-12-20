@@ -759,14 +759,15 @@ internal class PostHogFeatureFlags(
                 return false
             }
         // Gson would coerce a number or boolean key to a string, so keys are checked before parsing.
-        if (hasNonStringFlagKey(cachedJson)) {
+        if (hasNonStringFlagKey(JsonParser.parseString(cachedJson))) {
             config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: flag without a key or filters")
             return false
         }
 
         val response =
             try {
-                config.serializer.gson.fromJson(cachedJson, LocalEvaluationResponse::class.java)
+                // Parsed from the string, not the tree, because Gson's tree reader truncates fractional ints.
+                config.serializer.deserialize<LocalEvaluationResponse>(StringReader(cachedJson))
             } catch (e: Throwable) {
                 config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: ${e.message}")
                 return false
@@ -845,10 +846,10 @@ internal class PostHogFeatureFlags(
         }
     }
 
-    private fun serializeFlagDefinitionCacheData(data: Map<String, Any?>): JsonElement {
+    private fun serializeFlagDefinitionCacheData(data: Map<String, Any?>): String {
         val writer = StringWriter()
         config.serializer.serialize(data, writer)
-        return JsonParser.parseString(writer.toString())
+        return writer.toString()
     }
 
     private fun buildFlagDefinitionCacheData(response: LocalEvaluationResponse): Map<String, Any?>? {
