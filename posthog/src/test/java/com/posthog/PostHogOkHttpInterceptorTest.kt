@@ -9,8 +9,10 @@ import okhttp3.Cache
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -19,6 +21,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okio.BufferedSink
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.IOException
@@ -29,6 +32,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -792,6 +796,65 @@ internal class PostHogOkHttpInterceptorTest {
             assertTrue(r.items().isEmpty())
         }
 
+    @Test
+    fun `a request body of unknown length has no transfer size`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("x".repeat(2048)))
+            val streamed =
+                object : RequestBody() {
+                    override fun contentType(): MediaType? = null
+
+                    override fun contentLength(): Long = -1L
+
+                    override fun writeTo(sink: BufferedSink) {
+                        sink.writeUtf8("hello")
+                    }
+                }
+
+            r.withClient { client -> client.fetch(post(r.server.url("/streamed"), streamed)) }
+
+            assertFalse(r.items().single().containsKey("transferSize"))
+        }
+
+    @Test
+    fun `an upload the SDK sends through its own client is not recorded`() {
+        val postHog = AtomicReference<PostHogInterface>()
+        val uploaded = CountDownLatch(1)
+        val sdkClient =
+            OkHttpClient.Builder()
+                .addInterceptor(
+                    Interceptor { chain ->
+                        try {
+                            PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog.get()).intercept(chain)
+                        } finally {
+                            if (chain.request().url.encodedPath != "/app") {
+                                uploaded.countDown()
+                            }
+                        }
+                    },
+                )
+                .build()
+        try {
+            withRecording(ownHost = { it.rootUrl() }, configure = {
+                httpClient = sdkClient
+                flushAt = 1
+            }) { r ->
+                postHog.set(r.postHog)
+
+                r.postHog.capture("event")
+                r.postHog.flush()
+
+                assertTrue(uploaded.await(5, TimeUnit.SECONDS))
+                assertTrue(r.items().isEmpty(), r.recorded())
+
+                sdkClient.fetch(r.get("/app"))
+                assertEquals(r.server.url("/app").toString(), r.items().single()["name"])
+            }
+        } finally {
+            sdkClient.shutdown()
+        }
+    }
+
     private fun Recording.get(path: String): Request = Request.Builder().url(server.url(path)).build()
 
     private fun Recording.withClient(
@@ -827,7 +890,7 @@ internal class PostHogOkHttpInterceptorTest {
 
     private fun post(
         url: HttpUrl,
-        body: okhttp3.RequestBody,
+        body: RequestBody,
     ): Request = Request.Builder().url(url).post(body).build()
 
     private fun get(url: HttpUrl): Request = Request.Builder().url(url).build()
