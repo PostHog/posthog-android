@@ -1,5 +1,6 @@
 package com.posthog.internal
 
+import com.google.gson.annotations.JsonAdapter
 import com.google.gson.annotations.SerializedName
 import com.posthog.PostHogInternal
 
@@ -19,6 +20,7 @@ public data class LocalEvaluationResponse
     ) {
         // Kept out of the constructor so its JVM signatures stay compatible.
         @SerializedName("minimal_flag_called_events")
+        @JsonAdapter(GsonStrictBooleanAdapter::class)
         public var minimalFlagCalledEvents: Boolean? = null
     }
 

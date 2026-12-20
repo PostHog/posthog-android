@@ -4189,7 +4189,7 @@ internal class PostHogFeatureFlagsTest {
     }
 
     @Test
-    fun `cache data without a flags list or flag keys keeps existing definitions`() {
+    fun `cache data without a flags list or string flag keys keeps existing definitions`() {
         val malformedCases: List<Pair<String, Map<String, Any?>>> =
             listOf(
                 "empty object" to emptyMap(),
@@ -4219,6 +4219,30 @@ internal class PostHogFeatureFlagsTest {
                 "flag without filters" to
                     mapOf(
                         "flags" to listOf(mapOf("id" to 1, "name" to "no-filters", "key" to "broken-flag", "active" to true)),
+                    ),
+                "flag with a whitespace-only key" to
+                    mapOf(
+                        "flags" to listOf(mapOf("name" to "blank", "key" to "  ", "active" to true, "filters" to emptyMap<String, Any>())),
+                    ),
+                "flag with a numeric key" to
+                    mapOf(
+                        "flags" to listOf(mapOf("name" to "numeric", "key" to 123, "active" to true, "filters" to emptyMap<String, Any>())),
+                    ),
+                "flag with a numeric key in a Gson object" to
+                    mapOf(
+                        "flags" to
+                            listOf(
+                                com.google.gson.JsonParser.parseString(
+                                    """{"name": "json-object", "key": 123, "active": true, "filters": {}}""",
+                                ),
+                            ),
+                    ),
+                "flag with a boolean key" to
+                    mapOf(
+                        "flags" to
+                            listOf(
+                                mapOf("name" to "boolean", "key" to true, "active" to true, "filters" to emptyMap<String, Any>()),
+                            ),
                     ),
             )
         malformedCases.forEach { (name, malformed) ->
@@ -4463,7 +4487,7 @@ internal class PostHogFeatureFlagsTest {
     }
 
     @Test
-    fun `blocking provider runs calls one at a time while a call ignores interrupts`() {
+    fun `blocking provider fails calls fast while an abandoned call ignores interrupts`() {
         val releaseFirst = gate()
         val active = AtomicInteger(0)
         val maxActive = AtomicInteger(0)
@@ -4498,13 +4522,17 @@ internal class PostHogFeatureFlagsTest {
         val first = provider.onFlagDefinitionsReceived(mapOf("version" to 1)).toCompletableFuture()
         assertFailsWith<java.util.concurrent.TimeoutException> { first.get(100, TimeUnit.MILLISECONDS) }
         first.cancel(true)
+        val startedAt = System.nanoTime()
         val second = provider.onFlagDefinitionsReceived(mapOf("version" to 2)).toCompletableFuture()
-        assertFailsWith<java.util.concurrent.TimeoutException> { second.get(100, TimeUnit.MILLISECONDS) }
+        val failure = assertFailsWith<java.util.concurrent.ExecutionException> { second.get(5, TimeUnit.SECONDS) }
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+        assertTrue(elapsedMs < 1_000, "a call behind a stuck abandoned call must fail right away, took ${elapsedMs}ms")
+        assertTrue(failure.cause?.message.orEmpty().contains("still running"), "cause: ${failure.cause}")
 
         releaseFirst.countDown()
-        second.get(5, TimeUnit.SECONDS)
+        awaitBlockingProviderCall { provider.onFlagDefinitionsReceived(mapOf("version" to 3)) }
 
-        assertEquals(listOf(1, 2), order.toList(), "a newer write must not finish before a stuck older one")
+        assertEquals(listOf(1, 3), order.toList(), "a newer write must not run before a stuck older one finishes")
         assertEquals(1, maxActive.get())
         assertEquals(1, threads.size, "a stuck call must not cause more threads to start")
     }
@@ -4617,7 +4645,7 @@ internal class PostHogFeatureFlagsTest {
         assertTrue(started.await(5, TimeUnit.SECONDS))
         future.cancel(false)
         release.countDown()
-        provider.shouldFetchFlagDefinitions().toCompletableFuture().get(5, TimeUnit.SECONDS)
+        awaitBlockingProviderCall { provider.shouldFetchFlagDefinitions() }
 
         assertFalse(interrupted.get())
     }
@@ -4690,6 +4718,15 @@ internal class PostHogFeatureFlagsTest {
         assertTrue(logger.containsLog("Error shutting down flag definition cache provider"))
 
         mockServer.shutdown()
+    }
+
+    // A blocking provider fails calls fast until a cancelled call has left its thread, so this retries.
+    private fun awaitBlockingProviderCall(call: () -> java.util.concurrent.CompletionStage<*>) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (runCatching { call().toCompletableFuture().get(5, TimeUnit.SECONDS) }.isFailure) {
+            assertTrue(System.nanoTime() < deadline, "calls must run again once the cancelled call returns")
+            Thread.sleep(10)
+        }
     }
 
     private fun createFlagDefinitionCacheData(

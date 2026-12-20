@@ -1,6 +1,12 @@
 package com.posthog.server
 
 import com.posthog.PostHogBeforeSend
+import com.posthog.PostHogStateless
+import com.posthog.internal.FeatureFlag
+import com.posthog.internal.FeatureFlagMetadata
+import com.posthog.server.internal.FeatureFlagCacheKey
+import com.posthog.server.internal.PostHogFeatureFlagCache
+import com.posthog.server.internal.PostHogFeatureFlags
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import java.io.StringReader
@@ -86,13 +92,16 @@ internal class PostHogMinimalFlagCalledEventsTest {
         return props
     }
 
-    private fun remoteFlags(minimalFlagCalledEvents: Boolean?): String {
+    private fun remoteFlags(
+        minimalFlagCalledEvents: Boolean?,
+        key: String = "remote-flag",
+    ): String {
         val gate = minimalFlagCalledEvents?.let { ",\"minimalFlagCalledEvents\": $it" } ?: ""
         return """
             {
                 "flags": {
-                    "remote-flag": {
-                        "key": "remote-flag",
+                    "$key": {
+                        "key": "$key",
                         "enabled": true,
                         "variant": null,
                         "metadata": {"id": 2, "version": 1, "payload": null, "has_experiment": false},
@@ -126,6 +135,20 @@ internal class PostHogMinimalFlagCalledEventsTest {
         val client = client(cacheProvider = CacheProvider(definitions(minimalFlagCalledEvents = true)))
 
         assertMinimal(evaluateBetaUi(client, "user-1"))
+    }
+
+    @Test
+    fun `cached definitions with a non-boolean minimal_flag_called_events load with full flag called events`() {
+        listOf("\"true\"", "1", "0", "{}", "[]").forEachIndexed { index, raw ->
+            val cached =
+                createLocalEvaluationResponse(
+                    "beta-ui",
+                    hasExperiment = false,
+                ).replaceFirst("{", "{\"minimal_flag_called_events\": $raw,")
+            val client = client(cacheProvider = CacheProvider(cached))
+
+            assertFull(evaluateBetaUi(client, "user-$index"))
+        }
     }
 
     @Test
@@ -244,6 +267,92 @@ internal class PostHogMinimalFlagCalledEventsTest {
         assertMinimal(props)
     }
 
+    private fun readFlag(
+        evaluations: PostHogFeatureFlagEvaluations,
+        key: String,
+    ): Map<String, Any> {
+        val before = flagCalledProperties.size
+        assertTrue(evaluations.isEnabled(key), key)
+        assertEquals(before + 1, flagCalledProperties.size, "one event for $key")
+        return flagCalledProperties.last().also { assertEquals(key, it["\$feature_flag"]) }
+    }
+
+    private fun assertGate(
+        minimal: Boolean,
+        props: Map<String, Any>,
+    ) = if (minimal) assertMinimal(props) else assertFull(props)
+
+    private fun mixedEvaluations(
+        client: PostHogInterface,
+        distinctId: String,
+    ): PostHogFeatureFlagEvaluations = client.evaluateFlags(distinctId, flagKeys = listOf("beta-ui", "remote-flag"))
+
+    @Suppress("UNCHECKED_CAST")
+    private fun clearFlagCalledDedup(client: PostHogInterface) {
+        val dedup = PostHogStateless::class.java.getDeclaredField("featureFlagsCalled").apply { isAccessible = true }.get(client)
+        dedup.javaClass.getDeclaredMethod("clear").apply { isAccessible = true }.invoke(dedup)
+    }
+
+    @Test
+    fun `mixed evaluations snapshot uses the local gate for local flags and the flags gate for remote flags`() {
+        listOf(true to false, false to true).forEach { (localGate, remoteGate) ->
+            flagCalledProperties.clear()
+            val client =
+                client(
+                    cacheProvider = CacheProvider(definitions(minimalFlagCalledEvents = localGate)),
+                    flagsResponse = remoteFlags(minimalFlagCalledEvents = remoteGate),
+                )
+            val evaluations = mixedEvaluations(client, "user-1")
+
+            val local = readFlag(evaluations, "beta-ui")
+            assertEquals(true, local["locally_evaluated"])
+            assertGate(localGate, local)
+            val remote = readFlag(evaluations, "remote-flag")
+            assertEquals(null, remote["locally_evaluated"])
+            assertGate(remoteGate, remote)
+        }
+    }
+
+    @Test
+    fun `only and onlyAccessed keep both gates after a reload with the opposite gate`() {
+        val provider = CacheProvider(definitions(minimalFlagCalledEvents = true))
+        val client = client(cacheProvider = provider, flagsResponse = remoteFlags(minimalFlagCalledEvents = false))
+        val evaluations = mixedEvaluations(client, "user-1")
+        readFlag(evaluations, "beta-ui")
+        readFlag(evaluations, "remote-flag")
+        val filtered = evaluations.only("beta-ui", "remote-flag")
+        val accessed = evaluations.onlyAccessed()
+
+        provider.data = parse(definitions(minimalFlagCalledEvents = false))
+        client.reloadFeatureFlags()
+
+        listOf(filtered, accessed).forEach { clone ->
+            clearFlagCalledDedup(client)
+            assertMinimal(readFlag(clone, "beta-ui"))
+            assertFull(readFlag(clone, "remote-flag"))
+        }
+    }
+
+    @Test
+    fun `inconclusive local flag that falls back to flags uses the flags gate`() {
+        listOf(true to false, false to true).forEach { (localGate, remoteGate) ->
+            flagCalledProperties.clear()
+            val definitions =
+                createLocalEvaluationResponseFrom(emailGatedFlagDefinition("gated-flag"))
+                    .replaceFirst("{", "{\"minimal_flag_called_events\": $localGate,")
+            val client =
+                client(
+                    cacheProvider = CacheProvider(definitions),
+                    flagsResponse = remoteFlags(minimalFlagCalledEvents = remoteGate, key = "gated-flag"),
+                )
+            val evaluations = client.evaluateFlags("user-1", flagKeys = listOf("gated-flag"))
+
+            val props = readFlag(evaluations, "gated-flag")
+            assertEquals(null, props["locally_evaluated"], "the value came from /flags")
+            assertGate(remoteGate, props)
+        }
+    }
+
     @Test
     fun `single flag remote fallback uses the minimalFlagCalledEvents gate of its response`() {
         val minimalClient =
@@ -263,6 +372,62 @@ internal class PostHogMinimalFlagCalledEventsTest {
         assertEquals(true, getFlagInRequestContext(fullClient, "remote-flag"))
         assertTrue(flagCalledProperties.single().containsKey(REQUEST_MARKER), "full events keep request properties")
     }
+
+    @Test
+    fun `single flag event takes its properties and minimal gate from the same cache entry`() {
+        val server = MockWebServer()
+        server.dispatcher = CountingDispatcher({ MockResponse().setResponseCode(503) }, { MockResponse().setResponseCode(503) })
+        server.start()
+        cleanup.add { server.shutdown() }
+        val config =
+            PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                .host(server.url("/").toString())
+                .flushIntervalSeconds(3600)
+                .build()
+        config.addBeforeSend(
+            PostHogBeforeSend { event ->
+                if (event.event == "\$feature_flag_called") flagCalledProperties.add(event.properties.orEmpty().toMap())
+                null
+            },
+        )
+        val client = PostHog.with(config)
+        cleanup.add { client.close() }
+        val featureFlags = PostHogStateless::class.java.getDeclaredField("featureFlags").apply { isAccessible = true }.get(client)
+        val cache =
+            PostHogFeatureFlags::class.java.getDeclaredField("cache").apply { isAccessible = true }
+                .get(featureFlags) as PostHogFeatureFlagCache
+        val cacheKey = FeatureFlagCacheKey("user-1", null, null, null)
+        // A concurrent /flags response replaces the entry while the event reads it: the newer entry
+        // turns minimal events on and carries a different flag id.
+        val olderFlags =
+            object : HashMap<String, FeatureFlag>(mapOf("remote-flag" to remoteFlag(flagId = 1))) {
+                override fun get(key: String): FeatureFlag? {
+                    if (Thread.currentThread().stackTrace.any { it.methodName.startsWith("sendFeatureFlagCalled") }) {
+                        cache.put(cacheKey, mapOf("remote-flag" to remoteFlag(flagId = 2)), minimalFlagCalledEvents = true)
+                    }
+                    return super.get(key)
+                }
+            }
+        cache.put(cacheKey, olderFlags, minimalFlagCalledEvents = false)
+
+        PostHogRequestContext.withContext(PostHogRequestContextData(properties = mapOf(REQUEST_MARKER to "1"))) {
+            @Suppress("DEPRECATION")
+            client.getFeatureFlag("user-1", "remote-flag")
+        }
+
+        val props = flagCalledProperties.single()
+        assertEquals(1, props["\$feature_flag_id"])
+        assertTrue(props.containsKey(REQUEST_MARKER), "the older entry's gate keeps the event full: $props")
+    }
+
+    private fun remoteFlag(flagId: Int): FeatureFlag =
+        FeatureFlag(
+            key = "remote-flag",
+            enabled = true,
+            variant = null,
+            metadata = FeatureFlagMetadata(id = flagId, payload = null, version = 1, hasExperiment = false),
+            reason = null,
+        )
 
     @Suppress("DEPRECATION")
     private fun getFlagInRequestContext(

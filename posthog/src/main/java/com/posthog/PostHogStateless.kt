@@ -646,14 +646,19 @@ public open class PostHogStateless protected constructor(
         return false
     }
 
-    private fun sendFeatureFlagCalled(
+    /**
+     * Sends `$feature_flag_called` for a value read through the stateless getters. The server SDK
+     * overrides it to read every property and the minimal-event gate from one cache entry.
+     */
+    @PostHogInternal
+    protected open fun sendFeatureFlagCalled(
         distinctId: String,
         key: String,
         value: Any?,
-        groups: Map<String, String>? = null,
-        personProperties: Map<String, Any?>? = null,
-        groupProperties: Map<String, Map<String, Any?>>? = null,
-        sendFeatureFlagEvent: Boolean? = null,
+        groups: Map<String, String>?,
+        personProperties: Map<String, Any?>?,
+        groupProperties: Map<String, Map<String, Any?>>?,
+        sendFeatureFlagEvent: Boolean?,
     ) {
         val effectiveSendFeatureFlagEvent = sendFeatureFlagEvent ?: config?.sendFeatureFlagEvent ?: true
         if (!effectiveSendFeatureFlagEvent) return
@@ -671,10 +676,8 @@ public open class PostHogStateless protected constructor(
             details.reason?.description?.let { props["\$feature_flag_reason"] = it }
             details.metadata.hasExperiment?.let { props["\$feature_flag_has_experiment"] = it }
         }
-        val minimalFlagCalledEvents =
-            featureFlags?.isMinimalFlagCalledEventsEnabled(key, distinctId, groups, personProperties, groupProperties)
 
-        captureFeatureFlagCalledEvent(distinctId, key, value, props, groups, minimalFlagCalledEvents)
+        captureFeatureFlagCalledEvent(distinctId, key, value, props, groups)
     }
 
     /**
@@ -778,7 +781,7 @@ public open class PostHogStateless protected constructor(
         val failed =
             result == null &&
                 featureFlags?.getFeatureFlagDetails(key, distinctId, groups, personProperties, groupProperties)?.failed == true
-        sendFeatureFlagCalled(distinctId, key, if (failed) null else flagValue, groups, personProperties, groupProperties)
+        sendFeatureFlagCalled(distinctId, key, if (failed) null else flagValue, groups, personProperties, groupProperties, null)
         return flagValue
     }
 

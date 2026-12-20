@@ -39,7 +39,8 @@ public interface PostHogFlagDefinitionCacheProvider {
      * `/flags/definitions` endpoint: `flags`, `group_type_mapping`, `cohorts`,
      * `minimal_flag_called_events`, and `property_matching_version`. Preserve the matching version
      * with the definitions; older entries without it use legacy property matching. Data without a
-     * `flags` list, or with a flag that has a blank `key` or no `filters`, is ignored as malformed.
+     * `flags` list, or with a flag whose `key` is missing, blank or not a string, or that has no
+     * `filters`, is ignored as malformed. Only a JSON boolean `true` enables `minimal_flag_called_events`.
      */
     public fun getFlagDefinitions(): CompletionStage<Map<String, Any?>?>
 
@@ -71,14 +72,19 @@ public interface PostHogFlagDefinitionCacheProvider {
  *
  * The blocking methods run one at a time, in order, on a daemon thread owned by this provider,
  * so the SDK's provider timeout applies to them. When a call times out, the SDK interrupts it.
- * A call that ignores the interrupt keeps the thread busy, and later calls wait behind it and
- * time out, so a stuck backend can't start more threads or let an older write finish after a
- * newer one. [shutdownBlocking] runs on a separate thread so it still runs while a call is stuck.
+ * A call that ignores the interrupt keeps the thread busy, and later calls fail right away until
+ * it returns, so a stuck backend can't start more threads, make every later call wait for the
+ * full timeout, or let an older write finish after a newer one. [shutdownBlocking] runs on a
+ * separate thread so it still runs while a call is stuck.
  * The threads end after a minute idle and never keep the JVM from exiting.
  */
 public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDefinitionCacheProvider {
     private val executor = singleThreadExecutor("PostHogFlagDefinitionCacheProvider")
     private val shutdownExecutor = singleThreadExecutor("PostHogFlagDefinitionCacheProviderShutdown")
+
+    // The call running on [executor], or null when it is idle.
+    @Volatile
+    private var runningCall: CompletableFuture<*>? = null
 
     /**
      * Return cached flag definitions, or null when the cache is empty or unavailable.
@@ -123,12 +129,22 @@ public abstract class PostHogBlockingFlagDefinitionCacheProvider : PostHogFlagDe
         call: () -> T,
     ): CompletionStage<T> {
         val result = InterruptibleFuture<T>(executor)
+        val tracksRunningCall = executor === this.executor
+        if (tracksRunningCall && runningCall?.isCancelled == true) {
+            result.completeExceptionally(
+                IllegalStateException("An earlier flag definition cache call is still running after it was cancelled"),
+            )
+            return result
+        }
         val worker =
             executor.submit {
+                if (tracksRunningCall) runningCall = result
                 try {
                     result.complete(call())
                 } catch (e: Throwable) {
                     result.completeExceptionally(e)
+                } finally {
+                    if (tracksRunningCall) runningCall = null
                 }
             }
         result.setWorker(worker)

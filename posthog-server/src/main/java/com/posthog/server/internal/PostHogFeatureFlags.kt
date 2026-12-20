@@ -1,6 +1,11 @@
 package com.posthog.server.internal
 
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
 import com.google.gson.JsonParseException
+import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
 import com.posthog.FeatureFlagResult
@@ -649,7 +654,7 @@ internal class PostHogFeatureFlags(
                 }
 
                 if (personalApiKey == null) {
-                    config.logger.log("Flag definition cache empty before initial load, waiting for cached definitions")
+                    config.logger.log("Flag definition cache unavailable before initial load, waiting for cached definitions")
                     return
                 }
 
@@ -746,9 +751,22 @@ internal class PostHogFeatureFlags(
                 provider.getFlagDefinitions()
             } ?: return false
 
+        val cachedJson =
+            try {
+                serializeFlagDefinitionCacheData(cachedData)
+            } catch (e: Throwable) {
+                config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: ${e.message}")
+                return false
+            }
+        // Gson would coerce a number or boolean key to a string, so keys are checked before parsing.
+        if (hasNonStringFlagKey(cachedJson)) {
+            config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: flag without a key or filters")
+            return false
+        }
+
         val response =
             try {
-                parseFlagDefinitionCacheData(cachedData)
+                config.serializer.gson.fromJson(cachedJson, LocalEvaluationResponse::class.java)
             } catch (e: Throwable) {
                 config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: ${e.message}")
                 return false
@@ -771,6 +789,14 @@ internal class PostHogFeatureFlags(
         } catch (e: Throwable) {
             config.logger.logWarning("Error loading feature flag definitions from cache provider: ${e.message}")
             false
+        }
+    }
+
+    private fun hasNonStringFlagKey(cachedJson: JsonElement): Boolean {
+        val flags = (cachedJson as? JsonObject)?.get("flags") as? JsonArray ?: return false
+        return flags.any { flag ->
+            val key = (flag as? JsonObject)?.get("key") as? JsonPrimitive
+            flag is JsonObject && (key == null || !key.isString || key.asString.isBlank())
         }
     }
 
@@ -819,10 +845,10 @@ internal class PostHogFeatureFlags(
         }
     }
 
-    private fun parseFlagDefinitionCacheData(data: Map<String, Any?>): LocalEvaluationResponse {
+    private fun serializeFlagDefinitionCacheData(data: Map<String, Any?>): JsonElement {
         val writer = StringWriter()
         config.serializer.serialize(data, writer)
-        return config.serializer.deserialize(StringReader(writer.toString()))
+        return JsonParser.parseString(writer.toString())
     }
 
     private fun buildFlagDefinitionCacheData(response: LocalEvaluationResponse): Map<String, Any?>? {
@@ -1600,15 +1626,6 @@ internal class PostHogFeatureFlags(
         return flag.reason?.code == LOCAL_EVALUATION_REASON_CODE
     }
 
-    // Only `/flags` results are cached per identity, so the cached entry holds the gate of its response.
-    override fun isMinimalFlagCalledEventsEnabled(
-        key: String,
-        distinctId: String?,
-        groups: Map<String, String>?,
-        personProperties: Map<String, Any?>?,
-        groupProperties: Map<String, Map<String, Any?>>?,
-    ): Boolean = getCacheEntry(distinctId, groups, personProperties, groupProperties)?.minimalFlagCalledEvents == true
-
     override fun getFeatureFlagError(
         key: String,
         distinctId: String?,
@@ -1630,9 +1647,17 @@ internal class PostHogFeatureFlags(
             return null
         }
 
-        val entry =
-            getCacheEntry(distinctId, groups, personProperties, groupProperties, knownAbsent, deviceId)
-                ?: return FeatureFlagError.UNKNOWN_ERROR
+        return getFeatureFlagError(key, getCacheEntry(distinctId, groups, personProperties, groupProperties, knownAbsent, deviceId))
+    }
+
+    /** The `$feature_flag_error` of [key] in [entry], the cache entry of the evaluation that produced its value. */
+    internal fun getFeatureFlagError(
+        key: String,
+        entry: FeatureFlagCacheEntry?,
+    ): String? {
+        if (entry == null) {
+            return FeatureFlagError.UNKNOWN_ERROR
+        }
 
         // If request failed entirely (flags is null), return the cached error
         if (entry.flags == null) {
