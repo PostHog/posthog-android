@@ -2063,6 +2063,197 @@ internal class PostHogOkHttpInterceptorTest {
             reloadFeatureFlags = false,
         )
 
+    @Test
+    fun `consuming an old response body after reset does not record under the new user`() {
+        val configServer = MockWebServer().apply { start() }
+        try {
+            configServer.enqueue(
+                MockResponse().setBody("""{"capturePerformance":{"network_timing":true}}"""),
+            )
+            withRecording(ownHost = { configServer.rootUrl() }) { r ->
+                val config = r.postHog.getConfig<PostHogConfig>()!!
+
+                r.withClient { client ->
+                    client.newCall(r.get("/user-a")).execute().use { responseA ->
+                        r.postHog.reset()
+                        r.postHog.identify("user-b")
+
+                        val loaded = CountDownLatch(1)
+                        config.remoteConfigHolder!!.loadRemoteConfig(
+                            distinctId = r.postHog.distinctId(),
+                            anonymousId = null,
+                            groups = null,
+                            internalOnFeatureFlags = { loaded.countDown() },
+                        )
+                        assertTrue(loaded.await(5, TimeUnit.SECONDS))
+                        assertTrue(config.remoteConfigHolder!!.isCaptureNetworkTimingEnabled())
+                        assertTrue(r.postHog.isSessionReplayActive())
+
+                        assertEquals("ok", responseA.body?.string())
+                    }
+
+                    assertTrue(r.items().isEmpty())
+
+                    client.fetch(r.get("/user-b"))
+                }
+
+                assertEquals(r.server.url("/user-b").toString(), r.items().single()["name"])
+            }
+        } finally {
+            configServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `consuming an old response body after optOut and optIn is discarded`() =
+        withRecording(configure = { cachePreferences?.setValue(SESSION_REPLAY, emptyMap<String, String>()) }) { r ->
+            r.postHog.startSessionReplay()
+            r.server.enqueue(MockResponse().setBody("before"))
+            r.server.enqueue(MockResponse().setBody("after"))
+
+            r.withClient { client ->
+                client.newCall(r.get("/before-opt-out")).execute().use { responseA ->
+                    r.postHog.optOut()
+                    r.postHog.optIn()
+                    assertFalse(r.postHog.isOptOut())
+                    assertTrue(r.postHog.isSessionReplayActive())
+
+                    assertEquals("before", responseA.body?.string())
+                }
+
+                assertTrue(r.items().isEmpty())
+
+                client.fetch(r.get("/after-opt-in"))
+            }
+
+            assertEquals(r.server.url("/after-opt-in").toString(), r.items().single()["name"])
+        }
+
+    @Test
+    fun `consuming an old response body after close and setup on default singleton does not leak to new project`() {
+        withServer { server ->
+            server.enqueue(MockResponse().setBody("from-a"))
+            server.enqueue(MockResponse().setBody("from-b"))
+
+            val replayA = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+            val replayB = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+            val prefsA = PostHogMemoryPreferences().apply { setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true)) }
+            val prefsB = PostHogMemoryPreferences().apply { setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true)) }
+            val configA =
+                PostHogConfig("phc_project_a", "http://localhost").apply {
+                    storagePrefix = tmpDir.newFolder().absolutePath
+                    replayStoragePrefix = tmpDir.newFolder().absolutePath
+                    cachePreferences = prefsA
+                    preloadFeatureFlags = false
+                    addIntegration(replayA)
+                }
+            val configB =
+                PostHogConfig("phc_project_b", "http://localhost").apply {
+                    storagePrefix = tmpDir.newFolder().absolutePath
+                    replayStoragePrefix = tmpDir.newFolder().absolutePath
+                    cachePreferences = prefsB
+                    preloadFeatureFlags = false
+                    addIntegration(replayB)
+                }
+
+            val client =
+                OkHttpClient.Builder()
+                    .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true))
+                    .build()
+            try {
+                PostHog.setup(configA)
+                PostHog.startSession()
+                assertTrue(PostHog.isSessionReplayActive())
+
+                client.newCall(Request.Builder().url(server.url("/project-a")).build()).execute().use { responseA ->
+                    PostHog.close()
+                    PostHog.setup(configB)
+                    PostHog.startSession()
+                    assertTrue(PostHog.isSessionReplayActive())
+
+                    assertEquals("from-a", responseA.body?.string())
+                }
+
+                assertTrue(replayA.replayEvents.isEmpty())
+                assertTrue(replayB.replayEvents.isEmpty())
+
+                client.fetch(Request.Builder().url(server.url("/project-b")).build())
+                assertEquals(1, replayB.replayEvents.size)
+            } finally {
+                client.shutdown()
+                PostHog.close()
+            }
+        }
+    }
+
+    @Test
+    fun `consuming an old response body after shared instance swap does not leak to the new instance`() {
+        withRecording { rA ->
+            withRecording { rB ->
+                rA.server.enqueue(MockResponse().setBody("from-a"))
+                rA.server.enqueue(MockResponse().setBody("from-b"))
+
+                val client =
+                    OkHttpClient.Builder()
+                        .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true))
+                        .build()
+                try {
+                    PostHog.overrideSharedInstance(rA.postHog)
+                    client.newCall(rA.get("/inst-a")).execute().use { responseA ->
+                        PostHog.overrideSharedInstance(rB.postHog)
+                        assertEquals("from-a", responseA.body?.string())
+                    }
+
+                    assertTrue(rA.items().isEmpty())
+                    assertTrue(rB.items().isEmpty())
+
+                    client.fetch(rA.get("/inst-b"))
+                    assertEquals(rA.server.url("/inst-b").toString(), rB.items().single()["name"])
+                } finally {
+                    client.shutdown()
+                    PostHog.resetSharedInstance()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a reset while waiting for response headers skips wrapping and discards the record`() {
+        val configServer = MockWebServer().apply { start() }
+        try {
+            configServer.enqueue(
+                MockResponse().setBody("""{"capturePerformance":{"network_timing":true}}"""),
+            )
+            withRecording(ownHost = { configServer.rootUrl() }) { r ->
+                val config = r.postHog.getConfig<PostHogConfig>()!!
+                val resetDuringProceed =
+                    Interceptor { chain ->
+                        r.postHog.reset()
+                        val loaded = CountDownLatch(1)
+                        config.remoteConfigHolder!!.loadRemoteConfig(
+                            distinctId = r.postHog.distinctId(),
+                            anonymousId = null,
+                            groups = null,
+                            internalOnFeatureFlags = { loaded.countDown() },
+                        )
+                        assertTrue(loaded.await(5, TimeUnit.SECONDS))
+                        chain.proceed(chain.request())
+                    }
+
+                r.withClient(inner = resetDuringProceed) { client ->
+                    client.newCall(r.get("/in-flight-reset")).execute().use { response ->
+                        assertFalse(response.body is PostHogNetworkTimingResponseBody)
+                        assertEquals("ok", response.body?.string())
+                    }
+                }
+
+                assertTrue(r.items().isEmpty())
+            }
+        } finally {
+            configServer.shutdown()
+        }
+    }
+
     private fun Recording.get(path: String): Request = Request.Builder().url(server.url(path)).build()
 
     private fun Recording.withClient(

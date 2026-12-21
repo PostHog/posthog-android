@@ -70,6 +70,10 @@ public class PostHogOkHttpInterceptor(
                 throw e
             }
 
+        if (!isLifecycleCurrent(lifecycleToken)) {
+            return response
+        }
+
         val body = response.body
         if (body == null || !hasBodyToRead(request, response, body)) {
             recordNetworkEvent(request, response, start, config, lifecycleToken)
