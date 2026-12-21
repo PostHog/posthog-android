@@ -539,6 +539,77 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `uninstall does not wait forever for a summary write that is stuck`() {
+        PostHogSessionManager.startSession()
+        val consentExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val writerStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseWriter = java.util.concurrent.CountDownLatch(1)
+        var block = false
+        try {
+            val integration =
+                PostHogNativeCrashIntegration(
+                    context,
+                    config,
+                    { DirectExecutorService() },
+                    { wallClockMs },
+                    { consentExecutor },
+                    { true },
+                    {
+                        if (block) {
+                            writerStarted.countDown()
+                            releaseWriter.await()
+                        }
+                    },
+                )
+            installed.add(integration)
+            integration.install(postHog)
+            consentExecutor.submit {}.get()
+
+            // the next write blocks inside the summary writer while holding the lock
+            block = true
+            PostHogSessionManager.endSession()
+            PostHogSessionManager.startSession()
+            integration.onChange()
+            writerStarted.await()
+
+            val uninstall = Thread { integration.uninstall() }.apply { start() }
+            // the summary wait is 5 seconds; a blocking lock acquisition would never return
+            uninstall.join(9_000)
+            assertEquals(false, uninstall.isAlive)
+        } finally {
+            releaseWriter.countDown()
+            consentExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `uninstall clears the summary even if the session changes meanwhile`() {
+        PostHogSessionManager.startSession()
+        var reads = 0
+        val sessionChanging =
+            mock<PostHogInterface> {
+                on { distinctId() } doAnswer {
+                    // after install, every identity read races with a session change
+                    if (reads++ > 0) {
+                        PostHogSessionManager.endSession()
+                        PostHogSessionManager.startSession()
+                    }
+                    "user"
+                }
+            }
+        val integration =
+            PostHogNativeCrashIntegration(context, config, {
+                DirectExecutorService()
+            }, { wallClockMs }, { DirectExecutorService() }, { true }, { summaries.add(it) })
+        installed.add(integration)
+        integration.install(sessionChanging)
+
+        integration.uninstall()
+
+        assertEquals(0, summaries.last().size)
+    }
+
+    @Test
     fun `does not restore a session whose user is unknown`() {
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,

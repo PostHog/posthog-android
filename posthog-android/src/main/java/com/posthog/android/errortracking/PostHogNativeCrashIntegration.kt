@@ -38,6 +38,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.withLock
 
 /**
  * Captures native (NDK) crashes and low memory kills from previous runs of the app.
@@ -80,6 +81,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
 
     // Identifies this instance as the summary's owner without a static reference to it.
     private val processSummaryOwnerToken = Any()
+
+    // Set when uninstall timed out while a write held processSummaryLock; that write gives up ownership.
+    @Volatile
+    private var summaryOwnershipAbandoned = false
 
     // Only touched on the consent executor's single thread.
     private var lastProcessIdentity: Pair<String, String>? = null
@@ -148,7 +153,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
 
         // Serializes summary writes from every instance, each on its own executor, with the
         // instance that last wrote one, so an old owner never clears a newer owner's summary.
-        private val processSummaryLock = Any()
+        private val processSummaryLock = java.util.concurrent.locks.ReentrantLock()
         private var processSummaryOwner: Any? = null
 
         // Far above any tombstone the OS actually writes (KBs to low MBs), but
@@ -342,9 +347,15 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             // A late clear could erase a summary the host app writes after uninstall. Giving up ownership
             // makes it a no-op. The summary may keep this run's session id, which only this SDK reads.
             write?.cancel(false)
-            synchronized(processSummaryLock) {
-                if (processSummaryOwner === processSummaryOwnerToken) {
-                    processSummaryOwner = null
+            // Never blocks: a write that is still running holds the lock, and uninstall can be on the main
+            // thread. That write gives up ownership when it finishes; the second try covers it finishing
+            // between the two steps.
+            summaryOwnershipAbandoned = true
+            if (processSummaryLock.tryLock()) {
+                try {
+                    releaseAbandonedSummaryOwnership()
+                } finally {
+                    processSummaryLock.unlock()
                 }
             }
         }
@@ -834,37 +845,21 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             // off the caller thread: setProcessStateSummary is a Binder IPC
             consentExecutor.value.submit {
                 try {
-                    val sessionId = PostHogSessionManager.peekSessionId()?.toString()
-                    val distinctId = postHog.distinctId().takeIf { it.isNotBlank() }
+                    // re-checked here, so a write queued before a disable cannot publish after it
+                    val enabled = isProcessSummaryEnabled()
+                    val sessionId = if (enabled) PostHogSessionManager.peekSessionId()?.toString() else null
+                    val distinctId = if (enabled) postHog.distinctId().takeIf { it.isNotBlank() } else null
                     // A reset between the two reads could pair one user's session with another user. The
-                    // reset queues its own write, which stores the consistent pair.
-                    if (PostHogSessionManager.peekSessionId()?.toString() != sessionId) {
+                    // reset queues its own write, which stores the consistent pair. A clear needs no identity.
+                    if (enabled && PostHogSessionManager.peekSessionId()?.toString() != sessionId) {
                         return@submit
                     }
-                    synchronized(processSummaryLock) {
-                        // re-checked here, so a write queued before a disable cannot publish after it
-                        val enabled = isProcessSummaryEnabled()
-                        if (!enabled && processSummaryOwner !== processSummaryOwnerToken) {
-                            // another instance owns the summary now, or nothing was written
-                            lastProcessIdentity = null
-                            return@submit
+                    processSummaryLock.withLock {
+                        try {
+                            writeProcessSummaryLocked(enabled, sessionId, distinctId)
+                        } finally {
+                            releaseAbandonedSummaryOwnership()
                         }
-                        val identity = if (enabled && sessionId != null && distinctId != null) sessionId to distinctId else null
-                        if (identity == lastProcessIdentity && processSummaryOwner === processSummaryOwnerToken) {
-                            return@submit
-                        }
-                        if (identity == null) {
-                            // an empty summary, so an exit now is not attributed to the previous session
-                            processStateSummaryWriter(ByteArray(0))
-                        } else {
-                            // the mapping first, so a summary on record always resolves
-                            sessionIdentityStore.record(identity.first, identity.second)
-                            processStateSummaryWriter(
-                                ProcessStateSummary(ProcessStateSummary.projectHash(config.projectToken), identity.first).encode(),
-                            )
-                        }
-                        lastProcessIdentity = identity
-                        processSummaryOwner = if (identity == null) null else processSummaryOwnerToken
                     }
                 } catch (e: Throwable) {
                     config.logger.log("Recording the process state summary failed: $e.")
@@ -874,5 +869,44 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             config.logger.log("Recording the process state summary failed: $e.")
             null
         }
+    }
+
+    // Caller holds processSummaryLock.
+    private fun releaseAbandonedSummaryOwnership() {
+        if (summaryOwnershipAbandoned) {
+            summaryOwnershipAbandoned = false
+            if (processSummaryOwner === processSummaryOwnerToken) {
+                processSummaryOwner = null
+            }
+        }
+    }
+
+    // Caller holds processSummaryLock.
+    private fun writeProcessSummaryLocked(
+        enabled: Boolean,
+        sessionId: String?,
+        distinctId: String?,
+    ) {
+        if (!enabled && processSummaryOwner !== processSummaryOwnerToken) {
+            // another instance owns the summary now, or nothing was written
+            lastProcessIdentity = null
+            return
+        }
+        val identity = if (enabled && sessionId != null && distinctId != null) sessionId to distinctId else null
+        if (identity == lastProcessIdentity && processSummaryOwner === processSummaryOwnerToken) {
+            return
+        }
+        if (identity == null) {
+            // an empty summary, so an exit now is not attributed to the previous session
+            processStateSummaryWriter(ByteArray(0))
+        } else {
+            // the mapping first, so a summary on record always resolves
+            sessionIdentityStore.record(identity.first, identity.second)
+            processStateSummaryWriter(
+                ProcessStateSummary(ProcessStateSummary.projectHash(config.projectToken), identity.first).encode(),
+            )
+        }
+        lastProcessIdentity = identity
+        processSummaryOwner = if (identity == null) null else processSummaryOwnerToken
     }
 }
