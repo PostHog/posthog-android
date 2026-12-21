@@ -218,6 +218,18 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `clears the process state summary when the session ends`() {
+        PostHogSessionManager.startSession()
+        val integration = install()
+        integration.onChange()
+
+        PostHogSessionManager.endSession()
+        integration.onChange()
+
+        assertEquals(0, summaries.last().size)
+    }
+
+    @Test
     fun `does not restore a session whose user is unknown`() {
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,

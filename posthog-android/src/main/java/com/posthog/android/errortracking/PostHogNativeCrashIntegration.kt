@@ -644,9 +644,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     }
 
     // Stores the current session id in this process's exit record and its distinct id in private
-    // storage, read back by a later launch's scan. Written for every process the SDK runs in.
+    // storage, read back by a later launch's scan. Only the default process records them, as
+    // SharedPreferences are not safe to write from several processes.
     private fun recordProcessStateSummary() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+        if (!canRecordConsent()) {
             return
         }
         // Android keeps one summary per process, so it is only claimed when a scan can read it back.
@@ -658,15 +659,20 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             // off the caller thread: setProcessStateSummary is a Binder IPC
             consentExecutor.value.submit {
                 try {
-                    val sessionId = PostHogSessionManager.peekSessionId()?.toString() ?: return@submit
-                    val distinctId = postHog.distinctId().takeIf { it.isNotBlank() } ?: return@submit
-                    val identity = sessionId to distinctId
+                    val sessionId = PostHogSessionManager.peekSessionId()?.toString()
+                    val distinctId = postHog.distinctId().takeIf { it.isNotBlank() }
+                    val identity = if (sessionId != null && distinctId != null) sessionId to distinctId else null
                     if (identity != lastProcessIdentity) {
-                        // the mapping first, so a summary on record always resolves
-                        sessionIdentityStore.record(sessionId, distinctId)
-                        processStateSummaryWriter(
-                            ProcessStateSummary(ProcessStateSummary.projectHash(config.projectToken), sessionId).encode(),
-                        )
+                        if (identity == null) {
+                            // an empty summary, so an exit now is not attributed to the previous session
+                            processStateSummaryWriter(ByteArray(0))
+                        } else {
+                            // the mapping first, so a summary on record always resolves
+                            sessionIdentityStore.record(identity.first, identity.second)
+                            processStateSummaryWriter(
+                                ProcessStateSummary(ProcessStateSummary.projectHash(config.projectToken), identity.first).encode(),
+                            )
+                        }
                         lastProcessIdentity = identity
                     }
                 } catch (e: Throwable) {

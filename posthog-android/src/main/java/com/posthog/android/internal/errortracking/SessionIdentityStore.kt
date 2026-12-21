@@ -1,5 +1,6 @@
 package com.posthog.android.internal.errortracking
 
+import android.annotation.SuppressLint
 import android.content.Context
 import org.json.JSONObject
 
@@ -7,13 +8,16 @@ import org.json.JSONObject
  * Maps recent session ids to the distinct id they were captured under, so an
  * exit record that only carries a session id can be attributed to its user.
  *
- * Kept in the SDK's private native crash preferences, per project token, and
- * bounded to the most recent sessions.
+ * Kept in its own private preferences file, per project token, and bounded to
+ * the most recent sessions. Separate from the scanner's watermarks so a write
+ * here can never overwrite them.
  */
 internal class SessionIdentityStore(context: Context, projectToken: String) {
-    private val preferences = context.nativeCrashPreferences()
+    private val preferences = context.getSharedPreferences("posthog-exit-identity", Context.MODE_PRIVATE)
     private val key = "$KEY_PREFIX$projectToken"
 
+    // commit() rather than apply(): the process can die right after the summary that points here is published
+    @SuppressLint("ApplySharedPref")
     fun record(
         sessionId: String,
         distinctId: String,
@@ -27,7 +31,7 @@ internal class SessionIdentityStore(context: Context, projectToken: String) {
             }
             val json = JSONObject()
             entries.forEach { (session, distinct) -> json.put(session, distinct) }
-            preferences.edit().putString(key, json.toString()).apply()
+            check(preferences.edit().putString(key, json.toString()).commit()) { "the exit identity could not be written" }
         }
     }
 
