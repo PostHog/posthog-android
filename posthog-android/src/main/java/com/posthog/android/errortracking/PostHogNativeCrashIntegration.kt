@@ -945,6 +945,23 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
     }
 
+    // The summary may still name the previous session and user, which would claim this run's exit. Caller
+    // holds processSummaryLock.
+    private fun abandonPublishedIdentity(isStale: () -> Boolean) {
+        val previous = lastProcessIdentity
+        lastProcessIdentity = null
+        if (processSummaryOwner !== processSummaryOwnerToken) {
+            return
+        }
+        processSummaryOwner = null
+        // Forgetting the session works even if the summary cannot be cleared: it then resolves to no user.
+        previous?.let { runCatching { sessionIdentityStore.forget(it.first) } }
+        // not after uninstall gave the summary back to the host
+        if (!isStale()) {
+            runCatching { processStateSummaryWriter(ByteArray(0)) }
+        }
+    }
+
     // Caller holds processSummaryLock.
     private fun writeProcessSummaryLocked(
         enabled: Boolean,
@@ -965,25 +982,20 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             // an empty summary, so an exit now is not attributed to the previous session
             processStateSummaryWriter(ByteArray(0))
         } else {
-            // the mapping first, so a summary on record always resolves
             try {
+                // the mapping first, so a summary on record always resolves
                 sessionIdentityStore.record(identity.first, identity.second)
-            } catch (e: Throwable) {
-                // The previous summary names another session and user, which would claim this run's exit.
-                if (processSummaryOwner === processSummaryOwnerToken) {
-                    processStateSummaryWriter(ByteArray(0))
-                    processSummaryOwner = null
+                // the commit above can block past an uninstall that has since let the host take the summary back
+                if (isStale()) {
+                    return
                 }
-                lastProcessIdentity = null
+                processStateSummaryWriter(
+                    ProcessStateSummary(ProcessStateSummary.projectHash(config.projectToken), identity.first).encode(),
+                )
+            } catch (e: Throwable) {
+                abandonPublishedIdentity(isStale)
                 throw e
             }
-            // the commit above can block past an uninstall that has since let the host take the summary back
-            if (isStale()) {
-                return
-            }
-            processStateSummaryWriter(
-                ProcessStateSummary(ProcessStateSummary.projectHash(config.projectToken), identity.first).encode(),
-            )
         }
         lastProcessIdentity = identity
         processSummaryOwner = if (identity == null) null else processSummaryOwnerToken

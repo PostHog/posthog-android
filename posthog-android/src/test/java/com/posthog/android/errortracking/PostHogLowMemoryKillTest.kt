@@ -770,6 +770,84 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test(timeout = 30_000)
+    fun `a summary commit that stalls across uninstall and then fails does not clear the host summary`() {
+        PostHogSessionManager.startSession()
+        val consentExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val commitStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseCommit = java.util.concurrent.CountDownLatch(1)
+        val stalling = java.util.concurrent.atomic.AtomicBoolean(false)
+        val failAfterStall = java.util.concurrent.atomic.AtomicBoolean(false)
+        // blocks the identity mapping's commit, which runs while the summary lock is held
+        val stallingContext =
+            object : android.content.ContextWrapper(context) {
+                override fun getApplicationContext(): Context = this
+
+                override fun getSharedPreferences(
+                    name: String?,
+                    mode: Int,
+                ): android.content.SharedPreferences {
+                    val real = super.getSharedPreferences(name, mode)
+                    if (name != "posthog-exit-identity") return real
+                    return object : android.content.SharedPreferences by real {
+                        override fun edit(): android.content.SharedPreferences.Editor {
+                            val editor = real.edit()
+                            return object : android.content.SharedPreferences.Editor by editor {
+                                // the real editor returns itself, which would skip the commit override
+                                override fun putString(
+                                    key: String?,
+                                    value: String?,
+                                ): android.content.SharedPreferences.Editor = apply { editor.putString(key, value) }
+
+                                override fun commit(): Boolean {
+                                    if (stalling.get()) {
+                                        commitStarted.countDown()
+                                        releaseCommit.await(10, TimeUnit.SECONDS)
+                                        if (failAfterStall.get()) return false
+                                    }
+                                    return editor.commit()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        val written = java.util.Collections.synchronizedList(mutableListOf<ByteArray>())
+        try {
+            val integration =
+                PostHogNativeCrashIntegration(
+                    stallingContext,
+                    config,
+                    { DirectExecutorService() },
+                    { wallClockMs },
+                    { consentExecutor },
+                    { true },
+                    { written.add(it) },
+                )
+            installed.add(integration)
+            integration.install(postHog)
+            consentExecutor.submit {}.get(10, TimeUnit.SECONDS)
+
+            stalling.set(true)
+            failAfterStall.set(true)
+            PostHogSessionManager.endSession()
+            PostHogSessionManager.startSession()
+            integration.onChange()
+            assertEquals(true, commitStarted.await(10, TimeUnit.SECONDS))
+            integration.uninstall()
+            written.add("host".toByteArray())
+
+            stalling.set(false)
+            releaseCommit.countDown()
+            consentExecutor.submit {}.get(10, TimeUnit.SECONDS)
+
+            assertEquals("host", String(written.last()))
+        } finally {
+            releaseCommit.countDown()
+            consentExecutor.shutdownNow()
+        }
+    }
+
+    @Test(timeout = 30_000)
     fun `an opt-out is recorded while a summary write is stalled`() {
         PostHogSessionManager.startSession()
         val summaryExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -973,6 +1051,38 @@ internal class PostHogLowMemoryKillTest {
         PostHogSessionManager.startSession()
         integration.onChange()
 
+        assertEquals(0, summaries.last().size)
+    }
+
+    @Test
+    fun `a failed summary publish after a reset leaves the previous session resolving to no user`() {
+        PostHogSessionManager.startSession()
+        val sessionA = PostHogSessionManager.peekSessionId().toString()
+        var failPublish = false
+        val integration =
+            PostHogNativeCrashIntegration(
+                context,
+                config,
+                { DirectExecutorService() },
+                { wallClockMs },
+                { DirectExecutorService() },
+                { true },
+                { summary ->
+                    if (failPublish && summary.isNotEmpty()) throw IllegalStateException("throttled")
+                    summaries.add(summary)
+                },
+            )
+        installed.add(integration)
+        integration.install(postHog)
+        assertEquals("current-user", SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(sessionA))
+
+        failPublish = true
+        PostHogSessionManager.endSession()
+        PostHogSessionManager.startSession()
+        integration.onChange()
+
+        // session A's summary may still be on record, but it no longer resolves to user A
+        assertNull(SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(sessionA))
         assertEquals(0, summaries.last().size)
     }
 

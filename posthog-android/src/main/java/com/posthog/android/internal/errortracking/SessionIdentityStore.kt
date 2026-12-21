@@ -37,6 +37,20 @@ internal class SessionIdentityStore(context: Context, projectToken: String) {
         }
     }
 
+    // An exit record still naming [sessionId] then resolves to no user, so it is dropped, not misattributed.
+    @SuppressLint("ApplySharedPref")
+    fun forget(sessionId: String) {
+        synchronized(lock) {
+            val entries = read()
+            if (entries.remove(sessionId) == null) {
+                return
+            }
+            val json = JSONObject()
+            entries.forEach { (session, distinct) -> json.put(session, distinct) }
+            preferences.edit().putString(key, json.toString()).commit()
+        }
+    }
+
     fun distinctIdFor(sessionId: String): String? =
         synchronized(lock) {
             read()[sessionId]
