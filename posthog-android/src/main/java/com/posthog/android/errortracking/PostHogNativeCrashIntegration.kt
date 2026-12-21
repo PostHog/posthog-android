@@ -1,5 +1,7 @@
 package com.posthog.android.errortracking
 
+import android.app.ActivityManager
+import android.app.ActivityManager.RunningAppProcessInfo
 import android.app.Application
 import android.app.ApplicationExitInfo
 import android.content.BroadcastReceiver
@@ -19,8 +21,10 @@ import com.posthog.android.internal.errortracking.NativeCrashClockOffsetStore
 import com.posthog.android.internal.errortracking.NativeCrashEventCoercer
 import com.posthog.android.internal.errortracking.NativeCrashOptOutIntervalStore
 import com.posthog.android.internal.errortracking.NativeCrashWatermarkStore
+import com.posthog.android.internal.errortracking.ProcessStateSummary
 import com.posthog.android.internal.errortracking.TombstoneParser
 import com.posthog.android.internal.getActivityManager
+import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -34,7 +38,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Captures native (NDK) crashes from previous runs of the app.
+ * Captures native (NDK) crashes and low memory kills from previous runs of the app.
  *
  * A native signal (e.g. SIGSEGV) kills the process before any JVM handler
  * runs, so nothing can be captured in-process. Instead, on startup this
@@ -44,17 +48,21 @@ import java.util.concurrent.atomic.AtomicBoolean
  * frames and the `$debug_images` needed for server-side symbolication against
  * uploaded `.so` debug symbols.
  *
- * Requires Android 12 (API 31), where native crash records carry a tombstone.
- * Enable with `errorTrackingConfig.captureNativeCrashes`; error tracking
- * autocapture must also be enabled in the project settings. The integration is
- * registered even when capture is off, so opt-out intervals are recorded and
- * crashes from those intervals are never sent once capture is enabled.
+ * Native crashes require Android 12 (API 31), where native crash records carry
+ * a tombstone; enable with `errorTrackingConfig.captureNativeCrashes`. Low memory
+ * kills require Android 11 (API 30) and a device that reports them; enable with
+ * `errorTrackingConfig.captureLowMemoryKills`. Error tracking autocapture must
+ * also be enabled in the project settings. The integration is registered even
+ * when capture is off, so opt-out intervals are recorded and records from those
+ * intervals are never sent once capture is enabled.
  */
 public class PostHogNativeCrashIntegration : PostHogIntegration {
     private val context: Context
     private val config: PostHogAndroidConfig
     private val executorFactory: () -> ExecutorService
     private val wallClockMs: () -> Long
+    private val lowMemoryKillReportSupported: () -> Boolean
+    private val processStateSummaryWriter: (ByteArray) -> Unit
 
     // Not shut down by uninstall(), so a consent write queued just before it still lands.
     private val consentExecutor: Lazy<ExecutorService>
@@ -62,6 +70,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private var executor: ExecutorService? = null
     private var postHog: PostHogInterface? = null
     private var timeChangedReceiver: BroadcastReceiver? = null
+
+    // Only touched on the consent executor's single thread.
+    private var lastProcessStateSummary: ProcessStateSummary? = null
 
     // Whether this instance owns the process-wide scanner guard, so only the
     // owner can release it on uninstall.
@@ -85,11 +96,19 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         executorFactory: () -> ExecutorService,
         wallClockMs: () -> Long = System::currentTimeMillis,
         consentExecutorFactory: () -> ExecutorService = executorFactory,
+        lowMemoryKillReportSupported: () -> Boolean = ::isLowMemoryKillReportSupported,
+        processStateSummaryWriter: ((ByteArray) -> Unit)? = null,
     ) {
         this.context = context
         this.config = config
         this.executorFactory = executorFactory
         this.wallClockMs = wallClockMs
+        this.lowMemoryKillReportSupported = lowMemoryKillReportSupported
+        this.processStateSummaryWriter = processStateSummaryWriter ?: { summary ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                getActivityManager(context)?.setProcessStateSummary(summary)
+            }
+        }
         this.consentExecutor = lazy(consentExecutorFactory)
     }
 
@@ -103,6 +122,14 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         private const val MAX_TOMBSTONE_BYTES = 16 * 1024 * 1024
 
         private const val CONSENT_WRITE_TIMEOUT_SECONDS = 5L
+
+        private const val LOW_MEMORY_EXCEPTION_TYPE = "OutOfMemory"
+        private const val LOW_MEMORY_EXCEPTION_VALUE = "The app was killed by the system because the device was low on memory"
+        private const val LOW_MEMORY_EXCEPTION_SOURCE = "android.low_memory_kill"
+
+        // Without device support, low memory kills are recorded as REASON_SIGNALED and can't be told apart.
+        private fun isLowMemoryKillReportSupported(): Boolean =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && ActivityManager.isLowMemoryKillReportSupported()
     }
 
     // Returns null for a stream larger than [MAX_TOMBSTONE_BYTES]: oversized is
@@ -128,6 +155,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
 
     override fun install(postHog: PostHogInterface) {
         this.postHog = postHog
+        recordProcessStateSummary()
 
         // install only runs while opted in, so any open opt-out interval has ended. Close it before
         // the early returns so consent history stays intact.
@@ -136,10 +164,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (!canRecordConsent()) {
             return
         }
-        if (!config.errorTrackingConfig.captureNativeCrashes) {
-            return
-        }
-        if (config.remoteConfigHolder?.isNativeCrashCaptureEnabled() != true) {
+        if (!isNativeCrashCaptureEnabled() && !isLowMemoryKillCaptureEnabled()) {
             return
         }
         if (!integrationInstalled.compareAndSet(false, true)) {
@@ -156,12 +181,12 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 if (awaitConsentRecorded(optInRecorded)) {
                     scanSafely(postHog)
                 } else {
-                    config.logger.log("Native crash scan skipped until the opt-in is recorded.")
+                    config.logger.log("Exit record scan skipped until the opt-in is recorded.")
                 }
             }
             registerTimeChangedReceiver(executor)
         } catch (e: Throwable) {
-            config.logger.log("Native crash scan could not be scheduled: $e.")
+            config.logger.log("Exit record scan could not be scheduled: $e.")
             installedByThisInstance = false
             integrationInstalled.set(false)
         }
@@ -211,8 +236,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     }
 
     // consent state only matters where a scan can happen
-    @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.S)
-    private fun canRecordConsent(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isMainProcess() && isUserUnlocked()
+    @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.R)
+    private fun canRecordConsent(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isMainProcess() && isUserUnlocked()
 
     // Stamped on the caller thread so the bound is the consent change itself; I/O runs on the consent
     // executor. Runs from setup()/with() on the host thread, so the system-service probes are caught too.
@@ -273,7 +298,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (!loaded) {
             return
         }
-        if (config.remoteConfigHolder?.isNativeCrashCaptureEnabled() == true) {
+        if (isNativeCrashCaptureEnabled() || isLowMemoryKillCaptureEnabled()) {
             postHog?.let { install(it) }
         } else {
             // A live kill switch also aborts an in-flight scan; a later
@@ -282,12 +307,12 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.S)
+    @RequiresApi(Build.VERSION_CODES.R)
     private fun scanSafely(postHog: PostHogInterface) {
         try {
             scan(postHog)
         } catch (e: Throwable) {
-            config.logger.log("Native crash scan failed: $e.")
+            config.logger.log("Exit record scan failed: $e.")
         }
     }
 
@@ -334,42 +359,87 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.S)
+    @RequiresApi(Build.VERSION_CODES.R)
     private fun scan(postHog: PostHogInterface) {
         val currentClockOffsetMs = currentClockOffsetMs()
         try {
-            scanCrashes(postHog, NativeCrashClockOffsetStore(context), currentClockOffsetMs)
+            scanExitRecords(postHog, NativeCrashClockOffsetStore(context), currentClockOffsetMs)
         } finally {
             // after the scan: a pid reused from a crashed run must not overwrite that run's offset first
             recordCurrentClockOffset()
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.S)
-    private fun scanCrashes(
+    @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.S)
+    private fun isNativeCrashCaptureEnabled(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            config.errorTrackingConfig.captureNativeCrashes &&
+            config.remoteConfigHolder?.isNativeCrashCaptureEnabled() == true
+
+    @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.R)
+    private fun isLowMemoryKillCaptureEnabled(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            config.errorTrackingConfig.captureLowMemoryKills &&
+            config.remoteConfigHolder?.isLowMemoryKillCaptureEnabled() == true &&
+            lowMemoryKillReportSupported()
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun scanExitRecords(
         postHog: PostHogInterface,
         clockOffsets: NativeCrashClockOffsetStore,
         currentClockOffsetMs: Long,
     ) {
         val activityManager = getActivityManager(context) ?: return
-        val watermarkStore = NativeCrashWatermarkStore(context)
-        val watermark = watermarkStore.get()
+        val nativeWatermarkStore = NativeCrashWatermarkStore(context)
+        val lowMemoryWatermarkStore = NativeCrashWatermarkStore(context, NativeCrashWatermarkStore.LOW_MEMORY_KILL_KEY)
 
         // maxNum 0 returns every retained record. A positive cap is applied
         // before the reason filter, so enough newer non-crash exits would
-        // starve an older native crash out of every scan.
-        val crashes =
-            activityManager
-                .getHistoricalProcessExitReasons(context.packageName, 0, 0)
-                .filter { it.reason == ApplicationExitInfo.REASON_CRASH_NATIVE && it.timestamp > watermark }
-                // oldest first, so events arrive in crash order
-                .sortedBy { it.timestamp }
+        // starve an older record of a captured reason out of every scan.
+        val exitInfos = activityManager.getHistoricalProcessExitReasons(context.packageName, 0, 0)
 
-        if (crashes.isEmpty()) {
-            return
+        // Each reason keeps its own watermark, so a reason enabled later still sees records that an
+        // already-enabled reason acknowledged.
+        val nativeWatermark = nativeWatermarkStore.get()
+        val lowMemoryWatermark = lowMemoryWatermarkStore.get()
+
+        // Intervals are pruned only below every watermark, including a disabled reason's, so a
+        // reason enabled later cannot send a record from an opt-out interval pruned in the meantime.
+        optOutIntervalStore.prune(minOf(nativeWatermark, lowMemoryWatermark))
+
+        if (isNativeCrashCaptureEnabled()) {
+            val crashes =
+                exitInfos
+                    .filter { it.reason == ApplicationExitInfo.REASON_CRASH_NATIVE && it.timestamp > nativeWatermark }
+                    // oldest first, so events arrive in crash order
+                    .sortedBy { it.timestamp }
+            if (!scanNativeCrashes(postHog, crashes, nativeWatermarkStore, clockOffsets, currentClockOffsetMs)) {
+                return
+            }
         }
 
-        optOutIntervalStore.prune(watermark)
+        if (isLowMemoryKillCaptureEnabled()) {
+            val kills =
+                exitInfos
+                    .filter { it.reason == ApplicationExitInfo.REASON_LOW_MEMORY && it.timestamp > lowMemoryWatermark }
+                    .sortedBy { it.timestamp }
+            scanLowMemoryKills(postHog, kills, lowMemoryWatermarkStore, clockOffsets, currentClockOffsetMs)
+        }
+    }
+
+    // Returns false when the scan was aborted and later reasons must not run either.
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun scanNativeCrashes(
+        postHog: PostHogInterface,
+        crashes: List<ApplicationExitInfo>,
+        watermarkStore: NativeCrashWatermarkStore,
+        clockOffsets: NativeCrashClockOffsetStore,
+        currentClockOffsetMs: Long,
+    ): Boolean {
+        if (crashes.isEmpty()) {
+            return true
+        }
+
         val optOutIntervals = optOutIntervalStore.intervals(wallClockMs())
 
         val parser = TombstoneParser()
@@ -389,7 +459,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         for ((index, exitInfo) in crashes.withIndex()) {
             // uninstall interrupts the scanner; stop before acknowledging more records
             if (Thread.currentThread().isInterrupted) {
-                return
+                return false
             }
 
             // A crash recorded without consent is acknowledged and skipped, so
@@ -411,7 +481,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                             exitInfo.traceInputStream?.use { stream -> readTombstone(stream) }
                         } catch (e: Throwable) {
                             config.logger.log("Reading a tombstone failed, retrying on the next launch: $e.")
-                            return
+                            return false
                         }
 
                     try {
@@ -423,26 +493,11 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 }
 
             properties?.let {
-                postHog.capture(
-                    PostHogEventName.EXCEPTION.event,
-                    properties = it,
-                    timestamp = Date(exitInfo.timestamp + (clockOffsets.offsetFor(exitInfo.pid) ?: currentClockOffsetMs)),
-                )
+                captureExitRecord(postHog, exitInfo, it, clockOffsets, currentClockOffsetMs)
                 captured++
             }
 
-            // Advance only after capture returned, and only past the last
-            // record of each distinct timestamp: at-least-once. Losing a crash
-            // to an unacknowledged queue is worse than a rare duplicate from
-            // dying between the capture and this synchronous write, and
-            // sibling processes can die in the same millisecond, so advancing
-            // on the first record of a tie would orphan the rest if the scan
-            // dies mid-group.
-            val lastOfItsTimestamp =
-                index == crashes.lastIndex || crashes[index + 1].timestamp != exitInfo.timestamp
-            if (lastOfItsTimestamp) {
-                watermarkStore.advance(exitInfo.timestamp)
-            }
+            acknowledge(crashes, index, watermarkStore)
         }
 
         config.logger.log(
@@ -450,5 +505,156 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 " ($droppedOptedOut record(s) dropped as recorded while opted out," +
                 " ${crashes.size - captured - droppedOptedOut} record(s) skipped without a readable tombstone).",
         )
+        return true
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun scanLowMemoryKills(
+        postHog: PostHogInterface,
+        kills: List<ApplicationExitInfo>,
+        watermarkStore: NativeCrashWatermarkStore,
+        clockOffsets: NativeCrashClockOffsetStore,
+        currentClockOffsetMs: Long,
+    ) {
+        if (kills.isEmpty()) {
+            return
+        }
+
+        val optOutIntervals = optOutIntervalStore.intervals(wallClockMs())
+        var captured = 0
+        var droppedOptedOut = 0
+
+        for ((index, exitInfo) in kills.withIndex()) {
+            if (Thread.currentThread().isInterrupted) {
+                return
+            }
+
+            when {
+                optOutIntervals.any { exitInfo.timestamp in it } -> {
+                    config.logger.log("Skipping a low memory kill recorded while opted out.")
+                    droppedOptedOut++
+                }
+                // Killing a cached or background process is how Android reclaims memory, not an app failure.
+                exitInfo.importance > RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE -> Unit
+                else -> {
+                    captureExitRecord(postHog, exitInfo, lowMemoryKillProperties(exitInfo), clockOffsets, currentClockOffsetMs)
+                    captured++
+                }
+            }
+
+            acknowledge(kills, index, watermarkStore)
+        }
+
+        config.logger.log(
+            "Captured $captured low memory kill record(s) from previous runs" +
+                " ($droppedOptedOut record(s) dropped as recorded while opted out," +
+                " ${kills.size - captured - droppedOptedOut} background record(s) skipped).",
+        )
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun lowMemoryKillProperties(exitInfo: ApplicationExitInfo): MutableMap<String, Any> {
+        val exception =
+            mapOf(
+                "type" to LOW_MEMORY_EXCEPTION_TYPE,
+                "value" to LOW_MEMORY_EXCEPTION_VALUE,
+                "mechanism" to
+                    mapOf(
+                        "type" to "memory_exception",
+                        "handled" to false,
+                        "synthetic" to false,
+                        "exception_id" to 0,
+                    ),
+            )
+        val properties =
+            mutableMapOf<String, Any>(
+                "\$exception_list" to listOf(exception),
+                "\$exception_level" to "fatal",
+                "\$exception_source" to LOW_MEMORY_EXCEPTION_SOURCE,
+                "\$app_exit_importance" to exitInfo.importance,
+            )
+        // 0 means the OS did not sample it
+        if (exitInfo.pss > 0) {
+            properties["\$app_exit_pss_kb"] = exitInfo.pss
+        }
+        if (exitInfo.rss > 0) {
+            properties["\$app_exit_rss_kb"] = exitInfo.rss
+        }
+        exitInfo.description?.takeIf { it.isNotBlank() }?.let { properties["\$app_exit_description"] = it }
+        return properties
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun captureExitRecord(
+        postHog: PostHogInterface,
+        exitInfo: ApplicationExitInfo,
+        properties: MutableMap<String, Any>,
+        clockOffsets: NativeCrashClockOffsetStore,
+        currentClockOffsetMs: Long,
+    ) {
+        // The dead run's identity, so the event joins its session and replay instead of the current one.
+        val summary = ProcessStateSummary.decode(exitInfo.processStateSummary)
+        summary?.sessionId?.let { properties["\$session_id"] = it }
+        postHog.capture(
+            PostHogEventName.EXCEPTION.event,
+            distinctId = summary?.distinctId,
+            properties = properties,
+            timestamp = Date(exitInfo.timestamp + (clockOffsets.offsetFor(exitInfo.pid) ?: currentClockOffsetMs)),
+        )
+    }
+
+    // Advance only after capture returned, and only past the last record of
+    // each distinct timestamp: at-least-once. Losing a crash to an
+    // unacknowledged queue is worse than a rare duplicate from dying between
+    // the capture and this synchronous write, and sibling processes can die in
+    // the same millisecond, so advancing on the first record of a tie would
+    // orphan the rest if the scan dies mid-group.
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun acknowledge(
+        records: List<ApplicationExitInfo>,
+        index: Int,
+        watermarkStore: NativeCrashWatermarkStore,
+    ) {
+        val timestamp = records[index].timestamp
+        if (index == records.lastIndex || records[index + 1].timestamp != timestamp) {
+            watermarkStore.advance(timestamp)
+        }
+    }
+
+    override fun onChange() {
+        recordProcessStateSummary()
+    }
+
+    // Stores the current session and distinct id in this process's exit record, read back by a
+    // later launch's scan. Written for every process the SDK runs in, since any of them can die.
+    private fun recordProcessStateSummary() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return
+        }
+        val errorTrackingConfig = config.errorTrackingConfig
+        if (!errorTrackingConfig.captureNativeCrashes && !errorTrackingConfig.captureLowMemoryKills) {
+            return
+        }
+        val postHog = postHog ?: return
+        try {
+            // off the caller thread: setProcessStateSummary is a Binder IPC
+            consentExecutor.value.submit {
+                try {
+                    val summary =
+                        ProcessStateSummary(
+                            sessionId = PostHogSessionManager.peekSessionId()?.toString(),
+                            distinctId = postHog.distinctId().takeIf { it.isNotBlank() },
+                        )
+                    if (summary != lastProcessStateSummary) {
+                        processStateSummaryWriter(summary.encode())
+                        lastProcessStateSummary = summary
+                    }
+                } catch (e: Throwable) {
+                    config.logger.log("Recording the process state summary failed: $e.")
+                }
+            }
+        } catch (e: Throwable) {
+            config.logger.log("Recording the process state summary failed: $e.")
+        }
     }
 }

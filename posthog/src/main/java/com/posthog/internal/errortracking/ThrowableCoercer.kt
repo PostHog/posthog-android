@@ -257,6 +257,7 @@ public class ThrowableCoercer {
         var handled = true
         var isFatal = false
         var mechanismType = "generic"
+        var extraProperties: Map<String, Any> = emptyMap()
 
         var currentThrowable: Throwable? = throwable
         val threadId: Long
@@ -265,6 +266,7 @@ public class ThrowableCoercer {
             handled = throwable.handled
             isFatal = throwable.isFatal
             mechanismType = throwable.mechanism
+            extraProperties = throwable.properties
             currentThrowable = throwable.cause
             threadId = getThreadId(throwable.thread)
         } else {
@@ -336,6 +338,8 @@ public class ThrowableCoercer {
             mutableMapOf<String, Any>(
                 EXCEPTION_LEVEL_ATTRIBUTE to if (isFatal) EXCEPTION_LEVEL_FATAL else "error",
             )
+
+        exceptionProperties.putAll(extraProperties)
 
         if (cappedExceptions.isNotEmpty()) {
             exceptionProperties["\$exception_list"] = cappedExceptions

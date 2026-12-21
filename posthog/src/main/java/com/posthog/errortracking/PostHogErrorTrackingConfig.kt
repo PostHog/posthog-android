@@ -93,4 +93,20 @@ public class PostHogErrorTrackingConfig
          * Disabled by default
          */
         public var captureNativeCrashes: Boolean = false
+
+        /**
+         * Capture the system killing the app for low memory in previous runs.
+         *
+         * Android only, requires Android 11 (API 30) and a device that reports low memory kills
+         * (`ActivityManager.isLowMemoryKillReportSupported()`). On startup the SDK reads the exit
+         * records the OS kept for the app and captures a fatal `$exception` event, without a stack
+         * trace, per low memory kill. Only kills while the app was foreground, visible or
+         * perceptible are captured: killing a cached background process is normal Android behavior.
+         *
+         * Exception autocapture must also be enabled in the project's error tracking
+         * settings (the same remote toggle that gates [autoCapture]).
+         *
+         * Disabled by default
+         */
+        public var captureLowMemoryKills: Boolean = false
     }

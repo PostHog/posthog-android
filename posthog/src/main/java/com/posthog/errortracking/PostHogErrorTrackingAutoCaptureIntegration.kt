@@ -49,6 +49,10 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
      */
     private var captureTarget: CaptureTarget? = null
 
+    // Released when an OutOfMemoryError arrives, so building and persisting its event has heap to use.
+    @Volatile
+    private var memoryReserve: ByteArray? = null
+
     public constructor(config: PostHogConfig) {
         this.config = config
         this.adapterExceptionHandler = UncaughtExceptionHandlerAdapter.Adapter.getInstance()
@@ -108,6 +112,24 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
     internal companion object {
         private val integrationInstalled = AtomicBoolean(false)
 
+        private const val MEMORY_RESERVE_BYTES = 256 * 1024
+
+        // Bounds the cause walk against cyclic or very deep chains.
+        private const val MAX_CAUSE_DEPTH = 16
+
+        internal fun isOutOfMemory(throwable: Throwable): Boolean {
+            var current: Throwable? = throwable
+            var depth = 0
+            while (current != null && depth < MAX_CAUSE_DEPTH) {
+                if (current is OutOfMemoryError) {
+                    return true
+                }
+                current = current.cause
+                depth++
+            }
+            return false
+        }
+
         internal fun resetForTests() {
             integrationInstalled.set(false)
         }
@@ -148,6 +170,7 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
         if (ownsInstallation) {
             if (canCapture()) {
                 captureEnabled = true
+                reserveMemory()
                 // Re-arm the process-wide flag: a dormant uninstall clears it, and while we
                 // capture again a fresh instance must not also link on top of us.
                 integrationInstalled.set(true)
@@ -214,6 +237,7 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
         }
         ownsInstallation = true
         captureEnabled = true
+        reserveMemory()
         config.logger.log("Exception autocapture is enabled.")
     }
 
@@ -224,6 +248,7 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
         }
         // Stop capturing regardless of whether we can unlink.
         captureEnabled = false
+        memoryReserve = null
         // Only unlink (and release ownership) if we're still the active handler. If something
         // installed after us, we stay linked as its delegate: captureEnabled=false keeps us dormant,
         // and holding the install flags stops a later re-enable from re-linking into a loop.
@@ -276,7 +301,14 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
                 // flush throws, log and fall through to the delegation below instead of letting the
                 // failure escape this handler.
                 try {
-                    target.capture(PostHogThrowable(throwable, thread, isFatal = fatalPolicy(thread)))
+                    val properties =
+                        if (isOutOfMemory(throwable)) {
+                            memoryReserve = null
+                            heapProperties()
+                        } else {
+                            emptyMap()
+                        }
+                    target.capture(PostHogThrowable(throwable, thread, isFatal = fatalPolicy(thread), properties = properties))
                     // Depending on the target's queue the capture above may only enqueue the event, so
                     // this flush is its last chance to reach the network before the process goes down.
                     // Delivery stays best-effort under an immediate hard exit.
@@ -298,6 +330,28 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
             System.err.print("Exception in thread \"${thread.name}\" ")
             throwable.printStackTrace(System.err)
         }
+    }
+
+    private fun reserveMemory() {
+        if (memoryReserve != null) {
+            return
+        }
+        memoryReserve =
+            try {
+                ByteArray(MEMORY_RESERVE_BYTES)
+            } catch (e: OutOfMemoryError) {
+                null
+            }
+    }
+
+    private fun heapProperties(): Map<String, Any> {
+        val runtime = Runtime.getRuntime()
+        val total = runtime.totalMemory()
+        return mapOf(
+            "\$heap_max_bytes" to runtime.maxMemory(),
+            "\$heap_total_bytes" to total,
+            "\$heap_used_bytes" to total - runtime.freeMemory(),
+        )
     }
 
     // ThreadDeath is deprecated (for removal) since JDK 20 and this project compiles with warnings

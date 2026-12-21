@@ -1,0 +1,237 @@
+package com.posthog.android.errortracking
+
+import android.app.ActivityManager
+import android.app.ActivityManager.RunningAppProcessInfo
+import android.app.ApplicationExitInfo
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.posthog.PostHogInterface
+import com.posthog.android.PROJECT_TOKEN
+import com.posthog.android.PostHogAndroidConfig
+import com.posthog.android.internal.errortracking.NativeCrashOptOutIntervalStore
+import com.posthog.android.internal.errortracking.NativeCrashWatermarkStore
+import com.posthog.android.internal.errortracking.ProcessStateSummary
+import com.posthog.internal.PostHogRemoteConfig
+import com.posthog.internal.PostHogSessionManager
+import org.junit.After
+import org.junit.Before
+import org.junit.runner.RunWith
+import org.mockito.kotlin.any
+import org.mockito.kotlin.anyOrNull
+import org.mockito.kotlin.argumentCaptor
+import org.mockito.kotlin.doReturn
+import org.mockito.kotlin.eq
+import org.mockito.kotlin.mock
+import org.mockito.kotlin.never
+import org.mockito.kotlin.verify
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowActivityManager
+import java.util.UUID
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [34])
+internal class PostHogLowMemoryKillTest {
+    private val context: Context = ApplicationProvider.getApplicationContext()
+    private val postHog = mock<PostHogInterface> { on { distinctId() } doReturn "current-user" }
+    private lateinit var config: PostHogAndroidConfig
+    private val installed = mutableListOf<PostHogNativeCrashIntegration>()
+    private val wallClockMs = 1_000_000L
+    private val summaries = mutableListOf<ByteArray>()
+
+    @Before
+    fun setUp() {
+        config =
+            PostHogAndroidConfig(PROJECT_TOKEN).apply {
+                errorTrackingConfig.captureLowMemoryKills = true
+                remoteConfigHolder =
+                    mock<PostHogRemoteConfig> {
+                        on { isLowMemoryKillCaptureEnabled() } doReturn true
+                    }
+            }
+    }
+
+    @After
+    fun tearDown() {
+        installed.forEach { it.uninstall() }
+        installed.clear()
+        PostHogSessionManager.endSession()
+    }
+
+    private fun install(lowMemoryKillReportSupported: Boolean = true): PostHogNativeCrashIntegration {
+        val integration =
+            PostHogNativeCrashIntegration(
+                context,
+                config,
+                { DirectExecutorService() },
+                { wallClockMs },
+                { DirectExecutorService() },
+                { lowMemoryKillReportSupported },
+                { summaries.add(it) },
+            )
+        installed.add(integration)
+        integration.install(postHog)
+        return integration
+    }
+
+    private fun addExitRecord(
+        reason: Int,
+        timestamp: Long,
+        importance: Int = RunningAppProcessInfo.IMPORTANCE_FOREGROUND,
+        summary: ProcessStateSummary? = null,
+    ) {
+        val exitInfo =
+            ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+                .setReason(reason)
+                .setTimestamp(timestamp)
+                .setPid(1)
+                .setImportance(importance)
+                .setPss(2048)
+                .setRss(4096)
+                .apply { summary?.let { setProcessStateSummary(it.encode()) } }
+                .build()
+        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        shadowOf(activityManager).addApplicationExitInfo(exitInfo)
+    }
+
+    private fun lowMemoryWatermark(): Long = NativeCrashWatermarkStore(context, NativeCrashWatermarkStore.LOW_MEMORY_KILL_KEY).get()
+
+    @Test
+    fun `captures a foreground low memory kill as a fatal exception`() {
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        install()
+
+        val properties = argumentCaptor<Map<String, Any>>()
+        verify(
+            postHog,
+        ).capture(eq("\$exception"), anyOrNull(), properties.capture(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        val captured = properties.firstValue
+        assertEquals("fatal", captured["\$exception_level"])
+        assertEquals("android.low_memory_kill", captured["\$exception_source"])
+        assertEquals(RunningAppProcessInfo.IMPORTANCE_FOREGROUND, captured["\$app_exit_importance"])
+        assertEquals(2048L, captured["\$app_exit_pss_kb"])
+        assertEquals(4096L, captured["\$app_exit_rss_kb"])
+        @Suppress("UNCHECKED_CAST")
+        val exception = (captured["\$exception_list"] as List<Map<String, Any>>).single()
+        assertEquals("OutOfMemory", exception["type"])
+        assertEquals(
+            mapOf("type" to "memory_exception", "handled" to false, "synthetic" to false, "exception_id" to 0),
+            exception["mechanism"],
+        )
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `acknowledges background low memory kills without capturing them`() {
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300, importance = RunningAppProcessInfo.IMPORTANCE_CACHED)
+
+        install()
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `does not scan when the device cannot report low memory kills`() {
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        install(lowMemoryKillReportSupported = false)
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(0, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `drops low memory kills recorded while opted out`() {
+        NativeCrashOptOutIntervalStore(context, PROJECT_TOKEN).apply {
+            open(200)
+            close(400)
+        }
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        install()
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `keeps native crashes unacknowledged while only low memory kills are captured`() {
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 200)
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        install()
+
+        assertEquals(0, NativeCrashWatermarkStore(context).get())
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `attributes the kill to the session and user of the process that died`() {
+        addExitRecord(
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            timestamp = 300,
+            summary = ProcessStateSummary(sessionId = "dead-session", distinctId = "dead-user"),
+        )
+
+        install()
+
+        val properties = argumentCaptor<Map<String, Any>>()
+        verify(postHog).capture(
+            eq("\$exception"),
+            eq("dead-user"),
+            properties.capture(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+        )
+        assertEquals("dead-session", properties.firstValue["\$session_id"])
+    }
+
+    @Test
+    fun `records the current session and user in the process state summary`() {
+        PostHogSessionManager.startSession()
+        val sessionId = PostHogSessionManager.peekSessionId()
+
+        val integration = install()
+        integration.onChange()
+
+        val summary = ProcessStateSummary.decode(summaries.last())
+        assertEquals(ProcessStateSummary(sessionId.toString(), "current-user"), summary)
+    }
+
+    @Test
+    fun `does not record a process state summary when exit record capture is off`() {
+        config.errorTrackingConfig.captureLowMemoryKills = false
+
+        install().onChange()
+
+        assertEquals(emptyList(), summaries)
+    }
+
+    @Test
+    fun `the process state summary fits the OS limit and drops a distinct id that does not fit`() {
+        val sessionId = UUID.randomUUID().toString()
+        val longDistinctId = "x".repeat(ProcessStateSummary.MAX_BYTES)
+
+        val encoded = ProcessStateSummary(sessionId, longDistinctId).encode()
+
+        assert(encoded.size <= ProcessStateSummary.MAX_BYTES)
+        val decoded = ProcessStateSummary.decode(encoded)
+        assertEquals(sessionId, decoded?.sessionId)
+        assertNull(decoded?.distinctId)
+    }
+
+    @Test
+    fun `an unknown summary format is ignored`() {
+        assertNull(ProcessStateSummary.decode("not a summary".toByteArray()))
+        assertNull(ProcessStateSummary.decode(null))
+    }
+}
