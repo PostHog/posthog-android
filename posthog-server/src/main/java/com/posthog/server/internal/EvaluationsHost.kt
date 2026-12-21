@@ -13,6 +13,7 @@ internal interface EvaluationsHost {
         value: Any?,
         properties: Map<String, Any>,
         groups: Map<String, String>? = null,
+        minimalFlagCalledEvents: Boolean = false,
     )
 
     fun logWarning(message: String)

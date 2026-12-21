@@ -12,6 +12,8 @@ import com.posthog.internal.FeatureFlag
  *                 this contains the failure type like "timeout" or "api_error_500".
  *                 Note: "flag_missing" is computed at query time since it depends on
  *                 the specific flag key being requested.
+ * @property minimalFlagCalledEvents The minimal `$feature_flag_called` gate of the `/flags`
+ *                 response that produced [flags]. False when the response did not enable it.
  */
 internal data class FeatureFlagCacheEntry(
     val flags: Map<String, FeatureFlag>?,
@@ -20,6 +22,7 @@ internal data class FeatureFlagCacheEntry(
     val requestId: String? = null,
     val evaluatedAt: Long? = null,
     val error: String? = null,
+    val minimalFlagCalledEvents: Boolean = false,
 ) {
     /**
      * Check if this cache entry has expired
