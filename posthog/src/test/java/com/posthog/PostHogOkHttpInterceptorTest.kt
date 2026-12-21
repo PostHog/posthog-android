@@ -2269,6 +2269,147 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `a request whose headers arrive while replay is stopped is not wrapped or recorded after replay resumes`() =
+        withRecording(configure = { cachePreferences?.setValue(SESSION_REPLAY, emptyMap<String, String>()) }) { r ->
+            r.server.enqueue(MockResponse().setBody("resumed-true"))
+            r.server.enqueue(MockResponse().setBody("resumed-false"))
+
+            r.withClient { client ->
+                listOf(true to "resumed-true", false to "resumed-false").forEach { (resumeCurrent, expectedBody) ->
+                    r.postHog.stopSessionReplay()
+                    assertFalse(r.postHog.isSessionReplayActive())
+
+                    client.newCall(r.get("/stopped-$resumeCurrent")).execute().use { response ->
+                        assertFalse(response.body is PostHogNetworkTimingResponseBody, "resumeCurrent=$resumeCurrent")
+                        r.postHog.startSessionReplay(resumeCurrent = resumeCurrent)
+                        assertTrue(r.postHog.isSessionReplayActive(), "resumeCurrent=$resumeCurrent")
+                        assertEquals(expectedBody, response.body?.string())
+                    }
+
+                    assertTrue(r.items().isEmpty(), "resumeCurrent=$resumeCurrent")
+                }
+            }
+        }
+
+    @Test
+    fun `a request whose headers arrive while remote network timing is false is not wrapped or recorded after it turns true`() {
+        val configServer = MockWebServer().apply { start() }
+        try {
+            configServer.enqueue(
+                MockResponse().setBody("""{"capturePerformance":{"network_timing":true}}"""),
+            )
+            withRecording(
+                ownHost = { configServer.rootUrl() },
+                configure = {
+                    cachePreferences?.setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to false))
+                },
+            ) { r ->
+                val config = r.postHog.getConfig<PostHogConfig>()!!
+                assertFalse(config.remoteConfigHolder!!.isCaptureNetworkTimingEnabled())
+
+                r.withClient { client ->
+                    client.newCall(r.get("/remote-starts-off")).execute().use { response ->
+                        assertFalse(response.body is PostHogNetworkTimingResponseBody)
+
+                        val loaded = CountDownLatch(1)
+                        config.remoteConfigHolder!!.loadRemoteConfig(
+                            distinctId = r.postHog.distinctId(),
+                            anonymousId = null,
+                            groups = null,
+                            internalOnFeatureFlags = { loaded.countDown() },
+                        )
+                        assertTrue(loaded.await(5, TimeUnit.SECONDS))
+                        assertTrue(config.remoteConfigHolder!!.isCaptureNetworkTimingEnabled())
+                        assertTrue(r.postHog.isSessionReplayActive())
+
+                        assertEquals("ok", response.body?.string())
+                    }
+                }
+
+                assertTrue(r.items().isEmpty())
+            }
+        } finally {
+            configServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `a fixed-length body records immediately when bytes read reach contentLength`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("hello"))
+            val start = r.clock.millis
+
+            r.withClient(inner = advancingClock(r.clock, before = 0, after = 100)) { client ->
+                client.newCall(r.get("/exact-length")).execute().use { response ->
+                    assertTrue(r.items().isEmpty())
+                    val length = response.body!!.contentLength()
+                    assertEquals(5L, length)
+
+                    assertEquals("hello", response.body!!.source().readUtf8(length))
+
+                    val item = r.items().single()
+                    assertEquals(start, item.long("timestamp"))
+                    assertEquals(100L, item.long("duration"))
+                    assertEquals(5L, item.long("transferSize"))
+
+                    r.clock.millis += 5_000
+                }
+            }
+
+            val item = r.items().single()
+            assertEquals(start, item.long("timestamp"))
+            assertEquals(100L, item.long("duration"))
+            assertEquals(5L, item.long("transferSize"))
+        }
+
+    @Test
+    fun `a fixed-length body cancelled and closed after a partial read keeps status and omits transfer size`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("a".repeat(1_000_000)))
+            val start = r.clock.millis
+
+            r.withClient(inner = advancingClock(r.clock, before = 0, after = 50)) { client ->
+                val call = client.newCall(r.get("/large"))
+                val response = call.execute()
+                val partial = Buffer()
+                assertEquals(10L, response.body!!.source().read(partial, 10L))
+                assertEquals("a".repeat(10), partial.readUtf8())
+                assertTrue(r.items().isEmpty())
+
+                r.clock.millis += 200
+                call.cancel()
+                response.close()
+            }
+
+            val item = r.items().single()
+            assertEquals(start, item.long("timestamp"))
+            assertEquals(250L, item.long("duration"))
+            assertEquals(200, item["responseStatus"])
+            assertFalse(item.containsKey("transferSize"))
+        }
+
+    @Test
+    fun `a fixed-length body closed early without reading keeps status and omits transfer size`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("unread fixed body"))
+            val start = r.clock.millis
+
+            r.withClient(inner = advancingClock(r.clock, before = 0, after = 40)) { client ->
+                val response = client.newCall(r.get("/unread-close")).execute()
+                assertTrue(r.items().isEmpty())
+
+                r.clock.millis += 120
+                response.close()
+            }
+
+            val item = r.items().single()
+            assertEquals(start, item.long("timestamp"))
+            assertEquals(160L, item.long("duration"))
+            assertEquals(200, item["responseStatus"])
+            assertFalse(item.containsKey("transferSize"))
+        }
+
     private fun Recording.get(path: String): Request = Request.Builder().url(server.url(path)).build()
 
     private fun Recording.withClient(

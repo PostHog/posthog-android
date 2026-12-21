@@ -7,15 +7,23 @@ import okio.BufferedSource
 import okio.ForwardingSource
 import okio.buffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 internal class PostHogNetworkTimingResponseBody(
     private val delegate: ResponseBody,
-    onFinish: (failed: Boolean) -> Unit,
+    onFinish: (incomplete: Boolean) -> Unit,
 ) : ResponseBody() {
     private val recorded = AtomicBoolean(false)
+    private val totalBytesRead = AtomicLong(0L)
+    private val expectedLength: Long =
+        try {
+            delegate.contentLength()
+        } catch (_: Throwable) {
+            -1L
+        }
 
     @Volatile
-    private var onFinish: ((failed: Boolean) -> Unit)? = onFinish
+    private var onFinish: ((incomplete: Boolean) -> Unit)? = onFinish
 
     private val sourceLazy: Lazy<BufferedSource> =
         lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -23,7 +31,7 @@ internal class PostHogNetworkTimingResponseBody(
                 try {
                     delegate.source()
                 } catch (e: Throwable) {
-                    finish(failed = true)
+                    finish(incomplete = true)
                     throw e
                 }
             object : ForwardingSource(delegateSource) {
@@ -35,11 +43,13 @@ internal class PostHogNetworkTimingResponseBody(
                         try {
                             super.read(sink, byteCount)
                         } catch (e: Throwable) {
-                            finish(failed = true)
+                            finish(incomplete = true)
                             throw e
                         }
-                    if (bytesRead == -1L) {
-                        finish(failed = false)
+                    if (bytesRead == -1L ||
+                        (expectedLength > 0L && bytesRead > 0L && totalBytesRead.addAndGet(bytesRead) >= expectedLength)
+                    ) {
+                        finish(incomplete = false)
                     }
                     return bytesRead
                 }
@@ -48,7 +58,7 @@ internal class PostHogNetworkTimingResponseBody(
                     try {
                         super.close()
                     } finally {
-                        finish(failed = false)
+                        finish(incomplete = true)
                     }
                 }
             }.buffer()
@@ -69,19 +79,19 @@ internal class PostHogNetworkTimingResponseBody(
             try {
                 delegate.close()
             } finally {
-                finish(failed = false)
+                finish(incomplete = true)
             }
         }
     }
 
-    private fun finish(failed: Boolean) {
+    private fun finish(incomplete: Boolean) {
         if (!recorded.compareAndSet(false, true)) {
             return
         }
         val callback = onFinish
         onFinish = null
         try {
-            callback?.invoke(failed)
+            callback?.invoke(incomplete)
         } catch (_: Throwable) {
             // Never let telemetry recording break host-app reads or closes.
         }

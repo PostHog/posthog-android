@@ -79,16 +79,99 @@ internal class PostHogNetworkTimingResponseBodyTest {
     @Test
     fun `does not record on a partial read until close`() {
         val events = mutableListOf<Boolean>()
-        val wrapped = PostHogNetworkTimingResponseBody("hello world".toResponseBody()) { events.add(it) }
+        // Exceeds Okio's 8 KB internal buffer read so a 5-byte read stays incomplete.
+        val wrapped = PostHogNetworkTimingResponseBody("a".repeat(20_000).toResponseBody()) { events.add(it) }
 
         val partial = Buffer()
         val read = wrapped.source().read(partial, 5L)
         assertEquals(5L, read)
-        assertEquals("hello", partial.readUtf8())
+        assertEquals("aaaaa", partial.readUtf8())
         assertTrue(events.isEmpty())
 
         wrapped.close()
+        assertEquals(listOf(true), events)
+    }
+
+    @Test
+    fun `records as complete when bytes read reach contentLength without waiting for EOF or close`() {
+        val events = mutableListOf<Boolean>()
+        var readCalls = 0
+        val delegate =
+            object : ResponseBody() {
+                private val inner =
+                    object : Source {
+                        override fun read(
+                            sink: Buffer,
+                            byteCount: Long,
+                        ): Long {
+                            readCalls++
+                            check(readCalls == 1) { "unexpected read after reaching contentLength" }
+                            sink.writeUtf8("hello")
+                            return 5L
+                        }
+
+                        override fun timeout(): Timeout = Timeout.NONE
+
+                        override fun close() = Unit
+                    }.buffer()
+
+                override fun contentType(): MediaType? = null
+
+                override fun contentLength(): Long = 5L
+
+                override fun source(): BufferedSource = inner
+            }
+        val wrapped = PostHogNetworkTimingResponseBody(delegate) { events.add(it) }
+
+        assertEquals("hello", wrapped.source().readUtf8(5L))
+        assertEquals(1, readCalls)
         assertEquals(listOf(false), events)
+
+        wrapped.close()
+        assertEquals(listOf(false), events)
+    }
+
+    @Test
+    fun `does not finish early when contentLength is unknown or zero`() {
+        listOf(-1L, 0L).forEach { length ->
+            val events = mutableListOf<Boolean>()
+            val delegate =
+                object : ResponseBody() {
+                    private val inner =
+                        object : Source {
+                            private var sent = false
+
+                            override fun read(
+                                sink: Buffer,
+                                byteCount: Long,
+                            ): Long {
+                                if (sent) {
+                                    return -1L
+                                }
+                                sent = true
+                                sink.writeUtf8("hello")
+                                return 5L
+                            }
+
+                            override fun timeout(): Timeout = Timeout.NONE
+
+                            override fun close() = Unit
+                        }.buffer()
+
+                    override fun contentType(): MediaType? = null
+
+                    override fun contentLength(): Long = length
+
+                    override fun source(): BufferedSource = inner
+                }
+            val wrapped = PostHogNetworkTimingResponseBody(delegate) { events.add(it) }
+
+            assertEquals("hello", wrapped.source().readUtf8(5L))
+            assertTrue(events.isEmpty(), "contentLength=$length should not finish before EOF or close")
+
+            wrapped.close()
+            assertEquals(listOf(true), events, "contentLength=$length closed before EOF")
+        }
     }
 
     @Test
@@ -98,7 +181,7 @@ internal class PostHogNetworkTimingResponseBodyTest {
 
         wrapped.close()
 
-        assertEquals(listOf(false), events)
+        assertEquals(listOf(true), events)
     }
 
     @Test
@@ -109,7 +192,7 @@ internal class PostHogNetworkTimingResponseBodyTest {
         wrapped.close()
         wrapped.close()
 
-        assertEquals(listOf(false), events)
+        assertEquals(listOf(true), events)
     }
 
     @Test
@@ -120,7 +203,7 @@ internal class PostHogNetworkTimingResponseBodyTest {
         wrapped.source().close()
         wrapped.close()
 
-        assertEquals(listOf(false), events)
+        assertEquals(listOf(true), events)
     }
 
     @Test
@@ -133,7 +216,7 @@ internal class PostHogNetworkTimingResponseBodyTest {
             wrapped.source().read(Buffer(), 4L)
         }
 
-        assertEquals(listOf(false), events)
+        assertEquals(listOf(true), events)
     }
 
     @Test
@@ -169,12 +252,12 @@ internal class PostHogNetworkTimingResponseBodyTest {
 
         wrapped.close()
         assertEquals(listOf(true), closed)
-        assertEquals(listOf(false), events)
+        assertEquals(listOf(true), events)
 
         assertFailsWith<IllegalStateException> {
             wrapped.source().read(Buffer(), 4L)
         }
-        assertEquals(listOf(false), events)
+        assertEquals(listOf(true), events)
     }
 
     @Test

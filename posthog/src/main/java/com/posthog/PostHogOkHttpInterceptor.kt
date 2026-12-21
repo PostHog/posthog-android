@@ -70,7 +70,7 @@ public class PostHogOkHttpInterceptor(
                 throw e
             }
 
-        if (!isLifecycleCurrent(lifecycleToken)) {
+        if (!isLifecycleCurrent(lifecycleToken) || !areRecordingGatesOpen(config)) {
             return response
         }
 
@@ -82,8 +82,8 @@ public class PostHogOkHttpInterceptor(
 
         return try {
             val wrappedBody =
-                PostHogNetworkTimingResponseBody(body) { failed ->
-                    recordNetworkEvent(request, response, start, config, lifecycleToken, failed = failed)
+                PostHogNetworkTimingResponseBody(body) { incomplete ->
+                    recordNetworkEvent(request, response, start, config, lifecycleToken, incomplete = incomplete)
                 }
             response.newBuilder().body(wrappedBody).build()
         } catch (e: Throwable) {
@@ -128,6 +128,15 @@ public class PostHogOkHttpInterceptor(
         } ?: System.currentTimeMillis()
     }
 
+    private fun areRecordingGatesOpen(config: PostHogConfig?): Boolean {
+        return try {
+            captureNetworkTelemetry && isNetworkCaptureEnabled && isSessionReplayActive
+        } catch (e: Throwable) {
+            config?.logger?.log("Failed to check network telemetry recording gates: $e")
+            false
+        }
+    }
+
     private fun shouldRecord(
         request: Request,
         config: PostHogConfig?,
@@ -162,13 +171,13 @@ public class PostHogOkHttpInterceptor(
         start: Long,
         config: PostHogConfig?,
         lifecycleToken: NetworkLifecycleToken,
-        failed: Boolean = false,
+        incomplete: Boolean = false,
     ) {
         try {
             if (!isLifecycleCurrent(lifecycleToken) || lifecycleToken.instance.isOptOut()) {
                 return
             }
-            captureNetworkEvent(request, response, start, currentTimeMillis(config), lifecycleToken, failed)
+            captureNetworkEvent(request, response, start, currentTimeMillis(config), lifecycleToken, incomplete)
         } catch (e: Throwable) {
             runCatching {
                 if (isLifecycleCurrent(lifecycleToken)) {
@@ -184,7 +193,7 @@ public class PostHogOkHttpInterceptor(
         start: Long,
         end: Long,
         lifecycleToken: NetworkLifecycleToken,
-        failed: Boolean = false,
+        incomplete: Boolean = false,
     ) {
         if (!isLifecycleCurrent(lifecycleToken)) {
             return
@@ -202,7 +211,7 @@ public class PostHogOkHttpInterceptor(
 
         if (response != null) {
             requestMap["responseStatus"] = response.code
-            if (!failed) {
+            if (!incomplete) {
                 transferSizeOf(request, response)?.let {
                     requestMap["transferSize"] = it
                 }
