@@ -57,6 +57,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 private const val PUSH_NOTIFICATION_OPENED_EVENT = "\$push_notification_opened"
 private const val MAX_DEBUG_ERROR_LENGTH = 500
@@ -167,6 +168,10 @@ public class PostHog private constructor(
     // reuseAnonymousId keeps the distinct id the same.
     @Volatile
     private var resetGeneration = 0L
+
+    // Incremented on reset(), optOut(), effective optIn(), close(), and setup() so network timing
+    // records started before an identity or SDK lifecycle change are discarded.
+    private val networkLifecycleGeneration = AtomicLong(0L)
 
     private var replayQueue: PostHogQueueInterface<PostHogEvent>? = null
 
@@ -519,6 +524,7 @@ public class PostHog private constructor(
                 applyBootstrapIfNeeded(config)
 
                 clearWrapperBuilds()
+                networkLifecycleGeneration.incrementAndGet()
                 super.enabled = true
 
                 // Captured before any user callout below (integrations, session hooks), any of
@@ -808,10 +814,13 @@ public class PostHog private constructor(
                     return
                 }
 
+                networkLifecycleGeneration.incrementAndGet()
+
                 // flush pending events before tearing down so queued data isn't lost
                 flush()
 
                 enabled = false
+                networkLifecycleGeneration.incrementAndGet()
 
                 config?.let { config ->
                     projectTokens.remove(config.projectToken)
@@ -2053,12 +2062,14 @@ public class PostHog private constructor(
             }
 
             if (wasOptedOut) {
+                networkLifecycleGeneration.incrementAndGet()
                 // rotate even if the linked flag or remote config then holds replay off, so a later start
                 // doesn't resume the session that was active while opted out
                 if (sessionReplayWanted) {
                     PostHogSessionManager.endSession()
                     PostHogSessionManager.startSession()
                 }
+                networkLifecycleGeneration.incrementAndGet()
                 installIntegrations(resumeSessionReplay = false, startSessionReplay = sessionReplayWanted, surveys = surveys)
                 // the uninstall on optOut dropped the stop hold with the rest of the handler's state; put it
                 // back before the remote config below, or any later automatic start, can restart replay the
@@ -2096,6 +2107,7 @@ public class PostHog private constructor(
             if (!isEnabled()) {
                 return
             }
+            networkLifecycleGeneration.incrementAndGet()
             val wasOptedOut = isOptedOut()
             if (!wasOptedOut) config.notifyIntegrationsChanged()
             synchronized(optOutLock) {
@@ -2106,6 +2118,7 @@ public class PostHog private constructor(
                 optOutLoaded = true
                 exceptionStepsBuffer?.clear()
             }
+            networkLifecycleGeneration.incrementAndGet()
 
             if (!wasOptedOut) {
                 uninstallIntegrations()
@@ -3049,6 +3062,7 @@ public class PostHog private constructor(
             return
         }
 
+        networkLifecycleGeneration.incrementAndGet()
         config.notifyIntegrationsChanged()
         resetGeneration++
         // Capture the logging-out identity before preferences are cleared, so the push token can be
@@ -3112,6 +3126,7 @@ public class PostHog private constructor(
         }
 
         endSession()
+        networkLifecycleGeneration.incrementAndGet()
         startSession()
 
         // See the setup() call site: hydrate opt-out before the manager reads the raw config field.
@@ -3426,6 +3441,8 @@ public class PostHog private constructor(
     // For the network interceptor: hands replay plugin records to the replay handler to send.
     internal fun captureReplayEvents(events: List<RREvent>): Boolean = sessionReplayHandler?.captureReplayEvents(events) == true
 
+    internal fun currentNetworkLifecycleGeneration(): Long = networkLifecycleGeneration.get()
+
     // For the uncaught exception handler, before its flush: the replay's pending batch would
     // otherwise die with the process.
     internal fun sendPendingReplayEventsBeforeCrash() {
@@ -3548,6 +3565,7 @@ public class PostHog private constructor(
     }
 
     public companion object : PostHogInterface {
+        @Volatile
         private var shared: PostHogInterface = PostHog()
         private var defaultSharedInstance = shared
 
@@ -3942,6 +3960,8 @@ public class PostHog private constructor(
         }
 
         internal fun captureReplayEvents(events: List<RREvent>): Boolean = (shared as? PostHog)?.captureReplayEvents(events) == true
+
+        internal fun sharedInstance(): PostHogInterface = shared
 
         override fun startSessionReplay(resumeCurrent: Boolean) {
             shared.startSessionReplay(resumeCurrent)

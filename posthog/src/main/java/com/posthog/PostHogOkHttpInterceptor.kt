@@ -1,7 +1,6 @@
 package com.posthog
 
 import com.posthog.internal.replay.RRPluginEvent
-import com.posthog.internal.replay.capture
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
@@ -46,9 +45,10 @@ public class PostHogOkHttpInterceptor(
         }
 
     override fun intercept(chain: Interceptor.Chain): Response {
+        val lifecycleToken = captureLifecycleToken()
         val request = addPostHogTracingHeaders(chain.request())
 
-        val config = currentPostHog.getConfig<PostHogConfig>()
+        val config = lifecycleToken.config
         if (!shouldRecord(request, config)) {
             return chain.proceed(request)
         }
@@ -58,16 +58,40 @@ public class PostHogOkHttpInterceptor(
             try {
                 chain.proceed(request)
             } catch (e: IOException) {
-                recordNetworkEvent(request, null, start, config)
+                recordNetworkEvent(request, null, start, config, lifecycleToken)
                 throw e
             } catch (e: RuntimeException) {
-                recordNetworkEvent(request, null, start, config)
+                recordNetworkEvent(request, null, start, config, lifecycleToken)
                 throw e
             }
 
-        recordNetworkEvent(request, response, start, config)
+        recordNetworkEvent(request, response, start, config, lifecycleToken)
 
         return response
+    }
+
+    private fun resolvePostHogInstance(): PostHogInterface {
+        val client = currentPostHog
+        return if (client === PostHog) PostHog.sharedInstance() else client
+    }
+
+    private fun captureLifecycleToken(): NetworkLifecycleToken {
+        val instance = resolvePostHogInstance()
+        val generation = (instance as? PostHog)?.currentNetworkLifecycleGeneration()
+        val config = instance.getConfig<PostHogConfig>()
+        return NetworkLifecycleToken(instance, generation, config)
+    }
+
+    private fun isLifecycleCurrent(token: NetworkLifecycleToken): Boolean {
+        val current = resolvePostHogInstance()
+        if (current !== token.instance) {
+            return false
+        }
+        val currentGeneration = (current as? PostHog)?.currentNetworkLifecycleGeneration()
+        if (currentGeneration != token.generation) {
+            return false
+        }
+        return current.getConfig<PostHogConfig>() === token.config
     }
 
     private fun currentTimeMillis(config: PostHogConfig?): Long {
@@ -109,11 +133,17 @@ public class PostHogOkHttpInterceptor(
         response: Response?,
         start: Long,
         config: PostHogConfig?,
+        lifecycleToken: NetworkLifecycleToken,
     ) {
         try {
-            captureNetworkEvent(request, response, start, currentTimeMillis(config))
+            if (!isLifecycleCurrent(lifecycleToken) || lifecycleToken.instance.isOptOut()) {
+                return
+            }
+            captureNetworkEvent(request, response, start, currentTimeMillis(config), lifecycleToken)
         } catch (e: Throwable) {
-            config?.logger?.log("Failed to record a network request: $e")
+            if (isLifecycleCurrent(lifecycleToken)) {
+                config?.logger?.log("Failed to record a network request: $e")
+            }
         }
     }
 
@@ -122,13 +152,19 @@ public class PostHogOkHttpInterceptor(
         response: Response?,
         start: Long,
         end: Long,
+        lifecycleToken: NetworkLifecycleToken,
     ) {
+        if (!isLifecycleCurrent(lifecycleToken)) {
+            return
+        }
         // do not capture network events if locally or remotely disabled, or if session replay is disabled
-        if (!captureNetworkTelemetry || !isNetworkCaptureEnabled || !isSessionReplayActive) {
+        if (!captureNetworkTelemetry || !isNetworkCaptureEnabled || !isSessionReplayActive || lifecycleToken.instance.isOptOut()) {
             return
         }
         val url = request.url.newBuilder().username("").password("").build().toString()
         val method = request.method
+        val eventTimestamp = maxOf(start, end)
+        val duration = eventTimestamp - start
 
         val requestMap = mutableMapOf<String, Any>()
 
@@ -144,7 +180,7 @@ public class PostHogOkHttpInterceptor(
                 "name" to url,
                 "method" to method,
                 "timestamp" to start,
-                "duration" to (end - start),
+                "duration" to duration,
                 "initiatorType" to "fetch",
                 "entryType" to "resource",
             ),
@@ -152,22 +188,32 @@ public class PostHogOkHttpInterceptor(
         val requests = listOf(requestMap)
         val payload = mapOf<String, Any>("requests" to requests)
 
-        val events = listOf(RRPluginEvent("rrweb/network@1", payload, end))
+        val events = listOf(RRPluginEvent("rrweb/network@1", payload, eventTimestamp))
+
+        if (!isLifecycleCurrent(lifecycleToken) || lifecycleToken.instance.isOptOut()) {
+            return
+        }
 
         // Sent with the replay's pending touches, in order, when the client's replay handler takes them.
-        val batched =
-            when (val client = postHog) {
-                // PostHog itself (the companion) is the shared instance, as the default is.
-                null, PostHog -> PostHog.captureReplayEvents(events)
-                is PostHog -> client.captureReplayEvents(events)
-                else -> false
-            }
+        val batched = (lifecycleToken.instance as? PostHog)?.captureReplayEvents(events) == true
         if (!batched) {
-            // its not guaranteed that the posthog instance is set
-            events.capture(postHog)
+            lifecycleToken.instance.capture(
+                PostHogEventName.SNAPSHOT.event,
+                properties =
+                    mapOf(
+                        "\$snapshot_data" to events,
+                        "\$snapshot_source" to "mobile",
+                    ),
+            )
         }
     }
 }
+
+private class NetworkLifecycleToken(
+    val instance: PostHogInterface,
+    val generation: Long?,
+    val config: PostHogConfig?,
+)
 
 private fun isOwnIngestionRequest(
     url: HttpUrl,
