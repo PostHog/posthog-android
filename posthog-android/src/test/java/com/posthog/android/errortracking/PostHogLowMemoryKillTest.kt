@@ -1262,6 +1262,37 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `a scan that outlives uninstall stays cancelled after a reinstall`() {
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+        val oldScanner = HeldExecutorService()
+        val executors = ArrayDeque<java.util.concurrent.ExecutorService>(listOf(oldScanner))
+        val integration =
+            PostHogNativeCrashIntegration(
+                context,
+                config,
+                { executors.removeFirstOrNull() ?: DirectExecutorService() },
+                { wallClockMs },
+                { DirectExecutorService() },
+                { true },
+                { },
+            )
+        installed.add(integration)
+        // the old scan is still queued when uninstall gives up waiting and a reinstall starts a new scan
+        integration.install(postHog)
+        val oldScan = oldScanner.held.toList()
+        integration.uninstall()
+        integration.install(postHog)
+        // a record the new scan has not seen; only the old scan could pick it up
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 400)
+
+        // the old scan resumes, as if its interrupt had been swallowed
+        oldScan.forEach { it.run() }
+
+        verify(postHog, times(1)).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test
     fun `exit record events do not carry the current run's exception steps`() {
         addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
 

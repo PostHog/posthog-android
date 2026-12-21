@@ -93,12 +93,16 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     // Bumped when this instance stops owning the summary, so a write started before that does nothing.
     private val summaryGeneration = java.util.concurrent.atomic.AtomicInteger()
 
-    // Set by uninstall before it interrupts the scanner, and checked with the interrupt flag, which a
-    // blocking preference commit can clear.
+    // One per scanner installation, cancelled by uninstall before it interrupts that scanner. Checked with
+    // the interrupt flag, which a blocking preference commit can clear. Per installation, so a scanner
+    // that outlived uninstall stays cancelled after a reinstall starts a new one.
     @Volatile
-    private var scanCancelled = false
+    private var scanCancellation = AtomicBoolean(false)
 
-    private fun isScanCancelled(): Boolean = scanCancelled || Thread.currentThread().isInterrupted
+    // The token of the installation the scan running on this thread belongs to.
+    private val currentScanCancellation = ThreadLocal<AtomicBoolean>()
+
+    private fun isScanCancelled(): Boolean = currentScanCancellation.get()?.get() == true || Thread.currentThread().isInterrupted
 
     // Only touched on the consent executor's single thread.
     private var lastProcessIdentity: Pair<String, String>? = null
@@ -243,9 +247,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (wasInstalled) {
             // a single-thread executor, so this scan runs after the one already queued
             try {
+                val cancellation = scanCancellation
                 executor?.submit {
                     if (awaitConsentRecorded(optInRecorded)) {
-                        scanSafely(postHog)
+                        scanSafely(postHog, cancellation)
                     }
                 }
             } catch (e: Throwable) {
@@ -257,12 +262,13 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         try {
             // A fresh executor per acquisition, so a scan cancelled by
             // uninstall or a remote disable can be scheduled again later.
-            scanCancelled = false
+            val cancellation = AtomicBoolean(false)
+            scanCancellation = cancellation
             val executor = executorFactory()
             this.executor = executor
             executor.submit {
                 if (awaitConsentRecorded(optInRecorded)) {
-                    scanSafely(postHog)
+                    scanSafely(postHog, cancellation)
                 } else {
                     config.logger.log("Exit record scan skipped until the opt-in is recorded.")
                 }
@@ -294,7 +300,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // Stop the scanner before releasing the process-wide guard, so a new
         // install cannot start a second scanner while this one is still running.
         // Flagged before the interrupt: a preference commit can swallow the interrupt.
-        scanCancelled = true
+        scanCancellation.set(true)
         executor?.shutdownNow()
         try {
             executor?.awaitTermination(1, TimeUnit.SECONDS)
@@ -480,11 +486,19 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun scanSafely(postHog: PostHogInterface) {
+    private fun scanSafely(
+        postHog: PostHogInterface,
+        cancellation: AtomicBoolean,
+    ) {
+        currentScanCancellation.set(cancellation)
         try {
-            scan(postHog)
+            if (!isScanCancelled()) {
+                scan(postHog)
+            }
         } catch (e: Throwable) {
             config.logger.log("Exit record scan failed: $e.")
+        } finally {
+            currentScanCancellation.remove()
         }
     }
 
