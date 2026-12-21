@@ -79,14 +79,6 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     // Identifies this instance as the summary's owner without a static reference to it.
     private val processSummaryOwnerToken = Any()
 
-    // Process-wide: set once a native scan read this process's exit history, so the current pid's
-    // clock offset can be recorded without losing a crashed run's.
-    private var nativeScanCompleted: Boolean
-        get() = Companion.nativeScanCompleted
-        set(value) {
-            Companion.nativeScanCompleted = value
-        }
-
     // Only touched on the consent executor's single thread.
     private var lastProcessIdentity: Pair<String, String>? = null
 
@@ -147,12 +139,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         private val nativeScannerInstalled = AtomicBoolean(false)
         private val lowMemoryScannerInstalled = AtomicBoolean(false)
 
+        // Process-wide: set while an unread native crash recorded with this process's pid exists,
+        // so the crashed run's clock offset stays until a native scan reads it.
         @Volatile
-        private var nativeScanCompleted = false
-
-        internal fun resetNativeScanCompletedForTests() {
-            nativeScanCompleted = false
-        }
+        private var pendingNativeCrashForCurrentPid = false
 
         // Serializes summary writes from every instance, each on its own executor, with the
         // instance that last wrote one, so an old owner never clears a newer owner's summary.
@@ -433,9 +423,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private fun currentClockOffsetMs(): Long = config.dateProvider.currentTimeMillis() - wallClockMs()
 
     private fun recordCurrentClockOffset() {
-        // Until a native scan has run, this pid may still hold the offset of an earlier run that
-        // crashed with the same pid, which that scan needs.
-        if (!nativeScanCompleted) {
+        if (pendingNativeCrashForCurrentPid) {
             return
         }
         try {
@@ -452,8 +440,25 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             scanExitRecords(postHog, NativeCrashClockOffsetStore(context), currentClockOffsetMs)
         } finally {
             // after the scan: a pid reused from a crashed run must not overwrite that run's offset first
+            try {
+                updatePendingNativeCrashForCurrentPid()
+            } catch (e: Throwable) {
+                config.logger.log("Reading the exit history failed: $e.")
+            }
             recordCurrentClockOffset()
         }
+    }
+
+    // Native crash records the native scan has not acknowledged yet, from a run with this pid.
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun updatePendingNativeCrashForCurrentPid() {
+        val activityManager = getActivityManager(context) ?: return
+        val watermark = NativeCrashWatermarkStore(context).get()
+        val pid = Process.myPid()
+        pendingNativeCrashForCurrentPid =
+            activityManager.getHistoricalProcessExitReasons(context.packageName, 0, 0).any {
+                it.reason == ApplicationExitInfo.REASON_CRASH_NATIVE && it.pid == pid && it.timestamp > watermark
+            }
     }
 
     @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.S)
@@ -513,7 +518,6 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     // oldest first, so events arrive in crash order
                     .sortedBy { it.timestamp }
             scanNativeCrashes(postHog, crashes, nativeWatermarkStore, clockOffsets, currentClockOffsetMs)
-            nativeScanCompleted = true
         }
 
         // uninstall interrupts the scanner

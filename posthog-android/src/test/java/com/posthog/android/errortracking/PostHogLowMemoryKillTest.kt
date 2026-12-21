@@ -77,7 +77,6 @@ internal class PostHogLowMemoryKillTest {
     @After
     fun tearDown() {
         uninstallAll()
-        PostHogNativeCrashIntegration.resetNativeScanCompletedForTests()
         PostHogSessionManager.endSession()
     }
 
@@ -580,12 +579,37 @@ internal class PostHogLowMemoryKillTest {
 
     @Test
     fun `a low memory scan keeps a crashed run's clock offset for a later native scan`() {
-        PostHogNativeCrashIntegration.resetNativeScanCompletedForTests()
-        NativeCrashClockOffsetStore(context).record(android.os.Process.myPid(), -50_000)
+        val pid = android.os.Process.myPid()
+        NativeCrashClockOffsetStore(context).record(pid, -50_000)
+        val exitInfo =
+            ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+                .setReason(ApplicationExitInfo.REASON_CRASH_NATIVE)
+                .setTimestamp(400)
+                .setPid(pid)
+                .build()
+        shadowOf(context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).addApplicationExitInfo(exitInfo)
 
         install()
 
-        assertEquals(-50_000, NativeCrashClockOffsetStore(context).offsetFor(android.os.Process.myPid()))
+        assertEquals(-50_000, NativeCrashClockOffsetStore(context).offsetFor(pid))
+    }
+
+    @Test
+    fun `a low memory only client records its clock offset`() {
+        config.dateProvider =
+            object : com.posthog.internal.PostHogDateProvider {
+                override fun currentDate() = java.util.Date(wallClockMs - 30_000)
+
+                override fun addSecondsToCurrentDate(seconds: Int) = java.util.Date(wallClockMs - 30_000 + seconds * 1000L)
+
+                override fun currentTimeMillis() = wallClockMs - 30_000
+
+                override fun nanoTime() = System.nanoTime()
+            }
+
+        install()
+
+        assertEquals(-30_000, NativeCrashClockOffsetStore(context).offsetFor(android.os.Process.myPid()))
     }
 
     @Test
