@@ -1000,6 +1000,18 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `low memory capture ignores autoCapture and a remote config with exceptions off`() {
+        config.errorTrackingConfig.autoCapture = false
+        whenever(config.remoteConfigHolder!!.isAutocaptureExceptionsEnabled()).doReturn(false)
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        val integration = install()
+        integration.onRemoteConfig(true)
+
+        verify(postHog).capture(eq("\$exception"), anyOrNull(), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+    }
+
+    @Test
     fun `remote config enabling native crashes later also scans them`() {
         config.errorTrackingConfig.captureNativeCrashes = true
         val integration = install()
