@@ -572,12 +572,66 @@ internal class PostHogLowMemoryKillTest {
             integration.onChange()
             writerStarted.await()
 
+            val started = System.nanoTime()
             val uninstall = Thread { integration.uninstall() }.apply { start() }
-            // the summary wait is 5 seconds; a blocking lock acquisition would never return
             uninstall.join(9_000)
             assertEquals(false, uninstall.isAlive)
+            // well under the 5 second input dispatch ANR timeout
+            assert(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 2_000)
         } finally {
             releaseWriter.countDown()
+            consentExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `an identity write stalled across uninstall does not overwrite the next owner`() {
+        PostHogSessionManager.startSession()
+        val consentExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val readStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseRead = java.util.concurrent.CountDownLatch(1)
+        var stall = false
+        val stallingPostHog =
+            mock<PostHogInterface> {
+                on { distinctId() } doAnswer {
+                    if (stall) {
+                        readStarted.countDown()
+                        releaseRead.await()
+                    }
+                    "old-user"
+                }
+            }
+        val written = java.util.Collections.synchronizedList(mutableListOf<ByteArray>())
+        try {
+            val old =
+                PostHogNativeCrashIntegration(context, config, {
+                    DirectExecutorService()
+                }, { wallClockMs }, { consentExecutor }, { true }, { written.add(it) })
+            installed.add(old)
+            old.install(stallingPostHog)
+            consentExecutor.submit {}.get()
+
+            stall = true
+            PostHogSessionManager.endSession()
+            PostHogSessionManager.startSession()
+            old.onChange()
+            readStarted.await()
+            old.uninstall()
+
+            // a replacement client takes over and writes its own summary
+            val replacement = install()
+            replacement.onChange()
+            val replacementSummary = summaries.last()
+
+            stall = false
+            releaseRead.countDown()
+            consentExecutor.submit {}.get()
+
+            // the stalled write gave up: its only output stays the first install's summary
+            assertEquals(1, written.count { it.isNotEmpty() })
+            assertEquals(true, replacementSummary.isNotEmpty())
+        } finally {
+            releaseRead.countDown()
             consentExecutor.shutdownNow()
         }
     }

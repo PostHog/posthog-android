@@ -86,6 +86,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     @Volatile
     private var summaryOwnershipAbandoned = false
 
+    // Bumped when this instance stops owning the summary, so a write started before that does nothing.
+    private val summaryGeneration = java.util.concurrent.atomic.AtomicInteger()
+
     // Only touched on the consent executor's single thread.
     private var lastProcessIdentity: Pair<String, String>? = null
 
@@ -161,6 +164,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         private const val MAX_TOMBSTONE_BYTES = 16 * 1024 * 1024
 
         private const val CONSENT_WRITE_TIMEOUT_SECONDS = 5L
+        private const val SUMMARY_CLEAR_TIMEOUT_MS = 500L
 
         private const val LOW_MEMORY_EXCEPTION_TYPE = "OutOfMemory"
         private const val LOW_MEMORY_EXCEPTION_VALUE = "The app was likely terminated by the system for exceeding its memory limit"
@@ -290,8 +294,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (ownedLowMemory) {
             ownsLowMemoryScanner = false
             stopMemoryPressureMonitor()
-            // Finished before the guard is released, so another owner's first write lands after the
-            // clear, and the host app can take the summary back once uninstall returns.
+            // Writes queued or running before this point must not publish an identity after it.
+            summaryGeneration.incrementAndGet()
+            // Waited for briefly before the guard is released, so another owner's first write lands after
+            // the clear, and the host app can take the summary back once uninstall returns.
             awaitSummaryWrite(recordProcessStateSummary())
             lowMemoryScannerInstalled.set(false)
         }
@@ -334,7 +340,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private fun awaitSummaryWrite(write: Future<*>?) {
         val completed =
             try {
-                write?.get(CONSENT_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                // short: uninstall can run on the main thread
+                write?.get(SUMMARY_CLEAR_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 true
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
@@ -842,6 +849,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
         val postHog = postHog ?: return null
         return try {
+            val generation = summaryGeneration.get()
             // off the caller thread: setProcessStateSummary is a Binder IPC
             consentExecutor.value.submit {
                 try {
@@ -856,7 +864,11 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     }
                     processSummaryLock.withLock {
                         try {
-                            writeProcessSummaryLocked(enabled, sessionId, distinctId)
+                            // an identity write from before uninstall stopped owning the summary is stale
+                            val stale = enabled && generation != summaryGeneration.get()
+                            if (!stale) {
+                                writeProcessSummaryLocked(enabled && isProcessSummaryEnabled(), sessionId, distinctId)
+                            }
                         } finally {
                             releaseAbandonedSummaryOwnership()
                         }
