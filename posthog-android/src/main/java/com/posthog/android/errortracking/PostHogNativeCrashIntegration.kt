@@ -576,6 +576,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         clockOffsets: NativeCrashClockOffsetStore,
         currentClockOffsetMs: Long,
     ) {
+        // Read before the watermarks: a reason acquired after this point gets its own queued scan,
+        // which reads the watermark the previous owner left.
+        val scanNative = ownsNativeScanner
+        val scanLowMemory = ownsLowMemoryScanner
         val activityManager = getActivityManager(context) ?: return
         val nativeWatermarkStore = NativeCrashWatermarkStore(context)
         val lowMemoryWatermarkStore = NativeCrashWatermarkStore(context, NativeCrashWatermarkStore.LOW_MEMORY_KILL_KEY)
@@ -591,7 +595,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // Opt-out history for low memory kills only starts with this SDK version, and earlier versions
         // pruned intervals below the native watermark, so records from before the first scan are skipped.
         val lowMemoryWatermark =
-            if (ownsLowMemoryScanner && isLowMemoryKillCaptureEnabled()) {
+            if (scanLowMemory && isLowMemoryKillCaptureEnabled()) {
                 // Starts at the newest retained low memory record, not the wall clock: a clock that is ahead
                 // now and corrected later would otherwise hide every later kill. With none retained it starts
                 // at 0, since nothing older exists to skip.
@@ -607,7 +611,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // A never-initialized low memory watermark is left out: its first scan skips everything older.
         optOutIntervalStore.prune(minOf(nativeWatermark, lowMemoryWatermark ?: nativeWatermark))
 
-        if (ownsNativeScanner && isNativeCrashCaptureEnabled()) {
+        if (scanNative && ownsNativeScanner && isNativeCrashCaptureEnabled()) {
             val crashes =
                 exitInfos
                     .filter { it.reason == ApplicationExitInfo.REASON_CRASH_NATIVE && it.timestamp > nativeWatermark }
@@ -621,7 +625,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             return
         }
 
-        if (ownsLowMemoryScanner && isLowMemoryKillCaptureEnabled()) {
+        if (scanLowMemory && ownsLowMemoryScanner && isLowMemoryKillCaptureEnabled()) {
             val kills =
                 exitInfos
                     .filter { it.reason == ApplicationExitInfo.REASON_LOW_MEMORY && it.timestamp > (lowMemoryWatermark ?: Long.MAX_VALUE) }

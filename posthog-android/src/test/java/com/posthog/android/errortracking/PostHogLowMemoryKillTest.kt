@@ -27,6 +27,7 @@ import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
+import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import org.robolectric.Shadows.shadowOf
@@ -790,6 +791,34 @@ internal class PostHogLowMemoryKillTest {
             summaryExecutor.shutdownNow()
             config.optOut = false
         }
+    }
+
+    @Test
+    fun `a reason acquired during a running scan is not scanned with that scan's watermarks`() {
+        config.errorTrackingConfig.captureNativeCrashes = true
+        addNativeCrash(timestamp = 400)
+        val scanner = HeldExecutorService()
+        var flipDuringScan = false
+        lateinit var integration: PostHogNativeCrashIntegration
+        integration =
+            PostHogNativeCrashIntegration(context, config, { scanner }, { wallClockMs }, { DirectExecutorService() }, {
+                if (flipDuringScan) {
+                    flipDuringScan = false
+                    // after this scan read the native watermark, another owner reports the crash and
+                    // remote config hands native capture to this client
+                    NativeCrashWatermarkStore(context).advance(400)
+                    whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+                    integration.onRemoteConfig(true)
+                }
+                true
+            }, { })
+        installed.add(integration)
+        integration.install(postHog)
+
+        flipDuringScan = true
+        scanner.runHeld()
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
     }
 
     @Test
