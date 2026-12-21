@@ -504,7 +504,12 @@ internal class PostHogCaptureAiTest {
         }
     }
 
-    private fun learnedCap(): Any? = (config.cachePreferences!!.getValue(AI_EVENT_CAP) as? String)?.removePrefix("$PROJECT_TOKEN:")?.toInt()
+    private fun learnedCap(): Any? =
+        (config.cachePreferences!!.getValue(AI_EVENT_CAP) as? Collection<*>)
+            ?.filterIsInstance<String>()
+            ?.firstOrNull { it.startsWith("$PROJECT_TOKEN:") }
+            ?.removePrefix("$PROJECT_TOKEN:")
+            ?.toInt()
 
     private fun aiHttp(vararg responses: MockResponse): MockWebServer =
         httpServers.mockHttp(total = 0).also { server -> responses.forEach { server.enqueue(it) } }

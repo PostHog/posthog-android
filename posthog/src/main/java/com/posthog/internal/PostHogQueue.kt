@@ -486,19 +486,22 @@ public class PostHogQueue<Record>(
             config.logger.log("Dropping ${spec.describe(record)}: it is over the size limit.")
             return null
         }
-        if (fitted === record) return record
-        return fitted.takeIf { rewriteFile(file, it) }
+        if (fitted !== record) {
+            // On a failed rewrite the file keeps the original, which the next read fits again.
+            rewriteFile(file, fitted)
+        }
+        return fitted
     }
 
     /**
      * Replaces [file] with [record], through a temporary file so a crash keeps the old one, and keeps
-     * its modified time so the queue order holds. Deletes [file] and returns false when that fails.
+     * its modified time so the queue order holds. Returns false, leaving [file] as it was, when that fails.
      */
     private fun rewriteFile(
         file: File,
         record: Record,
     ): Boolean {
-        val temp = File(file.parentFile, "${file.name}.tmp")
+        val temp = File(file.parentFile, "${file.name}$REWRITE_SUFFIX")
         try {
             val modified = file.lastModified()
             val os = config.encryption?.encrypt(temp.outputStream()) ?: temp.outputStream()
@@ -517,13 +520,14 @@ public class PostHogQueue<Record>(
         } catch (e: Throwable) {
             config.logger.log("${spec.describe(record)}: ${file.name} failed to be rewritten: $e.")
             temp.deleteSafely(config)
-            removeFromDeque(listOf(file))
-            file.deleteSafely(config)
             return false
         }
     }
 
-    /** [entry] without the content that made it too large, written over its file, or null when it has none. */
+    /**
+     * [entry] without the content that made it too large, written over its file, or null when it has
+     * none or can't be stored, so the refusal stands.
+     */
     private fun stripContentForResend(entry: Pair<File, Record>): Pair<File, Record>? {
         val stripped = spec.stripContent?.invoke(entry.second) ?: return null
         if (!rewriteFile(entry.first, stripped)) return null
@@ -786,7 +790,10 @@ public class PostHogQueue<Record>(
             return emptyList()
         }
 
-        val files = (dir.listFiles() ?: emptyArray()).toMutableList()
+        val listed = dir.listFiles() ?: emptyArray()
+        // A rewrite cut off by a crash leaves its temporary file next to the intact original.
+        listed.filter { it.name.endsWith(REWRITE_SUFFIX) }.forEach { it.deleteSafely(config) }
+        val files = listed.filterNot { it.name.endsWith(REWRITE_SUFFIX) }.toMutableList()
         if (files.isEmpty()) {
             return emptyList()
         }
@@ -882,6 +889,8 @@ public class PostHogQueue<Record>(
         @PostHogVisibleForTesting
         get() = synchronized(pendingLock) { pendingTasks }
 }
+
+private const val REWRITE_SUFFIX = ".tmp"
 
 private class SendOutcome<Record>(
     val retried: Boolean,

@@ -52,8 +52,9 @@ internal class PostHogQueueByteLimitsTest {
         maxQueueSize: Int = 1000,
         sizeLimit: Long? = null,
         failSends: Boolean = false,
+        prefix: String = tmpDir.newFolder().absolutePath,
     ): PostHogQueue<String> {
-        storagePrefix = tmpDir.newFolder().absolutePath
+        storagePrefix = prefix
         config =
             PostHogConfig(PROJECT_TOKEN).apply {
                 logger = this@PostHogQueueByteLimitsTest.logger
@@ -274,5 +275,26 @@ internal class PostHogQueueByteLimitsTest {
         assertEquals(listOf(40L, 60L), sut.dequeList.map { it.length() })
         assertEquals(100L, sut.queuedBytesForTesting)
         assertTrue(sut.dequeList.none { it.name.endsWith(".tmp") })
+    }
+
+    @Test
+    fun `a rewrite cut off by a crash is ignored on reload and the original is kept`() {
+        val first = queue(maxQueueSize = 1)
+        connected = false
+        first.add(record("a", 40))
+        executor.awaitExecution()
+        val original = first.dequeList.single()
+        File(original.parentFile, "${original.name}.tmp").apply {
+            writeText("partial")
+            setLastModified(original.lastModified() + 1000)
+        }
+
+        val reloaded = queue(maxQueueSize = 1, prefix = storagePrefix)
+        connected = true
+        reloaded.flush()
+        executor.awaitExecution()
+
+        assertEquals(listOf(listOf("a")), sent)
+        assertTrue(original.parentFile.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
     }
 }

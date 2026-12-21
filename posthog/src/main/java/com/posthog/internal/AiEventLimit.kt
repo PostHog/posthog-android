@@ -41,18 +41,34 @@ internal fun parseAiMaxEventBytes(value: Any?): Long? {
  * [PostHogConfig.captureAiMaxEventBytes] when that is set.
  */
 internal class AiEventLimit(private val config: PostHogConfig) {
-    // The preferences store is not scoped to a project and can be shared, so the stored value names its token.
+    // The preferences store is not scoped to a project and can be shared, so it keeps one "token:cap" entry per token.
     private val tokenPrefix = "${config.projectToken}:"
 
-    // Read on first use rather than at setup: setup runs on the main thread, and the store can be unreadable then.
-    private val storedCap: Long? by lazy {
-        try {
-            val stored = config.cachePreferences?.getValue(AI_EVENT_CAP) as? String
-            parseAiMaxEventBytes(stored?.takeIf { it.startsWith(tokenPrefix) }?.removePrefix(tokenPrefix))
-        } catch (e: Throwable) {
-            null
+    @Volatile
+    private var storedCapRead = false
+
+    @Volatile
+    private var storedCapValue: Long? = null
+
+    // Read on first use rather than at setup: setup runs on the main thread. Until the store is available,
+    // such as before a device is unlocked, it is read again on each use.
+    private val storedCap: Long?
+        get() {
+            if (storedCapRead) return storedCapValue
+            val preferences = config.cachePreferences ?: return null
+            if (!preferences.isAvailable()) return null
+            storedCapValue =
+                try {
+                    parseAiMaxEventBytes(storedEntries(preferences).firstOrNull { it.startsWith(tokenPrefix) }?.removePrefix(tokenPrefix))
+                } catch (e: Throwable) {
+                    null
+                }
+            storedCapRead = true
+            return storedCapValue
         }
-    }
+
+    private fun storedEntries(preferences: PostHogPreferences): List<String> =
+        (preferences.getValue(AI_EVENT_CAP) as? Collection<*>)?.filterIsInstance<String>() ?: emptyList()
 
     @Volatile
     private var observedCap: Long? = null
@@ -86,7 +102,10 @@ internal class AiEventLimit(private val config: PostHogConfig) {
         observedCap = cap
         if (previous != cap) {
             try {
-                config.cachePreferences?.setValue(AI_EVENT_CAP, "$tokenPrefix$cap")
+                config.cachePreferences?.let { preferences ->
+                    val others = storedEntries(preferences).filterNot { it.startsWith(tokenPrefix) }
+                    preferences.setValue(AI_EVENT_CAP, (others + "$tokenPrefix$cap").toSet())
+                }
             } catch (e: Throwable) {
                 config.logger.log("Failed to keep the AI event cap: $e.")
             }
