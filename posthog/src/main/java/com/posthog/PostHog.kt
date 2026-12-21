@@ -2386,6 +2386,8 @@ public class PostHog private constructor(
                 }
             }
             this.distinctId = distinctId
+            // again now the new distinct id is stored: the call above ran before it was
+            config.notifyIntegrationsChanged()
 
             // Automatically set person properties for feature flags during identify() call
             setPersonPropertiesForFlagsIfNeeded(userProperties, userPropertiesSetOnce)
@@ -2406,6 +2408,7 @@ public class PostHog private constructor(
             // anonymous id to merge, so no $identify (matches posthog-js).
             // isIdentified was already set above under identifiedLock.
             this.distinctId = distinctId
+            config.notifyIntegrationsChanged()
 
             setPersonPropertiesForFlagsIfNeeded(userProperties, userPropertiesSetOnce)
 
@@ -3113,6 +3116,8 @@ public class PostHog private constructor(
 
         endSession()
         startSession()
+        // again now the new anonymous id and session exist: the call above ran before them
+        config.notifyIntegrationsChanged()
 
         // See the setup() call site: hydrate opt-out before the manager reads the raw config field.
         isOptedOut()

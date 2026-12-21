@@ -58,6 +58,18 @@ internal class PostHogIntegrationChangeTest {
     }
 
     @Test
+    fun `integrations see the new identity once identify and reset notify them`() {
+        val seen = mutableListOf<String>()
+        changeCallback = { seen.add(client.distinctId()) }
+
+        client.identify("user")
+        assertEquals("user", seen.last())
+
+        client.reset()
+        assertTrue(seen.last() != "user")
+    }
+
+    @Test
     fun `repeated opt out does not notify without a consent change`() {
         client.optOut()
         val before = changes
