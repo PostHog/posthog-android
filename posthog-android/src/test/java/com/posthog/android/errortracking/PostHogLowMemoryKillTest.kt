@@ -146,7 +146,7 @@ internal class PostHogLowMemoryKillTest {
         val exception = (captured["\$exception_list"] as List<Map<String, Any>>).single()
         assertEquals("OutOfMemory", exception["type"])
         assertEquals(
-            mapOf("type" to "memory_exception", "handled" to false, "synthetic" to false, "exception_id" to 0),
+            mapOf("type" to "memory_exception", "handled" to false, "synthetic" to true, "exception_id" to 0),
             exception["mechanism"],
         )
         assertEquals(300, lowMemoryWatermark())

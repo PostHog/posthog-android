@@ -638,7 +638,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     mapOf(
                         "type" to "memory_exception",
                         "handled" to false,
-                        "synthetic" to false,
+                        // the SDK builds this exception from an exit record; there is no exception object or stack
+                        "synthetic" to true,
                         "exception_id" to 0,
                     ),
             )
