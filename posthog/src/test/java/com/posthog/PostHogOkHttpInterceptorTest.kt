@@ -2130,6 +2130,21 @@ internal class PostHogOkHttpInterceptorTest {
         }
 
     @Test
+    fun `calling optIn while already opted in preserves a pending response record`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("kept"))
+
+            r.withClient { client ->
+                client.newCall(r.get("/redundant-opt-in")).execute().use { response ->
+                    r.postHog.optIn()
+                    assertEquals("kept", response.body?.string())
+                }
+            }
+
+            assertEquals(r.server.url("/redundant-opt-in").toString(), r.items().single()["name"])
+        }
+
+    @Test
     fun `consuming an old response body after close and setup on default singleton does not leak to new project`() {
         withServer { server ->
             server.enqueue(MockResponse().setBody("from-a"))
