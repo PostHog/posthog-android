@@ -178,6 +178,40 @@ internal class PostHogNetworkTimingResponseBodyTest {
     }
 
     @Test
+    fun `closing after reading still invokes delegate close override and closes wrapper buffer`() {
+        val events = mutableListOf<Boolean>()
+        var delegateClosed = 0
+        val delegate =
+            object : ResponseBody() {
+                private val inner = Buffer().writeUtf8("hello world")
+
+                override fun contentType(): MediaType? = null
+
+                override fun contentLength(): Long = 11L
+
+                override fun source(): BufferedSource = inner
+
+                override fun close() {
+                    delegateClosed++
+                    super.close()
+                }
+            }
+        val wrapped = PostHogNetworkTimingResponseBody(delegate) { events.add(it) }
+
+        val partial = Buffer()
+        assertEquals(5L, wrapped.source().read(partial, 5L))
+        assertEquals("hello", partial.readUtf8())
+
+        wrapped.close()
+
+        assertEquals(1, delegateClosed)
+        assertEquals(listOf(false), events)
+        assertFailsWith<IllegalStateException> {
+            wrapped.source().read(Buffer(), 1L)
+        }
+    }
+
+    @Test
     fun `an IOException in read triggers failure callback once and rethrows the same object`() {
         val failure = IOException("connection reset")
         val events = mutableListOf<Boolean>()

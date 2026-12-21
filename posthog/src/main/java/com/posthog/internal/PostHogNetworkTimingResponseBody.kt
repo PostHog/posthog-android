@@ -64,11 +64,13 @@ internal class PostHogNetworkTimingResponseBody(
         try {
             if (sourceLazy.isInitialized()) {
                 super.close()
-            } else {
-                delegate.close()
             }
         } finally {
-            finish(failed = false)
+            try {
+                delegate.close()
+            } finally {
+                finish(failed = false)
+            }
         }
     }
 
