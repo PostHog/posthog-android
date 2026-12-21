@@ -71,7 +71,7 @@ internal class PostHogIntegrationChangeTest {
 
     @Test
     fun `session changes still notify the first client after a second client is set up`() {
-        var secondChanges = 0
+        val secondChanges = java.util.concurrent.atomic.AtomicInteger()
 
         @Suppress("DEPRECATION")
         val second =
@@ -83,7 +83,7 @@ internal class PostHogIntegrationChangeTest {
                     addIntegration(
                         object : PostHogIntegration {
                             override fun onChange() {
-                                secondChanges++
+                                secondChanges.incrementAndGet()
                             }
                         },
                     )
@@ -91,14 +91,14 @@ internal class PostHogIntegrationChangeTest {
             )
         try {
             val before = changes
-            val secondBefore = secondChanges
+            val secondBefore = secondChanges.get()
 
             // a rotation through the session manager, not through either client
             com.posthog.internal.PostHogSessionManager.endSession()
             com.posthog.internal.PostHogSessionManager.startSession()
 
             assertTrue(changes > before)
-            assertTrue(secondChanges > secondBefore)
+            assertTrue(secondChanges.get() > secondBefore)
         } finally {
             second.close()
         }
