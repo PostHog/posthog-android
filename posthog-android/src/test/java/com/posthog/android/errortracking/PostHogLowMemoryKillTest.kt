@@ -925,6 +925,58 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `a failed identity save clears the previous session's summary`() {
+        PostHogSessionManager.startSession()
+        val failNextCommit = java.util.concurrent.atomic.AtomicBoolean(false)
+        val failingContext =
+            object : android.content.ContextWrapper(context) {
+                override fun getApplicationContext(): Context = this
+
+                override fun getSharedPreferences(
+                    name: String?,
+                    mode: Int,
+                ): android.content.SharedPreferences {
+                    val real = super.getSharedPreferences(name, mode)
+                    if (name != "posthog-exit-identity") return real
+                    return object : android.content.SharedPreferences by real {
+                        override fun edit(): android.content.SharedPreferences.Editor {
+                            val editor = real.edit()
+                            return object : android.content.SharedPreferences.Editor by editor {
+                                override fun putString(
+                                    key: String?,
+                                    value: String?,
+                                ): android.content.SharedPreferences.Editor = apply { editor.putString(key, value) }
+
+                                override fun commit(): Boolean = if (failNextCommit.getAndSet(false)) false else editor.commit()
+                            }
+                        }
+                    }
+                }
+            }
+        val integration =
+            PostHogNativeCrashIntegration(
+                failingContext,
+                config,
+                { DirectExecutorService() },
+                { wallClockMs },
+                { DirectExecutorService() },
+                { true },
+                { summaries.add(it) },
+            )
+        installed.add(integration)
+        integration.install(postHog)
+        assertEquals(true, summaries.last().isNotEmpty())
+
+        // a reset starts session B, and saving B's identity fails
+        failNextCommit.set(true)
+        PostHogSessionManager.endSession()
+        PostHogSessionManager.startSession()
+        integration.onChange()
+
+        assertEquals(0, summaries.last().size)
+    }
+
+    @Test
     fun `exit record events do not carry the current run's exception steps`() {
         addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
 

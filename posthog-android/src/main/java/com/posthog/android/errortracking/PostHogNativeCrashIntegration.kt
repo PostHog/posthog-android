@@ -966,7 +966,17 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             processStateSummaryWriter(ByteArray(0))
         } else {
             // the mapping first, so a summary on record always resolves
-            sessionIdentityStore.record(identity.first, identity.second)
+            try {
+                sessionIdentityStore.record(identity.first, identity.second)
+            } catch (e: Throwable) {
+                // The previous summary names another session and user, which would claim this run's exit.
+                if (processSummaryOwner === processSummaryOwnerToken) {
+                    processStateSummaryWriter(ByteArray(0))
+                    processSummaryOwner = null
+                }
+                lastProcessIdentity = null
+                throw e
+            }
             // the commit above can block past an uninstall that has since let the host take the summary back
             if (isStale()) {
                 return
