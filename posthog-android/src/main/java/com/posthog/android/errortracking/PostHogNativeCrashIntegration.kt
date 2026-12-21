@@ -980,7 +980,12 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
         if (identity == null) {
             // an empty summary, so an exit now is not attributed to the previous session
-            processStateSummaryWriter(ByteArray(0))
+            try {
+                processStateSummaryWriter(ByteArray(0))
+            } catch (e: Throwable) {
+                abandonPublishedIdentity(isStale)
+                throw e
+            }
         } else {
             try {
                 // the mapping first, so a summary on record always resolves

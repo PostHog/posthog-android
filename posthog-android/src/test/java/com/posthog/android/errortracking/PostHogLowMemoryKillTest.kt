@@ -1087,6 +1087,30 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `a failed summary clear leaves the ended session resolving to no user`() {
+        PostHogSessionManager.startSession()
+        val sessionA = PostHogSessionManager.peekSessionId().toString()
+        val integration =
+            PostHogNativeCrashIntegration(
+                context,
+                config,
+                { DirectExecutorService() },
+                { wallClockMs },
+                { DirectExecutorService() },
+                { true },
+                { summary -> if (summary.isEmpty()) throw IllegalStateException("throttled") },
+            )
+        installed.add(integration)
+        integration.install(postHog)
+        assertEquals("current-user", SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(sessionA))
+
+        PostHogSessionManager.endSession()
+        integration.onChange()
+
+        assertNull(SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(sessionA))
+    }
+
+    @Test
     fun `exit record events do not carry the current run's exception steps`() {
         addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
 
