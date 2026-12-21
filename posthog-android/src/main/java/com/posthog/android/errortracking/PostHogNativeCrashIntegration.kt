@@ -831,6 +831,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         val distinctId = sessionId?.let { sessionIdentityStore.distinctIdFor(it) }
         val isLowMemoryKill = exitInfo.reason == ApplicationExitInfo.REASON_LOW_MEMORY
         val memory = if (isLowMemoryKill && distinctId != null) sessionIdentityStore.memoryFor(sessionId) else null
+        val timestamp = Date(exitInfo.timestamp + (clockOffsets.offsetFor(exitInfo.pid) ?: currentClockOffsetMs))
         // After every lookup that can block, before anything is captured or acknowledged: uninstall or the
         // kill switch may have landed meanwhile.
         if (Thread.currentThread().isInterrupted || !stillEnabled()) {
@@ -855,7 +856,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             PostHogEventName.EXCEPTION.event,
             distinctId = distinctId,
             properties = properties,
-            timestamp = Date(exitInfo.timestamp + (clockOffsets.offsetFor(exitInfo.pid) ?: currentClockOffsetMs)),
+            timestamp = timestamp,
         )
         return true
     }
