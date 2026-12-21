@@ -1,5 +1,6 @@
 package com.posthog.errortracking
 
+import com.posthog.PostHog
 import com.posthog.PostHogConfig
 import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
@@ -121,6 +122,8 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
                 }
 
                 override fun flush() {
+                    // Replay records still waiting in a batch, so the flush and the next launch see them.
+                    (postHog as? PostHog)?.sendPendingReplayEventsBeforeCrash()
                     postHog.flush()
                 }
             },
@@ -174,6 +177,9 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
             installHandler()
         }
     }
+
+    // Whether an uncaught exception reaching this handler is captured, with the replay's pending batch.
+    internal fun capturesUncaughtExceptions(): Boolean = captureEnabled && captureTarget != null
 
     private fun canCapture(): Boolean = enabledGate()
 
@@ -261,6 +267,9 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
         thread: Thread,
         throwable: Throwable,
     ) {
+        // Read before capturing: a close() during the flush unlinks us and clears the delegate, and
+        // the crash must still reach the handler that ends the process.
+        val previousHandler = defaultExceptionHandler
         if (captureEnabled) {
             captureTarget?.let { target ->
                 // Telemetry must never replace the application's own crash handling: if capture or
@@ -279,7 +288,6 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
         }
 
         // Always delegate: we may still be mid-chain even while dormant.
-        val previousHandler = defaultExceptionHandler
         if (previousHandler != null) {
             previousHandler.uncaughtException(thread, throwable)
         } else if (!isThreadDeath(throwable)) {

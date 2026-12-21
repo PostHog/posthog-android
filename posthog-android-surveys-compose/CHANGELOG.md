@@ -1,5 +1,17 @@
 # posthog-android-surveys-compose
 
+## 1.2.2
+
+### Patch Changes
+
+- b92367d: Show a survey's open choice label as written, so existing open choices lose the colon that was always added ("Other:" now shows as "Other"); to keep it, add the colon to the choice text.
+
+## 1.2.1
+
+### Patch Changes
+
+- e43eb5a: testing release
+
 ## 1.2.0
 
 ### Minor Changes

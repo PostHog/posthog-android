@@ -1,5 +1,84 @@
 ## Next
 
+## 4.4.0
+
+### Minor Changes
+
+- 7610f47: Add `PostHog.captureAppFunction`, an extension on `PostHogInterface`, to capture `$app_action_invoked` when an agent or another app calls your Android App Functions.
+
+## 4.3.13
+
+### Patch Changes
+
+- 43c7712: Fix session replay recording nothing on Compose UI 1.13 when `maskAllImages` is on
+
+## 4.3.12
+
+### Patch Changes
+
+- 48973ba: `getAllFeatureFlags()` now returns the flags cached from the previous session before the first flag load, and events and logs captured once that cache has loaded carry them. It returns `null` instead of an empty list when no flags are cached, and a session replay linked flag is now checked against the cached flags until the first flag load, so replay can start before it.
+
+## 4.3.11
+
+### Patch Changes
+
+- 510c518: Drop a `/flags` response that was still in flight when `reset()` ran, so the new identity is no longer served or persisted the previous identity's flags. A reload queued before `reset()` is also skipped.
+
+## 4.3.10
+
+### Patch Changes
+
+- b6763d6: Fix an ANR on Android where `setup()` waited on the main thread while registering for network changes
+
+## 4.3.9
+
+### Patch Changes
+
+- e43eb5a: testing release
+
+## 4.3.8
+
+### Patch Changes
+
+- df398aa: Fix slow `setup()` and ANRs on Android when many feature flag payloads are cached, unless setup reads a flag for session replay (a linked flag or v2 trigger groups) or a cached survey
+
+## 4.3.7
+
+### Patch Changes
+
+- e5fa4de: Fix ANRs on Android 13+ where reading network time blocked the main thread during `setup()` and touch handling
+- e5fa4de: Fix an ANR in session replay where the first draw initialized Jetpack Compose classes on the main thread
+
+## 4.3.6
+
+### Patch Changes
+
+- c04a13f: Session replay keeps password fields masked when `maskAllTextInputs` is off, including number password fields (`numberPassword`, typical for PINs) and password fields that also carry flags such as `textNoSuggestions`. The check now reads the input class and variation from `inputType` instead of comparing `inputType - 1` against the password variations, which only matched text passwords without flags.
+
+## 4.3.5
+
+### Patch Changes
+
+- 886f04d: Survey targeting checks and session replay flags no longer send `$feature_flag_called`. A survey's linked, targeting and internal targeting flags are read silently for every key, not only keys starting with `survey-targeting-`. The session replay linked flag and the flags used by v2 trigger groups are still evaluated, but the SDK no longer reports them, so they no longer count as an exposure to an experiment. For v2 trigger group flags this reverses the reporting added in posthog 7.4.0 and posthog-android 4.3.0. Reading a flag from your own code still sends the event once per flag value.
+
+## 4.3.4
+
+### Patch Changes
+
+- d197471: With `sessionReplay` enabled, session replay now sends the touches still waiting in a batch when the app crashes, even without exception autocapture, and when the system reports critical memory pressure (Android 13 and lower), so the replay leading up to a crash or a low-memory kill isn't lost.
+
+## 4.3.3
+
+### Patch Changes
+
+- e1115b7: Session replay now caps each `/s/` request at about 0.9 MB of uncompressed snapshots, as posthog-js does, so a request of large screenshots isn't rejected for being too big. Snapshots past the cap go in the next request, and a snapshot larger than the cap on its own is still sent alone. The queue also flushes as soon as that many bytes are waiting, before `flushAt` snapshots are queued.
+
+## 4.3.2
+
+### Patch Changes
+
+- 4c0f09a: Session replay sends console logs and network requests right away again, together with any touches still waiting to be sent, instead of holding them for up to 2 seconds. Only touches are batched. When the app crashes with an uncaught exception, the touches still waiting are sent to the replay queue before the crash is flushed, waiting at most 300 ms. Native crashes, ANRs and the process being killed still lose them.
+
 ## 4.3.1
 
 ### Patch Changes

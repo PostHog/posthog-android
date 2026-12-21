@@ -73,6 +73,7 @@ internal class PostHogReplayQueueTest {
         session: String,
         distinctId: String = "user",
         marker: String = session,
+        padding: Int = 0,
     ): PostHogEvent =
         PostHogEvent(
             "\$snapshot",
@@ -81,9 +82,14 @@ internal class PostHogReplayQueueTest {
                 "\$session_id" to session,
                 "distinct_id" to distinctId,
                 "\$snapshot_source" to "mobile",
-                "\$snapshot_data" to listOf(mapOf("marker" to marker)),
+                "\$snapshot_data" to listOf(mapOf("marker" to marker, "padding" to "x".repeat(padding))),
             ),
         )
+
+    private fun markers(batches: List<List<PostHogEvent>>): List<List<Any?>> =
+        batches.map { batch ->
+            batch.map { ((it.properties!!["\$snapshot_data"] as List<*>).single() as Map<*, *>)["marker"] }
+        }
 
     private fun requests(
         http: MockWebServer,
@@ -140,12 +146,36 @@ internal class PostHogReplayQueueTest {
 
         val batches = requests(http)
         assertEquals(listOf(2, 2, 1), batches.map { it.size })
-        assertEquals(
-            listOf("0", "1", "2", "3", "4"),
-            batches.flatten().map {
-                ((it.properties!!["\$snapshot_data"] as List<*>).single() as Map<*, *>)["marker"]
-            },
-        )
+        assertEquals(listOf("0", "1", "2", "3", "4"), markers(batches).flatten())
+    }
+
+    @Test
+    fun `snapshots split into requests at the byte cap without crossing session boundaries`() {
+        val http = httpServers.mockHttp(total = 3)
+        val sut = queue(http)
+        // About 300 KB each: the first three fit under the cap, and that window still splits by session.
+        listOf("first", "first", "second", "second").forEachIndexed { index, session ->
+            sut.add(snapshot(session, marker = "$index", padding = 300_000))
+        }
+        sut.flush()
+        awaitQueue()
+
+        assertEquals(listOf(listOf("0", "1"), listOf("2"), listOf("3")), markers(requests(http)))
+        assertEquals(0, sut.size)
+    }
+
+    @Test
+    fun `a snapshot over the byte cap is still sent alone`() {
+        val http = httpServers.mockHttp(total = 3)
+        val sut = queue(http)
+        sut.add(snapshot("session", marker = "before"))
+        sut.add(snapshot("session", marker = "oversized", padding = SNAPSHOT_MAX_BATCH_BYTES.toInt() + 1))
+        sut.add(snapshot("session", marker = "after"))
+        sut.flush()
+        awaitQueue()
+
+        assertEquals(listOf(listOf("before"), listOf("oversized"), listOf("after")), markers(requests(http)))
+        assertEquals(0, sut.size)
     }
 
     @Test

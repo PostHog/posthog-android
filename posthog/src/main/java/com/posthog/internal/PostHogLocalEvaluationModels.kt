@@ -1,5 +1,6 @@
 package com.posthog.internal
 
+import com.google.gson.annotations.JsonAdapter
 import com.google.gson.annotations.SerializedName
 import com.posthog.PostHogInternal
 
@@ -16,7 +17,12 @@ public data class LocalEvaluationResponse
         val cohorts: Map<String, PropertyGroup>?,
         @SerializedName("property_matching_version")
         val propertyMatchingVersion: Int? = null,
-    )
+    ) {
+        // Kept out of the constructor so its JVM signatures stay compatible.
+        @SerializedName("minimal_flag_called_events")
+        @JsonAdapter(GsonStrictBooleanAdapter::class)
+        public var minimalFlagCalledEvents: Boolean? = null
+    }
 
 /**
  * Complete feature flag definition for local evaluation

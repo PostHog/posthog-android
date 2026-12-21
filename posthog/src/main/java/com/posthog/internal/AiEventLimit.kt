@@ -116,6 +116,18 @@ internal fun PostHogConfig.withoutAiContent(event: PostHogEvent): PostHogEvent? 
 }
 
 /**
+ * [event] without its AI content, for a resend after capture refused it for its size, or null when it
+ * has none to remove or is still over [limit] without it, so the refusal stands.
+ */
+internal fun PostHogConfig.withoutAiContentWithin(
+    event: PostHogEvent,
+    limit: Long,
+): PostHogEvent? {
+    val stripped = withoutAiContent(event) ?: return null
+    return stripped.takeIf { serializedSize(it, stopAfter = limit) <= limit }
+}
+
+/**
  * [event] with its serialized size, or, when that is over [limit], the event without its AI content
  * and the size of that; null when it still doesn't fit. Sizes are counted up to [limit] + 1.
  */

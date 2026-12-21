@@ -1,6 +1,11 @@
 package com.posthog.server.internal
 
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
 import com.google.gson.JsonParseException
+import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
 import com.posthog.FeatureFlagResult
@@ -41,6 +46,7 @@ internal class PostHogFeatureFlags(
     private val flagDefinitionCacheProvider: PostHogFlagDefinitionCacheProvider? = null,
     private val missingFlagKeysMaxSize: Int = DEFAULT_MISSING_FLAG_KEYS_MAX_SIZE,
     private val missingFlagProbeWaitTimeoutMs: Long = MISSING_FLAG_PROBE_WAIT_TIMEOUT_MS,
+    private val flagDefinitionCacheProviderTimeoutMs: Long = FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_MS,
 ) : PostHogFeatureFlagsInterface {
     @Volatile
     private var cache =
@@ -62,6 +68,7 @@ internal class PostHogFeatureFlags(
         val groupTypeMapping: Map<String, String>?,
         val cohorts: Map<String, PropertyGroup>?,
         val evaluator: FlagEvaluator,
+        val minimalFlagCalledEvents: Boolean,
         // Definition models use identity equality; compare their normalized endpoint data instead.
         val cacheData: Map<String, Any?>?,
     )
@@ -71,6 +78,8 @@ internal class PostHogFeatureFlags(
 
     private val flagDefinitions: Map<String, FlagDefinition>?
         get() = definitionSnapshot?.flagsByKey
+
+    private val isPollingDisabled: Boolean = pollIntervalSeconds == 0
 
     @Volatile
     private var poller: LocalEvaluationPoller? = null
@@ -88,6 +97,10 @@ internal class PostHogFeatureFlags(
     private var isLoading = false
 
     private val loadLock = Object()
+
+    // Guarded by loadLock. Throttles read-triggered loads while polling is disabled and no load has succeeded.
+    private var readRetryBackoffMs = READ_RETRY_INITIAL_BACKOFF_MS
+    private var nextReadRetryAtMillis = 0L
 
     /**
      * ETag for conditional requests to reduce bandwidth when polling for feature flags.
@@ -208,10 +221,7 @@ internal class PostHogFeatureFlags(
         }
 
         if (localEvaluation) {
-            if (flagDefinitions == null && !definitionsLoaded) {
-                config.logger.log("Flag definitions not loaded, loading now")
-                loadFeatureFlagDefinitions()
-            }
+            loadFlagDefinitionsForRead()
 
             val snapshot = definitionSnapshot
             val flagDef = snapshot?.flagsByKey?.get(key)
@@ -289,6 +299,7 @@ internal class PostHogFeatureFlags(
         val needsRemote: Boolean,
         val missingDefinitionKeys: Set<String>,
         val unresolved: Map<String, PostHogUnresolvedFlagReason>,
+        val minimalFlagCalledEvents: Boolean,
     )
 
     private class MissingFlagProbe {
@@ -335,10 +346,7 @@ internal class PostHogFeatureFlags(
             return null
         }
 
-        if (flagDefinitions == null && !definitionsLoaded) {
-            config.logger.log("Flag definitions not loaded, loading now")
-            loadFeatureFlagDefinitions()
-        }
+        loadFlagDefinitionsForRead()
 
         val snapshot = definitionSnapshot
         val currentFlagDefinitions = snapshot?.flagsByKey
@@ -396,7 +404,7 @@ internal class PostHogFeatureFlags(
         }
 
         config.logger.log("Local evaluation resolved ${localFlags.size} flags, needsRemote=$needsRemote")
-        return LocalEvaluationOutcome(localFlags, needsRemote, missingDefinitionKeys, unresolved)
+        return LocalEvaluationOutcome(localFlags, needsRemote, missingDefinitionKeys, unresolved, snapshot.minimalFlagCalledEvents)
     }
 
     private fun localPersonProperties(
@@ -463,6 +471,7 @@ internal class PostHogFeatureFlags(
                     response?.requestId,
                     response?.evaluatedAt,
                     computeResponseError(response),
+                    response?.minimalFlagCalledEvents == true,
                 )
             if (response != null) {
                 reconcileReturnedFlagEvidence(responseGeneration, response)
@@ -558,6 +567,31 @@ internal class PostHogFeatureFlags(
      * Uses ETag for conditional requests to reduce bandwidth when flags haven't changed.
      */
     public fun loadFeatureFlagDefinitions() {
+        loadFeatureFlagDefinitions(throttleAutomaticLoad = false)
+    }
+
+    // With polling disabled, the asynchronous startup load can race a read-triggered load, so it
+    // also skips the load once definitions exist, waits for an in-flight load instead of starting
+    // another, and honors the retry backoff.
+    internal fun loadFlagDefinitionsForPoller() {
+        loadFeatureFlagDefinitions(throttleAutomaticLoad = isPollingDisabled)
+    }
+
+    private fun loadFlagDefinitionsForRead() {
+        if (flagDefinitions != null || definitionsLoaded) {
+            return
+        }
+        config.logger.log("Flag definitions not loaded, loading now")
+        loadFeatureFlagDefinitions(throttleAutomaticLoad = isPollingDisabled)
+    }
+
+    /**
+     * @param throttleAutomaticLoad when true (read retries and the startup load with polling disabled), skips
+     *   the load once definitions are loaded, waits for an in-flight load instead of starting another, and
+     *   skips the load until the backoff after the last failed load has passed, so reads with
+     *   polling disabled don't send one request each during an outage.
+     */
+    private fun loadFeatureFlagDefinitions(throttleAutomaticLoad: Boolean) {
         if (!localEvaluation) {
             return
         }
@@ -569,6 +603,16 @@ internal class PostHogFeatureFlags(
         var wasWaitingForLoad = false
 
         synchronized(loadLock) {
+            // Another load may have succeeded after this read saw no definitions.
+            if (throttleAutomaticLoad && !isLoading && (flagDefinitions != null || definitionsLoaded)) {
+                return
+            }
+
+            if (throttleAutomaticLoad && !isLoading && config.dateProvider.currentTimeMillis() < nextReadRetryAtMillis) {
+                config.logger.log("Flag definitions load skipped, waiting for the retry backoff after a failed load")
+                return
+            }
+
             while (isLoading) {
                 wasWaitingForLoad = true
                 try {
@@ -580,8 +624,13 @@ internal class PostHogFeatureFlags(
                 }
             }
 
+            // A throttled automatic load waits for an in-flight load but never starts another one after it.
             if (wasWaitingForLoad && flagDefinitions != null) {
                 config.logger.log("Definitions loaded by another thread, skipping duplicate request")
+                return
+            }
+            if (wasWaitingForLoad && throttleAutomaticLoad) {
+                config.logger.log("In-flight definitions load failed, skipping duplicate request")
                 return
             }
 
@@ -601,6 +650,11 @@ internal class PostHogFeatureFlags(
 
                 if (definitionsLoaded) {
                     config.logger.log("Flag definition cache empty, keeping existing definitions")
+                    return
+                }
+
+                if (personalApiKey == null) {
+                    config.logger.log("Flag definition cache unavailable before initial load, waiting for cached definitions")
                     return
                 }
 
@@ -665,6 +719,10 @@ internal class PostHogFeatureFlags(
             config.logger.log("Unexpected error loading feature flags: ${e.message}")
         } finally {
             synchronized(loadLock) {
+                if (!definitionsLoaded) {
+                    nextReadRetryAtMillis = config.dateProvider.currentTimeMillis() + readRetryBackoffMs
+                    readRetryBackoffMs = minOf(readRetryBackoffMs * 2, READ_RETRY_MAX_BACKOFF_MS)
+                }
                 isLoading = false
                 loadLock.notifyAll()
             }
@@ -693,53 +751,105 @@ internal class PostHogFeatureFlags(
                 provider.getFlagDefinitions()
             } ?: return false
 
+        val cachedJson =
+            try {
+                serializeFlagDefinitionCacheData(cachedData)
+            } catch (e: Throwable) {
+                config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: ${e.message}")
+                return false
+            }
+        // Gson would coerce a number or boolean key to a string, so keys are checked before parsing.
+        if (hasNonStringFlagKey(JsonParser.parseString(cachedJson))) {
+            config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: flag without a key or filters")
+            return false
+        }
+
+        val response =
+            try {
+                // Parsed from the string, not the tree, because Gson's tree reader truncates fractional ints.
+                config.serializer.deserialize<LocalEvaluationResponse>(StringReader(cachedJson))
+            } catch (e: Throwable) {
+                config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: ${e.message}")
+                return false
+            }
+        val flags = response.flags
+        if (flags == null) {
+            config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: missing flags list")
+            return false
+        }
+        if (hasMalformedFlag(flags)) {
+            config.logger.logWarning("Ignoring malformed feature flag definitions from cache provider: flag without a key or filters")
+            return false
+        }
+
         return try {
-            val response = parseFlagDefinitionCacheData(cachedData)
             applyFlagDefinitions(response, buildFlagDefinitionCacheData(response))
-            config.logger.log("Loaded ${response.flags?.size ?: 0} feature flags from flag definition cache")
+            config.logger.log("Loaded ${flags.size} feature flags from flag definition cache")
             notifyFeatureFlagsLoaded()
             true
         } catch (e: Throwable) {
-            config.logger.log("Error loading feature flag definitions from cache provider: ${e.message}")
+            config.logger.logWarning("Error loading feature flag definitions from cache provider: ${e.message}")
             false
         }
     }
 
+    private fun hasNonStringFlagKey(cachedJson: JsonElement): Boolean {
+        val flags = (cachedJson as? JsonObject)?.get("flags") as? JsonArray ?: return false
+        return flags.any { flag ->
+            val key = (flag as? JsonObject)?.get("key") as? JsonPrimitive
+            flag is JsonObject && (key == null || !key.isString || key.asString.isBlank())
+        }
+    }
+
+    // Gson leaves non-null Kotlin fields null when the JSON omits them.
+    @Suppress("SENSELESS_COMPARISON")
+    private fun hasMalformedFlag(flags: List<FlagDefinition>): Boolean =
+        flags.any { it == null || it.key.isNullOrBlank() || it.filters == null }
+
     private fun <T> awaitFlagDefinitionCacheProvider(
         errorDescription: String,
         call: () -> CompletionStage<T>,
-    ): T? {
+    ): T? = awaitFlagDefinitionCacheProviderResult(errorDescription, call)?.value
+
+    private class FlagDefinitionCacheProviderResult<T>(val value: T)
+
+    /** Returns null when the call failed or timed out, so a successful null result stays distinguishable. */
+    private fun <T> awaitFlagDefinitionCacheProviderResult(
+        errorDescription: String,
+        call: () -> CompletionStage<T>,
+    ): FlagDefinitionCacheProviderResult<T>? {
         val future =
             try {
                 call().toCompletableFuture()
             } catch (e: Throwable) {
-                config.logger.log("$errorDescription: ${e.message}")
+                config.logger.logWarning("$errorDescription: ${e.message}")
                 return null
             }
 
         return try {
-            future.get(FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            FlagDefinitionCacheProviderResult(future.get(flagDefinitionCacheProviderTimeoutMs, TimeUnit.MILLISECONDS))
         } catch (e: InterruptedException) {
+            future.cancel(true)
             Thread.currentThread().interrupt()
-            config.logger.log("$errorDescription: interrupted")
+            config.logger.logWarning("$errorDescription: interrupted")
             null
         } catch (e: TimeoutException) {
             future.cancel(true)
-            config.logger.log("$errorDescription: timed out after ${FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_MS}ms")
+            config.logger.logWarning("$errorDescription: timed out after ${flagDefinitionCacheProviderTimeoutMs}ms")
             null
         } catch (e: ExecutionException) {
-            config.logger.log("$errorDescription: ${e.cause?.message ?: e.message}")
+            config.logger.logWarning("$errorDescription: ${e.cause?.message ?: e.message}")
             null
         } catch (e: Throwable) {
-            config.logger.log("$errorDescription: ${e.message}")
+            config.logger.logWarning("$errorDescription: ${e.message}")
             null
         }
     }
 
-    private fun parseFlagDefinitionCacheData(data: Map<String, Any?>): LocalEvaluationResponse {
+    private fun serializeFlagDefinitionCacheData(data: Map<String, Any?>): String {
         val writer = StringWriter()
         config.serializer.serialize(data, writer)
-        return config.serializer.deserialize(StringReader(writer.toString()))
+        return writer.toString()
     }
 
     private fun buildFlagDefinitionCacheData(response: LocalEvaluationResponse): Map<String, Any?>? {
@@ -750,12 +860,13 @@ internal class PostHogFeatureFlags(
                     "group_type_mapping" to (response.groupTypeMapping ?: emptyMap<String, String>()),
                     "cohorts" to (response.cohorts ?: emptyMap<String, PropertyGroup>()),
                     "property_matching_version" to response.propertyMatchingVersion,
+                    "minimal_flag_called_events" to response.minimalFlagCalledEvents,
                 )
             val writer = StringWriter()
             config.serializer.serialize(cacheData, writer)
             config.serializer.deserialize<Map<String, Any?>>(StringReader(writer.toString()))
         } catch (e: Throwable) {
-            config.logger.log("Error preparing flag definitions for cache provider: ${e.message}")
+            config.logger.logWarning("Error preparing flag definitions for cache provider: ${e.message}")
             null
         }
     }
@@ -767,13 +878,13 @@ internal class PostHogFeatureFlags(
      */
     private fun republishFlagDefinitionsWhenCacheEmpty() {
         val provider = flagDefinitionCacheProvider ?: return
-        val cachedData =
-            awaitFlagDefinitionCacheProvider(
+        val cachedResult =
+            awaitFlagDefinitionCacheProviderResult(
                 errorDescription = "Error reading feature flag definitions from cache provider",
             ) {
                 provider.getFlagDefinitions()
-            }
-        if (cachedData != null) {
+            } ?: return
+        if (cachedResult.value != null) {
             return
         }
 
@@ -788,11 +899,11 @@ internal class PostHogFeatureFlags(
 
     private fun storeFlagDefinitionsInCache(data: Map<String, Any?>): Boolean {
         val provider = flagDefinitionCacheProvider ?: return true
-        return awaitFlagDefinitionCacheProvider(
+        return awaitFlagDefinitionCacheProviderResult(
             errorDescription = "Error storing feature flag definitions in cache provider",
         ) {
-            provider.onFlagDefinitionsReceived(data).thenApply { true }
-        } ?: false
+            provider.onFlagDefinitionsReceived(data)
+        } != null
     }
 
     private fun applyFlagDefinitions(
@@ -810,6 +921,7 @@ internal class PostHogFeatureFlags(
                                 response.groupTypeMapping,
                                 response.cohorts,
                                 FlagEvaluator(config, response.propertyMatchingVersion),
+                                response.minimalFlagCalledEvents == true,
                                 cacheData,
                             )
                         cache = PostHogFeatureFlagCache(maxSize = cacheMaxSize, maxAgeMs = cacheMaxAgeMs)
@@ -984,7 +1096,7 @@ internal class PostHogFeatureFlags(
                     LocalEvaluationPoller(
                         config = config,
                         pollIntervalSeconds = pollIntervalSeconds,
-                        execute = { loadFeatureFlagDefinitions() },
+                        execute = { loadFlagDefinitionsForPoller() },
                     )
                 poller?.start()
             }
@@ -1213,6 +1325,11 @@ internal class PostHogFeatureFlags(
                 knownAbsent = knownAbsent,
                 deviceId = deviceId,
             )
+        // With polling disabled, reads are the only automatic recovery after a failed initial load,
+        // so the backoff-guarded retry runs before a cached entry can end the call.
+        if (isPollingDisabled && localEvaluationEnabled()) {
+            loadFlagDefinitionsForRead()
+        }
         // Without definitions there is nothing to evaluate locally, so an existing entry ends the
         // call. This keeps the cached-failure backoff, and caps the blocking `/local_evaluation`
         // attempt below: a personal API key that always fails never sets `definitionsLoaded`.
@@ -1231,6 +1348,7 @@ internal class PostHogFeatureFlags(
                     definitionsLoadedAt = definitionsLoadedAt,
                     responseError = entry.error,
                     unresolvedFlags = EMPTY_UNRESOLVED_FLAGS,
+                    remoteMinimalFlagCalledEvents = entry.minimalFlagCalledEvents,
                 )
             }
         }
@@ -1273,6 +1391,7 @@ internal class PostHogFeatureFlags(
                 definitionsLoadedAt = definitionsLoadedAt,
                 responseError = null,
                 unresolvedFlags = local.unresolved,
+                localMinimalFlagCalledEvents = local.minimalFlagCalledEvents,
             )
         }
 
@@ -1326,6 +1445,8 @@ internal class PostHogFeatureFlags(
             responseError = entry?.error,
             // A flag stays unresolved only when `/flags` failed or did not return it.
             unresolvedFlags = local?.unresolved?.filterKeys { it !in merged }.orEmpty(),
+            localMinimalFlagCalledEvents = local?.minimalFlagCalledEvents == true,
+            remoteMinimalFlagCalledEvents = entry?.minimalFlagCalledEvents == true,
         )
     }
 
@@ -1527,9 +1648,17 @@ internal class PostHogFeatureFlags(
             return null
         }
 
-        val entry =
-            getCacheEntry(distinctId, groups, personProperties, groupProperties, knownAbsent, deviceId)
-                ?: return FeatureFlagError.UNKNOWN_ERROR
+        return getFeatureFlagError(key, getCacheEntry(distinctId, groups, personProperties, groupProperties, knownAbsent, deviceId))
+    }
+
+    /** The `$feature_flag_error` of [key] in [entry], the cache entry of the evaluation that produced its value. */
+    internal fun getFeatureFlagError(
+        key: String,
+        entry: FeatureFlagCacheEntry?,
+    ): String? {
+        if (entry == null) {
+            return FeatureFlagError.UNKNOWN_ERROR
+        }
 
         // If request failed entirely (flags is null), return the cached error
         if (entry.flags == null) {
@@ -1551,6 +1680,8 @@ internal class PostHogFeatureFlags(
         private const val FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_MS: Long = 10_000
         private const val MISSING_FLAG_PROBE_WAIT_TIMEOUT_MS: Long = 10_000
         private const val DEFAULT_MISSING_FLAG_KEYS_MAX_SIZE: Int = 1_000
+        private const val READ_RETRY_INITIAL_BACKOFF_MS: Long = 5_000
+        private const val READ_RETRY_MAX_BACKOFF_MS: Long = 60_000
 
         private val EMPTY_PROPERTIES: Map<String, Any?> = emptyMap()
         private val EMPTY_COHORT_PROPERTIES: Map<String, PropertyGroup> = emptyMap()

@@ -1,5 +1,11 @@
 # posthog-maven-plugin
 
+## 0.1.1
+
+### Patch Changes
+
+- e43eb5a: testing release
+
 ## 0.1.0
 
 ### Minor Changes

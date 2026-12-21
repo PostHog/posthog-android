@@ -115,7 +115,7 @@ internal class SurveyAutoSubmitInteractionTest(
                 choices[2].performClick()
             }
             "open" -> {
-                compose.onNodeWithText("Other:").performClick()
+                compose.onNodeWithText("Other").performClick()
                 compose.onNode(hasSetTextAction()).performTextInput("Free form")
             }
             else -> compose.onNodeWithText("First").performClick()

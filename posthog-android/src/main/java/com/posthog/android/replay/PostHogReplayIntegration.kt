@@ -2,8 +2,10 @@ package com.posthog.android.replay
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -190,12 +192,11 @@ public class PostHogReplayIntegration(
         val keyboardEvent: RRCustomEvent?,
     )
 
-    private val passwordInputTypes =
+    private val textPasswordVariations =
         setOf(
             InputType.TYPE_TEXT_VARIATION_PASSWORD,
             InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
             InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
-            InputType.TYPE_NUMBER_VARIATION_PASSWORD,
         )
 
     internal constructor(
@@ -1054,14 +1055,15 @@ public class PostHogReplayIntegration(
         }
 
         if (mouseInteractions.isNotEmpty()) {
-            bufferReplayEvents(mouseInteractions, epoch = null)
+            bufferReplayEvents(mouseInteractions, epoch = null, sendNow = false)
         }
     }
 
-    // One $snapshot per batch instead of one per touch, console log or network request: the queue
-    // writes a file per event. Executor-only; timers hop back onto it. A batch arrives up to 2 s after
-    // its records, so it is re-gated when sent: records pending at a session change, an internal stop
-    // or a replay buffer clear are dropped.
+    // One $snapshot per batch of touches instead of one per touch: the queue writes a file per event.
+    // Console logs and network requests are sent right away with the touches pending before them: they
+    // are what explains a crash, and the batch would hold them in memory for up to 2 s. Executor-only;
+    // timers hop back onto it. A batch arrives up to 2 s after its records, so it is re-gated when sent:
+    // records pending at a session change, an internal stop or a replay buffer clear are dropped.
     private val pendingEvents = mutableListOf<RREvent>()
     private var pendingSessionId: String? = null
     private var pendingPostHog: PostHogInterface? = null
@@ -1091,7 +1093,15 @@ public class PostHogReplayIntegration(
     // stop's lock acquisition, cleared when recording starts again. Guarded by [decorViews].
     private var stoppedSessionId: String? = null
 
-    /** Batches replay plugin records (console logs, network requests) with the touches. Any thread. */
+    // The replay executor's thread, as seen by the batch work, so a crash on it sends the batch inline
+    // instead of waiting on itself.
+    @Volatile
+    private var batchThread: Thread? = null
+
+    /**
+     * Sends replay plugin records (console logs, network requests) now, with the touches still
+     * pending before them. Any thread.
+     */
     @PostHogInternal
     override fun captureReplayEvents(events: List<RREvent>): Boolean {
         if (events.isEmpty()) return true
@@ -1100,7 +1110,7 @@ public class PostHogReplayIntegration(
         try {
             executor.submit {
                 try {
-                    bufferReplayEvents(events, epoch)
+                    bufferReplayEvents(events, epoch, sendNow = true)
                 } catch (e: Throwable) {
                     config.logger.log("Buffering replay events failed: $e.")
                 }
@@ -1112,11 +1122,13 @@ public class PostHogReplayIntegration(
     }
 
     // [epoch] null reads it now, after the session lookup, which can rotate the session and clear
-    // the replay buffer.
+    // the replay buffer. [sendNow] sends the batch with these records instead of waiting.
     private fun bufferReplayEvents(
         events: List<RREvent>,
         epoch: Long?,
+        sendNow: Boolean,
     ) {
+        batchThread = Thread.currentThread()
         // The same lookup PostHog.capture made per event, so the batch keeps the records' session.
         val sessionId = PostHogSessionManager.getActiveSessionId()?.toString() ?: return
         // Null once uninstalled (close, opt-out): nothing could send a batch started now.
@@ -1138,8 +1150,8 @@ public class PostHogReplayIntegration(
             pendingFirstUptimeMs = now
         }
         pendingEvents.addAll(events)
-        // A full batch goes now: a $snapshot over the upload size limit is rejected whole.
-        if (pendingEvents.size >= EVENT_BATCH_MAX_RECORDS) {
+        // A full batch goes now too: a $snapshot over the upload size limit is rejected whole.
+        if (sendNow || pendingEvents.size >= EVENT_BATCH_MAX_RECORDS) {
             sendPendingEvents()
             return
         }
@@ -1238,6 +1250,74 @@ public class PostHogReplayIntegration(
         submitSendAndFlush()
     }
 
+    // Critical memory pressure can end with the system killing the app, losing the batch held in
+    // memory, so it goes to the replay queue, which keeps it on disk for the next launch. No network
+    // flush: the upload's allocations would add to the pressure, and the queue sends it later anyway.
+    // Android 14+ only reports UI_HIDDEN and BACKGROUND, which match too but find the batch backgrounding already sent.
+    private val memoryCallbacks =
+        object : ComponentCallbacks2 {
+            // The levels are deprecated in API 35 because 34+ stops sending them, not replaced.
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) submitSend()
+            }
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun onLowMemory() {
+                submitSend()
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) {}
+        }
+
+    private var memoryCallbacksContext: Context? = null
+
+    // Called on the main thread: only queues the send on the replay executor.
+    private fun submitSend() {
+        try {
+            executor.submit {
+                try {
+                    sendPendingEvents()
+                } catch (e: Throwable) {
+                    config.logger.log("Sending replay events failed: $e.")
+                }
+            }
+        } catch (e: Throwable) {
+            config.logger.log("Scheduling replay events failed: $e.")
+        }
+    }
+
+    /**
+     * Sends the pending batch to the replay queue before an uncaught exception ends the process, so
+     * the flush that follows or the next launch delivers it. Runs on the crashing thread and waits at
+     * most [timeoutMs] for the replay executor; a crash on the executor itself sends inline.
+     */
+    @PostHogInternal
+    override fun sendPendingReplayEvents(timeoutMs: Long) {
+        // Not installed, or uninstalled (close, opt-out): no batch could be sent.
+        if (postHog == null) return
+        try {
+            // The batch is this thread's own state, and waiting on the executor would wait on itself.
+            if (Thread.currentThread() === batchThread) {
+                sendPendingEvents()
+                return
+            }
+            // Runs after any records already handed to the executor, so they go too.
+            executor.submit {
+                try {
+                    sendPendingEvents()
+                } catch (e: Throwable) {
+                    config.logger.log("Sending replay events failed: $e.")
+                }
+            }.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: Throwable) {
+            // A busy executor (a capture in flight) times out; the send may still finish before exit.
+            config.logger.log("Sending replay events before the crash failed: $e.")
+        }
+    }
+
     private fun resetViewSnapshotStates(status: ViewTreeSnapshotStatus) {
         status.sentFullSnapshot = false
         status.sentMetaEvent = false
@@ -1308,6 +1388,14 @@ public class PostHogReplayIntegration(
         } catch (e: Throwable) {
             config.logger.log("Session Replay setup failed: $e.")
         }
+
+        try {
+            val appContext = context.applicationContext ?: context
+            appContext.registerComponentCallbacks(memoryCallbacks)
+            memoryCallbacksContext = appContext
+        } catch (e: Throwable) {
+            config.logger.log("Registering the replay memory callbacks failed: $e.")
+        }
     }
 
     @Synchronized
@@ -1327,6 +1415,8 @@ public class PostHogReplayIntegration(
             replaySessionId = null
 
             Curtains.onRootViewsChangedListeners -= onRootViewsChangedListener
+            memoryCallbacksContext?.unregisterComponentCallbacks(memoryCallbacks)
+            memoryCallbacksContext = null
 
             // Snapshot first: clearViewListeners removes entries, which would structurally
             // modify the map mid-iteration.
@@ -1817,8 +1907,19 @@ public class PostHogReplayIntegration(
     }
 
     private fun TextView.shouldMaskTextView(ancestorUnmasked: Boolean = false): Boolean {
-        // inputType is 0-based
-        return this.isTextInputSensitive(ancestorUnmasked) || passwordInputTypes.contains(inputType - 1)
+        return this.isTextInputSensitive(ancestorUnmasked) || isPasswordInputType()
+    }
+
+    // inputType packs a class, a variation and flags, so compare the class and variation only.
+    private fun TextView.isPasswordInputType(): Boolean {
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return when (inputType and InputType.TYPE_MASK_CLASS) {
+            // URI fields are masked on purpose, matching iOS and Flutter, until the wider sensitive-input check (#1039) lands.
+            InputType.TYPE_CLASS_TEXT ->
+                variation in textPasswordVariations || variation == InputType.TYPE_TEXT_VARIATION_URI
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
     }
 
     // poisoned = the rect list may be incomplete (a rendered view had unknowable geometry, or
@@ -2594,7 +2695,9 @@ public class PostHogReplayIntegration(
 
     private val isComposeAvailable by lazy(LazyThreadSafetyMode.PUBLICATION) {
         try {
-            Class.forName(ANDROID_COMPOSE_VIEW_CLASS_NAME)
+            // initialize = false: only check the class exists. Initializing AndroidComposeView runs its
+            // static initializers on the main thread during the first draw.
+            Class.forName(ANDROID_COMPOSE_VIEW_CLASS_NAME, false, PostHogReplayIntegration::class.java.classLoader)
             true
         } catch (e: Throwable) {
             config.logger.log("Compose not available: $e.")

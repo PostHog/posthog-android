@@ -14,7 +14,15 @@ public sealed interface PostHogInterface {
     public fun <T : PostHogConfig> setup(config: T)
 
     /**
-     * Closes the SDK
+     * Sends the queued events and closes the SDK.
+     *
+     * If the JVM exits before [close] returns, the SDK still tries to send the queued events, for
+     * up to 5 seconds. This includes System.exit, SIGTERM and SIGINT, but not SIGKILL.
+     *
+     * If the calling thread is already interrupted, [close] still sends the queued events and the
+     * thread keeps its interrupt flag. An interrupt while [close] waits stops the wait, logs a
+     * warning and keeps the flag set. The SDK then tries to send the remaining events when the JVM
+     * exits.
      */
     public fun close()
 
@@ -804,7 +812,8 @@ public sealed interface PostHogInterface {
      * Reloads feature flag definitions from the server for use with local evaluation.
      * Note that feature flag definitions are automatically fetched on initialization and
      * periodically refreshed, so this method only needs to be called if you want to force
-     * an immediate refresh.
+     * an immediate refresh. When pollIntervalSeconds is 0, definitions are not refreshed
+     * periodically, and this method is the only way to refresh them.
      * Docs https://posthog.com/docs/feature-flags/local-evaluation
      */
     public fun reloadFeatureFlags()

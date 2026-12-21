@@ -92,11 +92,17 @@ internal class PostHogFlagDefinitionCacheTest {
         val loaded = CountDownLatch(1)
         withProvider(provider, configure = { it.onFeatureFlags = PostHogOnFeatureFlags { loaded.countDown() } }) { client ->
             assertTrue(loaded.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf("get"), provider.calls.toList())
+            // onFeatureFlags runs before the startup load finishes, and a reload that waits for an
+            // in-flight load returns without reading again. This reload only returns once the
+            // startup load is done, so the reload below can't overlap it.
+            client.reloadFeatureFlags()
+            val callsBeforeReload = provider.calls.toList()
             assertTrue(client.evaluateFlags("user-1").isEnabled("cached-flag"))
             provider.data = definitions(rolloutPercentage = 0)
             client.reloadFeatureFlags()
             assertFalse(client.evaluateFlags("user-1", onlyEvaluateLocally = true).isEnabled("cached-flag"))
-            assertEquals(listOf("get", "get"), provider.calls.toList())
+            assertEquals(callsBeforeReload + "get", provider.calls.toList())
         }
     }
 
@@ -154,7 +160,7 @@ internal class PostHogFlagDefinitionCacheTest {
         val initialLoad = CountDownLatch(1)
         val refreshed = CountDownLatch(1)
         withProvider(provider, configure = { config ->
-            config.pollIntervalSeconds = 1
+            config.pollIntervalSeconds = 5
             config.onFeatureFlags =
                 PostHogOnFeatureFlags {
                     if (initialLoad.count > 0) {
@@ -166,7 +172,7 @@ internal class PostHogFlagDefinitionCacheTest {
                 }
         }) { client ->
             assertTrue(initialLoad.await(5, TimeUnit.SECONDS))
-            assertTrue(refreshed.await(5, TimeUnit.SECONDS), "poller must refresh from the provider")
+            assertTrue(refreshed.await(10, TimeUnit.SECONDS), "poller must refresh from the provider")
             assertFalse(client.evaluateFlags("user-1", onlyEvaluateLocally = true).isEnabled("cached-flag"))
             assertTrue(provider.calls.count { it == "get" } >= 2)
         }

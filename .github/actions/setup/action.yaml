@@ -21,7 +21,7 @@ runs:
       with:
         # TODO: pnpm/setup does not read .nvmrc yet; use the input default above for now.
         # pnpm/setup installs runtimes via pnpm runtime, which requires pnpm >=11.1.0.
-        version: 11.7.0
+        version: 11.29.0
         runtime: node@${{ inputs.node_version }}
         cache: true
         install: false

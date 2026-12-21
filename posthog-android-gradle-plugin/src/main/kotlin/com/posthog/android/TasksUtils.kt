@@ -9,40 +9,11 @@ import com.android.build.api.variant.ApplicationVariant
 import com.posthog.android.PostHogTasksProvider.getAssembleTaskProvider
 import com.posthog.android.PostHogTasksProvider.getBundleTask
 import com.posthog.android.PostHogTasksProvider.getInstallTaskProvider
-import com.posthog.android.PostHogTasksProvider.getMinifyTask
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.file.FileCollection
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.TaskProvider
-
-internal fun TaskProvider<out Task>.hookWithMinifyTasks(
-    project: Project,
-    variantName: String,
-    generateMapIdTask: TaskProvider<PostHogGenerateMapIdTask>? = null,
-) {
-    // we need to wait for project evaluation to have all tasks available, otherwise the new
-    // AndroidComponentsExtension is configured too early to look up for the tasks
-    project.afterEvaluate {
-        val minifyTask = getMinifyTask(project, variantName)
-
-        minifyTask?.let { minify ->
-            minify.configure {
-                finalizedBy(this@hookWithMinifyTasks)
-            }
-            this@hookWithMinifyTasks.configure {
-                dependsOn(minify)
-            }
-            generateMapIdTask?.configure {
-                val mappingFiles =
-                    minify.map { minifyTask ->
-                        minifyTask.outputs.files.filter { it.name == "mapping.txt" }
-                    }
-                this.proguardMappingFiles.setFrom(mappingFiles)
-            }
-        }
-    }
-}
 
 internal fun TaskProvider<out Task>.hookWithAssembleTasks(
     project: Project,

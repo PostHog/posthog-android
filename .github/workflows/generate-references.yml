@@ -22,12 +22,13 @@ jobs:
         with:
           client-id: ${{ secrets.GH_APP_POSTHOG_ANDROID_RELEASER_APP_ID }}
           private-key: ${{ secrets.GH_APP_POSTHOG_ANDROID_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
-          token: ${{ steps.releaser.outputs.token }}
+          persist-credentials: false
 
       - name: Check out sdk-specs
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +51,7 @@ jobs:
       - name: Generate references
         id: changes
         run: |
-          python3 -m pip install --quiet -r bin/docs_scripts/requirements.txt
+          python3 -m pip install --quiet --require-hashes -r bin/docs_scripts/requirements.txt
           python3 bin/docs_scripts/generate_markdown.py --sdk-specs .sdk-specs
           git add references
           git diff --cached --quiet || echo "changed=true" >> "$GITHUB_OUTPUT"

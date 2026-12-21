@@ -41,6 +41,8 @@ public class PostHogFeatureFlagEvaluations internal constructor(
     initialAccessed: Set<String> = emptySet(),
     groups: Map<String, String>? = null,
     unresolvedFlags: Map<String, PostHogUnresolvedFlagReason> = emptyMap(),
+    private val localMinimalFlagCalledEvents: Boolean = false,
+    private val remoteMinimalFlagCalledEvents: Boolean = false,
 ) {
     private val flagMap: Map<String, FeatureFlag> = Collections.unmodifiableMap(LinkedHashMap(flagMap))
     private val locallyEvaluated: Map<String, Boolean> = Collections.unmodifiableMap(HashMap(locallyEvaluated))
@@ -236,6 +238,8 @@ public class PostHogFeatureFlagEvaluations internal constructor(
             host = host,
             initialAccessed = emptySet(),
             groups = groups,
+            localMinimalFlagCalledEvents = localMinimalFlagCalledEvents,
+            remoteMinimalFlagCalledEvents = remoteMinimalFlagCalledEvents,
         )
     }
 
@@ -278,7 +282,10 @@ public class PostHogFeatureFlagEvaluations internal constructor(
             props["\$feature_flag_error"] = error.joinToString(",")
         }
 
-        host.captureFeatureFlagCalled(distinctId, key, value, props, groups)
+        // The gate of the source that evaluated the flag, captured at evaluation time.
+        val minimalFlagCalledEvents =
+            if (locallyEvaluated[key] == true) localMinimalFlagCalledEvents else remoteMinimalFlagCalledEvents
+        host.captureFeatureFlagCalled(distinctId, key, value, props, groups, minimalFlagCalledEvents)
     }
 
     public companion object {

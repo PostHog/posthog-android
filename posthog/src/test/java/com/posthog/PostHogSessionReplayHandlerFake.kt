@@ -111,4 +111,11 @@ public class PostHogSessionReplayHandlerFake(private var isActive: Boolean) : Po
         replayEvents.addAll(events)
         return true
     }
+
+    // runs on each sendPendingReplayEvents() call, with its timeout
+    public var onSendPendingReplayEvents: ((Long) -> Unit)? = null
+
+    override fun sendPendingReplayEvents(timeoutMs: Long) {
+        onSendPendingReplayEvents?.invoke(timeoutMs)
+    }
 }

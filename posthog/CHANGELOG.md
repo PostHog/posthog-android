@@ -1,5 +1,59 @@
 ## Next
 
+## 7.4.10
+
+### Patch Changes
+
+- 5bec350: Make the shared flag definition cache provider more robust. Cached data without a `flags` list, or with a flag whose key is missing, blank or not a string, or that has no filters, is ignored instead of clearing loaded definitions. `minimal_flag_called_events` is kept when definitions pass through the cache, and only a JSON `true` turns it on: any other value counts as off and no longer drops the cached definitions. `$feature_flag_called` events are now minimal when the flag is not linked to an experiment and the source that evaluated it enables minimal events: the definitions (from the API or the cache) for locally evaluated flags read from an `evaluateFlags` snapshot, and the `/flags` response for flags evaluated remotely. The deprecated single-flag getters still send full events for locally evaluated flags. A `PostHogFeatureFlagEvaluations` snapshot keeps the setting it was evaluated with. A failed cache read after a `304 Not Modified` response no longer rewrites the cache. Provider failures are logged as warnings even when debug logging is off. Methods of `PostHogBlockingFlagDefinitionCacheProvider` now run on their own threads, so the 10 second provider timeout applies to them. While a timed-out call is still running, later calls fail right away instead of waiting for the timeout again. An instance without a personal API key no longer logs key messages when the cache is empty.
+
+## 7.4.9
+
+### Patch Changes
+
+- 48973ba: `getAllFeatureFlags()` now returns the flags cached from the previous session before the first flag load, and events and logs captured once that cache has loaded carry them. It returns `null` instead of an empty list when no flags are cached, and a session replay linked flag is now checked against the cached flags until the first flag load, so replay can start before it.
+
+## 7.4.8
+
+### Patch Changes
+
+- 510c518: Drop a `/flags` response that was still in flight when `reset()` ran, so the new identity is no longer served or persisted the previous identity's flags. A reload queued before `reset()` is also skipped.
+
+## 7.4.7
+
+### Patch Changes
+
+- e43eb5a: testing release
+
+## 7.4.6
+
+### Patch Changes
+
+- df398aa: Fix slow `setup()` and ANRs on Android when many feature flag payloads are cached, unless setup reads a flag for session replay (a linked flag or v2 trigger groups) or a cached survey
+
+## 7.4.5
+
+### Patch Changes
+
+- 886f04d: Survey targeting checks and session replay flags no longer send `$feature_flag_called`. A survey's linked, targeting and internal targeting flags are read silently for every key, not only keys starting with `survey-targeting-`. The session replay linked flag and the flags used by v2 trigger groups are still evaluated, but the SDK no longer reports them, so they no longer count as an exposure to an experiment. For v2 trigger group flags this reverses the reporting added in posthog 7.4.0 and posthog-android 4.3.0. Reading a flag from your own code still sends the event once per flag value.
+
+## 7.4.4
+
+### Patch Changes
+
+- d197471: With `sessionReplay` enabled, session replay now sends the touches still waiting in a batch when the app crashes, even without exception autocapture, and when the system reports critical memory pressure (Android 13 and lower), so the replay leading up to a crash or a low-memory kill isn't lost.
+
+## 7.4.3
+
+### Patch Changes
+
+- e1115b7: Session replay now caps each `/s/` request at about 0.9 MB of uncompressed snapshots, as posthog-js does, so a request of large screenshots isn't rejected for being too big. Snapshots past the cap go in the next request, and a snapshot larger than the cap on its own is still sent alone. The queue also flushes as soon as that many bytes are waiting, before `flushAt` snapshots are queued.
+
+## 7.4.2
+
+### Patch Changes
+
+- 4c0f09a: Session replay sends console logs and network requests right away again, together with any touches still waiting to be sent, instead of holding them for up to 2 seconds. Only touches are batched. When the app crashes with an uncaught exception, the touches still waiting are sent to the replay queue before the crash is flushed, waiting at most 300 ms. Native crashes, ANRs and the process being killed still lose them.
+
 ## 7.4.1
 
 ### Patch Changes

@@ -21,4 +21,8 @@ internal data class EvaluateFlagsResult(
     val responseError: String?,
     /** Flags with a local definition that have no value in [flags], with the reason why. */
     val unresolvedFlags: Map<String, PostHogUnresolvedFlagReason>,
+    /** The minimal `$feature_flag_called` gate of the definitions that evaluated the local flags. */
+    val localMinimalFlagCalledEvents: Boolean = false,
+    /** The minimal `$feature_flag_called` gate of the `/flags` response that returned the other flags. */
+    val remoteMinimalFlagCalledEvents: Boolean = false,
 )

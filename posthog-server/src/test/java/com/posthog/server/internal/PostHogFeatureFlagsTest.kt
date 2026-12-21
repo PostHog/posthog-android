@@ -1,6 +1,7 @@
 package com.posthog.server.internal
 
 import com.posthog.internal.PostHogApi
+import com.posthog.internal.PostHogDateProvider
 import com.posthog.server.CountingDispatcher
 import com.posthog.server.PostHogBlockingFlagDefinitionCacheProvider
 import com.posthog.server.PostHogFlagDefinitionCacheProvider
@@ -29,6 +30,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import java.io.StringReader
 import java.io.StringWriter
 import java.util.Collections
+import java.util.Date
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.CountDownLatch
@@ -37,6 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -3816,6 +3819,41 @@ internal class PostHogFeatureFlagsTest {
     }
 
     @Test
+    fun `loadFeatureFlagDefinitions does not republish definitions when the cache read fails on 304`() {
+        val logger = TestLogger()
+        val mockServer = MockWebServer()
+        mockServer.start()
+        mockServer.enqueue(jsonResponseWithEtag(createLocalEvaluationResponse("kept-flag"), "\"rev-1\""))
+        mockServer.enqueue(notModifiedResponse("\"rev-1\""))
+
+        val config = createTestConfig(logger, mockServer.url("/").toString())
+        val provider = TestFlagDefinitionCacheProvider(shouldFetch = true)
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollerEnabled = false,
+                flagDefinitionCacheProvider = provider,
+            )
+
+        featureFlags.loadFeatureFlagDefinitions()
+        provider.throwOnGet = true
+        featureFlags.loadFeatureFlagDefinitions()
+
+        assertEquals(2, mockServer.requestCount)
+        assertEquals(1, provider.getCalls)
+        assertEquals(1, provider.onReceivedCalls, "a failed cache read must not look like an empty cache")
+        assertFalse(logger.containsLog("republishing definitions"))
+        assertTrue(logger.warnings.any { it.contains("Error reading feature flag definitions from cache provider") })
+
+        mockServer.shutdown()
+    }
+
+    @Test
     fun `loadFeatureFlagDefinitions picks up updated cached definitions on subsequent polls`() {
         val logger = TestLogger()
         val mockServer = MockWebServer()
@@ -4151,6 +4189,507 @@ internal class PostHogFeatureFlagsTest {
     }
 
     @Test
+    fun `cache data without a flags list or string flag keys keeps existing definitions`() {
+        val malformedCases: List<Pair<String, Map<String, Any?>>> =
+            listOf(
+                "empty object" to emptyMap(),
+                "null flags" to
+                    mapOf(
+                        "flags" to null,
+                        "group_type_mapping" to emptyMap<String, String>(),
+                        "cohorts" to emptyMap<String, Any>(),
+                    ),
+                "flag without key" to
+                    mapOf(
+                        "flags" to listOf(mapOf("id" to 1, "name" to "no-key", "active" to true, "filters" to emptyMap<String, Any>())),
+                    ),
+                "flag with a blank key" to
+                    mapOf(
+                        "flags" to
+                            listOf(
+                                mapOf(
+                                    "id" to 1,
+                                    "name" to "blank-key",
+                                    "key" to "",
+                                    "active" to true,
+                                    "filters" to emptyMap<String, Any>(),
+                                ),
+                            ),
+                    ),
+                "flag without filters" to
+                    mapOf(
+                        "flags" to listOf(mapOf("id" to 1, "name" to "no-filters", "key" to "broken-flag", "active" to true)),
+                    ),
+                "flag with a whitespace-only key" to
+                    mapOf(
+                        "flags" to listOf(mapOf("name" to "blank", "key" to "  ", "active" to true, "filters" to emptyMap<String, Any>())),
+                    ),
+                "flag with a numeric key" to
+                    mapOf(
+                        "flags" to listOf(mapOf("name" to "numeric", "key" to 123, "active" to true, "filters" to emptyMap<String, Any>())),
+                    ),
+                "flag with a numeric key in a Gson object" to
+                    mapOf(
+                        "flags" to
+                            listOf(
+                                com.google.gson.JsonParser.parseString(
+                                    """{"name": "json-object", "key": 123, "active": true, "filters": {}}""",
+                                ),
+                            ),
+                    ),
+                "fractional property_matching_version" to
+                    mapOf(
+                        "flags" to
+                            listOf(
+                                mapOf("name" to "other", "key" to "other-flag", "active" to true, "filters" to emptyMap<String, Any>()),
+                            ),
+                        "property_matching_version" to 2.5,
+                    ),
+                "flag with a boolean key" to
+                    mapOf(
+                        "flags" to
+                            listOf(
+                                mapOf("name" to "boolean", "key" to true, "active" to true, "filters" to emptyMap<String, Any>()),
+                            ),
+                    ),
+            )
+        malformedCases.forEach { (name, malformed) ->
+            val logger = TestLogger()
+            val mockServer = createMockHttp(jsonResponse(createLocalEvaluationResponse("existing-flag")))
+            val config = createTestConfig(logger, mockServer.url("/").toString())
+            val provider = TestFlagDefinitionCacheProvider(shouldFetch = true)
+            val featureFlags =
+                PostHogFeatureFlags(
+                    config,
+                    PostHogApi(config),
+                    60000,
+                    100,
+                    localEvaluation = true,
+                    personalApiKey = "test-personal-key",
+                    pollerEnabled = false,
+                    flagDefinitionCacheProvider = provider,
+                )
+            try {
+                featureFlags.loadFeatureFlagDefinitions()
+                provider.shouldFetch = false
+                provider.cacheData = malformed
+                featureFlags.loadFeatureFlagDefinitions()
+
+                assertEquals(1, mockServer.requestCount, "$name: request count")
+                assertEquals(true, featureFlags.getFeatureFlag("existing-flag", false, "test-user"), "$name: flag result")
+                assertTrue(logger.containsLog("keeping existing definitions"), "$name: keep log")
+                assertTrue(
+                    logger.warnings.any { it.contains("Ignoring malformed feature flag definitions from cache provider") },
+                    "$name: malformed warning, got ${logger.warnings}",
+                )
+            } finally {
+                featureFlags.shutDown()
+                mockServer.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun `flag definition cache data carries minimal_flag_called_events`() {
+        val logger = TestLogger()
+        val response =
+            createLocalEvaluationResponse("minimal-flag").replaceFirst("{", "{\"minimal_flag_called_events\": true,")
+        val mockServer = createMockHttp(jsonResponse(response))
+        val config = createTestConfig(logger, mockServer.url("/").toString())
+        val provider = TestFlagDefinitionCacheProvider(shouldFetch = true)
+        val leader =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollerEnabled = false,
+                flagDefinitionCacheProvider = provider,
+            )
+        cleanup.add { mockServer.shutdown() }
+        cleanup.add { leader.shutDown() }
+
+        leader.loadFeatureFlagDefinitions()
+        val stored = kotlin.test.assertNotNull(provider.lastReceivedData)
+        assertEquals(true, stored["minimal_flag_called_events"])
+
+        // A reader hydrated from another SDK's payload republishes the field after the cache key is evicted.
+        val readerProvider =
+            TestFlagDefinitionCacheProvider(
+                cacheData = roundTripFlagDefinitionCacheData(config, stored),
+                shouldFetch = false,
+            )
+        val reader =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollerEnabled = false,
+                flagDefinitionCacheProvider = readerProvider,
+            )
+        cleanup.add { reader.shutDown() }
+        reader.loadFeatureFlagDefinitions()
+        mockServer.enqueue(notModifiedResponse())
+        readerProvider.shouldFetch = true
+        readerProvider.cacheData = null
+        reader.loadFeatureFlagDefinitions()
+        assertEquals(true, kotlin.test.assertNotNull(readerProvider.lastReceivedData)["minimal_flag_called_events"])
+    }
+
+    @Test
+    fun `provider decision read store and shutdown failures are warnings`() {
+        val logger = TestLogger()
+        val mockServer = createMockHttp(jsonResponse(createLocalEvaluationResponse("warned-flag")))
+        val config = createTestConfig(logger, mockServer.url("/").toString())
+        val provider =
+            TestFlagDefinitionCacheProvider(
+                throwOnShouldFetch = true,
+                throwOnReceived = true,
+                throwOnShutdown = true,
+            )
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollerEnabled = false,
+                flagDefinitionCacheProvider = provider,
+            )
+        cleanup.add { mockServer.shutdown() }
+
+        featureFlags.loadFeatureFlagDefinitions()
+        provider.throwOnShouldFetch = false
+        provider.shouldFetch = false
+        provider.throwOnGet = true
+        featureFlags.loadFeatureFlagDefinitions()
+        featureFlags.shutDown()
+
+        assertEquals(true, featureFlags.getFeatureFlag("warned-flag", false, "test-user"))
+        listOf(
+            "Error in flag definition cache provider shouldFetchFlagDefinitions",
+            "Error storing feature flag definitions in cache provider",
+            "Error loading feature flag definitions from cache provider",
+            "Error shutting down flag definition cache provider",
+        ).forEach { expected ->
+            assertTrue(logger.warnings.any { it.contains(expected) }, "missing warning '$expected' in ${logger.warnings}")
+        }
+    }
+
+    @Test
+    fun `blocking provider calls time out and interrupt while shutdown still runs`() {
+        val logger = TestLogger()
+        val mockServer = MockWebServer()
+        mockServer.start()
+        val config = createTestConfig(logger, mockServer.url("/").toString())
+        val releaseGet = gate()
+        val getInterrupted = CountDownLatch(1)
+        val getThreadIsDaemon = AtomicBoolean(false)
+        val shutdownCalls = AtomicInteger(0)
+        val provider =
+            object : PostHogBlockingFlagDefinitionCacheProvider() {
+                override fun getFlagDefinitionsBlocking(): Map<String, Any?>? {
+                    getThreadIsDaemon.set(Thread.currentThread().isDaemon)
+                    try {
+                        releaseGet.await(5, TimeUnit.SECONDS)
+                    } catch (e: InterruptedException) {
+                        getInterrupted.countDown()
+                    }
+                    return null
+                }
+
+                override fun shouldFetchFlagDefinitionsBlocking(): Boolean = false
+
+                override fun onFlagDefinitionsReceivedBlocking(data: Map<String, Any?>) {}
+
+                override fun shutdownBlocking() {
+                    shutdownCalls.incrementAndGet()
+                }
+            }
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = null,
+                pollerEnabled = false,
+                flagDefinitionCacheProvider = provider,
+                flagDefinitionCacheProviderTimeoutMs = 100,
+            )
+        cleanup.add { mockServer.shutdown() }
+
+        val startedAt = System.nanoTime()
+        featureFlags.loadFeatureFlagDefinitions()
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+
+        assertTrue(elapsedMs < 2_000, "blocking read must be bounded by the provider timeout, took ${elapsedMs}ms")
+        assertTrue(getInterrupted.await(5, TimeUnit.SECONDS), "timed-out blocking read must be interrupted")
+        assertTrue(getThreadIsDaemon.get(), "blocking provider calls must run on a daemon thread")
+        assertTrue(logger.warnings.any { it.contains("timed out after 100ms") }, "missing timeout warning in ${logger.warnings}")
+
+        featureFlags.shutDown()
+        assertEquals(1, shutdownCalls.get())
+        assertEquals(0, mockServer.requestCount)
+    }
+
+    @Test
+    fun `blocking provider shutdown runs while an earlier call ignores interrupts`() {
+        val logger = TestLogger()
+        val config = createTestConfig(logger)
+        val releaseGet = gate()
+        val getStarted = CountDownLatch(1)
+        val shutdownCalls = AtomicInteger(0)
+        val provider =
+            object : PostHogBlockingFlagDefinitionCacheProvider() {
+                override fun getFlagDefinitionsBlocking(): Map<String, Any?>? {
+                    getStarted.countDown()
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                    while (releaseGet.count > 0 && System.nanoTime() < deadline) {
+                        try {
+                            releaseGet.await(50, TimeUnit.MILLISECONDS)
+                        } catch (e: InterruptedException) {
+                            // Simulates a backend client that swallows interrupts.
+                        }
+                    }
+                    return null
+                }
+
+                override fun shouldFetchFlagDefinitionsBlocking(): Boolean = false
+
+                override fun onFlagDefinitionsReceivedBlocking(data: Map<String, Any?>) {}
+
+                override fun shutdownBlocking() {
+                    shutdownCalls.incrementAndGet()
+                }
+            }
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = null,
+                pollerEnabled = false,
+                flagDefinitionCacheProvider = provider,
+                flagDefinitionCacheProviderTimeoutMs = 100,
+            )
+
+        featureFlags.loadFeatureFlagDefinitions()
+        assertTrue(getStarted.await(5, TimeUnit.SECONDS))
+        val startedAt = System.nanoTime()
+        featureFlags.shutDown()
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+
+        assertEquals(1, shutdownCalls.get(), "shutdownBlocking must run while an earlier call is still stuck")
+        assertTrue(elapsedMs < 2_000, "shutdown must not wait for the stuck call, took ${elapsedMs}ms")
+    }
+
+    @Test
+    fun `blocking provider fails calls fast while an abandoned call ignores interrupts`() {
+        val releaseFirst = gate()
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        val order = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val threads = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val provider =
+            object : PostHogBlockingFlagDefinitionCacheProvider() {
+                override fun getFlagDefinitionsBlocking(): Map<String, Any?>? = null
+
+                override fun shouldFetchFlagDefinitionsBlocking(): Boolean = true
+
+                override fun onFlagDefinitionsReceivedBlocking(data: Map<String, Any?>) {
+                    val running = active.incrementAndGet()
+                    maxActive.accumulateAndGet(running) { a, b -> maxOf(a, b) }
+                    threads.add(Thread.currentThread().name)
+                    val version = data["version"] as Int
+                    if (version == 1) {
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                        while (releaseFirst.count > 0 && System.nanoTime() < deadline) {
+                            try {
+                                releaseFirst.await(50, TimeUnit.MILLISECONDS)
+                            } catch (e: InterruptedException) {
+                                // Simulates a backend client that swallows interrupts.
+                            }
+                        }
+                    }
+                    order.add(version)
+                    active.decrementAndGet()
+                }
+            }
+
+        val first = provider.onFlagDefinitionsReceived(mapOf("version" to 1)).toCompletableFuture()
+        assertFailsWith<java.util.concurrent.TimeoutException> { first.get(100, TimeUnit.MILLISECONDS) }
+        first.cancel(true)
+        val startedAt = System.nanoTime()
+        val second = provider.onFlagDefinitionsReceived(mapOf("version" to 2)).toCompletableFuture()
+        val failure = assertFailsWith<java.util.concurrent.ExecutionException> { second.get(5, TimeUnit.SECONDS) }
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+        assertTrue(elapsedMs < 1_000, "a call behind a stuck abandoned call must fail right away, took ${elapsedMs}ms")
+        assertTrue(failure.cause?.message.orEmpty().contains("still running"), "cause: ${failure.cause}")
+
+        releaseFirst.countDown()
+        awaitBlockingProviderCall { provider.onFlagDefinitionsReceived(mapOf("version" to 3)) }
+
+        assertEquals(listOf(1, 3), order.toList(), "a newer write must not run before a stuck older one finishes")
+        assertEquals(1, maxActive.get())
+        assertEquals(1, threads.size, "a stuck call must not cause more threads to start")
+    }
+
+    @Test
+    fun `blocking provider removes a cancelled queued call from its queue right away`() {
+        val releaseFirst = gate()
+        val firstStarted = CountDownLatch(1)
+        val secondRan = AtomicInteger(0)
+        val provider =
+            object : PostHogBlockingFlagDefinitionCacheProvider() {
+                override fun getFlagDefinitionsBlocking(): Map<String, Any?>? = null
+
+                override fun shouldFetchFlagDefinitionsBlocking(): Boolean = true
+
+                override fun onFlagDefinitionsReceivedBlocking(data: Map<String, Any?>) {
+                    if (data["version"] == 1) {
+                        firstStarted.countDown()
+                        releaseFirst.await(5, TimeUnit.SECONDS)
+                    } else {
+                        secondRan.incrementAndGet()
+                    }
+                }
+            }
+        val executorField = PostHogBlockingFlagDefinitionCacheProvider::class.java.getDeclaredField("executor")
+        executorField.isAccessible = true
+        val executor = executorField.get(provider) as java.util.concurrent.ThreadPoolExecutor
+
+        val first = provider.onFlagDefinitionsReceived(mapOf("version" to 1)).toCompletableFuture()
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
+        val second = provider.onFlagDefinitionsReceived(mapOf("version" to 2)).toCompletableFuture()
+        assertEquals(1, executor.queue.size)
+
+        second.cancel(false)
+
+        assertEquals(0, executor.queue.size, "a cancelled call must leave the queue when it is cancelled")
+        releaseFirst.countDown()
+        first.get(5, TimeUnit.SECONDS)
+        assertEquals(0, secondRan.get())
+    }
+
+    @Test
+    fun `interrupting a load cancels the blocking provider call`() {
+        val logger = TestLogger()
+        val config = createTestConfig(logger)
+        val getStarted = CountDownLatch(1)
+        val getInterrupted = CountDownLatch(1)
+        val provider =
+            object : PostHogBlockingFlagDefinitionCacheProvider() {
+                override fun getFlagDefinitionsBlocking(): Map<String, Any?>? {
+                    getStarted.countDown()
+                    try {
+                        Thread.sleep(TimeUnit.SECONDS.toMillis(30))
+                    } catch (e: InterruptedException) {
+                        getInterrupted.countDown()
+                    }
+                    return null
+                }
+
+                override fun shouldFetchFlagDefinitionsBlocking(): Boolean = false
+
+                override fun onFlagDefinitionsReceivedBlocking(data: Map<String, Any?>) {}
+            }
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = null,
+                pollerEnabled = false,
+                flagDefinitionCacheProvider = provider,
+                flagDefinitionCacheProviderTimeoutMs = 30_000,
+            )
+
+        val loader = Thread { featureFlags.loadFeatureFlagDefinitions() }
+        loader.start()
+        assertTrue(getStarted.await(5, TimeUnit.SECONDS))
+        loader.interrupt()
+
+        assertTrue(getInterrupted.await(5, TimeUnit.SECONDS), "the provider call must be interrupted with its caller")
+        loader.join(5_000)
+        featureFlags.shutDown()
+    }
+
+    @Test
+    fun `non-interrupting cancel leaves a running blocking provider call alone`() {
+        val started = CountDownLatch(1)
+        val release = gate()
+        val interrupted = AtomicBoolean(false)
+        val provider =
+            object : PostHogBlockingFlagDefinitionCacheProvider() {
+                override fun getFlagDefinitionsBlocking(): Map<String, Any?>? {
+                    started.countDown()
+                    try {
+                        release.await(5, TimeUnit.SECONDS)
+                    } catch (e: InterruptedException) {
+                        interrupted.set(true)
+                    }
+                    return null
+                }
+
+                override fun shouldFetchFlagDefinitionsBlocking(): Boolean = false
+
+                override fun onFlagDefinitionsReceivedBlocking(data: Map<String, Any?>) {}
+            }
+
+        val future = provider.getFlagDefinitions().toCompletableFuture()
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        future.cancel(false)
+        release.countDown()
+        awaitBlockingProviderCall { provider.shouldFetchFlagDefinitions() }
+
+        assertFalse(interrupted.get())
+    }
+
+    @Test
+    fun `keyless cold cache miss does not try the API or log key messages`() {
+        val logger = TestLogger()
+        val mockServer = MockWebServer()
+        mockServer.start()
+        val config = createTestConfig(logger, mockServer.url("/").toString())
+        val provider = TestFlagDefinitionCacheProvider(cacheData = null, shouldFetch = true)
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = null,
+                pollerEnabled = false,
+                flagDefinitionCacheProvider = provider,
+            )
+        cleanup.add { mockServer.shutdown() }
+        cleanup.add { featureFlags.shutDown() }
+
+        featureFlags.loadFeatureFlagDefinitions()
+
+        assertEquals(0, mockServer.requestCount)
+        assertEquals(1, provider.getCalls)
+        assertEquals(0, provider.shouldFetchCalls)
+        assertFalse(logger.containsLog("falling back to API"), "logs: ${logger.logs}")
+        assertFalse(logger.containsLog("personal API key"), "logs: ${logger.logs}")
+        assertTrue(logger.warnings.isEmpty(), "warnings: ${logger.warnings}")
+    }
+
+    @Test
     fun `provider write and shutdown errors are logged without clearing definitions`() {
         val logger = TestLogger()
         val mockServer =
@@ -4187,6 +4726,15 @@ internal class PostHogFeatureFlagsTest {
         assertTrue(logger.containsLog("Error shutting down flag definition cache provider"))
 
         mockServer.shutdown()
+    }
+
+    // A blocking provider fails calls fast until a cancelled call has left its thread, so this retries.
+    private fun awaitBlockingProviderCall(call: () -> java.util.concurrent.CompletionStage<*>) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (runCatching { call().toCompletableFuture().get(5, TimeUnit.SECONDS) }.isFailure) {
+            assertTrue(System.nanoTime() < deadline, "calls must run again once the cancelled call returns")
+            Thread.sleep(10)
+        }
     }
 
     private fun createFlagDefinitionCacheData(
@@ -5063,5 +5611,271 @@ internal class PostHogFeatureFlagsTest {
         // Removed keys are forgotten, so the warning history stays bounded by the loaded definitions.
         repeat(2) { featureFlags.loadFeatureFlagDefinitions() }
         assertEquals(2, logger.unresolvableWarnings("checkout", PostHogUnresolvedFlagReason.EXPERIENCE_CONTINUITY))
+    }
+
+    private class ReadRetryClock(var nowMillis: Long = 1_000_000L) : PostHogDateProvider {
+        override fun currentDate(): Date = Date(nowMillis)
+
+        override fun addSecondsToCurrentDate(seconds: Int): Date = Date(nowMillis + seconds * 1000L)
+
+        override fun currentTimeMillis(): Long = nowMillis
+
+        override fun nanoTime(): Long = nowMillis * 1_000_000L
+    }
+
+    private class ReadRetryRun(
+        val featureFlags: PostHogFeatureFlags,
+        val dispatcher: CountingDispatcher,
+        val clock: ReadRetryClock,
+        val definitionsAvailable: AtomicBoolean,
+    ) {
+        private var reads = 0
+
+        fun read(): Any? = featureFlags.getFeatureFlag("beta-ui", defaultValue = "default", distinctId = "user-${reads++}")
+
+        fun evaluateFlags(
+            distinctId: String,
+            onlyEvaluateLocally: Boolean,
+        ): EvaluateFlagsResult =
+            featureFlags.evaluateFlags(
+                distinctId = distinctId,
+                groups = null,
+                personProperties = null,
+                groupProperties = null,
+                flagKeys = null,
+                onlyEvaluateLocally = onlyEvaluateLocally,
+                disableGeoip = false,
+            )
+
+        fun advanceAndRead(millis: Long): Any? {
+            clock.nowMillis += millis
+            return read()
+        }
+
+        val definitionRequests: Int get() = dispatcher.localEvaluationCalls.get()
+    }
+
+    // The poller is off so the initial load runs synchronously here, as the poller's startup load would.
+    // With loadAtStartup false, no initial load runs, as when a read wins the race with the startup task.
+    private fun readRetryRun(
+        pollIntervalSeconds: Int,
+        loadAtStartup: Boolean = true,
+    ): ReadRetryRun {
+        val definitionsAvailable = AtomicBoolean(false)
+        val dispatcher =
+            CountingDispatcher(
+                {
+                    if (definitionsAvailable.get()) {
+                        jsonResponse(createLocalEvaluationResponse("beta-ui"))
+                    } else {
+                        errorResponse(503)
+                    }
+                },
+                { jsonResponse(createFlagsResponse("beta-ui", enabled = false)) },
+            )
+        val mockServer = MockWebServer()
+        mockServer.dispatcher = dispatcher
+        mockServer.start()
+        cleanup.add { mockServer.shutdown() }
+        val clock = ReadRetryClock()
+        val config = createTestConfig(host = mockServer.url("/").toString()).apply { dateProvider = clock }
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollIntervalSeconds = pollIntervalSeconds,
+                pollerEnabled = false,
+            ).also { cleanup.add { it.shutDown() } }
+        if (loadAtStartup) {
+            featureFlags.loadFeatureFlagDefinitions()
+            assertEquals(1, dispatcher.localEvaluationCalls.get(), "initial load must fail once")
+        }
+        return ReadRetryRun(featureFlags, dispatcher, clock, definitionsAvailable)
+    }
+
+    @Test
+    fun `polling disabled retries a failed initial load on reads with a doubling backoff capped at 60s`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+
+        repeat(20) { assertEquals(false, run.read()) }
+        assertEquals(1, run.definitionRequests, "reads during the 5s backoff must not request definitions")
+
+        run.advanceAndRead(5_000)
+        assertEquals(2, run.definitionRequests)
+        run.advanceAndRead(5_000)
+        assertEquals(2, run.definitionRequests, "backoff doubles to 10s")
+        run.advanceAndRead(5_000)
+        assertEquals(3, run.definitionRequests)
+
+        run.advanceAndRead(20_000)
+        assertEquals(4, run.definitionRequests)
+        run.advanceAndRead(40_000)
+        assertEquals(5, run.definitionRequests)
+        run.advanceAndRead(60_000)
+        assertEquals(6, run.definitionRequests)
+        run.advanceAndRead(59_999)
+        assertEquals(6, run.definitionRequests, "backoff is capped at 60s")
+        run.advanceAndRead(1)
+        assertEquals(7, run.definitionRequests)
+    }
+
+    private fun assertEvaluateFlagsRetriesAfterBackoffForRepeatedDistinctId(onlyEvaluateLocally: Boolean) {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+
+        // A read during the 5s backoff falls back to /flags and caches the result for user-1.
+        run.evaluateFlags("user-1", onlyEvaluateLocally = false)
+        assertEquals(1, run.dispatcher.flagsCalls.get())
+        assertEquals(1, run.definitionRequests)
+
+        run.definitionsAvailable.set(true)
+        run.clock.nowMillis += 5_000
+
+        val recovered = run.evaluateFlags("user-1", onlyEvaluateLocally = onlyEvaluateLocally)
+        assertEquals(2, run.definitionRequests, "evaluateFlags must retry the load once the backoff passed")
+        assertEquals(true, recovered.flags["beta-ui"]?.enabled)
+        assertEquals(1, run.dispatcher.flagsCalls.get(), "the flag must evaluate locally")
+    }
+
+    @Test
+    fun `polling disabled evaluateFlags retries a failed initial load after backoff for a cached distinctId`() {
+        assertEvaluateFlagsRetriesAfterBackoffForRepeatedDistinctId(onlyEvaluateLocally = false)
+    }
+
+    @Test
+    fun `polling disabled local-only evaluateFlags retries a failed initial load after backoff for a cached distinctId`() {
+        assertEvaluateFlagsRetriesAfterBackoffForRepeatedDistinctId(onlyEvaluateLocally = true)
+    }
+
+    @Test
+    fun `polling disabled evaluateFlags does not retry the load during the backoff`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+
+        repeat(3) { run.evaluateFlags("user-1", onlyEvaluateLocally = false) }
+        assertEquals(1, run.definitionRequests)
+        assertEquals(1, run.dispatcher.flagsCalls.get(), "the cached /flags result must be reused")
+    }
+
+    @Test
+    fun `polling disabled stops read retries once a retry succeeds`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+        run.definitionsAvailable.set(true)
+
+        assertEquals(true, run.advanceAndRead(5_000))
+        assertEquals(2, run.definitionRequests)
+        assertEquals(0, run.dispatcher.flagsCalls.get(), "the flag must evaluate locally")
+
+        assertEquals(true, run.advanceAndRead(30 * 60 * 1000L))
+        assertEquals(2, run.definitionRequests)
+    }
+
+    @Test
+    fun `polling disabled manual reload ignores the read retry backoff and its success ends retries`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+        run.definitionsAvailable.set(true)
+
+        run.featureFlags.loadFeatureFlagDefinitions()
+        assertEquals(2, run.definitionRequests, "manual reload must fetch during the backoff")
+
+        assertEquals(true, run.advanceAndRead(60_000))
+        assertEquals(2, run.definitionRequests)
+    }
+
+    @Test
+    fun `polling disabled read retry that passed the unloaded check skips the load once another load succeeded`() {
+        val run = readRetryRun(pollIntervalSeconds = 0)
+        run.definitionsAvailable.set(true)
+        run.featureFlags.loadFeatureFlagDefinitions()
+        assertEquals(2, run.definitionRequests)
+        run.clock.nowMillis += 5_000
+
+        // A read that saw no definitions just before the load above succeeded reaches this path afterwards.
+        run.featureFlags.loadFlagDefinitionsForPoller()
+
+        assertEquals(2, run.definitionRequests, "a read retry must not fetch once definitions are loaded")
+    }
+
+    @Test
+    fun `polling disabled startup load after a failed read waits for the retry backoff`() {
+        val run = readRetryRun(pollIntervalSeconds = 0, loadAtStartup = false)
+
+        // The read wins the race with the asynchronous startup task and fails.
+        assertEquals(false, run.read())
+        assertEquals(1, run.definitionRequests)
+
+        run.featureFlags.loadFlagDefinitionsForPoller()
+        assertEquals(1, run.definitionRequests, "the startup load must respect the backoff after the failed read")
+    }
+
+    @Test
+    fun `polling disabled startup load after a successful read does not fetch again`() {
+        val run = readRetryRun(pollIntervalSeconds = 0, loadAtStartup = false)
+        run.definitionsAvailable.set(true)
+
+        // The read wins the race with the asynchronous startup task and loads the definitions.
+        assertEquals(true, run.read())
+        assertEquals(1, run.definitionRequests)
+
+        run.featureFlags.loadFlagDefinitionsForPoller()
+        assertEquals(1, run.definitionRequests, "the startup load must skip once definitions are loaded")
+    }
+
+    @Test
+    fun `polling disabled read waiting on a failing in-flight load does not start another load`() {
+        val logger = TestLogger()
+        val requestStarted = CountDownLatch(1)
+        val releaseResponse = gate()
+        val dispatcher =
+            CountingDispatcher(
+                {
+                    requestStarted.countDown()
+                    check(releaseResponse.await(10, TimeUnit.SECONDS))
+                    errorResponse(503)
+                },
+                { jsonResponse(createFlagsResponse("beta-ui", enabled = false)) },
+            )
+        val mockServer = MockWebServer()
+        mockServer.dispatcher = dispatcher
+        mockServer.start()
+        cleanup.add { mockServer.shutdown() }
+        val config = createTestConfig(logger, mockServer.url("/").toString())
+        val featureFlags =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "test-personal-key",
+                pollIntervalSeconds = 0,
+                pollerEnabled = false,
+            ).also { cleanup.add { it.shutDown() } }
+
+        val owner = worker { featureFlags.loadFlagDefinitionsForPoller() }.also { it.start() }
+        assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+        val reader =
+            worker {
+                assertEquals(false, featureFlags.getFeatureFlag("beta-ui", defaultValue = "default", distinctId = "user-1"))
+            }.also { it.start() }
+        awaitWaiting(reader, "loadFeatureFlagDefinitions")
+        releaseResponse.countDown()
+        listOf(owner, reader).forEach { it.join(5_000) }
+        assertFalse(owner.isAlive)
+        assertFalse(reader.isAlive)
+
+        assertEquals(1, dispatcher.localEvaluationCalls.get(), "the waiting read must not retry the failed load")
+        assertTrue(logger.containsLog("In-flight definitions load failed, skipping duplicate request"))
+        assertFalse(logger.containsLog("Definitions loaded by another thread"))
+    }
+
+    @Test
+    fun `polling enabled keeps retrying a failed initial load on every read`() {
+        val run = readRetryRun(pollIntervalSeconds = 30)
+
+        repeat(3) { run.read() }
+        assertEquals(4, run.definitionRequests)
     }
 }

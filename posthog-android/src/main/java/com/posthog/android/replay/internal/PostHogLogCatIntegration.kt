@@ -44,7 +44,7 @@ internal class PostHogLogCatIntegration(private val config: PostHogAndroidConfig
         logcatThread?.interruptSafely()
         logcatThread =
             Thread {
-                // Lines are batched with the replay's other records.
+                // Lines are sent with the touches the replay still has pending, in order.
                 val replay = config.integrations.filterIsInstance<PostHogReplayIntegration>().firstOrNull()
                 var process: Process? = null
                 try {

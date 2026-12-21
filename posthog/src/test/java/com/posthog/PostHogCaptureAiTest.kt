@@ -697,6 +697,23 @@ internal class PostHogCaptureAiTest {
     }
 
     @Test
+    fun `an event refused for size and still over the limit without its content is dropped without a resend`() {
+        val http = httpServers.mockHttp(total = 0)
+        val sut = getSut(http) { flushAt = 100 }
+        val uuid =
+            assertNotNull(
+                sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "prompt", "blob" to content(1_100_000))),
+            )
+        http.enqueue(aiResponse(entries = arrayOf(uuid to tooBig(limit = 1_000_000, size = 1_100_100))))
+
+        flushAi(sut)
+        flushAi(sut)
+
+        assertEquals(1, http.requestCount)
+        assertTrue(aiQueueFiles().isEmpty())
+    }
+
+    @Test
     fun `a 413 for one AI event sends it once more without its content`() {
         val http = aiHttp(MockResponse().setResponseCode(413), aiResponse(), MockResponse().setResponseCode(413))
         val sut = getSut(http) { flushAt = 100 }

@@ -28,7 +28,8 @@ import java.io.OutputStream
  * [fitToSizeLimit] runs when a batch is built on each record whose stored file is over [sizeLimitBytes]: it returns the record to send, which
  * is a smaller copy when the record no longer fits the limit, or null when it can't be made to fit and
  * is dropped. [stripContent] returns a copy of a record that capture refused for its size without the
- * content that made it large, or null when there is none to remove. Both are null for most endpoints.
+ * content that made it large, or null when there is none to remove or the copy is still over the
+ * limit. Both are null for most endpoints.
  *
  * The queue itself stays record-type-agnostic; everything that varies
  * between endpoints lives here.
@@ -119,7 +120,7 @@ public class EndpointSpec<Record> internal constructor(
                 maxQueueBytes = AI_MAX_QUEUE_BYTES,
                 sizeLimitBytes = { api.aiEventLimit.maxEventBytes },
                 fitToSizeLimit = { event -> config.fitAiEvent(event, api.aiEventLimit.maxEventBytes)?.first },
-                stripContent = config::withoutAiContent,
+                stripContent = { event -> config.withoutAiContentWithin(event, api.aiEventLimit.maxEventBytes) },
             )
 
         @JvmStatic
@@ -153,6 +154,7 @@ public class EndpointSpec<Record> internal constructor(
                 },
                 isRetriableStatusCode = ::isSnapshotRetriableStatusCode,
                 isFatalRecord = { it.isFatalExceptionEvent() },
+                maxBatchBytes = SNAPSHOT_MAX_BATCH_BYTES,
             )
 
         /**
@@ -216,6 +218,12 @@ internal fun isCaptureV1RetriableStatusCode(code: Int): Boolean = code in setOf(
 
 /** Soft request size for the capture v1 analytics and AI endpoints, well under their body limits. */
 internal const val CAPTURE_V1_MAX_BATCH_BYTES: Long = 5L * 1024 * 1024
+
+/**
+ * Soft request size for `/snapshot` (replay), matching posthog-js's 0.9 MiB replay buffer. Capture
+ * checks the decompressed request size, so this counts the uncompressed stored bytes.
+ */
+internal const val SNAPSHOT_MAX_BATCH_BYTES: Long = 1024L * 1024 * 9 / 10
 
 /** Disk budget for queued AI events; the oldest are dropped first. */
 internal const val AI_MAX_QUEUE_BYTES: Long = 50L * 1024 * 1024

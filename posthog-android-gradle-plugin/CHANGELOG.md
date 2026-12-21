@@ -1,5 +1,17 @@
 ## Next
 
+## 1.10.2
+
+### Patch Changes
+
+- 9ec27d9: Fix every build getting the same ProGuard map ID on AGP 9.4+ with core library desugaring, which kept crashes from being matched to their own mapping. Builds that differ only in the desugaring library version now get their own ID too. The build now fails if the mapping file is missing or empty instead of shipping an ID that can't be used.
+
+## 1.10.1
+
+### Patch Changes
+
+- e43eb5a: testing release
+
 ## 1.10.0
 
 ### Minor Changes

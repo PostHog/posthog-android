@@ -202,7 +202,7 @@ public class PostHogSurveysIntegration(
     /**
      * Whether a delegate that can display surveys is available. The default delegate only logs,
      * so without the Compose module or a custom delegate, skip matching: it evaluates linked
-     * flags (capturing `$feature_flag_called`) and property filters for surveys nobody can see.
+     * flags and property filters for surveys nobody can see.
      */
     private fun canRenderSurveys(): Boolean = getSurveysDelegate() !is PostHogSurveysDefaultDelegate
 
@@ -322,7 +322,7 @@ public class PostHogSurveysIntegration(
 
         // All collected flag keys must be enabled
         return allKeys.all {
-            postHog.isFeatureEnabled(it, sendFeatureFlagEvent = if (it.startsWith("survey-targeting-")) false else null)
+            postHog.isFeatureEnabled(it, sendFeatureFlagEvent = false)
         } && matchesLinkedFlagVariant(survey, postHog)
     }
 
