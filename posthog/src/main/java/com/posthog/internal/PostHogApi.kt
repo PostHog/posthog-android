@@ -359,7 +359,7 @@ public class PostHogApi(
         // Events missing from the results count as delivered. The uuids are read once, so a repeated
         // uuid's later copies (`duplicates_dropped`) are counted, not given the kept copy's verdict.
         val firstCopies = LinkedHashMap<String, PostHogEvent>()
-        events.forEach { event -> event.uuid?.toString()?.let { firstCopies.putIfAbsent(it, event) } }
+        events.forEach { event -> event.uuid?.toString()?.let { if (it !in firstCopies) firstCopies[it] = event } }
         for ((uuid, event) in firstCopies) {
             val entry = results[uuid] as? Map<*, *> ?: continue
             when (entry["result"]) {
