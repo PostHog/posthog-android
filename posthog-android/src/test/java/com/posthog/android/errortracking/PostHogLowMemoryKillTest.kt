@@ -41,6 +41,11 @@ import kotlin.test.assertNull
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [34])
 internal class PostHogLowMemoryKillTest {
+    private companion object {
+        const val DEFAULT_SESSION = "fixture-session"
+        const val DEFAULT_USER = "fixture-user"
+    }
+
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val postHog = mock<PostHogInterface> { on { distinctId() } doReturn "current-user" }
     private lateinit var config: PostHogAndroidConfig
@@ -108,7 +113,7 @@ internal class PostHogLowMemoryKillTest {
         reason: Int,
         timestamp: Long,
         importance: Int = RunningAppProcessInfo.IMPORTANCE_FOREGROUND,
-        summary: ProcessStateSummary? = null,
+        summary: ProcessStateSummary? = defaultSummary(reason),
     ) {
         val exitInfo =
             ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
@@ -158,6 +163,13 @@ internal class PostHogLowMemoryKillTest {
     private fun lowMemoryWatermark(): Long = lowMemoryWatermarkStore().get()
 
     private val projectHash = ProcessStateSummary.projectHash(PROJECT_TOKEN)
+
+    // A low memory kill is only reported for a run that saved its identity, so fixtures save one.
+    private fun defaultSummary(reason: Int): ProcessStateSummary? {
+        if (reason != ApplicationExitInfo.REASON_LOW_MEMORY) return null
+        SessionIdentityStore(context, PROJECT_TOKEN).record(DEFAULT_SESSION, DEFAULT_USER)
+        return ProcessStateSummary(projectHash, DEFAULT_SESSION)
+    }
 
     @Test
     fun `captures a foreground low memory kill as a fatal exception`() {
@@ -849,7 +861,7 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `does not restore a session whose user is unknown`() {
+    fun `drops a kill whose session has no saved user and acknowledges it`() {
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,
             timestamp = 300,
@@ -858,11 +870,31 @@ internal class PostHogLowMemoryKillTest {
 
         install()
 
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `drops a kill whose run saved no summary`() {
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300, summary = null)
+
+        install()
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `exit record events do not carry the current run's exception steps`() {
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        install()
+
         val properties = argumentCaptor<Map<String, Any>>()
         verify(
             postHog,
-        ).capture(eq("\$exception"), eq(null), properties.capture(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
-        assertNull(properties.firstValue["\$session_id"])
+        ).capture(eq("\$exception"), anyOrNull(), properties.capture(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(emptyList<Any>(), properties.firstValue["\$exception_steps"])
     }
 
     @Test
@@ -915,7 +947,7 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `does not attribute a kill to a user of another project`() {
+    fun `drops a kill whose summary belongs to another project`() {
         SessionIdentityStore(context, PROJECT_TOKEN).record("dead-session", "dead-user")
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,
@@ -925,11 +957,7 @@ internal class PostHogLowMemoryKillTest {
 
         install()
 
-        val properties = argumentCaptor<Map<String, Any>>()
-        verify(
-            postHog,
-        ).capture(eq("\$exception"), eq(null), properties.capture(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
-        assertNull(properties.firstValue["\$session_id"])
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
     }
 
     @Test

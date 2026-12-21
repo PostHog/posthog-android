@@ -168,6 +168,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
 
         private const val CONSENT_WRITE_TIMEOUT_SECONDS = 5L
         private const val SUMMARY_CLEAR_TIMEOUT_MS = 500L
+        private const val EXCEPTION_STEPS_KEY = "\$exception_steps"
 
         private const val LOW_MEMORY_EXCEPTION_TYPE = "OutOfMemory"
         private const val LOW_MEMORY_EXCEPTION_VALUE = "The app was likely terminated by the system for exceeding its memory limit"
@@ -773,7 +774,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         config.logger.log(
             "Captured $captured low memory kill record(s) from previous runs" +
                 " ($droppedOptedOut record(s) dropped as recorded while opted out," +
-                " ${kills.size - captured - droppedOptedOut} background record(s) skipped).",
+                " ${kills.size - captured - droppedOptedOut} record(s) skipped from the background or without a saved identity).",
         )
     }
 
@@ -810,7 +811,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         return properties
     }
 
-    // Returns false without capturing when the scan was cancelled or [stillEnabled] turned false.
+    // Returns false without capturing when the scan was cancelled or [stillEnabled] turned false. A low
+    // memory kill whose run left no identity is skipped and returns true, so it is acknowledged, not retried.
     @RequiresApi(Build.VERSION_CODES.R)
     private fun captureExitRecord(
         postHog: PostHogInterface,
@@ -827,15 +829,27 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 ?.takeIf { it.projectHash == ProcessStateSummary.projectHash(config.projectToken) }
                 ?.sessionId
         val distinctId = sessionId?.let { sessionIdentityStore.distinctIdFor(it) }
-        if (distinctId != null) {
-            properties["\$session_id"] = sessionId
-            if (exitInfo.reason == ApplicationExitInfo.REASON_LOW_MEMORY) {
-                sessionIdentityStore.memoryFor(sessionId)?.let { properties.putAll(it) }
-            }
-        }
         if (Thread.currentThread().isInterrupted || !stillEnabled()) {
             return false
         }
+        val isLowMemoryKill = exitInfo.reason == ApplicationExitInfo.REASON_LOW_MEMORY
+        if (distinctId == null && isLowMemoryKill) {
+            // Like the iOS SDK: a run that saved no identity gives no sign it was this project's or that
+            // the user consented, and sending it as the current user would attribute it to the wrong person.
+            // Native crashes keep the current identity: their capture does not depend on the saved session,
+            // which is only written while captureLowMemoryKills is on.
+            config.logger.log("Skipping a low memory kill whose run saved no identity.")
+            return true
+        }
+        if (sessionId != null && distinctId != null) {
+            properties["\$session_id"] = sessionId
+            if (isLowMemoryKill) {
+                sessionIdentityStore.memoryFor(sessionId)?.let { properties.putAll(it) }
+            }
+        }
+        // The current run's exception steps describe this run, not the one that died, and the dead run's
+        // steps are not saved yet. Present but empty, so capture() does not attach the live buffer.
+        properties[EXCEPTION_STEPS_KEY] = emptyList<Any>()
         postHog.capture(
             PostHogEventName.EXCEPTION.event,
             distinctId = distinctId,

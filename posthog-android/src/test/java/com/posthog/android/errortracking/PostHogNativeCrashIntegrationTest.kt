@@ -183,6 +183,28 @@ internal class PostHogNativeCrashIntegrationTest {
     }
 
     @Test
+    fun `native crash events do not carry the current run's exception steps`() {
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 200, trace = tombstoneBytes())
+
+        install()
+
+        val properties = org.mockito.kotlin.argumentCaptor<Map<String, Any>>()
+        verify(
+            postHog,
+        ).capture(eq("\$exception"), anyOrNull(), properties.capture(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(emptyList<Any>(), properties.firstValue["\$exception_steps"])
+    }
+
+    @Test
+    fun `a native crash without a saved identity is still sent`() {
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 200, trace = tombstoneBytes())
+
+        install()
+
+        verify(postHog).capture(eq("\$exception"), eq(null), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+    }
+
+    @Test
     fun `stamps crashes on the date provider clock and acknowledges the raw exit timestamp`() {
         dateProvider.nowMs = wallClockMs - 200_000
         addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 900_000, trace = tombstoneBytes())

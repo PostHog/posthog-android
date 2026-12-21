@@ -108,7 +108,12 @@ public class PostHogErrorTrackingConfig
          * attributed to the session and user they happened in. Android keeps one summary per
          * process, so do not enable this if your app sets its own process state summary.
          *
-         * Controlled only by this local setting. Remote config does not enable or disable it.
+         * Controlled only by this SDK setting, read once at setup. It does not depend on [autoCapture]
+         * or on any project setting, and remote config never enables or disables it.
+         *
+         * A kill is only reported when the run that was killed saved its session and user, so
+         * the first launch after enabling this reports nothing. The event does not carry
+         * `$exception_steps`, because the killed run's steps are not saved yet.
          *
          * Disabled by default
          */
