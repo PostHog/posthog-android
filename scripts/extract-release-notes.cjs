@@ -11,7 +11,8 @@ const VERSION_SOURCE = '\\d+\\.\\d+(?:\\.\\d+)*(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Z
 const VERSION_PATTERN = new RegExp(`^${VERSION_SOURCE}$`);
 const VERSION_HEADING_PATTERN = new RegExp(`^#{1,2}\\s+(${VERSION_SOURCE})(?:\\s+.*)?$`);
 const TOP_HEADING_PATTERN = /^#{1,2}\s+/;
-const FENCE_PATTERN = /^(`{3,}|~{3,})/;
+const OPEN_FENCE_PATTERN = /^(`{3,}|~{3,})/;
+const CLOSE_FENCE_PATTERN = /^ {0,3}(`{3,}|~{3,})\s*$/;
 
 function parseSections(changelog) {
     const lines = changelog.replace(/\r\n/g, '\n').split('\n');
@@ -26,25 +27,28 @@ function parseSections(changelog) {
     };
 
     for (const line of lines) {
-        const fenceMatch = FENCE_PATTERN.exec(line);
-        if (fenceMatch) {
-            const marker = fenceMatch[1];
-            if (!fence) {
-                if (marker[0] !== '`' || !line.slice(fenceMatch[0].length).includes('`')) {
-                    fence = marker;
-                }
-            } else if (marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) {
+        if (fence) {
+            const closeMatch = CLOSE_FENCE_PATTERN.exec(line);
+            if (closeMatch && closeMatch[1][0] === fence[0] && closeMatch[1].length >= fence.length) {
                 fence = null;
             }
-        } else if (!fence) {
-            const versionMatch = VERSION_HEADING_PATTERN.exec(line);
-            if (versionMatch) {
-                flush();
-                current = { version: versionMatch[1], lines: [] };
-                continue;
-            }
-            if (current && TOP_HEADING_PATTERN.test(line)) {
-                break;
+        } else {
+            const openMatch = OPEN_FENCE_PATTERN.exec(line);
+            if (openMatch) {
+                const marker = openMatch[1];
+                if (marker[0] !== '`' || !line.slice(openMatch[0].length).includes('`')) {
+                    fence = marker;
+                }
+            } else {
+                const versionMatch = VERSION_HEADING_PATTERN.exec(line);
+                if (versionMatch) {
+                    flush();
+                    current = { version: versionMatch[1], lines: [] };
+                    continue;
+                }
+                if (current && TOP_HEADING_PATTERN.test(line)) {
+                    break;
+                }
             }
         }
 

@@ -2,14 +2,12 @@
 
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { describe, it } = require('node:test');
 
 const { DEFAULT_NOTES, extractReleaseNotes } = require('./extract-release-notes.cjs');
-
-const REPO_ROOT = join(__dirname, '..');
 
 describe('extractReleaseNotes', () => {
     it('extracts a single version without repeating the version heading on a normal release', () => {
@@ -40,7 +38,27 @@ describe('extractReleaseNotes', () => {
     });
 
     it('folds an untagged intermediate version into the release notes and stops at the last tagged version', () => {
-        const changelog = readFileSync(join(REPO_ROOT, 'posthog-server', 'CHANGELOG.md'), 'utf8');
+        const changelog = [
+            '## Next',
+            '',
+            '## 2.32.0',
+            '',
+            '### Minor Changes',
+            '',
+            '- 5bec350: Harden flag cache provider',
+            '',
+            '## 2.31.1',
+            '',
+            '### Patch Changes',
+            '',
+            '- 5276f00: Flush queued events on JVM exit',
+            '',
+            '## 2.31.0',
+            '',
+            '### Minor Changes',
+            '',
+            '- 6a93bdc: Enforce 5s minimum poll interval',
+        ].join('\n');
 
         const result = extractReleaseNotes({
             changelog,
@@ -229,6 +247,28 @@ describe('extractReleaseNotes', () => {
                 existingTags: new Set(['core-v2.0.0', 'core-v1.9.0']),
             }),
             ['- example:', '  ```kotlin', '  val x = 1'].join('\n'),
+        );
+
+        const indentedCloseFence = [
+            '## 2.0.0',
+            '',
+            '```bash',
+            '# 1.9.0 comment',
+            '  ```',
+            '',
+            '## 1.9.0',
+            '',
+            '- already tagged',
+        ].join('\n');
+
+        assert.equal(
+            extractReleaseNotes({
+                changelog: indentedCloseFence,
+                tagPrefix: 'core',
+                releaseTag: 'core-v2.0.0',
+                existingTags: new Set(['core-v2.0.0', 'core-v1.9.0']),
+            }),
+            ['```bash', '# 1.9.0 comment', '  ```'].join('\n'),
         );
     });
 

@@ -87,6 +87,7 @@ jobs:
                   )
 
                   UNTAGGED=()
+                  UNTAGGED_RECORDS=()
                   for entry in "${PACKAGES[@]}"; do
                     pkg="${entry%%:*}"
                     tag_prefix="${entry#*:}"
@@ -102,6 +103,7 @@ jobs:
                     tag="${tag_prefix}-v${version}"
                     if ! git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
                       UNTAGGED+=("$pkg@$version (missing tag $tag)")
+                      UNTAGGED_RECORDS+=("$pkg:$version")
                     fi
                   done
 
@@ -110,8 +112,10 @@ jobs:
                     summary="${summary%, }"
                     if [ "$ALLOW_UNTAGGED" = "true" ]; then
                       echo "::warning::Proceeding with allow_untagged=true past untagged version(s) on main: $summary"
+                      mkdir -p "$RUNNER_TEMP/release"
+                      printf '%s\n' "${UNTAGGED_RECORDS[@]}" > "$RUNNER_TEMP/release/untagged-pre-bump.txt"
                     else
-                      echo "::error::Untagged package version(s) found on main: $summary. Re-run the earlier failed Release workflow to finish publishing them first, or manually dispatch Release with allow_untagged=true to abandon an unrecoverable version."
+                      echo "::error::Untagged package version(s) found on main: $summary. Re-run the failed jobs of the earlier Release workflow to finish publishing them first, or merge a changeset for each untagged package and manually dispatch Release with allow_untagged=true to abandon an unrecoverable version."
                       exit 1
                     fi
                   fi
@@ -121,6 +125,29 @@ jobs:
 
             - name: Update versions and changelogs
               run: pnpm changeset version
+
+            - name: Ensure abandoned untagged versions were bumped
+              if: inputs.allow_untagged == true
+              run: |
+                  set -euo pipefail
+                  untagged_file="$RUNNER_TEMP/release/untagged-pre-bump.txt"
+                  if [ ! -s "$untagged_file" ]; then
+                    exit 0
+                  fi
+                  UNBUMPED=()
+                  while IFS=':' read -r pkg old_version; do
+                    [ -n "$pkg" ] || continue
+                    new_version=$(jq -r '.version // empty' "$pkg/package.json")
+                    if [ "$new_version" = "$old_version" ]; then
+                      UNBUMPED+=("$pkg@$old_version")
+                    fi
+                  done < "$untagged_file"
+                  if [ "${#UNBUMPED[@]}" -gt 0 ]; then
+                    printf -v summary '%s, ' "${UNBUMPED[@]}"
+                    summary="${summary%, }"
+                    echo "::error::allow_untagged=true requires a pending changeset to bump each abandoned package ($summary); otherwise publishing would still release the abandoned version. Merge a changeset for those package(s) first, or re-run the failed jobs of the earlier Release workflow."
+                    exit 1
+                  fi
 
             - name: Sync versions to gradle.properties
               run: |
