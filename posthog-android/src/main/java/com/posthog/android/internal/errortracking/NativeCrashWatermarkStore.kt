@@ -19,26 +19,37 @@ internal class NativeCrashWatermarkStore(context: Context, private val key: Stri
 
     fun getOrNull(): Long? = if (preferences.contains(key)) get() else null
 
-    // A missing watermark is set to [nowMs], so records from before the first scan are never captured.
+    // A missing watermark is set to [initial], so records from before the first scan are never captured.
     @SuppressLint("ApplySharedPref")
-    fun getOrInitialize(nowMs: Long): Long {
-        if (preferences.contains(key)) {
-            return get()
+    fun getOrInitialize(initial: Long): Long {
+        synchronized(lock) {
+            if (preferences.contains(key)) {
+                return get()
+            }
+            preferences.edit().putLong(key, initial).commit()
+            return initial
         }
-        preferences.edit().putLong(key, nowMs).commit()
-        return nowMs
     }
 
     // commit() rather than apply(): advancing the watermark acknowledges a crash
     // record as reported forever, so the write must be on disk before the record
     // is skipped on the next scan. apply() writes asynchronously and a process
     // death could lose the acknowledgement.
+    // Never moves backwards: a scan that outlived uninstall can resume after a newer scan advanced past it.
     @SuppressLint("ApplySharedPref")
     fun advance(timestamp: Long) {
-        preferences.edit().putLong(key, timestamp).commit()
+        synchronized(lock) {
+            if (preferences.contains(key) && timestamp <= get()) {
+                return
+            }
+            preferences.edit().putLong(key, timestamp).commit()
+        }
     }
 
     companion object {
+        // every instance shares one SharedPreferences file, so the lock is shared too
+        private val lock = Any()
+
         const val NATIVE_CRASH_KEY = "lastCapturedTimestamp"
         const val LOW_MEMORY_KILL_KEY = "lastCapturedLowMemoryKillTimestamp"
     }
