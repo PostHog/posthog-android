@@ -306,7 +306,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private fun startMemoryPressureMonitor() {
         try {
             val monitor =
-                MemoryPressureMonitor(context, onChange = { memory ->
+                // the SDK clock, the same time base the kill's timestamp is shifted onto
+                MemoryPressureMonitor(context, now = { config.dateProvider.currentDate() }, onChange = { memory ->
                     val sessionId = PostHogSessionManager.peekSessionId()?.toString() ?: return@MemoryPressureMonitor
                     try {
                         // off the main thread, where memory callbacks arrive
@@ -583,12 +584,11 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // pruned intervals below the native watermark, so records from before the first scan are skipped.
         val lowMemoryWatermark =
             if (ownsLowMemoryScanner && isLowMemoryKillCaptureEnabled()) {
-                // the newest retained record too, in case the wall clock moved back since it was written
+                // Starts at the newest retained low memory record, not the wall clock: a clock that is ahead
+                // now and corrected later would otherwise hide every later kill. With none retained it starts
+                // at 0, since nothing older exists to skip.
                 lowMemoryWatermarkStore.getOrInitialize(
-                    maxOf(
-                        wallClockMs(),
-                        exitInfos.filter { it.reason == ApplicationExitInfo.REASON_LOW_MEMORY }.maxOfOrNull { it.timestamp } ?: 0L,
-                    ),
+                    exitInfos.filter { it.reason == ApplicationExitInfo.REASON_LOW_MEMORY }.maxOfOrNull { it.timestamp } ?: 0L,
                 )
             } else {
                 lowMemoryWatermarkStore.getOrNull()

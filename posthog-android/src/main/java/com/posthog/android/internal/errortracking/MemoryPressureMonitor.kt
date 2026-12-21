@@ -20,7 +20,7 @@ import java.util.Date
 internal class MemoryPressureMonitor(
     private val context: Context,
     private val onChange: (Map<String, Any>) -> Unit,
-    private val now: () -> Date = ::Date,
+    private val now: () -> Date,
 ) : ComponentCallbacks2 {
     private val lock = Any()
     private var events = 0

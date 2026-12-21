@@ -44,7 +44,7 @@ internal class PostHogLowMemoryKillTest {
     private val postHog = mock<PostHogInterface> { on { distinctId() } doReturn "current-user" }
     private lateinit var config: PostHogAndroidConfig
     private val installed = mutableListOf<PostHogNativeCrashIntegration>()
-    private val wallClockMs = 1_000_000L
+    private var wallClockMs = 1_000_000L
     private val summaries = mutableListOf<ByteArray>()
 
     // Holds submitted work until the test runs it
@@ -789,7 +789,45 @@ internal class PostHogLowMemoryKillTest {
         install()
 
         verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
-        assertEquals(wallClockMs, lowMemoryWatermark())
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `a clock that was ahead at the first scan does not hide later kills`() {
+        context.getSharedPreferences("posthog-native-crash", Context.MODE_PRIVATE).edit().clear().commit()
+        // first launch with an empty history while the wall clock is far ahead
+        wallClockMs = 9_000_000
+        install()
+        uninstallAll()
+
+        // the clock is corrected, then the app is killed in the foreground
+        wallClockMs = 1_000_000
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 1_000_500)
+        install()
+
+        verify(postHog).capture(eq("\$exception"), anyOrNull(), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+    }
+
+    @Test
+    fun `memory warnings are stamped on the SDK clock`() {
+        config.dateProvider =
+            object : com.posthog.internal.PostHogDateProvider {
+                override fun currentDate() = java.util.Date(5_000)
+
+                override fun addSecondsToCurrentDate(seconds: Int) = java.util.Date(5_000 + seconds * 1000L)
+
+                override fun currentTimeMillis() = 5_000L
+
+                override fun nanoTime() = System.nanoTime()
+            }
+        PostHogSessionManager.startSession()
+        val sessionId = PostHogSessionManager.peekSessionId().toString()
+        install()
+
+        (context.applicationContext as android.app.Application).onLowMemory()
+
+        val at = SessionIdentityStore(context, PROJECT_TOKEN).memoryFor(sessionId)?.get("\$memory_pressure_at") as String
+        assertEquals(java.util.Date(5_000), com.posthog.internal.parseISO8601Date(at))
     }
 
     @Test
