@@ -601,6 +601,24 @@ internal class PostHogNativeCrashIntegrationTest {
     }
 
     @Test
+    fun `prunes acknowledged opt-out intervals when low memory capture was never enabled`() {
+        NativeCrashOptOutIntervalStore(context, PROJECT_TOKEN).apply {
+            open(100)
+            close(150)
+        }
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 200, trace = tombstoneBytes())
+        install()
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 300, trace = tombstoneBytes())
+
+        // the second scan prunes below the native watermark the first scan left at 200
+        installed.forEach { it.uninstall() }
+        installed.clear()
+        install()
+
+        assertEquals(emptyList(), NativeCrashOptOutIntervalStore(context, PROJECT_TOKEN).intervals(wallClockMs))
+    }
+
+    @Test
     fun `does not scan when the remote toggle is off`() {
         whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(false)
         val executor = RecordingExecutorService()

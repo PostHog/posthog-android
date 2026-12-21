@@ -22,6 +22,7 @@ import com.posthog.android.internal.errortracking.NativeCrashEventCoercer
 import com.posthog.android.internal.errortracking.NativeCrashOptOutIntervalStore
 import com.posthog.android.internal.errortracking.NativeCrashWatermarkStore
 import com.posthog.android.internal.errortracking.ProcessStateSummary
+import com.posthog.android.internal.errortracking.SessionIdentityStore
 import com.posthog.android.internal.errortracking.TombstoneParser
 import com.posthog.android.internal.getActivityManager
 import com.posthog.internal.PostHogSessionManager
@@ -67,12 +68,13 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     // Not shut down by uninstall(), so a consent write queued just before it still lands.
     private val consentExecutor: Lazy<ExecutorService>
     private val optOutIntervalStore by lazy { NativeCrashOptOutIntervalStore(context, config.projectToken) }
+    private val sessionIdentityStore by lazy { SessionIdentityStore(context, config.projectToken) }
     private var executor: ExecutorService? = null
     private var postHog: PostHogInterface? = null
     private var timeChangedReceiver: BroadcastReceiver? = null
 
     // Only touched on the consent executor's single thread.
-    private var lastProcessStateSummary: ProcessStateSummary? = null
+    private var lastProcessIdentity: Pair<String, String>? = null
 
     // Whether this instance owns the process-wide scanner guard, so only the
     // owner can release it on uninstall.
@@ -407,12 +409,13 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             if (isLowMemoryKillCaptureEnabled()) {
                 lowMemoryWatermarkStore.getOrInitialize(wallClockMs())
             } else {
-                lowMemoryWatermarkStore.get()
+                lowMemoryWatermarkStore.getOrNull()
             }
 
         // Intervals are pruned only below every watermark, including a disabled reason's, so a
         // reason enabled later cannot send a record from an opt-out interval pruned in the meantime.
-        optOutIntervalStore.prune(minOf(nativeWatermark, lowMemoryWatermark))
+        // A never-initialized low memory watermark is left out: its first scan skips everything older.
+        optOutIntervalStore.prune(minOf(nativeWatermark, lowMemoryWatermark ?: nativeWatermark))
 
         if (isNativeCrashCaptureEnabled()) {
             val crashes =
@@ -431,7 +434,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (isLowMemoryKillCaptureEnabled()) {
             val kills =
                 exitInfos
-                    .filter { it.reason == ApplicationExitInfo.REASON_LOW_MEMORY && it.timestamp > lowMemoryWatermark }
+                    .filter { it.reason == ApplicationExitInfo.REASON_LOW_MEMORY && it.timestamp > (lowMemoryWatermark ?: Long.MAX_VALUE) }
                     .sortedBy { it.timestamp }
             scanLowMemoryKills(postHog, kills, lowMemoryWatermarkStore, clockOffsets, currentClockOffsetMs)
         }
@@ -601,13 +604,18 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         currentClockOffsetMs: Long,
     ) {
         // The dead run's identity, so the event joins its session and replay instead of the current one.
-        val summary =
+        // The session is only restored together with its user, never paired with the current user.
+        val sessionId =
             ProcessStateSummary.decode(exitInfo.processStateSummary)
                 ?.takeIf { it.projectHash == ProcessStateSummary.projectHash(config.projectToken) }
-        summary?.sessionId?.let { properties["\$session_id"] = it }
+                ?.sessionId
+        val distinctId = sessionId?.let { sessionIdentityStore.distinctIdFor(it) }
+        if (distinctId != null) {
+            properties["\$session_id"] = sessionId
+        }
         postHog.capture(
             PostHogEventName.EXCEPTION.event,
-            distinctId = summary?.distinctId,
+            distinctId = distinctId,
             properties = properties,
             timestamp = Date(exitInfo.timestamp + (clockOffsets.offsetFor(exitInfo.pid) ?: currentClockOffsetMs)),
         )
@@ -635,8 +643,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         recordProcessStateSummary()
     }
 
-    // Stores the current session and distinct id in this process's exit record, read back by a
-    // later launch's scan. Written for every process the SDK runs in, since any of them can die.
+    // Stores the current session id in this process's exit record and its distinct id in private
+    // storage, read back by a later launch's scan. Written for every process the SDK runs in.
     private fun recordProcessStateSummary() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return
@@ -650,15 +658,16 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             // off the caller thread: setProcessStateSummary is a Binder IPC
             consentExecutor.value.submit {
                 try {
-                    val summary =
-                        ProcessStateSummary(
-                            projectHash = ProcessStateSummary.projectHash(config.projectToken),
-                            sessionId = PostHogSessionManager.peekSessionId()?.toString(),
-                            distinctId = postHog.distinctId().takeIf { it.isNotBlank() },
+                    val sessionId = PostHogSessionManager.peekSessionId()?.toString() ?: return@submit
+                    val distinctId = postHog.distinctId().takeIf { it.isNotBlank() } ?: return@submit
+                    val identity = sessionId to distinctId
+                    if (identity != lastProcessIdentity) {
+                        // the mapping first, so a summary on record always resolves
+                        sessionIdentityStore.record(sessionId, distinctId)
+                        processStateSummaryWriter(
+                            ProcessStateSummary(ProcessStateSummary.projectHash(config.projectToken), sessionId).encode(),
                         )
-                    if (summary != lastProcessStateSummary) {
-                        processStateSummaryWriter(summary.encode())
-                        lastProcessStateSummary = summary
+                        lastProcessIdentity = identity
                     }
                 } catch (e: Throwable) {
                     config.logger.log("Recording the process state summary failed: $e.")

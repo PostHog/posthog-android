@@ -17,6 +17,8 @@ internal class NativeCrashWatermarkStore(context: Context, private val key: Stri
 
     fun get(): Long = preferences.getLong(key, 0L)
 
+    fun getOrNull(): Long? = if (preferences.contains(key)) get() else null
+
     // A missing watermark is set to [nowMs], so records from before the first scan are never captured.
     @SuppressLint("ApplySharedPref")
     fun getOrInitialize(nowMs: Long): Long {

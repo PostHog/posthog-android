@@ -12,6 +12,7 @@ import com.posthog.android.PostHogAndroidConfig
 import com.posthog.android.internal.errortracking.NativeCrashOptOutIntervalStore
 import com.posthog.android.internal.errortracking.NativeCrashWatermarkStore
 import com.posthog.android.internal.errortracking.ProcessStateSummary
+import com.posthog.android.internal.errortracking.SessionIdentityStore
 import com.posthog.internal.PostHogRemoteConfig
 import com.posthog.internal.PostHogSessionManager
 import org.junit.After
@@ -29,7 +30,6 @@ import org.mockito.kotlin.whenever
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowActivityManager
-import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -180,10 +180,11 @@ internal class PostHogLowMemoryKillTest {
 
     @Test
     fun `attributes the kill to the session and user of the process that died`() {
+        SessionIdentityStore(context, PROJECT_TOKEN).record("dead-session", "dead-user")
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,
             timestamp = 300,
-            summary = ProcessStateSummary(projectHash, sessionId = "dead-session", distinctId = "dead-user"),
+            summary = ProcessStateSummary(projectHash, sessionId = "dead-session"),
         )
 
         install()
@@ -211,7 +212,26 @@ internal class PostHogLowMemoryKillTest {
         integration.onChange()
 
         val summary = ProcessStateSummary.decode(summaries.last())
-        assertEquals(ProcessStateSummary(projectHash, sessionId.toString(), "current-user"), summary)
+        assertEquals(ProcessStateSummary(projectHash, sessionId.toString()), summary)
+        assertEquals("current-user", SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(sessionId.toString()))
+        assertEquals(false, String(summaries.last()).contains("current-user"))
+    }
+
+    @Test
+    fun `does not restore a session whose user is unknown`() {
+        addExitRecord(
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            timestamp = 300,
+            summary = ProcessStateSummary(projectHash, sessionId = "unknown-session"),
+        )
+
+        install()
+
+        val properties = argumentCaptor<Map<String, Any>>()
+        verify(
+            postHog,
+        ).capture(eq("\$exception"), eq(null), properties.capture(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertNull(properties.firstValue["\$session_id"])
     }
 
     @Test
@@ -227,10 +247,11 @@ internal class PostHogLowMemoryKillTest {
 
     @Test
     fun `does not attribute a kill to a user of another project`() {
+        SessionIdentityStore(context, PROJECT_TOKEN).record("dead-session", "dead-user")
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,
             timestamp = 300,
-            summary = ProcessStateSummary(ProcessStateSummary.projectHash("other"), sessionId = "dead-session", distinctId = "dead-user"),
+            summary = ProcessStateSummary(ProcessStateSummary.projectHash("other"), sessionId = "dead-session"),
         )
 
         install()
@@ -282,19 +303,6 @@ internal class PostHogLowMemoryKillTest {
         install().onChange()
 
         assertEquals(emptyList(), summaries)
-    }
-
-    @Test
-    fun `the process state summary fits the OS limit and drops a distinct id that does not fit`() {
-        val sessionId = UUID.randomUUID().toString()
-        val longDistinctId = "x".repeat(ProcessStateSummary.MAX_BYTES)
-
-        val encoded = ProcessStateSummary(projectHash, sessionId, longDistinctId).encode()
-
-        assert(encoded.size <= ProcessStateSummary.MAX_BYTES)
-        val decoded = ProcessStateSummary.decode(encoded)
-        assertEquals(sessionId, decoded?.sessionId)
-        assertNull(decoded?.distinctId)
     }
 
     @Test
