@@ -365,4 +365,37 @@ internal class PostHogSerializerTest {
         assertEquals(1_001L, config.serializedSize(event, stopAfter = 1_000))
         assertTrue(config.serializedSize(event) > 1_000_000)
     }
+
+    @Test
+    fun `minimal flag called events gate is on only for a JSON boolean true`() {
+        val sut = getSut()
+        val cases =
+            mapOf(
+                "true" to true,
+                "false" to false,
+                "null" to null,
+                "\"true\"" to null,
+                "1" to null,
+                "0" to null,
+                "{}" to null,
+                "[]" to null,
+                "[true]" to null,
+                "{\"a\": [true, {\"b\": 1}]}" to null,
+            )
+        cases.forEach { (raw, expected) ->
+            val definitions =
+                sut.deserialize<LocalEvaluationResponse>(
+                    """{"flags": [], "minimal_flag_called_events": $raw, "property_matching_version": 2}""".reader(),
+                )
+            assertEquals(expected, definitions.minimalFlagCalledEvents, "local evaluation response with $raw")
+            assertEquals(2, definitions.propertyMatchingVersion, "fields after $raw still parse")
+
+            val flags =
+                sut.deserialize<PostHogFlagsResponse>(
+                    """{"flags": {}, "minimalFlagCalledEvents": $raw, "requestId": "request-1"}""".reader(),
+                )
+            assertEquals(expected, flags.minimalFlagCalledEvents, "flags response with $raw")
+            assertEquals("request-1", flags.requestId, "fields after $raw still parse")
+        }
+    }
 }

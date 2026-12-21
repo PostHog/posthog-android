@@ -26,9 +26,10 @@ public class PostHog : PostHogStateless(), PostHogInterface {
                 value: Any?,
                 properties: Map<String, Any>,
                 groups: Map<String, String>?,
+                minimalFlagCalledEvents: Boolean,
             ) {
                 if (getConfig<com.posthog.PostHogConfig>()?.sendFeatureFlagEvent == false) return
-                this@PostHog.captureFeatureFlagCalledEvent(distinctId, key, value, properties, groups)
+                this@PostHog.captureFeatureFlagCalledEvent(distinctId, key, value, properties, groups, minimalFlagCalledEvents)
             }
 
             override fun logWarning(message: String) {
@@ -527,7 +528,33 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         return result
     }
 
-    // Same properties as the core `$feature_flag_called` path, read from the cache entry of these lookup inputs.
+    override fun sendFeatureFlagCalled(
+        distinctId: String,
+        key: String,
+        value: Any?,
+        groups: Map<String, String>?,
+        personProperties: Map<String, Any?>?,
+        groupProperties: Map<String, Map<String, Any?>>?,
+        sendFeatureFlagEvent: Boolean?,
+    ) {
+        if (featureFlags !is PostHogFeatureFlags) {
+            super.sendFeatureFlagCalled(distinctId, key, value, groups, personProperties, groupProperties, sendFeatureFlagEvent)
+            return
+        }
+        sendFeatureFlagCalledWithLookupInputs(
+            distinctId,
+            key,
+            value,
+            groups,
+            personProperties,
+            groupProperties,
+            FlagLookupInputs(invalid = false, knownAbsent = null, deviceId = null),
+            sendFeatureFlagEvent,
+        )
+    }
+
+    // Same properties as the core `$feature_flag_called` path. Every property and the minimal-event
+    // gate come from one read of the cache entry of these lookup inputs, so they describe one response.
     private fun sendFeatureFlagCalledWithLookupInputs(
         distinctId: String,
         key: String,
@@ -545,23 +572,14 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         val props = mutableMapOf<String, Any>()
         entry?.requestId?.let { props["\$feature_flag_request_id"] = it }
         entry?.evaluatedAt?.let { props["\$feature_flag_evaluated_at"] = it }
-        featureFlagsImpl.getFeatureFlagError(
-            key,
-            distinctId,
-            groups,
-            personProperties,
-            groupProperties,
-            lookup.knownAbsent,
-            lookup.deviceId,
-        )
-            ?.let { props["\$feature_flag_error"] = it }
+        featureFlagsImpl.getFeatureFlagError(key, entry)?.let { props["\$feature_flag_error"] = it }
         entry?.flags?.get(key)?.let { details ->
             props["\$feature_flag_id"] = details.metadata.id
             props["\$feature_flag_version"] = details.metadata.version
             details.reason?.description?.let { props["\$feature_flag_reason"] = it }
             details.metadata.hasExperiment?.let { props["\$feature_flag_has_experiment"] = it }
         }
-        captureFeatureFlagCalledEvent(distinctId, key, value, props, groups)
+        captureFeatureFlagCalledEvent(distinctId, key, value, props, groups, entry?.minimalFlagCalledEvents == true)
     }
 
     override fun group(
@@ -804,6 +822,8 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             host = evaluationsHost,
             groups = groups,
             unresolvedFlags = result.unresolvedFlags,
+            localMinimalFlagCalledEvents = result.localMinimalFlagCalledEvents,
+            remoteMinimalFlagCalledEvents = result.remoteMinimalFlagCalledEvents,
         )
     }
 
