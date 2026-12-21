@@ -348,9 +348,10 @@ public class PostHogErrorTrackingAutoCaptureIntegration : PostHogIntegration, Th
         val runtime = Runtime.getRuntime()
         val total = runtime.totalMemory()
         return mapOf(
+            // the same name as the iOS SDK's out-of-memory events, for the app's own memory use
+            "\$memory_footprint_bytes" to total - runtime.freeMemory(),
             "\$heap_max_bytes" to runtime.maxMemory(),
             "\$heap_total_bytes" to total,
-            "\$heap_used_bytes" to total - runtime.freeMemory(),
         )
     }
 

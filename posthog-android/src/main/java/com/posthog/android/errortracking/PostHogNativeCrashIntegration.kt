@@ -17,6 +17,7 @@ import com.posthog.PostHogEventName
 import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
 import com.posthog.android.PostHogAndroidConfig
+import com.posthog.android.internal.errortracking.MemoryPressureMonitor
 import com.posthog.android.internal.errortracking.NativeCrashClockOffsetStore
 import com.posthog.android.internal.errortracking.NativeCrashEventCoercer
 import com.posthog.android.internal.errortracking.NativeCrashOptOutIntervalStore
@@ -75,6 +76,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private var executor: ExecutorService? = null
     private var postHog: PostHogInterface? = null
     private var timeChangedReceiver: BroadcastReceiver? = null
+    private var memoryPressureMonitor: MemoryPressureMonitor? = null
 
     // Identifies this instance as the summary's owner without a static reference to it.
     private val processSummaryOwnerToken = Any()
@@ -206,6 +208,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
         if (acquiredLowMemory) {
             ownsLowMemoryScanner = true
+            startMemoryPressureMonitor()
         }
         if (!acquiredNative && !acquiredLowMemory) {
             return
@@ -281,6 +284,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
         if (ownedLowMemory) {
             ownsLowMemoryScanner = false
+            stopMemoryPressureMonitor()
             // Finished before the guard is released, so another owner's first write lands after the
             // clear, and the host app can take the summary back once uninstall returns.
             awaitSummaryWrite(recordProcessStateSummary())
@@ -288,13 +292,61 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
     }
 
-    private fun awaitSummaryWrite(write: Future<*>?) {
+    private fun startMemoryPressureMonitor() {
         try {
-            write?.get(CONSENT_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
+            val monitor =
+                MemoryPressureMonitor(context, onChange = { memory ->
+                    val sessionId = PostHogSessionManager.peekSessionId()?.toString() ?: return@MemoryPressureMonitor
+                    try {
+                        // off the main thread, where memory callbacks arrive
+                        consentExecutor.value.submit {
+                            try {
+                                sessionIdentityStore.recordMemory(sessionId, memory)
+                            } catch (e: Throwable) {
+                                config.logger.log("Recording the memory pressure failed: $e.")
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        config.logger.log("Recording the memory pressure failed: $e.")
+                    }
+                })
+            monitor.start()
+            memoryPressureMonitor = monitor
         } catch (e: Throwable) {
-            config.logger.log("Clearing the process state summary failed: $e.")
+            config.logger.log("Starting the memory pressure monitor failed: $e.")
+        }
+    }
+
+    private fun stopMemoryPressureMonitor() {
+        try {
+            memoryPressureMonitor?.stop()
+        } catch (e: Throwable) {
+            config.logger.log("Stopping the memory pressure monitor failed: $e.")
+        }
+        memoryPressureMonitor = null
+    }
+
+    private fun awaitSummaryWrite(write: Future<*>?) {
+        val completed =
+            try {
+                write?.get(CONSENT_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                true
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            } catch (e: Throwable) {
+                config.logger.log("Clearing the process state summary failed: $e.")
+                false
+            }
+        if (!completed) {
+            // A late clear could erase a summary the host app writes after uninstall. Giving up ownership
+            // makes it a no-op. The summary may keep this run's session id, which only this SDK reads.
+            write?.cancel(false)
+            synchronized(processSummaryLock) {
+                if (processSummaryOwner === processSummaryOwnerToken) {
+                    processSummaryOwner = null
+                }
+            }
         }
     }
 
@@ -698,12 +750,12 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 "\$exception_source" to LOW_MEMORY_EXCEPTION_SOURCE,
                 "\$app_exit_importance" to exitInfo.importance,
             )
-        // 0 means the OS did not sample it
+        // 0 means the OS did not sample it; the OS reports kB, sent in bytes like the other memory properties
         if (exitInfo.pss > 0) {
-            properties["\$app_exit_pss_kb"] = exitInfo.pss
+            properties["\$app_exit_pss_bytes"] = exitInfo.pss * 1024
         }
         if (exitInfo.rss > 0) {
-            properties["\$app_exit_rss_kb"] = exitInfo.rss
+            properties["\$app_exit_rss_bytes"] = exitInfo.rss * 1024
         }
         exitInfo.description?.takeIf { it.isNotBlank() }?.let { properties["\$app_exit_description"] = it }
         return properties
@@ -726,6 +778,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         val distinctId = sessionId?.let { sessionIdentityStore.distinctIdFor(it) }
         if (distinctId != null) {
             properties["\$session_id"] = sessionId
+            if (exitInfo.reason == ApplicationExitInfo.REASON_LOW_MEMORY) {
+                sessionIdentityStore.memoryFor(sessionId)?.let { properties.putAll(it) }
+            }
         }
         postHog.capture(
             PostHogEventName.EXCEPTION.event,
@@ -781,6 +836,11 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 try {
                     val sessionId = PostHogSessionManager.peekSessionId()?.toString()
                     val distinctId = postHog.distinctId().takeIf { it.isNotBlank() }
+                    // A reset between the two reads could pair one user's session with another user. The
+                    // reset queues its own write, which stores the consistent pair.
+                    if (PostHogSessionManager.peekSessionId()?.toString() != sessionId) {
+                        return@submit
+                    }
                     synchronized(processSummaryLock) {
                         // re-checked here, so a write queued before a disable cannot publish after it
                         val enabled = isProcessSummaryEnabled()

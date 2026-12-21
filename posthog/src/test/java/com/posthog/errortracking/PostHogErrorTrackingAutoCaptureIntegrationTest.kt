@@ -740,7 +740,7 @@ internal class PostHogErrorTrackingAutoCaptureIntegrationTest {
         integration.uncaughtException(Thread.currentThread(), RuntimeException("boom"))
 
         val oom = (target.captured[0] as PostHogThrowable).properties
-        assertEquals(setOf("\$heap_max_bytes", "\$heap_total_bytes", "\$heap_used_bytes"), oom.keys)
+        assertEquals(setOf("\$memory_footprint_bytes", "\$heap_max_bytes", "\$heap_total_bytes"), oom.keys)
         assertEquals(emptyMap(), (target.captured[1] as PostHogThrowable).properties)
 
         integration.uninstall()

@@ -22,6 +22,7 @@ import org.junit.runner.RunWith
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argumentCaptor
+import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
@@ -31,6 +32,7 @@ import org.mockito.kotlin.whenever
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowActivityManager
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -170,8 +172,8 @@ internal class PostHogLowMemoryKillTest {
         assertEquals("fatal", captured["\$exception_level"])
         assertEquals("android.low_memory_kill", captured["\$exception_source"])
         assertEquals(RunningAppProcessInfo.IMPORTANCE_FOREGROUND, captured["\$app_exit_importance"])
-        assertEquals(2048L, captured["\$app_exit_pss_kb"])
-        assertEquals(4096L, captured["\$app_exit_rss_kb"])
+        assertEquals(2048L * 1024, captured["\$app_exit_pss_bytes"])
+        assertEquals(4096L * 1024, captured["\$app_exit_rss_bytes"])
         @Suppress("UNCHECKED_CAST")
         val exception = (captured["\$exception_list"] as List<Map<String, Any>>).single()
         assertEquals("OutOfMemory", exception["type"])
@@ -400,6 +402,140 @@ internal class PostHogLowMemoryKillTest {
 
         verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
         assertEquals(wallClockMs + 5_000, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `adds the dead session's last memory warning to the kill`() {
+        val identities = SessionIdentityStore(context, PROJECT_TOKEN)
+        identities.record("dead-session", "dead-user")
+        identities.recordMemory("dead-session", mapOf("\$memory_pressure" to "critical", "\$memory_pressure_events" to 3))
+        identities.recordMemory("other-session", mapOf("\$memory_pressure" to "warning"))
+        addExitRecord(
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            timestamp = 300,
+            summary = ProcessStateSummary(projectHash, sessionId = "dead-session"),
+        )
+
+        install()
+
+        val properties = argumentCaptor<Map<String, Any>>()
+        verify(
+            postHog,
+        ).capture(eq("\$exception"), eq("dead-user"), properties.capture(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals("critical", properties.firstValue["\$memory_pressure"])
+        assertEquals(3, properties.firstValue["\$memory_pressure_events"])
+    }
+
+    @Test
+    fun `records memory warnings for the current session`() {
+        PostHogSessionManager.startSession()
+        val sessionId = PostHogSessionManager.peekSessionId().toString()
+        install()
+
+        @Suppress("DEPRECATION")
+        context.applicationContext.let {
+            (it as android.app.Application).onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        }
+
+        val memory = SessionIdentityStore(context, PROJECT_TOKEN).memoryFor(sessionId)
+        assertEquals("critical", memory?.get("\$memory_pressure"))
+        assertEquals(1, memory?.get("\$memory_pressure_events"))
+        assertEquals(true, (memory?.get("\$memory_pressure_at") as? String)?.isNotEmpty())
+    }
+
+    @Test
+    fun `routine backgrounding is not recorded as memory pressure`() {
+        PostHogSessionManager.startSession()
+        val sessionId = PostHogSessionManager.peekSessionId().toString()
+        install()
+
+        @Suppress("DEPRECATION")
+        context.applicationContext.let {
+            (it as android.app.Application).onTrimMemory(
+                android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+            )
+        }
+
+        assertNull(SessionIdentityStore(context, PROJECT_TOKEN).memoryFor(sessionId))
+    }
+
+    @Test
+    fun `stops recording memory warnings after uninstall`() {
+        PostHogSessionManager.startSession()
+        val sessionId = PostHogSessionManager.peekSessionId().toString()
+        install().uninstall()
+
+        (context.applicationContext as android.app.Application).onLowMemory()
+
+        assertNull(SessionIdentityStore(context, PROJECT_TOKEN).memoryFor(sessionId))
+    }
+
+    @Test
+    fun `does not pair a session with a user from after a reset`() {
+        PostHogSessionManager.startSession()
+        val oldSession = PostHogSessionManager.peekSessionId().toString()
+        var reads = 0
+        val identityChanging =
+            mock<PostHogInterface> {
+                on { distinctId() } doAnswer {
+                    // a reset lands between reading the session and the user
+                    if (reads++ == 0) {
+                        PostHogSessionManager.endSession()
+                        PostHogSessionManager.startSession()
+                    }
+                    "new-user"
+                }
+            }
+        val integration =
+            PostHogNativeCrashIntegration(context, config, {
+                DirectExecutorService()
+            }, { wallClockMs }, { DirectExecutorService() }, { true }, { summaries.add(it) })
+        installed.add(integration)
+
+        integration.install(identityChanging)
+
+        assertNull(SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(oldSession))
+    }
+
+    @Test
+    fun `a clear that outlives uninstall does not run`() {
+        PostHogSessionManager.startSession()
+        val held = mutableListOf<Runnable>()
+        // runs the first write, then holds later tasks and reports them as never finishing in time
+        val consentExecutor =
+            object : DirectExecutorService() {
+                var hold = false
+
+                override fun <T> submit(task: java.util.concurrent.Callable<T>): java.util.concurrent.Future<T> =
+                    throw UnsupportedOperationException()
+
+                override fun submit(task: Runnable): java.util.concurrent.Future<*> {
+                    if (!hold) {
+                        task.run()
+                        return java.util.concurrent.CompletableFuture.completedFuture(null)
+                    }
+                    held.add(task)
+                    return object : java.util.concurrent.CompletableFuture<Any?>() {
+                        override fun get(
+                            timeout: Long,
+                            unit: TimeUnit,
+                        ): Any? = throw java.util.concurrent.TimeoutException()
+                    }
+                }
+            }
+        val integration =
+            PostHogNativeCrashIntegration(context, config, {
+                DirectExecutorService()
+            }, { wallClockMs }, { consentExecutor }, { true }, { summaries.add(it) })
+        installed.add(integration)
+        integration.install(postHog)
+
+        consentExecutor.hold = true
+        integration.uninstall()
+        summaries.add("host".toByteArray())
+        held.forEach { it.run() }
+
+        assertEquals("host", String(summaries.last()))
     }
 
     @Test
