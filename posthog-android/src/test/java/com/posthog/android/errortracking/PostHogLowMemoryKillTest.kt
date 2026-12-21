@@ -25,6 +25,7 @@ import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
+import org.mockito.kotlin.whenever
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowActivityManager
@@ -53,6 +54,8 @@ internal class PostHogLowMemoryKillTest {
                         on { isLowMemoryKillCaptureEnabled() } doReturn true
                     }
             }
+        // as if a previous launch already scanned, so fixtures recorded before "now" are eligible
+        lowMemoryWatermarkStore().advance(0)
     }
 
     @After
@@ -98,7 +101,11 @@ internal class PostHogLowMemoryKillTest {
         shadowOf(activityManager).addApplicationExitInfo(exitInfo)
     }
 
-    private fun lowMemoryWatermark(): Long = NativeCrashWatermarkStore(context, NativeCrashWatermarkStore.LOW_MEMORY_KILL_KEY).get()
+    private fun lowMemoryWatermarkStore() = NativeCrashWatermarkStore(context, NativeCrashWatermarkStore.LOW_MEMORY_KILL_KEY)
+
+    private fun lowMemoryWatermark(): Long = lowMemoryWatermarkStore().get()
+
+    private val projectHash = ProcessStateSummary.projectHash(PROJECT_TOKEN)
 
     @Test
     fun `captures a foreground low memory kill as a fatal exception`() {
@@ -176,7 +183,7 @@ internal class PostHogLowMemoryKillTest {
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,
             timestamp = 300,
-            summary = ProcessStateSummary(sessionId = "dead-session", distinctId = "dead-user"),
+            summary = ProcessStateSummary(projectHash, sessionId = "dead-session", distinctId = "dead-user"),
         )
 
         install()
@@ -204,7 +211,68 @@ internal class PostHogLowMemoryKillTest {
         integration.onChange()
 
         val summary = ProcessStateSummary.decode(summaries.last())
-        assertEquals(ProcessStateSummary(sessionId.toString(), "current-user"), summary)
+        assertEquals(ProcessStateSummary(projectHash, sessionId.toString(), "current-user"), summary)
+    }
+
+    @Test
+    fun `skips low memory kills from before the first scan`() {
+        context.getSharedPreferences("posthog-native-crash", Context.MODE_PRIVATE).edit().clear().commit()
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        install()
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(wallClockMs, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `does not attribute a kill to a user of another project`() {
+        addExitRecord(
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            timestamp = 300,
+            summary = ProcessStateSummary(ProcessStateSummary.projectHash("other"), sessionId = "dead-session", distinctId = "dead-user"),
+        )
+
+        install()
+
+        val properties = argumentCaptor<Map<String, Any>>()
+        verify(
+            postHog,
+        ).capture(eq("\$exception"), eq(null), properties.capture(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertNull(properties.firstValue["\$session_id"])
+    }
+
+    @Test
+    fun `an unreadable native crash does not block low memory kills`() {
+        config.errorTrackingConfig.captureNativeCrashes = true
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+        val unreadable =
+            ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+                .setReason(ApplicationExitInfo.REASON_CRASH_NATIVE)
+                .setTimestamp(200)
+                .setTraceInputStream(
+                    object : java.io.InputStream() {
+                        override fun read(): Int = throw java.io.IOException("unreadable")
+                    },
+                )
+                .build()
+        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        shadowOf(activityManager).addApplicationExitInfo(unreadable)
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        install()
+
+        assertEquals(0, NativeCrashWatermarkStore(context).get())
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `does not record a process state summary when the remote toggle is off`() {
+        whenever(config.remoteConfigHolder!!.isLowMemoryKillCaptureEnabled()).doReturn(false)
+
+        install().onChange()
+
+        assertEquals(emptyList(), summaries)
     }
 
     @Test
@@ -221,7 +289,7 @@ internal class PostHogLowMemoryKillTest {
         val sessionId = UUID.randomUUID().toString()
         val longDistinctId = "x".repeat(ProcessStateSummary.MAX_BYTES)
 
-        val encoded = ProcessStateSummary(sessionId, longDistinctId).encode()
+        val encoded = ProcessStateSummary(projectHash, sessionId, longDistinctId).encode()
 
         assert(encoded.size <= ProcessStateSummary.MAX_BYTES)
         val decoded = ProcessStateSummary.decode(encoded)

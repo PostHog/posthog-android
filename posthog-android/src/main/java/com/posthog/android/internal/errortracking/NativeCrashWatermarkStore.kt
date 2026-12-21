@@ -17,6 +17,16 @@ internal class NativeCrashWatermarkStore(context: Context, private val key: Stri
 
     fun get(): Long = preferences.getLong(key, 0L)
 
+    // A missing watermark is set to [nowMs], so records from before the first scan are never captured.
+    @SuppressLint("ApplySharedPref")
+    fun getOrInitialize(nowMs: Long): Long {
+        if (preferences.contains(key)) {
+            return get()
+        }
+        preferences.edit().putLong(key, nowMs).commit()
+        return nowMs
+    }
+
     // commit() rather than apply(): advancing the watermark acknowledges a crash
     // record as reported forever, so the write must be on disk before the record
     // is skipped on the next scan. apply() writes asynchronously and a process

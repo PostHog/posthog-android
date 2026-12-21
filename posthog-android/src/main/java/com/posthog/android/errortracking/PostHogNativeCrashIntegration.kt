@@ -401,7 +401,14 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // Each reason keeps its own watermark, so a reason enabled later still sees records that an
         // already-enabled reason acknowledged.
         val nativeWatermark = nativeWatermarkStore.get()
-        val lowMemoryWatermark = lowMemoryWatermarkStore.get()
+        // Opt-out history for low memory kills only starts with this SDK version, and earlier versions
+        // pruned intervals below the native watermark, so records from before the first scan are skipped.
+        val lowMemoryWatermark =
+            if (isLowMemoryKillCaptureEnabled()) {
+                lowMemoryWatermarkStore.getOrInitialize(wallClockMs())
+            } else {
+                lowMemoryWatermarkStore.get()
+            }
 
         // Intervals are pruned only below every watermark, including a disabled reason's, so a
         // reason enabled later cannot send a record from an opt-out interval pruned in the meantime.
@@ -413,9 +420,12 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     .filter { it.reason == ApplicationExitInfo.REASON_CRASH_NATIVE && it.timestamp > nativeWatermark }
                     // oldest first, so events arrive in crash order
                     .sortedBy { it.timestamp }
-            if (!scanNativeCrashes(postHog, crashes, nativeWatermarkStore, clockOffsets, currentClockOffsetMs)) {
-                return
-            }
+            scanNativeCrashes(postHog, crashes, nativeWatermarkStore, clockOffsets, currentClockOffsetMs)
+        }
+
+        // uninstall interrupts the scanner
+        if (Thread.currentThread().isInterrupted) {
+            return
         }
 
         if (isLowMemoryKillCaptureEnabled()) {
@@ -427,7 +437,6 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
     }
 
-    // Returns false when the scan was aborted and later reasons must not run either.
     @RequiresApi(Build.VERSION_CODES.S)
     private fun scanNativeCrashes(
         postHog: PostHogInterface,
@@ -435,9 +444,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         watermarkStore: NativeCrashWatermarkStore,
         clockOffsets: NativeCrashClockOffsetStore,
         currentClockOffsetMs: Long,
-    ): Boolean {
+    ) {
         if (crashes.isEmpty()) {
-            return true
+            return
         }
 
         val optOutIntervals = optOutIntervalStore.intervals(wallClockMs())
@@ -459,7 +468,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         for ((index, exitInfo) in crashes.withIndex()) {
             // uninstall interrupts the scanner; stop before acknowledging more records
             if (Thread.currentThread().isInterrupted) {
-                return false
+                return
             }
 
             // A crash recorded without consent is acknowledged and skipped, so
@@ -481,7 +490,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                             exitInfo.traceInputStream?.use { stream -> readTombstone(stream) }
                         } catch (e: Throwable) {
                             config.logger.log("Reading a tombstone failed, retrying on the next launch: $e.")
-                            return false
+                            return
                         }
 
                     try {
@@ -505,7 +514,6 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 " ($droppedOptedOut record(s) dropped as recorded while opted out," +
                 " ${crashes.size - captured - droppedOptedOut} record(s) skipped without a readable tombstone).",
         )
-        return true
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -593,7 +601,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         currentClockOffsetMs: Long,
     ) {
         // The dead run's identity, so the event joins its session and replay instead of the current one.
-        val summary = ProcessStateSummary.decode(exitInfo.processStateSummary)
+        val summary =
+            ProcessStateSummary.decode(exitInfo.processStateSummary)
+                ?.takeIf { it.projectHash == ProcessStateSummary.projectHash(config.projectToken) }
         summary?.sessionId?.let { properties["\$session_id"] = it }
         postHog.capture(
             PostHogEventName.EXCEPTION.event,
@@ -631,8 +641,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return
         }
-        val errorTrackingConfig = config.errorTrackingConfig
-        if (!errorTrackingConfig.captureNativeCrashes && !errorTrackingConfig.captureLowMemoryKills) {
+        // Android keeps one summary per process, so it is only claimed when a scan can read it back.
+        if (!isNativeCrashCaptureEnabled() && !isLowMemoryKillCaptureEnabled()) {
             return
         }
         val postHog = postHog ?: return
@@ -642,6 +652,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 try {
                     val summary =
                         ProcessStateSummary(
+                            projectHash = ProcessStateSummary.projectHash(config.projectToken),
                             sessionId = PostHogSessionManager.peekSessionId()?.toString(),
                             distinctId = postHog.distinctId().takeIf { it.isNotBlank() },
                         )
