@@ -1157,6 +1157,111 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `a cancelled scan stops even when a commit swallowed the interrupt`() {
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 400)
+        lateinit var integration: PostHogNativeCrashIntegration
+        // the first capture uninstalls the client, and the following watermark commit swallows the interrupt
+        whenever(postHog.capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())).then {
+            integration.uninstall()
+            Thread.interrupted()
+            Unit
+        }
+        integration =
+            PostHogNativeCrashIntegration(
+                context,
+                config,
+                { DirectExecutorService() },
+                { wallClockMs },
+                { DirectExecutorService() },
+                { true },
+                { },
+            )
+        installed.add(integration)
+
+        integration.install(postHog)
+
+        verify(postHog, times(1)).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test(timeout = 30_000)
+    fun `a failed clear whose recovery outlives uninstall does not touch the host summary`() {
+        PostHogSessionManager.startSession()
+        val consentExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val forgetStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseForget = java.util.concurrent.CountDownLatch(1)
+        val stalling = java.util.concurrent.atomic.AtomicBoolean(false)
+        // the recovery forgets the session with a commit, which stalls past the uninstall wait
+        val stallingContext =
+            object : android.content.ContextWrapper(context) {
+                override fun getApplicationContext(): Context = this
+
+                override fun getSharedPreferences(
+                    name: String?,
+                    mode: Int,
+                ): android.content.SharedPreferences {
+                    val real = super.getSharedPreferences(name, mode)
+                    if (name != "posthog-exit-identity") return real
+                    return object : android.content.SharedPreferences by real {
+                        override fun edit(): android.content.SharedPreferences.Editor {
+                            val editor = real.edit()
+                            return object : android.content.SharedPreferences.Editor by editor {
+                                override fun putString(
+                                    key: String?,
+                                    value: String?,
+                                ): android.content.SharedPreferences.Editor = apply { editor.putString(key, value) }
+
+                                override fun commit(): Boolean {
+                                    if (stalling.get()) {
+                                        forgetStarted.countDown()
+                                        releaseForget.await(10, TimeUnit.SECONDS)
+                                    }
+                                    return editor.commit()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        val written = java.util.Collections.synchronizedList(mutableListOf<ByteArray>())
+        try {
+            val integration =
+                PostHogNativeCrashIntegration(
+                    stallingContext,
+                    config,
+                    { DirectExecutorService() },
+                    { wallClockMs },
+                    { consentExecutor },
+                    { true },
+                    { summary ->
+                        // the uninstall clear fails, which starts the recovery
+                        if (summary.isEmpty() && stalling.get()) throw IllegalStateException("throttled")
+                        written.add(summary)
+                    },
+                )
+            installed.add(integration)
+            integration.install(postHog)
+            consentExecutor.submit {}.get(10, TimeUnit.SECONDS)
+
+            stalling.set(true)
+            val uninstall = Thread { integration.uninstall() }.apply { start() }
+            assertEquals(true, forgetStarted.await(10, TimeUnit.SECONDS))
+            uninstall.join(5_000)
+            written.add("host".toByteArray())
+
+            stalling.set(false)
+            releaseForget.countDown()
+            consentExecutor.submit {}.get(10, TimeUnit.SECONDS)
+
+            assertEquals("host", String(written.last()))
+        } finally {
+            releaseForget.countDown()
+            consentExecutor.shutdownNow()
+        }
+    }
+
+    @Test
     fun `exit record events do not carry the current run's exception steps`() {
         addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
 

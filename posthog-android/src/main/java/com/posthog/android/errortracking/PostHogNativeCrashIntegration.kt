@@ -93,6 +93,13 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     // Bumped when this instance stops owning the summary, so a write started before that does nothing.
     private val summaryGeneration = java.util.concurrent.atomic.AtomicInteger()
 
+    // Set by uninstall before it interrupts the scanner, and checked with the interrupt flag, which a
+    // blocking preference commit can clear.
+    @Volatile
+    private var scanCancelled = false
+
+    private fun isScanCancelled(): Boolean = scanCancelled || Thread.currentThread().isInterrupted
+
     // Only touched on the consent executor's single thread.
     private var lastProcessIdentity: Pair<String, String>? = null
 
@@ -250,6 +257,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         try {
             // A fresh executor per acquisition, so a scan cancelled by
             // uninstall or a remote disable can be scheduled again later.
+            scanCancelled = false
             val executor = executorFactory()
             this.executor = executor
             executor.submit {
@@ -285,6 +293,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         timeChangedReceiver = null
         // Stop the scanner before releasing the process-wide guard, so a new
         // install cannot start a second scanner while this one is still running.
+        // Flagged before the interrupt: a preference commit can swallow the interrupt.
+        scanCancelled = true
         executor?.shutdownNow()
         try {
             executor?.awaitTermination(1, TimeUnit.SECONDS)
@@ -622,7 +632,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
 
         // uninstall interrupts the scanner
-        if (Thread.currentThread().isInterrupted) {
+        if (isScanCancelled()) {
             return
         }
 
@@ -666,7 +676,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         for ((index, exitInfo) in crashes.withIndex()) {
             // uninstall interrupts the scanner and the kill switch can turn capture off mid-scan;
             // stop before capturing or acknowledging more records
-            if (Thread.currentThread().isInterrupted || !isNativeCrashCaptureEnabled()) {
+            if (isScanCancelled() || !isNativeCrashCaptureEnabled()) {
                 return
             }
 
@@ -742,7 +752,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         var droppedOptedOut = 0
 
         for ((index, exitInfo) in kills.withIndex()) {
-            if (Thread.currentThread().isInterrupted) {
+            if (isScanCancelled()) {
                 return
             }
 
@@ -834,7 +844,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         val timestamp = Date(exitInfo.timestamp + (clockOffsets.offsetFor(exitInfo.pid) ?: currentClockOffsetMs))
         // After every lookup that can block, before anything is captured or acknowledged: uninstall or the
         // kill switch may have landed meanwhile.
-        if (Thread.currentThread().isInterrupted || !stillEnabled()) {
+        if (isScanCancelled() || !stillEnabled()) {
             return false
         }
         if (distinctId == null && isLowMemoryKill) {
@@ -919,8 +929,11 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                         try {
                             // an identity write from before uninstall stopped owning the summary is stale
                             val isStale = { enabled && (generation != summaryGeneration.get() || summaryOwnershipAbandoned) }
+                            // A clear or recovery write after uninstall gave up waiting must not touch the summary,
+                            // which the host may have written since.
+                            val isAbandoned = { summaryOwnershipAbandoned || generation != summaryGeneration.get() }
                             if (!isStale()) {
-                                writeProcessSummaryLocked(enabled && isProcessSummaryEnabled(), sessionId, distinctId, isStale)
+                                writeProcessSummaryLocked(enabled && isProcessSummaryEnabled(), sessionId, distinctId, isStale, isAbandoned)
                             }
                         } finally {
                             releaseAbandonedSummaryOwnership()
@@ -948,7 +961,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
 
     // The summary may still name the previous session and user, which would claim this run's exit. Caller
     // holds processSummaryLock.
-    private fun abandonPublishedIdentity(isStale: () -> Boolean) {
+    private fun abandonPublishedIdentity(isAbandoned: () -> Boolean) {
         val previous = lastProcessIdentity
         lastProcessIdentity = null
         if (processSummaryOwner !== processSummaryOwnerToken) {
@@ -958,7 +971,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // Forgetting the session works even if the summary cannot be cleared: it then resolves to no user.
         previous?.let { runCatching { sessionIdentityStore.forget(it.first) } }
         // not after uninstall gave the summary back to the host
-        if (!isStale()) {
+        if (!isAbandoned()) {
             runCatching { processStateSummaryWriter(ByteArray(0)) }
         }
     }
@@ -969,6 +982,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         sessionId: String?,
         distinctId: String?,
         isStale: () -> Boolean,
+        isAbandoned: () -> Boolean,
     ) {
         if (!enabled && processSummaryOwner !== processSummaryOwnerToken) {
             // another instance owns the summary now, or nothing was written
@@ -984,7 +998,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             try {
                 processStateSummaryWriter(ByteArray(0))
             } catch (e: Throwable) {
-                abandonPublishedIdentity(isStale)
+                abandonPublishedIdentity(isAbandoned)
                 throw e
             }
         } else {
@@ -999,7 +1013,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     ProcessStateSummary(ProcessStateSummary.projectHash(config.projectToken), identity.first).encode(),
                 )
             } catch (e: Throwable) {
-                abandonPublishedIdentity(isStale)
+                abandonPublishedIdentity(isAbandoned)
                 throw e
             }
         }
