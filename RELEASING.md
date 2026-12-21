@@ -19,7 +19,7 @@ When a PR with a changeset is merged to `main`, the release workflow will automa
 
 1. Bump versions and update changelogs in each package subfolder (e.g. `posthog/CHANGELOG.md`, `posthog-android/CHANGELOG.md`), without any release credentials
 2. Upload the result as a `release-patch-<attempt>` artifact and show the version, `gradle.properties` and changelog changes in the `Prepare release` job summary
-3. Run unsigned `dryRelease*` checks (`CI=false`) for every changed package against the prepared patch in a separate credential-free `Dry release` job, catching Gradle, plugin, and packaging failures before approval and before pushing any version bump to `main`
+3. Run unsigned `publishToMavenLocal` checks (`CI=false`) for every changed package against the prepared patch in a separate credential-free `Dry release` job, catching Gradle, plugin, and packaging failures before approval and before pushing any version bump to `main`
 4. Wait for approval of the `Release packages` job in the protected `Release` environment
 5. Apply the approved patch and commit version updates directly to `main`
 6. Run signed `dryRelease*` checks and publish packages to Maven Central

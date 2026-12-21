@@ -2,11 +2,12 @@
 
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { readFileSync } = require('node:fs');
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { describe, it } = require('node:test');
 
-const { DEFAULT_NOTES, extractReleaseNotes, listExistingTags } = require('./extract-release-notes.cjs');
+const { DEFAULT_NOTES, extractReleaseNotes } = require('./extract-release-notes.cjs');
 
 const REPO_ROOT = join(__dirname, '..');
 
@@ -40,17 +41,12 @@ describe('extractReleaseNotes', () => {
 
     it('folds an untagged intermediate version into the release notes and stops at the last tagged version', () => {
         const changelog = readFileSync(join(REPO_ROOT, 'posthog-server', 'CHANGELOG.md'), 'utf8');
-        const existingTags = listExistingTags('server');
-
-        // Confirm the real repo state that motivated this fix: 2.31.1 was never tagged while 2.31.0 was.
-        assert.equal(existingTags.has('server-v2.31.1'), false);
-        assert.equal(existingTags.has('server-v2.31.0'), true);
 
         const result = extractReleaseNotes({
             changelog,
             tagPrefix: 'server',
             releaseTag: 'server-v2.32.0',
-            existingTags: new Set([...existingTags, 'server-v2.32.0']),
+            existingTags: new Set(['server-v2.32.0', 'server-v2.31.0']),
         });
 
         assert.match(result, /^## 2\.32\.0\n\n### Minor Changes\n\n- 5bec350:/);
@@ -313,39 +309,102 @@ describe('extractReleaseNotes', () => {
         );
     });
 
-    it('works end-to-end via CLI against real posthog-server/CHANGELOG.md and missing file fallback', () => {
-        const output = execFileSync(
-            process.execPath,
-            [
-                join(__dirname, 'extract-release-notes.cjs'),
-                '--changelog',
-                join(REPO_ROOT, 'posthog-server', 'CHANGELOG.md'),
-                '--tag-prefix',
-                'server',
-                '--release-tag',
-                'server-v2.32.0',
-            ],
-            { cwd: REPO_ROOT, encoding: 'utf8' },
-        ).trim();
+    it('works end-to-end via CLI in an isolated git repo and falls back on missing file', () => {
+        const fixtureDir = mkdtempSync(join(tmpdir(), 'extract-release-notes-'));
+        try {
+            const git = (...args) =>
+                execFileSync('git', args, {
+                    cwd: fixtureDir,
+                    env: {
+                        ...process.env,
+                        GIT_AUTHOR_NAME: 'Test',
+                        GIT_AUTHOR_EMAIL: 'test@example.com',
+                        GIT_COMMITTER_NAME: 'Test',
+                        GIT_COMMITTER_EMAIL: 'test@example.com',
+                    },
+                    stdio: 'pipe',
+                });
 
-        assert.match(output, /^## 2\.32\.0\n\n### Minor Changes\n\n- 5bec350:/);
-        assert.match(output, /\n\n## 2\.31\.1\n\n### Patch Changes\n\n- 5276f00:/);
-        assert.doesNotMatch(output, /## 2\.31\.0/);
+            git('init');
+            const changelogPath = join(fixtureDir, 'CHANGELOG.md');
+            writeFileSync(
+                changelogPath,
+                [
+                    '## Next',
+                    '',
+                    '## 2.32.0',
+                    '',
+                    '### Minor Changes',
+                    '',
+                    '- 5bec350: New feature',
+                    '',
+                    '## 2.31.1',
+                    '',
+                    '### Patch Changes',
+                    '',
+                    '- 5276f00: Untagged patch',
+                    '',
+                    '## 2.31.0',
+                    '',
+                    '### Minor Changes',
+                    '',
+                    '- 6a93bdc: Previous tagged release',
+                    '',
+                ].join('\n'),
+            );
+            git('add', 'CHANGELOG.md');
+            git('commit', '--no-gpg-sign', '-m', 'init');
+            git('tag', 'server-v2.31.0');
+            git('tag', 'server-v2.32.0');
 
-        const missingOutput = execFileSync(
-            process.execPath,
-            [
-                join(__dirname, 'extract-release-notes.cjs'),
-                '--changelog',
-                join(REPO_ROOT, 'does-not-exist', 'CHANGELOG.md'),
-                '--tag-prefix',
-                'server',
-                '--release-tag',
-                'server-v2.32.0',
-            ],
-            { cwd: REPO_ROOT, encoding: 'utf8' },
-        ).trim();
+            const output = execFileSync(
+                process.execPath,
+                [
+                    join(__dirname, 'extract-release-notes.cjs'),
+                    '--changelog',
+                    changelogPath,
+                    '--tag-prefix',
+                    'server',
+                    '--release-tag',
+                    'server-v2.32.0',
+                ],
+                { cwd: fixtureDir, encoding: 'utf8' },
+            ).trim();
 
-        assert.equal(missingOutput, DEFAULT_NOTES);
+            assert.equal(
+                output,
+                [
+                    '## 2.32.0',
+                    '',
+                    '### Minor Changes',
+                    '',
+                    '- 5bec350: New feature',
+                    '',
+                    '## 2.31.1',
+                    '',
+                    '### Patch Changes',
+                    '',
+                    '- 5276f00: Untagged patch',
+                ].join('\n'),
+            );
+
+            const missingOutput = execFileSync(
+                process.execPath,
+                [
+                    join(__dirname, 'extract-release-notes.cjs'),
+                    '--changelog',
+                    join(fixtureDir, 'missing.md'),
+                    '--tag-prefix',
+                    'server',
+                    '--release-tag',
+                    'server-v2.32.0',
+                ],
+                { cwd: fixtureDir, encoding: 'utf8' },
+            ).trim();
+
+            assert.equal(missingOutput, DEFAULT_NOTES);
+        } finally {
+            rmSync(fixtureDir, { recursive: true, force: true });
+        }
     });
 });

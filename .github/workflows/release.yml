@@ -212,11 +212,6 @@ jobs:
                   java-version: '17'
                   distribution: 'temurin'
 
-            - name: Setup environment
-              uses: ./.github/actions/setup
-              with:
-                  install: false
-
             - name: Dry release changed packages
               env:
                   CI: 'false'
@@ -224,19 +219,29 @@ jobs:
               run: |
                   set -euo pipefail
                   PACKAGES=(
-                    "posthog:core:dryReleaseCore"
-                    "posthog-android:android:dryReleaseAndroid"
-                    "posthog-android-surveys-compose:surveysCompose:dryReleaseSurveysCompose"
-                    "posthog-server:server:dryReleaseServer"
-                    "posthog-server-openfeature:serverOpenFeature:dryReleaseServerOpenFeature"
-                    "posthog-maven-plugin:mavenPlugin:dryReleaseMavenPlugin"
-                    "posthog-android-gradle-plugin:androidPlugin:dryReleaseAndroidPlugin"
+                    "posthog:core::posthog:publishToMavenLocal"
+                    "posthog-android:android::posthog-android:publishToMavenLocal"
+                    "posthog-android-surveys-compose:surveysCompose::posthog-android-surveys-compose:publishToMavenLocal"
+                    "posthog-server:server::posthog-server:publishToMavenLocal"
+                    "posthog-server-openfeature:serverOpenFeature::posthog-server-openfeature:publishToMavenLocal"
+                    "posthog-maven-plugin:mavenPlugin::posthog-maven-plugin:publishToMavenLocal"
+                    "posthog-android-gradle-plugin:androidPlugin::posthog-android-gradle-plugin:publishToMavenLocal"
                   )
 
+                  TASKS=()
+                  CHANGED_NAMES=()
+                  CHANGED_VERSIONS=()
                   for entry in "${PACKAGES[@]}"; do
-                    IFS=':' read -r pkg tag_prefix dry_target <<< "$entry"
-                    version=$(node -p "require('./' + process.argv[1] + '/package.json').version" "$pkg")
+                    pkg="${entry%%:*}"
+                    rest="${entry#*:}"
+                    tag_prefix="${rest%%:*}"
+                    gradle_task="${rest#*:}"
+                    version=$(jq -r '.version // empty' "$pkg/package.json")
                     if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+                      {
+                        echo "RELEASE_PACKAGE_NAME=$pkg"
+                        echo "RELEASE_PACKAGE_VERSION=unknown"
+                      } >> "$GITHUB_ENV"
                       echo "::error::Invalid or missing version '$version' for $pkg"
                       exit 1
                     fi
@@ -245,13 +250,22 @@ jobs:
                       echo "Skipping $pkg ($tag already exists)"
                       continue
                     fi
-                    {
-                      echo "RELEASE_PACKAGE_NAME=$pkg"
-                      echo "RELEASE_PACKAGE_VERSION=$version"
-                    } >> "$GITHUB_ENV"
-                    echo "Running $dry_target for $pkg $version..."
-                    make "$dry_target"
+                    CHANGED_NAMES+=("$pkg")
+                    CHANGED_VERSIONS+=("$version")
+                    TASKS+=("$gradle_task")
                   done
+
+                  if [ "${#TASKS[@]}" -eq 0 ]; then
+                    echo "No untagged packages to dry-release"
+                    exit 0
+                  fi
+
+                  {
+                    echo "RELEASE_PACKAGE_NAME=$(IFS=,; echo "${CHANGED_NAMES[*]}")"
+                    echo "RELEASE_PACKAGE_VERSION=$(IFS=,; echo "${CHANGED_VERSIONS[*]}")"
+                  } >> "$GITHUB_ENV"
+                  echo "Running unsigned dry release tasks: ${TASKS[*]}"
+                  ./gradlew "${TASKS[@]}"
 
             - name: Send failure event to PostHog
               if: ${{ failure() }}

@@ -3,11 +3,13 @@
 
 const { execFileSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
+const { parseArgs } = require('node:util');
 
 const DEFAULT_NOTES = 'see CHANGELOG.md';
 const TAG_PREFIX_PATTERN = /^[A-Za-z0-9._-]+$/;
-const VERSION_PATTERN = /^\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-const VERSION_HEADING_PATTERN = /^#{1,2}\s+(\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:\s+.*)?$/;
+const VERSION_SOURCE = '\\d+(?:\\.\\d+)*(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?';
+const VERSION_PATTERN = new RegExp(`^${VERSION_SOURCE}$`);
+const VERSION_HEADING_PATTERN = new RegExp(`^#{1,2}\\s+(${VERSION_SOURCE})(?:\\s+.*)?$`);
 const TOP_HEADING_PATTERN = /^#{1,2}\s+/;
 const FENCE_PATTERN = /^\s*(`{3,}|~{3,})/;
 
@@ -15,45 +17,31 @@ function parseSections(changelog) {
     const lines = changelog.replace(/\r\n/g, '\n').split('\n');
     const sections = [];
     let current = null;
-    let fenceChar = null;
-    let fenceLen = 0;
+    let fence = null;
+
+    const flush = () => {
+        if (!current) return;
+        sections.push({ version: current.version, body: current.lines.join('\n').trim() });
+        current = null;
+    };
 
     for (const line of lines) {
         const fenceMatch = FENCE_PATTERN.exec(line);
         if (fenceMatch) {
             const marker = fenceMatch[1];
-            if (!fenceChar) {
-                fenceChar = marker[0];
-                fenceLen = marker.length;
-            } else if (marker[0] === fenceChar && marker.length >= fenceLen && line.trim() === marker) {
-                fenceChar = null;
-                fenceLen = 0;
+            if (!fence) {
+                fence = marker;
+            } else if (marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) {
+                fence = null;
             }
-            if (current) {
-                current.lines.push(line);
-            }
-            continue;
-        }
-
-        if (!fenceChar) {
+        } else if (!fence) {
             const versionMatch = VERSION_HEADING_PATTERN.exec(line);
             if (versionMatch) {
-                if (current) {
-                    sections.push({
-                        version: current.version,
-                        body: current.lines.join('\n').trim(),
-                    });
-                }
+                flush();
                 current = { version: versionMatch[1], lines: [] };
                 continue;
             }
-
             if (current && TOP_HEADING_PATTERN.test(line)) {
-                sections.push({
-                    version: current.version,
-                    body: current.lines.join('\n').trim(),
-                });
-                current = null;
                 break;
             }
         }
@@ -63,13 +51,7 @@ function parseSections(changelog) {
         }
     }
 
-    if (current) {
-        sections.push({
-            version: current.version,
-            body: current.lines.join('\n').trim(),
-        });
-    }
-
+    flush();
     return sections;
 }
 
@@ -91,33 +73,19 @@ function extractReleaseNotes({ changelog, tagPrefix, releaseTag, existingTags })
         return DEFAULT_NOTES;
     }
 
-    const priorTags = new Set(existingTags);
-    priorTags.delete(releaseTag);
+    const stopTags = new Set(existingTags);
+    stopTags.add(releaseTag);
 
-    const collected = [];
     const exactIndex = sections.findIndex((section) => section.version === releaseVersion);
+    const startIndex = exactIndex === -1 ? 0 : exactIndex;
+    const collected = [];
 
-    if (exactIndex !== -1) {
-        collected.push(sections[exactIndex]);
-        for (let i = exactIndex + 1; i < sections.length; i += 1) {
-            const section = sections[i];
-            if (section.version === releaseVersion) {
-                break;
-            }
-            const tag = `${tagPrefix}-v${section.version}`;
-            if (priorTags.has(tag)) {
-                break;
-            }
-            collected.push(section);
+    for (let i = startIndex; i < sections.length; i += 1) {
+        const section = sections[i];
+        if (i !== exactIndex && stopTags.has(`${expectedPrefix}${section.version}`)) {
+            break;
         }
-    } else {
-        for (const section of sections) {
-            const tag = `${tagPrefix}-v${section.version}`;
-            if (priorTags.has(tag)) {
-                break;
-            }
-            collected.push(section);
-        }
+        collected.push(section);
     }
 
     const nonEmpty = collected.filter((section) => section.body.length > 0);
@@ -145,26 +113,25 @@ function listExistingTags(tagPrefix) {
     );
 }
 
-function parseArgs(argv) {
-    const args = {};
-    for (let i = 0; i < argv.length; i += 1) {
-        const flag = argv[i];
-        const value = argv[i + 1];
-        if ((flag === '--changelog' || flag === '--tag-prefix' || flag === '--release-tag') && value !== undefined) {
-            args[flag.slice(2)] = value;
-            i += 1;
-        } else {
-            throw new Error(`Unknown or incomplete argument: ${flag}`);
-        }
-    }
-    if (!args.changelog || !args['tag-prefix'] || !args['release-tag']) {
+function parseCliArgs(argv) {
+    const { values } = parseArgs({
+        args: argv,
+        options: {
+            changelog: { type: 'string' },
+            'tag-prefix': { type: 'string' },
+            'release-tag': { type: 'string' },
+        },
+        strict: true,
+        allowPositionals: false,
+    });
+    if (!values.changelog || !values['tag-prefix'] || !values['release-tag']) {
         throw new Error('Usage: extract-release-notes.cjs --changelog <path> --tag-prefix <prefix> --release-tag <tag>');
     }
-    return args;
+    return values;
 }
 
 if (require.main === module) {
-    const args = parseArgs(process.argv.slice(2));
+    const args = parseCliArgs(process.argv.slice(2));
     let changelog;
     try {
         changelog = readFileSync(args.changelog, 'utf8');
@@ -189,5 +156,4 @@ module.exports = {
     DEFAULT_NOTES,
     extractReleaseNotes,
     listExistingTags,
-    parseSections,
 };
