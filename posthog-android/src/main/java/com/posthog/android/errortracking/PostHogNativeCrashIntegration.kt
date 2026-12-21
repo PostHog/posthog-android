@@ -73,14 +73,25 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private var postHog: PostHogInterface? = null
     private var timeChangedReceiver: BroadcastReceiver? = null
 
-    // Written on the consent executor's single thread, read on the caller's.
-    @Volatile
+    // Only touched on the consent executor's single thread.
     private var lastProcessIdentity: Pair<String, String>? = null
 
-    // Whether this instance owns the process-wide scanner guard, so only the
-    // owner can release it on uninstall.
+    // Set on the caller's thread before an identity write is queued, so a later disable always
+    // queues the clear behind it.
     @Volatile
-    private var installedByThisInstance = false
+    private var processSummaryMayBeSet = false
+
+    // The process-wide scanner guards this instance owns, so only the owner can
+    // release them on uninstall. One per reason, so an instance capturing only
+    // one reason does not stop another instance from capturing the other.
+    @Volatile
+    private var ownsNativeScanner = false
+
+    @Volatile
+    private var ownsLowMemoryScanner = false
+
+    private val installedByThisInstance: Boolean
+        get() = ownsNativeScanner || ownsLowMemoryScanner
 
     public constructor(context: Context, config: PostHogAndroidConfig) : this(
         context,
@@ -116,9 +127,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     }
 
     private companion object {
-        // One scanner per process: concurrent scanners would race the watermark
-        // and capture the same crash records twice.
-        private val integrationInstalled = AtomicBoolean(false)
+        // One scanner per reason per process: concurrent scanners would race the
+        // watermark and capture the same records twice.
+        private val nativeScannerInstalled = AtomicBoolean(false)
+        private val lowMemoryScannerInstalled = AtomicBoolean(false)
 
         // Far above any tombstone the OS actually writes (KBs to low MBs), but
         // low enough that a single record cannot exhaust the heap.
@@ -158,7 +170,6 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
 
     override fun install(postHog: PostHogInterface) {
         this.postHog = postHog
-        recordProcessStateSummary()
 
         // install only runs while opted in, so any open opt-out interval has ended. Close it before
         // the early returns so consent history stays intact.
@@ -167,13 +178,15 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (!canRecordConsent()) {
             return
         }
-        if (!isNativeCrashCaptureEnabled() && !isLowMemoryKillCaptureEnabled()) {
+        if (installedByThisInstance) {
             return
         }
-        if (!integrationInstalled.compareAndSet(false, true)) {
+        ownsNativeScanner = isNativeCrashCaptureEnabled() && nativeScannerInstalled.compareAndSet(false, true)
+        ownsLowMemoryScanner = isLowMemoryKillCaptureEnabled() && lowMemoryScannerInstalled.compareAndSet(false, true)
+        if (!installedByThisInstance) {
             return
         }
-        installedByThisInstance = true
+        recordProcessStateSummary()
 
         try {
             // A fresh executor per acquisition, so a scan cancelled by
@@ -190,8 +203,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             registerTimeChangedReceiver(executor)
         } catch (e: Throwable) {
             config.logger.log("Exit record scan could not be scheduled: $e.")
-            installedByThisInstance = false
-            integrationInstalled.set(false)
+            releaseScanners()
         }
     }
 
@@ -220,8 +232,21 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        installedByThisInstance = false
-        integrationInstalled.set(false)
+        releaseScanners()
+    }
+
+    private fun releaseScanners() {
+        val ownedLowMemory = ownsLowMemoryScanner
+        if (ownsNativeScanner) {
+            ownsNativeScanner = false
+            nativeScannerInstalled.set(false)
+        }
+        if (ownedLowMemory) {
+            ownsLowMemoryScanner = false
+            // queued before the guard is released, so another owner's first write lands after the clear
+            recordProcessStateSummary()
+            lowMemoryScannerInstalled.set(false)
+        }
     }
 
     // Integrations are not installed on an opted-out launch, so setup reports it here instead.
@@ -301,7 +326,6 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (!loaded) {
             return
         }
-        recordProcessStateSummary()
         if (isNativeCrashCaptureEnabled() || isLowMemoryKillCaptureEnabled()) {
             postHog?.let { install(it) }
         } else {
@@ -309,6 +333,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             // re-enable schedules a fresh scanner.
             uninstall()
         }
+        recordProcessStateSummary()
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -408,7 +433,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // Opt-out history for low memory kills only starts with this SDK version, and earlier versions
         // pruned intervals below the native watermark, so records from before the first scan are skipped.
         val lowMemoryWatermark =
-            if (isLowMemoryKillCaptureEnabled()) {
+            if (ownsLowMemoryScanner && isLowMemoryKillCaptureEnabled()) {
                 lowMemoryWatermarkStore.getOrInitialize(wallClockMs())
             } else {
                 lowMemoryWatermarkStore.getOrNull()
@@ -419,7 +444,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // A never-initialized low memory watermark is left out: its first scan skips everything older.
         optOutIntervalStore.prune(minOf(nativeWatermark, lowMemoryWatermark ?: nativeWatermark))
 
-        if (isNativeCrashCaptureEnabled()) {
+        if (ownsNativeScanner && isNativeCrashCaptureEnabled()) {
             val crashes =
                 exitInfos
                     .filter { it.reason == ApplicationExitInfo.REASON_CRASH_NATIVE && it.timestamp > nativeWatermark }
@@ -433,7 +458,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             return
         }
 
-        if (isLowMemoryKillCaptureEnabled()) {
+        if (ownsLowMemoryScanner && isLowMemoryKillCaptureEnabled()) {
             val kills =
                 exitInfos
                     .filter { it.reason == ApplicationExitInfo.REASON_LOW_MEMORY && it.timestamp > (lowMemoryWatermark ?: Long.MAX_VALUE) }
@@ -645,6 +670,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         recordProcessStateSummary()
     }
 
+    private fun isProcessSummaryEnabled(): Boolean = ownsLowMemoryScanner && isLowMemoryKillCaptureEnabled()
+
     // Stores the current session id in this process's exit record and its distinct id in private
     // storage, read back by a later launch's scan. Only the default process records them, as
     // SharedPreferences are not safe to write from several processes.
@@ -653,9 +680,11 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             return
         }
         // Android keeps a single summary per process, shared with the host app, so it is only claimed
-        // while captureLowMemoryKills is on. Turning it off clears what the SDK wrote.
-        val enabled = isLowMemoryKillCaptureEnabled()
-        if (!enabled && lastProcessIdentity == null) {
+        // by the instance scanning low memory kills, while that capture is on. Turning it off clears
+        // what the SDK wrote.
+        if (isProcessSummaryEnabled()) {
+            processSummaryMayBeSet = true
+        } else if (!processSummaryMayBeSet) {
             return
         }
         val postHog = postHog ?: return
@@ -663,6 +692,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             // off the caller thread: setProcessStateSummary is a Binder IPC
             consentExecutor.value.submit {
                 try {
+                    // re-checked here, so a write queued before a disable cannot publish after it
+                    val enabled = isProcessSummaryEnabled()
                     val sessionId = PostHogSessionManager.peekSessionId()?.toString()
                     val distinctId = postHog.distinctId().takeIf { it.isNotBlank() }
                     val identity = if (enabled && sessionId != null && distinctId != null) sessionId to distinctId else null

@@ -44,6 +44,23 @@ internal class PostHogLowMemoryKillTest {
     private val wallClockMs = 1_000_000L
     private val summaries = mutableListOf<ByteArray>()
 
+    // Holds submitted work until the test runs it
+    private class HeldExecutorService : DirectExecutorService() {
+        val held = mutableListOf<Runnable>()
+
+        override fun execute(command: Runnable) {
+            held.add(command)
+        }
+
+        fun runHeld() {
+            while (held.isNotEmpty()) {
+                val pending = held.toList()
+                held.clear()
+                pending.forEach { it.run() }
+            }
+        }
+    }
+
     @Before
     fun setUp() {
         config =
@@ -253,6 +270,71 @@ internal class PostHogLowMemoryKillTest {
         install().onChange()
 
         assertEquals(emptyList(), summaries)
+    }
+
+    @Test
+    fun `a low memory scanner does not stop another client from scanning native crashes`() {
+        val nativeOnlyConfig =
+            PostHogAndroidConfig("other").apply {
+                errorTrackingConfig.captureNativeCrashes = true
+                remoteConfigHolder = mock<PostHogRemoteConfig> { on { isNativeCrashCaptureEnabled() } doReturn true }
+            }
+        install()
+        val nativeOnly = PostHogNativeCrashIntegration(context, nativeOnlyConfig, { DirectExecutorService() }, { wallClockMs })
+        installed.add(nativeOnly)
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 400)
+
+        nativeOnly.install(postHog)
+
+        // the record has no tombstone, so it is acknowledged without an event
+        assertEquals(400, NativeCrashWatermarkStore(context).get())
+    }
+
+    @Test
+    fun `a client that does not scan low memory kills does not write the process state summary`() {
+        PostHogSessionManager.startSession()
+        install().onChange()
+        val otherSummaries = mutableListOf<ByteArray>()
+        val other =
+            PostHogNativeCrashIntegration(
+                context,
+                config,
+                { DirectExecutorService() },
+                { wallClockMs },
+                { DirectExecutorService() },
+                { true },
+                { otherSummaries.add(it) },
+            )
+        installed.add(other)
+
+        other.install(postHog)
+        other.onChange()
+
+        assertEquals(emptyList(), otherSummaries)
+    }
+
+    @Test
+    fun `a summary write queued before the kill switch does not publish after it`() {
+        PostHogSessionManager.startSession()
+        val consentExecutor = HeldExecutorService()
+        val integration =
+            PostHogNativeCrashIntegration(
+                context,
+                config,
+                { DirectExecutorService() },
+                { wallClockMs },
+                { consentExecutor },
+                { true },
+                { summaries.add(it) },
+            )
+        installed.add(integration)
+        integration.install(postHog)
+
+        whenever(config.remoteConfigHolder!!.isLowMemoryKillCaptureEnabled()).doReturn(false)
+        integration.onRemoteConfig(true)
+        consentExecutor.runHeld()
+
+        assertEquals(emptyList(), summaries.filter { it.isNotEmpty() })
     }
 
     @Test
