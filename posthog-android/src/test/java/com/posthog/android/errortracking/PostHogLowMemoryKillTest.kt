@@ -230,6 +230,32 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `clears the process state summary when the remote toggle turns capture off`() {
+        PostHogSessionManager.startSession()
+        val integration = install()
+        integration.onChange()
+
+        whenever(config.remoteConfigHolder!!.isLowMemoryKillCaptureEnabled()).doReturn(false)
+        integration.onRemoteConfig(true)
+        integration.onChange()
+
+        assertEquals(2, summaries.size)
+        assertEquals(0, summaries.last().size)
+    }
+
+    @Test
+    fun `does not record a process state summary for native crash capture alone`() {
+        config.errorTrackingConfig.captureLowMemoryKills = false
+        config.errorTrackingConfig.captureNativeCrashes = true
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+        PostHogSessionManager.startSession()
+
+        install().onChange()
+
+        assertEquals(emptyList(), summaries)
+    }
+
+    @Test
     fun `does not restore a session whose user is unknown`() {
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,

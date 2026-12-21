@@ -103,6 +103,11 @@ public class PostHogErrorTrackingConfig
          * trace, per low memory kill. Only kills while the app was foreground, visible or
          * perceptible are captured: killing a cached background process is normal Android behavior.
          *
+         * While enabled, the SDK stores the current session id with
+         * `ActivityManager.setProcessStateSummary`, so low memory kills and native crashes are
+         * attributed to the session and user they happened in. Android keeps one summary per
+         * process, so do not enable this if your app sets its own process state summary.
+         *
          * Exception autocapture must also be enabled in the project's error tracking
          * settings (the same remote toggle that gates [autoCapture]).
          *

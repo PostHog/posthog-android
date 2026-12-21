@@ -73,7 +73,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private var postHog: PostHogInterface? = null
     private var timeChangedReceiver: BroadcastReceiver? = null
 
-    // Only touched on the consent executor's single thread.
+    // Written on the consent executor's single thread, read on the caller's.
+    @Volatile
     private var lastProcessIdentity: Pair<String, String>? = null
 
     // Whether this instance owns the process-wide scanner guard, so only the
@@ -300,6 +301,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (!loaded) {
             return
         }
+        recordProcessStateSummary()
         if (isNativeCrashCaptureEnabled() || isLowMemoryKillCaptureEnabled()) {
             postHog?.let { install(it) }
         } else {
@@ -650,8 +652,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (!canRecordConsent()) {
             return
         }
-        // Android keeps one summary per process, so it is only claimed when a scan can read it back.
-        if (!isNativeCrashCaptureEnabled() && !isLowMemoryKillCaptureEnabled()) {
+        // Android keeps a single summary per process, shared with the host app, so it is only claimed
+        // while captureLowMemoryKills is on. Turning it off clears what the SDK wrote.
+        val enabled = isLowMemoryKillCaptureEnabled()
+        if (!enabled && lastProcessIdentity == null) {
             return
         }
         val postHog = postHog ?: return
@@ -661,7 +665,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 try {
                     val sessionId = PostHogSessionManager.peekSessionId()?.toString()
                     val distinctId = postHog.distinctId().takeIf { it.isNotBlank() }
-                    val identity = if (sessionId != null && distinctId != null) sessionId to distinctId else null
+                    val identity = if (enabled && sessionId != null && distinctId != null) sessionId to distinctId else null
                     if (identity != lastProcessIdentity) {
                         if (identity == null) {
                             // an empty summary, so an exit now is not attributed to the previous session
