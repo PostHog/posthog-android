@@ -637,6 +637,107 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `the native kill switch during the identity lookup stops the capture`() {
+        config.errorTrackingConfig.captureNativeCrashes = true
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+        // the kill switch lands while the scan reads the crash's session from the exit record
+        val exitInfo =
+            org.mockito.kotlin.spy(
+                ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+                    .setReason(ApplicationExitInfo.REASON_CRASH_NATIVE)
+                    .setTimestamp(400)
+                    .setPid(1)
+                    .setTraceInputStream(java.io.ByteArrayInputStream(nativeTombstone()))
+                    .build(),
+            )
+        org.mockito.kotlin.doAnswer {
+            whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(false)
+            null
+        }.whenever(exitInfo).processStateSummary
+        shadowOf(context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).addApplicationExitInfo(exitInfo)
+
+        install()
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(0, NativeCrashWatermarkStore(context).get())
+    }
+
+    @Test(timeout = 30_000)
+    fun `a summary commit stalled across uninstall does not publish afterwards`() {
+        PostHogSessionManager.startSession()
+        val consentExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val commitStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseCommit = java.util.concurrent.CountDownLatch(1)
+        val stalling = java.util.concurrent.atomic.AtomicBoolean(false)
+        // blocks the identity mapping's commit, which runs while the summary lock is held
+        val stallingContext =
+            object : android.content.ContextWrapper(context) {
+                override fun getApplicationContext(): Context = this
+
+                override fun getSharedPreferences(
+                    name: String?,
+                    mode: Int,
+                ): android.content.SharedPreferences {
+                    val real = super.getSharedPreferences(name, mode)
+                    if (name != "posthog-exit-identity") return real
+                    return object : android.content.SharedPreferences by real {
+                        override fun edit(): android.content.SharedPreferences.Editor {
+                            val editor = real.edit()
+                            return object : android.content.SharedPreferences.Editor by editor {
+                                // the real editor returns itself, which would skip the commit override
+                                override fun putString(
+                                    key: String?,
+                                    value: String?,
+                                ): android.content.SharedPreferences.Editor = apply { editor.putString(key, value) }
+
+                                override fun commit(): Boolean {
+                                    if (stalling.get()) {
+                                        commitStarted.countDown()
+                                        releaseCommit.await(10, TimeUnit.SECONDS)
+                                    }
+                                    return editor.commit()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        val written = java.util.Collections.synchronizedList(mutableListOf<ByteArray>())
+        try {
+            val integration =
+                PostHogNativeCrashIntegration(
+                    stallingContext,
+                    config,
+                    { DirectExecutorService() },
+                    { wallClockMs },
+                    { consentExecutor },
+                    { true },
+                    { written.add(it) },
+                )
+            installed.add(integration)
+            integration.install(postHog)
+            consentExecutor.submit {}.get(10, TimeUnit.SECONDS)
+
+            stalling.set(true)
+            PostHogSessionManager.endSession()
+            PostHogSessionManager.startSession()
+            integration.onChange()
+            assertEquals(true, commitStarted.await(10, TimeUnit.SECONDS))
+            integration.uninstall()
+            written.add("host".toByteArray())
+
+            stalling.set(false)
+            releaseCommit.countDown()
+            consentExecutor.submit {}.get(10, TimeUnit.SECONDS)
+
+            assertEquals("host", String(written.last()))
+        } finally {
+            releaseCommit.countDown()
+            consentExecutor.shutdownNow()
+        }
+    }
+
+    @Test
     fun `uninstall clears the summary even if the session changes meanwhile`() {
         PostHogSessionManager.startSession()
         var reads = 0

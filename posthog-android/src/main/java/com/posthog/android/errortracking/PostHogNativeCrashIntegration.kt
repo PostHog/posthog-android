@@ -687,8 +687,18 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     }
                 }
 
-            properties?.let {
-                captureExitRecord(postHog, exitInfo, it, clockOffsets, currentClockOffsetMs)
+            if (properties != null) {
+                // the identity lookup can block, so the gate is checked again right before capture
+                if (!captureExitRecord(
+                        postHog,
+                        exitInfo,
+                        properties,
+                        clockOffsets,
+                        currentClockOffsetMs,
+                    ) { isNativeCrashCaptureEnabled() }
+                ) {
+                    return
+                }
                 captured++
             }
 
@@ -731,7 +741,16 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 // Killing a cached or background process is how Android reclaims memory, not an app failure.
                 exitInfo.importance > RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE -> Unit
                 else -> {
-                    captureExitRecord(postHog, exitInfo, lowMemoryKillProperties(exitInfo), clockOffsets, currentClockOffsetMs)
+                    if (!captureExitRecord(
+                            postHog,
+                            exitInfo,
+                            lowMemoryKillProperties(exitInfo),
+                            clockOffsets,
+                            currentClockOffsetMs,
+                        ) { true }
+                    ) {
+                        return
+                    }
                     captured++
                 }
             }
@@ -779,6 +798,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         return properties
     }
 
+    // Returns false without capturing when the scan was cancelled or [stillEnabled] turned false.
     @RequiresApi(Build.VERSION_CODES.R)
     private fun captureExitRecord(
         postHog: PostHogInterface,
@@ -786,7 +806,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         properties: MutableMap<String, Any>,
         clockOffsets: NativeCrashClockOffsetStore,
         currentClockOffsetMs: Long,
-    ) {
+        stillEnabled: () -> Boolean,
+    ): Boolean {
         // The dead run's identity, so the event joins its session and replay instead of the current one.
         // The session is only restored together with its user, never paired with the current user.
         val sessionId =
@@ -800,12 +821,16 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 sessionIdentityStore.memoryFor(sessionId)?.let { properties.putAll(it) }
             }
         }
+        if (Thread.currentThread().isInterrupted || !stillEnabled()) {
+            return false
+        }
         postHog.capture(
             PostHogEventName.EXCEPTION.event,
             distinctId = distinctId,
             properties = properties,
             timestamp = Date(exitInfo.timestamp + (clockOffsets.offsetFor(exitInfo.pid) ?: currentClockOffsetMs)),
         )
+        return true
     }
 
     // Advance only after capture returned, and only past the last record of
@@ -865,9 +890,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     processSummaryLock.withLock {
                         try {
                             // an identity write from before uninstall stopped owning the summary is stale
-                            val stale = enabled && generation != summaryGeneration.get()
-                            if (!stale) {
-                                writeProcessSummaryLocked(enabled && isProcessSummaryEnabled(), sessionId, distinctId)
+                            val isStale = { enabled && (generation != summaryGeneration.get() || summaryOwnershipAbandoned) }
+                            if (!isStale()) {
+                                writeProcessSummaryLocked(enabled && isProcessSummaryEnabled(), sessionId, distinctId, isStale)
                             }
                         } finally {
                             releaseAbandonedSummaryOwnership()
@@ -898,6 +923,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         enabled: Boolean,
         sessionId: String?,
         distinctId: String?,
+        isStale: () -> Boolean,
     ) {
         if (!enabled && processSummaryOwner !== processSummaryOwnerToken) {
             // another instance owns the summary now, or nothing was written
@@ -914,6 +940,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         } else {
             // the mapping first, so a summary on record always resolves
             sessionIdentityStore.record(identity.first, identity.second)
+            // the commit above can block past an uninstall that has since let the host take the summary back
+            if (isStale()) {
+                return
+            }
             processStateSummaryWriter(
                 ProcessStateSummary(ProcessStateSummary.projectHash(config.projectToken), identity.first).encode(),
             )
