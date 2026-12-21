@@ -139,10 +139,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         private val nativeScannerInstalled = AtomicBoolean(false)
         private val lowMemoryScannerInstalled = AtomicBoolean(false)
 
-        // Process-wide: set while an unread native crash recorded with this process's pid exists,
-        // so the crashed run's clock offset stays until a native scan reads it.
+        // Process-wide: set while an unread exit record from a run with this process's pid exists,
+        // so that run's clock offset stays until a scan reads it.
         @Volatile
-        private var pendingNativeCrashForCurrentPid = false
+        private var pendingExitRecordForCurrentPid = false
 
         // Serializes summary writes from every instance, each on its own executor, with the
         // instance that last wrote one, so an old owner never clears a newer owner's summary.
@@ -281,9 +281,20 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
         if (ownedLowMemory) {
             ownsLowMemoryScanner = false
-            // queued before the guard is released, so another owner's first write lands after the clear
-            recordProcessStateSummary()
+            // Finished before the guard is released, so another owner's first write lands after the
+            // clear, and the host app can take the summary back once uninstall returns.
+            awaitSummaryWrite(recordProcessStateSummary())
             lowMemoryScannerInstalled.set(false)
+        }
+    }
+
+    private fun awaitSummaryWrite(write: Future<*>?) {
+        try {
+            write?.get(CONSENT_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: Throwable) {
+            config.logger.log("Clearing the process state summary failed: $e.")
         }
     }
 
@@ -423,7 +434,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private fun currentClockOffsetMs(): Long = config.dateProvider.currentTimeMillis() - wallClockMs()
 
     private fun recordCurrentClockOffset() {
-        if (pendingNativeCrashForCurrentPid) {
+        if (pendingExitRecordForCurrentPid) {
             return
         }
         try {
@@ -441,7 +452,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         } finally {
             // after the scan: a pid reused from a crashed run must not overwrite that run's offset first
             try {
-                updatePendingNativeCrashForCurrentPid()
+                updatePendingExitRecordForCurrentPid()
             } catch (e: Throwable) {
                 config.logger.log("Reading the exit history failed: $e.")
             }
@@ -449,15 +460,22 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
     }
 
-    // Native crash records the native scan has not acknowledged yet, from a run with this pid.
+    // Exit records not acknowledged yet from a run with this pid, whose clock offset a later scan needs.
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun updatePendingNativeCrashForCurrentPid() {
+    private fun updatePendingExitRecordForCurrentPid() {
         val activityManager = getActivityManager(context) ?: return
-        val watermark = NativeCrashWatermarkStore(context).get()
+        val nativeWatermark = NativeCrashWatermarkStore(context).get()
+        // an uninitialized low memory watermark skips every existing record, so none are pending
+        val lowMemoryWatermark = NativeCrashWatermarkStore(context, NativeCrashWatermarkStore.LOW_MEMORY_KILL_KEY).getOrNull()
         val pid = Process.myPid()
-        pendingNativeCrashForCurrentPid =
+        pendingExitRecordForCurrentPid =
             activityManager.getHistoricalProcessExitReasons(context.packageName, 0, 0).any {
-                it.reason == ApplicationExitInfo.REASON_CRASH_NATIVE && it.pid == pid && it.timestamp > watermark
+                it.pid == pid &&
+                    when (it.reason) {
+                        ApplicationExitInfo.REASON_CRASH_NATIVE -> it.timestamp > nativeWatermark
+                        ApplicationExitInfo.REASON_LOW_MEMORY -> lowMemoryWatermark != null && it.timestamp > lowMemoryWatermark
+                        else -> false
+                    }
             }
     }
 
@@ -744,9 +762,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     // Stores the current session id in this process's exit record and its distinct id in private
     // storage, read back by a later launch's scan. Only the default process records them, as
     // SharedPreferences are not safe to write from several processes.
-    private fun recordProcessStateSummary() {
+    private fun recordProcessStateSummary(): Future<*>? {
         if (!canRecordConsent()) {
-            return
+            return null
         }
         // Android keeps a single summary per process, shared with the host app, so it is only claimed
         // by the instance scanning low memory kills, while that capture is on. Turning it off clears
@@ -754,10 +772,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (isProcessSummaryEnabled()) {
             processSummaryMayBeSet = true
         } else if (!processSummaryMayBeSet) {
-            return
+            return null
         }
-        val postHog = postHog ?: return
-        try {
+        val postHog = postHog ?: return null
+        return try {
             // off the caller thread: setProcessStateSummary is a Binder IPC
             consentExecutor.value.submit {
                 try {
@@ -794,6 +812,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             }
         } catch (e: Throwable) {
             config.logger.log("Recording the process state summary failed: $e.")
+            null
         }
     }
 }

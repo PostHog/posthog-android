@@ -595,6 +595,61 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `a native scan keeps the clock offset of an unread low memory kill from this pid`() {
+        val pid = android.os.Process.myPid()
+        NativeCrashClockOffsetStore(context).record(pid, -50_000)
+        val exitInfo =
+            ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+                .setReason(ApplicationExitInfo.REASON_LOW_MEMORY)
+                .setTimestamp(300)
+                .setPid(pid)
+                .build()
+        shadowOf(context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).addApplicationExitInfo(exitInfo)
+        val nativeOnlyConfig =
+            PostHogAndroidConfig("other").apply {
+                errorTrackingConfig.captureNativeCrashes = true
+                remoteConfigHolder = mock<PostHogRemoteConfig> { on { isNativeCrashCaptureEnabled() } doReturn true }
+            }
+        val nativeOnly = PostHogNativeCrashIntegration(context, nativeOnlyConfig, { DirectExecutorService() }, { wallClockMs })
+        installed.add(nativeOnly)
+
+        nativeOnly.install(postHog)
+
+        assertEquals(-50_000, NativeCrashClockOffsetStore(context).offsetFor(pid))
+    }
+
+    @Test
+    fun `uninstall finishes clearing the process state summary before it returns`() {
+        PostHogSessionManager.startSession()
+        val consentExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            val integration =
+                PostHogNativeCrashIntegration(
+                    context,
+                    config,
+                    { DirectExecutorService() },
+                    { wallClockMs },
+                    { consentExecutor },
+                    { true },
+                    { summary -> synchronized(summaries) { summaries.add(summary) } },
+                )
+            installed.add(integration)
+            integration.install(postHog)
+            consentExecutor.submit { Thread.sleep(200) }
+
+            integration.uninstall()
+            // the host app writes its own summary right after uninstall
+            synchronized(summaries) { summaries.add("host".toByteArray()) }
+            consentExecutor.submit {}.get()
+
+            assertEquals("host", String(synchronized(summaries) { summaries.last() }))
+        } finally {
+            consentExecutor.shutdownNow()
+        }
+    }
+
+    @Test
     fun `a low memory only client records its clock offset`() {
         config.dateProvider =
             object : com.posthog.internal.PostHogDateProvider {
