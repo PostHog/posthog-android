@@ -147,7 +147,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         private const val CONSENT_WRITE_TIMEOUT_SECONDS = 5L
 
         private const val LOW_MEMORY_EXCEPTION_TYPE = "OutOfMemory"
-        private const val LOW_MEMORY_EXCEPTION_VALUE = "The app was killed by the system because the device was low on memory"
+        private const val LOW_MEMORY_EXCEPTION_VALUE = "The app was likely terminated by the system for exceeding its memory limit"
         private const val LOW_MEMORY_EXCEPTION_SOURCE = "android.low_memory_kill"
 
         // Without device support, low memory kills are recorded as REASON_SIGNALED and can't be told apart.

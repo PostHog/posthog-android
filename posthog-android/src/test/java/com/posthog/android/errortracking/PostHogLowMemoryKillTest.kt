@@ -145,6 +145,7 @@ internal class PostHogLowMemoryKillTest {
         @Suppress("UNCHECKED_CAST")
         val exception = (captured["\$exception_list"] as List<Map<String, Any>>).single()
         assertEquals("OutOfMemory", exception["type"])
+        assertEquals("The app was likely terminated by the system for exceeding its memory limit", exception["value"])
         assertEquals(
             mapOf("type" to "memory_exception", "handled" to false, "synthetic" to true, "exception_id" to 0),
             exception["mechanism"],
