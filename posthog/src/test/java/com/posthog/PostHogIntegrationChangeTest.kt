@@ -70,6 +70,61 @@ internal class PostHogIntegrationChangeTest {
     }
 
     @Test
+    fun `session changes still notify the first client after a second client is set up`() {
+        var secondChanges = 0
+
+        @Suppress("DEPRECATION")
+        val second =
+            PostHog.with(
+                PostHogConfig("second", "http://127.0.0.1:1").apply {
+                    cachePreferences = PostHogMemoryPreferences()
+                    preloadFeatureFlags = false
+                    addBeforeSend { null }
+                    addIntegration(
+                        object : PostHogIntegration {
+                            override fun onChange() {
+                                secondChanges++
+                            }
+                        },
+                    )
+                },
+            )
+        try {
+            val before = changes
+            val secondBefore = secondChanges
+
+            // a rotation through the session manager, not through either client
+            com.posthog.internal.PostHogSessionManager.endSession()
+            com.posthog.internal.PostHogSessionManager.startSession()
+
+            assertTrue(changes > before)
+            assertTrue(secondChanges > secondBefore)
+        } finally {
+            second.close()
+        }
+    }
+
+    @Test
+    fun `closing one client keeps session changes flowing to the other`() {
+        @Suppress("DEPRECATION")
+        val second =
+            PostHog.with(
+                PostHogConfig("second", "http://127.0.0.1:1").apply {
+                    cachePreferences = PostHogMemoryPreferences()
+                    preloadFeatureFlags = false
+                    addBeforeSend { null }
+                },
+            )
+        second.close()
+        val before = changes
+
+        com.posthog.internal.PostHogSessionManager.endSession()
+        com.posthog.internal.PostHogSessionManager.startSession()
+
+        assertTrue(changes > before)
+    }
+
+    @Test
     fun `repeated opt out does not notify without a consent change`() {
         client.optOut()
         val before = changes

@@ -239,6 +239,9 @@ public class PostHog private constructor(
     @Volatile
     private var exceptionStepsBuffer: PostHogExceptionStepsBuffer? = null
 
+    @Volatile
+    private var sessionIdChangedListener: (() -> Unit)? = null
+
     private var isIdentifiedLoaded: Boolean = false
     private var isPersonProcessingLoaded: Boolean = false
 
@@ -547,7 +550,7 @@ public class PostHog private constructor(
                 isOptedOut()
                 pushSubscriptionManager?.retryPending()
 
-                PostHogSessionManager.setOnSessionIdChangedListener {
+                val listener: () -> Unit = {
                     config.notifyIntegrationsChanged()
                     try {
                         sessionReplayHandler?.onSessionIdChanged()
@@ -555,6 +558,8 @@ public class PostHog private constructor(
                         config.logger.log("onSessionIdChanged listener failed: $e.")
                     }
                 }
+                sessionIdChangedListener = listener
+                PostHogSessionManager.addOnSessionIdChangedListener(listener)
 
                 startSession()
 
@@ -834,7 +839,8 @@ public class PostHog private constructor(
                     replayDebugClaimOutstanding = false
                 }
 
-                PostHogSessionManager.setOnSessionIdChangedListener(null)
+                sessionIdChangedListener?.let { PostHogSessionManager.removeOnSessionIdChangedListener(it) }
+                sessionIdChangedListener = null
 
                 exceptionStepsBuffer?.clear()
                 exceptionStepsBuffer = null
@@ -934,6 +940,7 @@ public class PostHog private constructor(
         groups: Map<String, String>?,
         appendSharedProps: Boolean = true,
         appendGroups: Boolean = true,
+        appendRegisteredProperties: Boolean = true,
         timestamp: Date? = null,
         isIdentityEvent: Boolean = false,
         claimReplayDebugBundle: () -> Boolean = { false },
@@ -1009,7 +1016,7 @@ public class PostHog private constructor(
             props.putAll(sdkDebugProperties(sessionIdString, timestamp, claimReplayDebugBundle, readReplayDebugProperties))
 
             // Registered super properties win over everything the SDK set above.
-            val registeredPrefs = getPreferences().getAll()
+            val registeredPrefs = if (appendRegisteredProperties) getPreferences().getAll() else emptyMap()
             if (registeredPrefs.isNotEmpty()) {
                 props.putAll(registeredPrefs)
             }
@@ -1453,12 +1460,18 @@ public class PostHog private constructor(
             return null
         }
 
+        // An event about a previous run (a crash or kill found on this launch) belongs to that run's
+        // user, so none of the current user's steps, registered properties or groups are attached.
+        val isPreviousRunEvent = properties?.get(PREVIOUS_RUN_EVENT_KEY) == true
+
         // Attach the buffered exception steps to any $exception event (unless the caller
         // already supplied them), so externally-built exceptions (e.g. from the Flutter/RN
         // bridge) carry steps too, not only those captured via captureException(throwable).
         val stepsBuffer = exceptionStepsBuffer
         val effectiveProperties =
-            if (event == PostHogEventName.EXCEPTION.event && stepsBuffer != null) {
+            if (isPreviousRunEvent) {
+                properties?.minus(PREVIOUS_RUN_EVENT_KEY)
+            } else if (event == PostHogEventName.EXCEPTION.event && stepsBuffer != null) {
                 val mutableProperties = properties?.toMutableMap() ?: mutableMapOf()
                 stepsBuffer.attachTo(mutableProperties)
                 mutableProperties
@@ -1476,7 +1489,8 @@ public class PostHog private constructor(
                 // only append shared props if not a snapshot event
                 appendSharedProps = !isSnapshotEvent,
                 // only append groups if not a group identify event and not a snapshot
-                appendGroups = !groupIdentify,
+                appendGroups = !groupIdentify && !isPreviousRunEvent,
+                appendRegisteredProperties = !isPreviousRunEvent,
                 timestamp = timestamp,
                 isIdentityEvent = isIdentityEvent,
                 claimReplayDebugBundle = { isReplayDebugEvent(event) && claimReplayDebugBundle() },
@@ -3553,6 +3567,14 @@ public class PostHog private constructor(
     }
 
     public companion object : PostHogInterface {
+        /**
+         * Marks an event as describing a previous run of the app (a crash or kill found on the next
+         * launch), so the current user's registered properties, groups and exception steps are not
+         * attached. Removed before the event is sent.
+         */
+        @PostHogInternal
+        public const val PREVIOUS_RUN_EVENT_KEY: String = "\$posthog_internal_previous_run"
+
         private var shared: PostHogInterface = PostHog()
         private var defaultSharedInstance = shared
 

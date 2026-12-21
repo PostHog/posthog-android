@@ -13,6 +13,7 @@ import android.os.Process
 import android.os.UserManager
 import androidx.annotation.ChecksSdkIntAtLeast
 import androidx.annotation.RequiresApi
+import com.posthog.PostHog
 import com.posthog.PostHogEventName
 import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
@@ -872,6 +873,11 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (sessionId != null && distinctId != null) {
             properties["\$session_id"] = sessionId
             memory?.let { properties.putAll(it) }
+            // Another user than the current one: their run's event must not get this user's registered
+            // properties or groups.
+            if (distinctId != postHog.distinctId()) {
+                properties[PostHog.PREVIOUS_RUN_EVENT_KEY] = true
+            }
         }
         // The current run's exception steps describe this run, not the one that died, and the dead run's
         // steps are not saved yet. Present but empty, so capture() does not attach the live buffer.

@@ -1293,6 +1293,51 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `a kill of another user's run is marked so the current user's context is not attached`() {
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        install()
+
+        val properties = argumentCaptor<Map<String, Any>>()
+        verify(
+            postHog,
+        ).capture(
+            eq("\$exception"),
+            eq(DEFAULT_USER),
+            properties.capture(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+        )
+        assertEquals(true, properties.firstValue[com.posthog.PostHog.PREVIOUS_RUN_EVENT_KEY])
+    }
+
+    @Test
+    fun `a kill of the current user's own run keeps the current context`() {
+        whenever(postHog.distinctId()).doReturn(DEFAULT_USER)
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        install()
+
+        val properties = argumentCaptor<Map<String, Any>>()
+        verify(
+            postHog,
+        ).capture(
+            eq("\$exception"),
+            eq(DEFAULT_USER),
+            properties.capture(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+        )
+        assertNull(properties.firstValue[com.posthog.PostHog.PREVIOUS_RUN_EVENT_KEY])
+    }
+
+    @Test
     fun `exit record events do not carry the current run's exception steps`() {
         addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
 

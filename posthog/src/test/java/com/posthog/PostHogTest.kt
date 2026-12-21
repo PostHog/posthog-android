@@ -8149,6 +8149,40 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `an event from a previous run does not carry the current user's registered properties or groups`() {
+        val http = mockHttp()
+        val url = http.url("/")
+
+        val sut = getSut(url.toString(), preloadFeatureFlags = false, reloadFeatureFlags = false)
+        sut.identify("current-user")
+        sut.register("plan", "pro")
+        sut.group("company", "acme")
+        sut.addExceptionStep("current run")
+
+        sut.capture(
+            "\$exception",
+            distinctId = "dead-user",
+            properties = mapOf("\$exception_level" to "fatal", PostHog.PREVIOUS_RUN_EVENT_KEY to true),
+        )
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val events = mutableListOf<com.posthog.PostHogEvent>()
+        while (true) {
+            val request = http.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS) ?: break
+            events += serializer.deserialize<PostHogBatchEvent>(request.body.unGzip().reader()).batch
+        }
+        val event = events.first { it.event == "\$exception" }
+        assertEquals("dead-user", event.distinctId)
+        assertNull(event.properties!!["plan"])
+        assertNull(event.properties!!["\$groups"])
+        assertNull(event.properties!!["\$exception_steps"])
+        assertNull(event.properties!![PostHog.PREVIOUS_RUN_EVENT_KEY])
+        assertEquals("fatal", event.properties!!["\$exception_level"])
+
+        sut.close()
+    }
+
+    @Test
     fun `addExceptionStep attaches ordered steps to the exception event`() {
         val http = mockHttp()
         val url = http.url("/")
