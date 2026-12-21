@@ -72,6 +72,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
 
     // Not shut down by uninstall(), so a consent write queued just before it still lands.
     private val consentExecutor: Lazy<ExecutorService>
+
+    // Summary and memory writes can block on Binder calls and preference commits, so they get their
+    // own thread: an opt-out queued behind them could otherwise be lost if the process dies.
+    private val summaryExecutor: Lazy<ExecutorService>
     private val optOutIntervalStore by lazy { NativeCrashOptOutIntervalStore(context, config.projectToken) }
     private val sessionIdentityStore by lazy { SessionIdentityStore(context, config.projectToken) }
     private var executor: ExecutorService? = null
@@ -113,11 +117,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         context,
         config,
         { Executors.newSingleThreadExecutor(PostHogThreadFactory("PostHogNativeCrashThread")) },
-        consentExecutorFactory = {
-            // the thread exits when idle, since nothing ever shuts this executor down
-            ThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS, LinkedBlockingQueue(), PostHogThreadFactory("PostHogNativeCrashConsentThread"))
-                .apply { allowCoreThreadTimeOut(true) }
-        },
+        consentExecutorFactory = { idleExitingExecutor("PostHogNativeCrashConsentThread") },
+        summaryExecutorFactory = { idleExitingExecutor("PostHogExitSummaryThread") },
     )
 
     internal constructor(
@@ -128,6 +129,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         consentExecutorFactory: () -> ExecutorService = executorFactory,
         lowMemoryKillReportSupported: () -> Boolean = ::isLowMemoryKillReportSupported,
         processStateSummaryWriter: ((ByteArray) -> Unit)? = null,
+        summaryExecutorFactory: () -> ExecutorService = consentExecutorFactory,
     ) {
         this.context = context
         this.config = config
@@ -141,6 +143,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             }
         }
         this.consentExecutor = lazy(consentExecutorFactory)
+        this.summaryExecutor = lazy(summaryExecutorFactory)
     }
 
     internal companion object {
@@ -169,6 +172,11 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         private const val LOW_MEMORY_EXCEPTION_TYPE = "OutOfMemory"
         private const val LOW_MEMORY_EXCEPTION_VALUE = "The app was likely terminated by the system for exceeding its memory limit"
         private const val LOW_MEMORY_EXCEPTION_SOURCE = "android.low_memory_kill"
+
+        // the thread exits when idle, since nothing ever shuts this executor down
+        private fun idleExitingExecutor(name: String): ExecutorService =
+            ThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS, LinkedBlockingQueue(), PostHogThreadFactory(name))
+                .apply { allowCoreThreadTimeOut(true) }
 
         // Without device support, low memory kills are recorded as REASON_SIGNALED and can't be told apart.
         private fun isLowMemoryKillReportSupported(): Boolean =
@@ -311,7 +319,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     val sessionId = PostHogSessionManager.peekSessionId()?.toString() ?: return@MemoryPressureMonitor
                     try {
                         // off the main thread, where memory callbacks arrive
-                        consentExecutor.value.submit {
+                        summaryExecutor.value.submit {
                             try {
                                 sessionIdentityStore.recordMemory(sessionId, memory)
                             } catch (e: Throwable) {
@@ -876,7 +884,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         return try {
             val generation = summaryGeneration.get()
             // off the caller thread: setProcessStateSummary is a Binder IPC
-            consentExecutor.value.submit {
+            summaryExecutor.value.submit {
                 try {
                     // re-checked here, so a write queued before a disable cannot publish after it
                     val enabled = isProcessSummaryEnabled()

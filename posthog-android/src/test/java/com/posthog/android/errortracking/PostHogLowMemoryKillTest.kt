@@ -737,6 +737,42 @@ internal class PostHogLowMemoryKillTest {
         }
     }
 
+    @Test(timeout = 30_000)
+    fun `an opt-out is recorded while a summary write is stalled`() {
+        PostHogSessionManager.startSession()
+        val summaryExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val writerStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseWriter = java.util.concurrent.CountDownLatch(1)
+        try {
+            val integration =
+                PostHogNativeCrashIntegration(
+                    context,
+                    config,
+                    { DirectExecutorService() },
+                    { wallClockMs },
+                    { DirectExecutorService() },
+                    { true },
+                    {
+                        writerStarted.countDown()
+                        releaseWriter.await(10, TimeUnit.SECONDS)
+                    },
+                    { summaryExecutor },
+                )
+            installed.add(integration)
+            integration.install(postHog)
+            assertEquals(true, writerStarted.await(10, TimeUnit.SECONDS))
+
+            config.optOut = true
+            integration.uninstall()
+
+            assertEquals(1, NativeCrashOptOutIntervalStore(context, PROJECT_TOKEN).intervals(wallClockMs).size)
+        } finally {
+            releaseWriter.countDown()
+            summaryExecutor.shutdownNow()
+            config.optOut = false
+        }
+    }
+
     @Test
     fun `uninstall clears the summary even if the session changes meanwhile`() {
         PostHogSessionManager.startSession()
