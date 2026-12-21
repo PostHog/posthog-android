@@ -188,13 +188,57 @@ describe('extractReleaseNotes', () => {
         );
     });
 
-    it('stops at a non-version top-level heading after collecting a version', () => {
+    it('does not swallow later headings on inline triple-backtick spans or unclosed indented fences', () => {
+        const inlineBackticks = [
+            '## 2.0.0',
+            '',
+            '```inline```',
+            '',
+            '## 1.9.0',
+            '',
+            '- already tagged',
+        ].join('\n');
+
+        assert.equal(
+            extractReleaseNotes({
+                changelog: inlineBackticks,
+                tagPrefix: 'core',
+                releaseTag: 'core-v2.0.0',
+                existingTags: new Set(['core-v2.0.0', 'core-v1.9.0']),
+            }),
+            '```inline```',
+        );
+
+        const unclosedIndentedFence = [
+            '## 2.0.0',
+            '',
+            '- example:',
+            '  ```kotlin',
+            '  val x = 1',
+            '',
+            '## 1.9.0',
+            '',
+            '- already tagged',
+        ].join('\n');
+
+        assert.equal(
+            extractReleaseNotes({
+                changelog: unclosedIndentedFence,
+                tagPrefix: 'core',
+                releaseTag: 'core-v2.0.0',
+                existingTags: new Set(['core-v2.0.0', 'core-v1.9.0']),
+            }),
+            ['- example:', '  ```kotlin', '  val x = 1'].join('\n'),
+        );
+    });
+
+    it('stops at a non-version top-level heading including dotless numeric headings', () => {
         const changelog = [
             '## 1.0.0',
             '',
             '- release entry',
             '',
-            '## Older history',
+            '## 2026 Notes',
             '',
             '- legacy notes',
         ].join('\n');

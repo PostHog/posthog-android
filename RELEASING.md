@@ -17,17 +17,19 @@ A changeset file will be generated in the `.changeset/` directory — commit it 
 
 When a PR with a changeset is merged to `main`, the release workflow will automatically run on the push to `main` and:
 
-1. Bump versions and update changelogs in each package subfolder (e.g. `posthog/CHANGELOG.md`, `posthog-android/CHANGELOG.md`), without any release credentials
+1. Verify that every already-released package's current version on `main` is tagged (stopping before bumping if an earlier release failed post-commit without tagging), then bump versions and update changelogs in each package subfolder (e.g. `posthog/CHANGELOG.md`, `posthog-android/CHANGELOG.md`), without any release credentials
 2. Upload the result as a `release-patch-<attempt>` artifact and show the version, `gradle.properties` and changelog changes in the `Prepare release` job summary
-3. Run unsigned `publishToMavenLocal` checks (`CI=false`) for every changed package against the prepared patch in a separate credential-free `Dry release` job, catching Gradle, plugin, and packaging failures before approval and before pushing any version bump to `main`
+3. Run unsigned `publishToMavenLocal` checks (`CI=false`) for every changed package against the prepared patch in a separate `Dry release` job without release credentials, catching deterministic Gradle, plugin, and packaging failures before approval and before pushing any version bump to `main`
 4. Wait for approval of the `Release packages` job in the protected `Release` environment
 5. Apply the approved patch and commit version updates directly to `main`
 6. Run signed `dryRelease*` checks and publish packages to Maven Central
-7. Create Git tags and GitHub releases, collecting every untagged changelog heading since the previous published tag for that package so an earlier mid-publish failure cannot drop release notes
+7. Create Git tags and GitHub releases, collecting every untagged changelog heading since the previous published tag for that package so an earlier pre-tag publish failure cannot drop release notes
 
 Steps 5 to 7 run in a single job, so each release needs one approval. Review the `Prepare release` job summary before approving.
 
-If `Dry release` fails before approval, nothing has been pushed to `main` — re-run the failed jobs (or let the next merge pick up the pending changesets). If the release fails after approval, re-run the failed jobs. If `main` already contains the release patch, the rerun skips the commit and only publishes packages whose tags are still missing. If the patch no longer applies to `main`, the rerun fails; use the latest release run for `main` instead.
+If `Prepare release` stops because an existing package version on `main` has no tag, re-run the earlier failed `Release` workflow first so that version finishes publishing instead of stranding an unpublished heading in `CHANGELOG.md`. If that version is genuinely broken and must be abandoned, manually run `Release` via `workflow_dispatch` with `allow_untagged=true` (its changelog entry will be folded into the next GitHub release).
+
+If `Dry release` fails before approval, nothing has been pushed to `main`. For transient failures, re-run the failed jobs. For a code, build, or workflow fix, merge the fix to `main` and trigger the `Release` workflow manually (`workflow_dispatch` on `main`), or wait for the next merge that includes a changeset. If the release fails after approval, re-run the failed jobs. If `main` already contains the release patch, the rerun skips the commit and only publishes packages whose tags are still missing. If the patch no longer applies to `main`, the rerun fails; use the latest release run for `main` instead.
 
 All of this happens automatically when the PR is merged — no release label, manual tagging, or manual release creation needed!
 

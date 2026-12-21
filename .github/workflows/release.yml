@@ -9,6 +9,12 @@ on:
     paths:
       - '.changeset/*.md'
   workflow_dispatch:
+    inputs:
+      allow_untagged:
+        description: 'Allow bumping past an untagged version on main (use only to abandon an unrecoverable release)'
+        type: boolean
+        required: false
+        default: false
 
 # Concurrency control: only one release process can run at a time
 # This prevents race conditions if multiple releasable changesets merge simultaneously
@@ -62,6 +68,53 @@ jobs:
                   ref: main
                   fetch-depth: 0
                   persist-credentials: false
+
+            # Prevent bumping past a previous version-bump commit whose publish failed before tagging,
+            # so maintainers finish the earlier release first instead of stranding a ghost heading in CHANGELOG.md.
+            - name: Ensure current package versions are tagged
+              env:
+                  ALLOW_UNTAGGED: ${{ inputs.allow_untagged == true }}
+              run: |
+                  set -euo pipefail
+                  PACKAGES=(
+                    "posthog:core"
+                    "posthog-android:android"
+                    "posthog-android-surveys-compose:surveysCompose"
+                    "posthog-server:server"
+                    "posthog-server-openfeature:serverOpenFeature"
+                    "posthog-maven-plugin:mavenPlugin"
+                    "posthog-android-gradle-plugin:androidPlugin"
+                  )
+
+                  UNTAGGED=()
+                  for entry in "${PACKAGES[@]}"; do
+                    pkg="${entry%%:*}"
+                    tag_prefix="${entry#*:}"
+                    version=$(jq -r '.version // empty' "$pkg/package.json")
+                    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+                      echo "::error::Invalid or missing version '$version' for $pkg"
+                      exit 1
+                    fi
+                    if [ -z "$(git tag -l "${tag_prefix}-v*")" ]; then
+                      echo "Skipping $pkg (no prior ${tag_prefix}-v* tags yet)"
+                      continue
+                    fi
+                    tag="${tag_prefix}-v${version}"
+                    if ! git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+                      UNTAGGED+=("$pkg@$version (missing tag $tag)")
+                    fi
+                  done
+
+                  if [ "${#UNTAGGED[@]}" -gt 0 ]; then
+                    printf -v summary '%s, ' "${UNTAGGED[@]}"
+                    summary="${summary%, }"
+                    if [ "$ALLOW_UNTAGGED" = "true" ]; then
+                      echo "::warning::Proceeding with allow_untagged=true past untagged version(s) on main: $summary"
+                    else
+                      echo "::error::Untagged package version(s) found on main: $summary. Re-run the earlier failed Release workflow to finish publishing them first, or manually dispatch Release with allow_untagged=true to abandon an unrecoverable version."
+                      exit 1
+                    fi
+                  fi
 
             - name: Setup environment
               uses: ./.github/actions/setup
@@ -170,14 +223,15 @@ jobs:
                         "alertContext": "The version bump/changelog step failed before approval."
                       }
 
-    # Runs unsigned dry-release builds against the prepared patch in a credential-free job
-    # before requesting approval or pushing the version bump to main, so Gradle/plugin/packaging
-    # failures never leave an unpublished ghost version on main.
+    # Runs unsigned publishToMavenLocal builds against the prepared patch without release
+    # credentials before requesting approval or pushing the version bump to main, so
+    # deterministic Gradle, plugin, and packaging failures are caught before approval.
     dry-release:
         name: Dry release
         needs: prepare-release
         if: needs.prepare-release.outputs.changed == 'true'
         runs-on: ubuntu-latest
+        timeout-minutes: 30
         permissions:
             contents: read
         steps:

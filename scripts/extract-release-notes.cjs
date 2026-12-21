@@ -7,11 +7,11 @@ const { parseArgs } = require('node:util');
 
 const DEFAULT_NOTES = 'see CHANGELOG.md';
 const TAG_PREFIX_PATTERN = /^[A-Za-z0-9._-]+$/;
-const VERSION_SOURCE = '\\d+(?:\\.\\d+)*(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?';
+const VERSION_SOURCE = '\\d+\\.\\d+(?:\\.\\d+)*(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?';
 const VERSION_PATTERN = new RegExp(`^${VERSION_SOURCE}$`);
 const VERSION_HEADING_PATTERN = new RegExp(`^#{1,2}\\s+(${VERSION_SOURCE})(?:\\s+.*)?$`);
 const TOP_HEADING_PATTERN = /^#{1,2}\s+/;
-const FENCE_PATTERN = /^\s*(`{3,}|~{3,})/;
+const FENCE_PATTERN = /^(`{3,}|~{3,})/;
 
 function parseSections(changelog) {
     const lines = changelog.replace(/\r\n/g, '\n').split('\n');
@@ -30,7 +30,9 @@ function parseSections(changelog) {
         if (fenceMatch) {
             const marker = fenceMatch[1];
             if (!fence) {
-                fence = marker;
+                if (marker[0] !== '`' || !line.slice(fenceMatch[0].length).includes('`')) {
+                    fence = marker;
+                }
             } else if (marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) {
                 fence = null;
             }
