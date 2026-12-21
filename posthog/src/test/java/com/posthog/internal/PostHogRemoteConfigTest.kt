@@ -457,8 +457,9 @@ internal class PostHogRemoteConfigTest {
 
     @Test
     fun `re-arms error tracking and capture performance on a quota-limited flags reload`() {
-        // Error tracking & capture performance also come from /config (cached); a flags reload that is
-        // quota-limited for feature_flags must still re-arm them instead of leaving them disabled.
+        // Error tracking comes from /config (cached) and is zeroed by clear(), so a flags reload that
+        // is quota-limited for feature_flags must still re-arm it; capture performance stays enabled
+        // across clear() and must remain untouched.
         preferences.setValue(ERROR_TRACKING, mapOf("autocaptureExceptions" to true))
         preferences.setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
 
@@ -481,7 +482,7 @@ internal class PostHogRemoteConfigTest {
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
-        // Re-applied from the cached config despite the flag quota limit.
+        // Error tracking re-armed from cache and capture performance kept despite the flag quota limit.
         assertTrue(sut.isAutocaptureExceptionsEnabled())
         assertTrue(sut.isCaptureNetworkTimingEnabled())
 
@@ -1969,7 +1970,8 @@ internal class PostHogRemoteConfigTest {
 
     @Test
     fun `re-arms error tracking and capture performance from cached config after reset`() {
-        // /config cached these; production /flags omits them, so the reload must re-arm from the cache.
+        // /config cached these; production /flags omits them, so the reload must re-arm error tracking
+        // from cache and leave capture performance untouched.
         preferences.setValue(ERROR_TRACKING, mapOf("autocaptureExceptions" to true))
         preferences.setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
 
@@ -1999,7 +2001,7 @@ internal class PostHogRemoteConfigTest {
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
-        // Re-applied from cache, not clobbered to false by the absent config on /flags.
+        // Error tracking re-armed from cache and capture performance kept, not clobbered to false by /flags.
         assertTrue(sut.isAutocaptureExceptionsEnabled())
         assertTrue(sut.isCaptureNetworkTimingEnabled())
 
@@ -2009,8 +2011,8 @@ internal class PostHogRemoteConfigTest {
 
     @Test
     fun `flags reload with no cached error tracking or capture performance does not re-arm them`() {
-        // Nothing cached, so the reevaluate* null-cache early-return must be a no-op: a reload after
-        // reset() leaves both flags zeroed instead of re-arming them from a non-existent cache.
+        // Nothing cached, so a /flags reload after reset() leaves error tracking off (no cached config
+        // to re-arm) and capture performance off (never mutated by /flags).
         val withoutConfig = File("src/test/resources/json/basic-flags-no-session-recording.json").readText()
         val http = mockHttp(response = MockResponse().setBody(withoutConfig))
         val url = http.url("/")
@@ -2033,9 +2035,78 @@ internal class PostHogRemoteConfigTest {
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
-        // Still off: the empty cache means there is nothing to re-arm.
+        // Still off: nothing cached to re-arm error tracking, and /flags never touches capture performance.
         assertFalse(sut.isAutocaptureExceptionsEnabled())
         assertFalse(sut.isCaptureNetworkTimingEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `flags reload does not read cached capture performance or mutate network timing`() {
+        val delegate = PostHogMemoryPreferences()
+        delegate.setValue(CAPTURE_PERFORMANCE, true)
+        val capturePerformanceReads = AtomicInteger(0)
+        val countingPreferences =
+            object : PostHogPreferences {
+                override fun getValue(
+                    key: String,
+                    defaultValue: Any?,
+                ): Any? {
+                    if (key == CAPTURE_PERFORMANCE) {
+                        capturePerformanceReads.incrementAndGet()
+                    }
+                    return delegate.getValue(key, defaultValue)
+                }
+
+                override fun setValue(
+                    key: String,
+                    value: Any,
+                ) = delegate.setValue(key, value)
+
+                override fun clear(except: List<String>) = delegate.clear(except)
+
+                override fun remove(key: String) = delegate.remove(key)
+
+                override fun getAll(): Map<String, Any> = delegate.getAll()
+            }
+
+        val normalFlags = File("src/test/resources/json/basic-flags-no-session-recording.json").readText()
+        val quotaLimitedFlags = File("src/test/resources/json/basic-flags-quota-limited.json").readText()
+        val http = mockHttp(response = MockResponse().setBody(normalFlags))
+        http.enqueue(MockResponse().setBody(quotaLimitedFlags))
+
+        val sut = getSut(host = http.url("/").toString(), cachePreferences = countingPreferences)
+        assertEquals(1, capturePerformanceReads.get(), "init should preload CAPTURE_PERFORMANCE once")
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        // Mutate cache after init to prove /flags neither reads nor re-evaluates CAPTURE_PERFORMANCE.
+        delegate.setValue(CAPTURE_PERFORMANCE, false)
+        capturePerformanceReads.set(0)
+        sut.clear()
+
+        val normalLatch = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { normalLatch.countDown() },
+        )
+        assertTrue(normalLatch.await(5, TimeUnit.SECONDS), "normal flags load should complete")
+        assertEquals(0, capturePerformanceReads.get())
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        val quotaLatch = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify_2",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { quotaLatch.countDown() },
+        )
+        assertTrue(quotaLatch.await(5, TimeUnit.SECONDS), "quota-limited flags load should complete")
+        assertEquals(0, capturePerformanceReads.get())
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
 
         sut.clear()
         http.shutdown()
