@@ -9,6 +9,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.posthog.PostHogInterface
 import com.posthog.android.PROJECT_TOKEN
 import com.posthog.android.PostHogAndroidConfig
+import com.posthog.android.internal.errortracking.NativeCrashClockOffsetStore
 import com.posthog.android.internal.errortracking.NativeCrashOptOutIntervalStore
 import com.posthog.android.internal.errortracking.NativeCrashWatermarkStore
 import com.posthog.android.internal.errortracking.ProcessStateSummary
@@ -76,6 +77,7 @@ internal class PostHogLowMemoryKillTest {
     @After
     fun tearDown() {
         uninstallAll()
+        PostHogNativeCrashIntegration.resetNativeScanCompletedForTests()
         PostHogSessionManager.endSession()
     }
 
@@ -574,6 +576,16 @@ internal class PostHogLowMemoryKillTest {
         nativeOwner.onRemoteConfig(true)
 
         assertEquals(true, executor.isShutdown)
+    }
+
+    @Test
+    fun `a low memory scan keeps a crashed run's clock offset for a later native scan`() {
+        PostHogNativeCrashIntegration.resetNativeScanCompletedForTests()
+        NativeCrashClockOffsetStore(context).record(android.os.Process.myPid(), -50_000)
+
+        install()
+
+        assertEquals(-50_000, NativeCrashClockOffsetStore(context).offsetFor(android.os.Process.myPid()))
     }
 
     @Test

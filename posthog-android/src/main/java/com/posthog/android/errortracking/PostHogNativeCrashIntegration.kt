@@ -79,6 +79,14 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     // Identifies this instance as the summary's owner without a static reference to it.
     private val processSummaryOwnerToken = Any()
 
+    // Process-wide: set once a native scan read this process's exit history, so the current pid's
+    // clock offset can be recorded without losing a crashed run's.
+    private var nativeScanCompleted: Boolean
+        get() = Companion.nativeScanCompleted
+        set(value) {
+            Companion.nativeScanCompleted = value
+        }
+
     // Only touched on the consent executor's single thread.
     private var lastProcessIdentity: Pair<String, String>? = null
 
@@ -133,11 +141,18 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         this.consentExecutor = lazy(consentExecutorFactory)
     }
 
-    private companion object {
+    internal companion object {
         // One scanner per reason per process: concurrent scanners would race the
         // watermark and capture the same records twice.
         private val nativeScannerInstalled = AtomicBoolean(false)
         private val lowMemoryScannerInstalled = AtomicBoolean(false)
+
+        @Volatile
+        private var nativeScanCompleted = false
+
+        internal fun resetNativeScanCompletedForTests() {
+            nativeScanCompleted = false
+        }
 
         // Serializes summary writes from every instance, each on its own executor, with the
         // instance that last wrote one, so an old owner never clears a newer owner's summary.
@@ -418,6 +433,11 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private fun currentClockOffsetMs(): Long = config.dateProvider.currentTimeMillis() - wallClockMs()
 
     private fun recordCurrentClockOffset() {
+        // Until a native scan has run, this pid may still hold the offset of an earlier run that
+        // crashed with the same pid, which that scan needs.
+        if (!nativeScanCompleted) {
+            return
+        }
         try {
             NativeCrashClockOffsetStore(context).record(Process.myPid(), currentClockOffsetMs())
         } catch (e: Throwable) {
@@ -493,6 +513,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     // oldest first, so events arrive in crash order
                     .sortedBy { it.timestamp }
             scanNativeCrashes(postHog, crashes, nativeWatermarkStore, clockOffsets, currentClockOffsetMs)
+            nativeScanCompleted = true
         }
 
         // uninstall interrupts the scanner
