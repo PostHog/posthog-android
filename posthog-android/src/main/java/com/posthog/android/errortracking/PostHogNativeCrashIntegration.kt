@@ -829,10 +829,13 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 ?.takeIf { it.projectHash == ProcessStateSummary.projectHash(config.projectToken) }
                 ?.sessionId
         val distinctId = sessionId?.let { sessionIdentityStore.distinctIdFor(it) }
+        val isLowMemoryKill = exitInfo.reason == ApplicationExitInfo.REASON_LOW_MEMORY
+        val memory = if (isLowMemoryKill && distinctId != null) sessionIdentityStore.memoryFor(sessionId) else null
+        // After every lookup that can block, before anything is captured or acknowledged: uninstall or the
+        // kill switch may have landed meanwhile.
         if (Thread.currentThread().isInterrupted || !stillEnabled()) {
             return false
         }
-        val isLowMemoryKill = exitInfo.reason == ApplicationExitInfo.REASON_LOW_MEMORY
         if (distinctId == null && isLowMemoryKill) {
             // Like the iOS SDK: a run that saved no identity gives no sign it was this project's or that
             // the user consented, and sending it as the current user would attribute it to the wrong person.
@@ -843,9 +846,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
         if (sessionId != null && distinctId != null) {
             properties["\$session_id"] = sessionId
-            if (isLowMemoryKill) {
-                sessionIdentityStore.memoryFor(sessionId)?.let { properties.putAll(it) }
-            }
+            memory?.let { properties.putAll(it) }
         }
         // The current run's exception steps describe this run, not the one that died, and the dead run's
         // steps are not saved yet. Present but empty, so capture() does not attach the live buffer.

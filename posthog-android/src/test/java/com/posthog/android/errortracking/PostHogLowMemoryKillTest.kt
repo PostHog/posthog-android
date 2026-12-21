@@ -885,6 +885,46 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `uninstall during the memory lookup neither captures nor acknowledges the kill`() {
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+        // the lookup reads the memory preferences; an uninstall interrupts the scanner meanwhile
+        val interruptingContext =
+            object : android.content.ContextWrapper(context) {
+                override fun getApplicationContext(): Context = this
+
+                override fun getSharedPreferences(
+                    name: String?,
+                    mode: Int,
+                ): android.content.SharedPreferences {
+                    val real = super.getSharedPreferences(name, mode)
+                    if (name != "posthog-exit-identity") return real
+                    return object : android.content.SharedPreferences by real {
+                        override fun getString(
+                            key: String?,
+                            defValue: String?,
+                        ): String? {
+                            if (key?.startsWith("sessionMemory:") == true) Thread.currentThread().interrupt()
+                            return real.getString(key, defValue)
+                        }
+                    }
+                }
+            }
+        val integration =
+            PostHogNativeCrashIntegration(interruptingContext, config, {
+                DirectExecutorService()
+            }, { wallClockMs }, { DirectExecutorService() }, { true }, { })
+        installed.add(integration)
+        try {
+            integration.install(postHog)
+        } finally {
+            Thread.interrupted()
+        }
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(0, lowMemoryWatermark())
+    }
+
+    @Test
     fun `exit record events do not carry the current run's exception steps`() {
         addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
 
