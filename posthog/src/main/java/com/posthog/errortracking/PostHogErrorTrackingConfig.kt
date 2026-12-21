@@ -108,8 +108,7 @@ public class PostHogErrorTrackingConfig
          * attributed to the session and user they happened in. Android keeps one summary per
          * process, so do not enable this if your app sets its own process state summary.
          *
-         * Exception autocapture must also be enabled in the project's error tracking
-         * settings (the same remote toggle that gates [autoCapture]).
+         * Controlled only by this local setting. Remote config does not enable or disable it.
          *
          * Disabled by default
          */

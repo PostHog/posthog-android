@@ -66,10 +66,8 @@ internal class PostHogLowMemoryKillTest {
         config =
             PostHogAndroidConfig(PROJECT_TOKEN).apply {
                 errorTrackingConfig.captureLowMemoryKills = true
-                remoteConfigHolder =
-                    mock<PostHogRemoteConfig> {
-                        on { isLowMemoryKillCaptureEnabled() } doReturn true
-                    }
+                // exception autocapture off remotely: low memory capture is local-only
+                remoteConfigHolder = mock<PostHogRemoteConfig>()
             }
         // as if a previous launch already scanned, so fixtures recorded before "now" are eligible
         lowMemoryWatermarkStore().advance(0)
@@ -77,9 +75,13 @@ internal class PostHogLowMemoryKillTest {
 
     @After
     fun tearDown() {
+        uninstallAll()
+        PostHogSessionManager.endSession()
+    }
+
+    private fun uninstallAll() {
         installed.forEach { it.uninstall() }
         installed.clear()
-        PostHogSessionManager.endSession()
     }
 
     private fun install(lowMemoryKillReportSupported: Boolean = true): PostHogNativeCrashIntegration {
@@ -247,13 +249,12 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `clears the process state summary when the remote toggle turns capture off`() {
+    fun `clears the process state summary when capture is turned off`() {
         PostHogSessionManager.startSession()
         val integration = install()
         integration.onChange()
 
-        whenever(config.remoteConfigHolder!!.isLowMemoryKillCaptureEnabled()).doReturn(false)
-        integration.onRemoteConfig(true)
+        config.errorTrackingConfig.captureLowMemoryKills = false
         integration.onChange()
 
         assertEquals(2, summaries.size)
@@ -330,8 +331,8 @@ internal class PostHogLowMemoryKillTest {
         installed.add(integration)
         integration.install(postHog)
 
-        whenever(config.remoteConfigHolder!!.isLowMemoryKillCaptureEnabled()).doReturn(false)
-        integration.onRemoteConfig(true)
+        config.errorTrackingConfig.captureLowMemoryKills = false
+        integration.onChange()
         consentExecutor.runHeld()
 
         assertEquals(emptyList(), summaries.filter { it.isNotEmpty() })
@@ -443,12 +444,31 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `does not record a process state summary when the remote toggle is off`() {
-        whenever(config.remoteConfigHolder!!.isLowMemoryKillCaptureEnabled()).doReturn(false)
+    fun `a loaded remote config does not stop low memory capture`() {
+        PostHogSessionManager.startSession()
+        val integration = install()
 
-        install().onChange()
+        integration.onRemoteConfig(true)
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+        integration.onChange()
 
-        assertEquals(emptyList(), summaries)
+        assertEquals(true, summaries.isNotEmpty() && summaries.last().isNotEmpty())
+        uninstallAll()
+        install()
+        verify(postHog).capture(eq("\$exception"), anyOrNull(), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+    }
+
+    @Test
+    fun `remote config enabling native crashes later also scans them`() {
+        config.errorTrackingConfig.captureNativeCrashes = true
+        val integration = install()
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 400)
+
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+        integration.onRemoteConfig(true)
+
+        // the record has no tombstone, so it is acknowledged without an event
+        assertEquals(400, NativeCrashWatermarkStore(context).get())
     }
 
     @Test

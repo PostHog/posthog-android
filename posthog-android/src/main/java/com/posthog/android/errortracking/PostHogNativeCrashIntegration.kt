@@ -52,8 +52,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Native crashes require Android 12 (API 31), where native crash records carry
  * a tombstone; enable with `errorTrackingConfig.captureNativeCrashes`. Low memory
  * kills require Android 11 (API 30) and a device that reports them; enable with
- * `errorTrackingConfig.captureLowMemoryKills`. Error tracking autocapture must
- * also be enabled in the project settings. The integration is registered even
+ * `errorTrackingConfig.captureLowMemoryKills`, a local-only setting. Native crash
+ * capture also needs error tracking autocapture enabled in the project settings. The integration is registered even
  * when capture is off, so opt-out intervals are recorded and records from those
  * intervals are never sent once capture is enabled.
  */
@@ -186,15 +186,36 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (!canRecordConsent()) {
             return
         }
-        if (installedByThisInstance) {
-            return
+        // Low memory capture is local-only and can already be running when remote config later
+        // enables native crash capture, so each guard is acquired on its own.
+        val wasInstalled = installedByThisInstance
+        val acquiredNative = !ownsNativeScanner && isNativeCrashCaptureEnabled() && nativeScannerInstalled.compareAndSet(false, true)
+        val acquiredLowMemory =
+            !ownsLowMemoryScanner && isLowMemoryKillCaptureEnabled() && lowMemoryScannerInstalled.compareAndSet(false, true)
+        if (acquiredNative) {
+            ownsNativeScanner = true
         }
-        ownsNativeScanner = isNativeCrashCaptureEnabled() && nativeScannerInstalled.compareAndSet(false, true)
-        ownsLowMemoryScanner = isLowMemoryKillCaptureEnabled() && lowMemoryScannerInstalled.compareAndSet(false, true)
-        if (!installedByThisInstance) {
+        if (acquiredLowMemory) {
+            ownsLowMemoryScanner = true
+        }
+        if (!acquiredNative && !acquiredLowMemory) {
             return
         }
         recordProcessStateSummary()
+
+        if (wasInstalled) {
+            // a single-thread executor, so this scan runs after the one already queued
+            try {
+                executor?.submit {
+                    if (awaitConsentRecorded(optInRecorded)) {
+                        scanSafely(postHog)
+                    }
+                }
+            } catch (e: Throwable) {
+                config.logger.log("Exit record scan could not be scheduled: $e.")
+            }
+            return
+        }
 
         try {
             // A fresh executor per acquisition, so a scan cancelled by
@@ -335,13 +356,17 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             return
         }
         if (isNativeCrashCaptureEnabled() || isLowMemoryKillCaptureEnabled()) {
+            if (ownsNativeScanner && !isNativeCrashCaptureEnabled()) {
+                // the remote kill switch only covers native crashes; local-only low memory capture keeps running
+                ownsNativeScanner = false
+                nativeScannerInstalled.set(false)
+            }
             postHog?.let { install(it) }
         } else {
             // A live kill switch also aborts an in-flight scan; a later
             // re-enable schedules a fresh scanner.
             uninstall()
         }
-        recordProcessStateSummary()
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -417,7 +442,6 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private fun isLowMemoryKillCaptureEnabled(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
             config.errorTrackingConfig.captureLowMemoryKills &&
-            config.remoteConfigHolder?.isLowMemoryKillCaptureEnabled() == true &&
             lowMemoryKillReportSupported()
 
     @RequiresApi(Build.VERSION_CODES.R)
