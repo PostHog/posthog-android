@@ -63,6 +63,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private val executorFactory: () -> ExecutorService
     private val wallClockMs: () -> Long
     private val lowMemoryKillReportSupported: () -> Boolean
+
+    // Read once, like the other setup options, so scanner ownership can't change under a running scan.
+    private val captureLowMemoryKills: Boolean
     private val processStateSummaryWriter: (ByteArray) -> Unit
 
     // Not shut down by uninstall(), so a consent write queued just before it still lands.
@@ -121,6 +124,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         this.executorFactory = executorFactory
         this.wallClockMs = wallClockMs
         this.lowMemoryKillReportSupported = lowMemoryKillReportSupported
+        this.captureLowMemoryKills = config.errorTrackingConfig.captureLowMemoryKills
         this.processStateSummaryWriter = processStateSummaryWriter ?: { summary ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 getActivityManager(context)?.setProcessStateSummary(summary)
@@ -355,12 +359,12 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (!loaded) {
             return
         }
+        if (ownsNativeScanner && !isNativeCrashCaptureEnabled()) {
+            // Stops the in-flight scan before the native guard is released. The kill switch only
+            // covers native crashes, so local-only low memory capture is installed again below.
+            uninstall()
+        }
         if (isNativeCrashCaptureEnabled() || isLowMemoryKillCaptureEnabled()) {
-            if (ownsNativeScanner && !isNativeCrashCaptureEnabled()) {
-                // the remote kill switch only covers native crashes; local-only low memory capture keeps running
-                ownsNativeScanner = false
-                nativeScannerInstalled.set(false)
-            }
             postHog?.let { install(it) }
         } else {
             // A live kill switch also aborts an in-flight scan; a later
@@ -441,7 +445,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.R)
     private fun isLowMemoryKillCaptureEnabled(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            config.errorTrackingConfig.captureLowMemoryKills &&
+            captureLowMemoryKills &&
             lowMemoryKillReportSupported()
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -534,8 +538,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         var droppedOptedOut = 0
 
         for ((index, exitInfo) in crashes.withIndex()) {
-            // uninstall interrupts the scanner; stop before acknowledging more records
-            if (Thread.currentThread().isInterrupted) {
+            // uninstall interrupts the scanner and the kill switch can turn capture off mid-scan;
+            // stop before capturing or acknowledging more records
+            if (Thread.currentThread().isInterrupted || !isNativeCrashCaptureEnabled()) {
                 return
             }
 

@@ -120,6 +120,35 @@ internal class PostHogLowMemoryKillTest {
         shadowOf(activityManager).addApplicationExitInfo(exitInfo)
     }
 
+    private fun addNativeCrash(timestamp: Long) {
+        val exitInfo =
+            ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+                .setReason(ApplicationExitInfo.REASON_CRASH_NATIVE)
+                .setTimestamp(timestamp)
+                .setPid(1)
+                .setTraceInputStream(java.io.ByteArrayInputStream(nativeTombstone()))
+                .build()
+        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        shadowOf(activityManager).addApplicationExitInfo(exitInfo)
+    }
+
+    private fun nativeTombstone(): ByteArray =
+        com.posthog.android.internal.errortracking.TestProtoWriter()
+            .varint(6, 1)
+            .message(16) {
+                varint(1, 1)
+                message(2) {
+                    varint(1, 1)
+                    message(4) {
+                        varint(1, 0x10)
+                        varint(2, 0x2010)
+                        string(4, "crash_here")
+                        string(6, "/data/app/libengine.so")
+                    }
+                }
+            }
+            .toByteArray()
+
     private fun lowMemoryWatermarkStore() = NativeCrashWatermarkStore(context, NativeCrashWatermarkStore.LOW_MEMORY_KILL_KEY)
 
     private fun lowMemoryWatermark(): Long = lowMemoryWatermarkStore().get()
@@ -250,13 +279,12 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `clears the process state summary when capture is turned off`() {
+    fun `clears the process state summary on uninstall`() {
         PostHogSessionManager.startSession()
         val integration = install()
         integration.onChange()
 
-        config.errorTrackingConfig.captureLowMemoryKills = false
-        integration.onChange()
+        integration.uninstall()
 
         assertEquals(2, summaries.size)
         assertEquals(0, summaries.last().size)
@@ -316,7 +344,7 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `a summary write queued before the kill switch does not publish after it`() {
+    fun `a summary write queued before uninstall does not publish after it`() {
         PostHogSessionManager.startSession()
         val consentExecutor = HeldExecutorService()
         val integration =
@@ -332,8 +360,7 @@ internal class PostHogLowMemoryKillTest {
         installed.add(integration)
         integration.install(postHog)
 
-        config.errorTrackingConfig.captureLowMemoryKills = false
-        integration.onChange()
+        integration.uninstall()
         consentExecutor.runHeld()
 
         assertEquals(emptyList(), summaries.filter { it.isNotEmpty() })
@@ -470,6 +497,83 @@ internal class PostHogLowMemoryKillTest {
 
         // the record has no tombstone, so it is acknowledged without an event
         assertEquals(400, NativeCrashWatermarkStore(context).get())
+    }
+
+    @Test
+    fun `turning captureLowMemoryKills off after setup does not change a running client`() {
+        PostHogSessionManager.startSession()
+        val integration = install()
+
+        config.errorTrackingConfig.captureLowMemoryKills = false
+        integration.onChange()
+
+        assertEquals(1, summaries.size)
+        assertEquals(true, summaries.last().isNotEmpty())
+    }
+
+    @Test
+    fun `the native kill switch stops a native scan that is already running`() {
+        config.errorTrackingConfig.captureNativeCrashes = true
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+        addNativeCrash(timestamp = 400)
+        addNativeCrash(timestamp = 500)
+        whenever(postHog.capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())).then {
+            whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(false)
+            Unit
+        }
+
+        install()
+
+        verify(postHog).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(400, NativeCrashWatermarkStore(context).get())
+    }
+
+    @Test
+    fun `the native kill switch hands the native scanner to another client and keeps low memory capture`() {
+        config.errorTrackingConfig.captureNativeCrashes = true
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+        PostHogSessionManager.startSession()
+        val integration = install()
+
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(false)
+        integration.onRemoteConfig(true)
+
+        val nativeOnlyConfig =
+            PostHogAndroidConfig("other").apply {
+                errorTrackingConfig.captureNativeCrashes = true
+                remoteConfigHolder = mock<PostHogRemoteConfig> { on { isNativeCrashCaptureEnabled() } doReturn true }
+            }
+        val nativeOnly = PostHogNativeCrashIntegration(context, nativeOnlyConfig, { DirectExecutorService() }, { wallClockMs })
+        installed.add(nativeOnly)
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 400)
+        nativeOnly.install(postHog)
+        assertEquals(400, NativeCrashWatermarkStore(context).get())
+
+        // still the low memory scanner: the summary is written again after the kill switch
+        integration.onChange()
+        assertEquals(true, summaries.last().isNotEmpty())
+        uninstallAll()
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 600)
+        install()
+        verify(postHog).capture(eq("\$exception"), anyOrNull(), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+    }
+
+    @Test
+    fun `the native kill switch shuts down a client left without any scanner`() {
+        // another client already owns the low memory scanner, so this one only owns the native one
+        install()
+        config.errorTrackingConfig.captureNativeCrashes = true
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+        val executor = DirectExecutorService()
+        val nativeOwner =
+            PostHogNativeCrashIntegration(context, config, { executor }, { wallClockMs }, { DirectExecutorService() }, { true }, { })
+        installed.add(nativeOwner)
+        nativeOwner.install(postHog)
+
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(false)
+        nativeOwner.onRemoteConfig(true)
+
+        assertEquals(true, executor.isShutdown)
     }
 
     @Test
