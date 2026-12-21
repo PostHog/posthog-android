@@ -55,8 +55,17 @@ internal class MemoryPressureMonitor(
 
     override fun onConfigurationChanged(newConfig: Configuration) {}
 
-    // Held from counting through delivery, so an older sample cannot overwrite a newer one.
+    // Runs on the main thread inside a system callback, so nothing may escape, not even an OutOfMemoryError.
     internal fun record(pressure: String) {
+        try {
+            recordUnsafe(pressure)
+        } catch (_: Throwable) {
+            // best effort: a lost sample only loses context on a later report
+        }
+    }
+
+    // Held from counting through delivery, so an older sample cannot overwrite a newer one.
+    private fun recordUnsafe(pressure: String) {
         synchronized(lock) {
             events++
             val memory =

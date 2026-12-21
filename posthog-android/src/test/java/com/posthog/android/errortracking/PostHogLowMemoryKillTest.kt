@@ -444,6 +444,25 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `a failing memory callback does not escape to the app`() {
+        val monitor =
+            com.posthog.android.internal.errortracking.MemoryPressureMonitor(
+                context,
+                onChange = { throw OutOfMemoryError("callback") },
+                now = { throw IllegalStateException("clock") },
+            )
+
+        monitor.onLowMemory()
+        val throwingCallback =
+            com.posthog.android.internal.errortracking.MemoryPressureMonitor(
+                context,
+                onChange = { throw OutOfMemoryError("callback") },
+                now = { java.util.Date() },
+            )
+        throwingCallback.onLowMemory()
+    }
+
+    @Test
     fun `routine backgrounding is not recorded as memory pressure`() {
         PostHogSessionManager.startSession()
         val sessionId = PostHogSessionManager.peekSessionId().toString()
