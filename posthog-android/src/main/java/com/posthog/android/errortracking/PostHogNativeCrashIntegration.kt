@@ -73,6 +73,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private var postHog: PostHogInterface? = null
     private var timeChangedReceiver: BroadcastReceiver? = null
 
+    // Identifies this instance as the summary's owner without a static reference to it.
+    private val processSummaryOwnerToken = Any()
+
     // Only touched on the consent executor's single thread.
     private var lastProcessIdentity: Pair<String, String>? = null
 
@@ -131,6 +134,11 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // watermark and capture the same records twice.
         private val nativeScannerInstalled = AtomicBoolean(false)
         private val lowMemoryScannerInstalled = AtomicBoolean(false)
+
+        // Serializes summary writes from every instance, each on its own executor, with the
+        // instance that last wrote one, so an old owner never clears a newer owner's summary.
+        private val processSummaryLock = Any()
+        private var processSummaryOwner: Any? = null
 
         // Far above any tombstone the OS actually writes (KBs to low MBs), but
         // low enough that a single record cannot exhaust the heap.
@@ -434,7 +442,13 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // pruned intervals below the native watermark, so records from before the first scan are skipped.
         val lowMemoryWatermark =
             if (ownsLowMemoryScanner && isLowMemoryKillCaptureEnabled()) {
-                lowMemoryWatermarkStore.getOrInitialize(wallClockMs())
+                // the newest retained record too, in case the wall clock moved back since it was written
+                lowMemoryWatermarkStore.getOrInitialize(
+                    maxOf(
+                        wallClockMs(),
+                        exitInfos.filter { it.reason == ApplicationExitInfo.REASON_LOW_MEMORY }.maxOfOrNull { it.timestamp } ?: 0L,
+                    ),
+                )
             } else {
                 lowMemoryWatermarkStore.getOrNull()
             }
@@ -692,12 +706,20 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             // off the caller thread: setProcessStateSummary is a Binder IPC
             consentExecutor.value.submit {
                 try {
-                    // re-checked here, so a write queued before a disable cannot publish after it
-                    val enabled = isProcessSummaryEnabled()
                     val sessionId = PostHogSessionManager.peekSessionId()?.toString()
                     val distinctId = postHog.distinctId().takeIf { it.isNotBlank() }
-                    val identity = if (enabled && sessionId != null && distinctId != null) sessionId to distinctId else null
-                    if (identity != lastProcessIdentity) {
+                    synchronized(processSummaryLock) {
+                        // re-checked here, so a write queued before a disable cannot publish after it
+                        val enabled = isProcessSummaryEnabled()
+                        if (!enabled && processSummaryOwner !== processSummaryOwnerToken) {
+                            // another instance owns the summary now, or nothing was written
+                            lastProcessIdentity = null
+                            return@submit
+                        }
+                        val identity = if (enabled && sessionId != null && distinctId != null) sessionId to distinctId else null
+                        if (identity == lastProcessIdentity && processSummaryOwner === processSummaryOwnerToken) {
+                            return@submit
+                        }
                         if (identity == null) {
                             // an empty summary, so an exit now is not attributed to the previous session
                             processStateSummaryWriter(ByteArray(0))
@@ -709,6 +731,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                             )
                         }
                         lastProcessIdentity = identity
+                        processSummaryOwner = if (identity == null) null else processSummaryOwnerToken
                     }
                 } catch (e: Throwable) {
                     config.logger.log("Recording the process state summary failed: $e.")

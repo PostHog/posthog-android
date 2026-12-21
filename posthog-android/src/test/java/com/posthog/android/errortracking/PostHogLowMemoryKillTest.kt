@@ -338,6 +338,41 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `a previous owner's late clear does not erase the new owner's summary`() {
+        PostHogSessionManager.startSession()
+        val oldExecutor = HeldExecutorService()
+        val oldSummaries = mutableListOf<ByteArray>()
+        val old =
+            PostHogNativeCrashIntegration(context, config, {
+                DirectExecutorService()
+            }, { wallClockMs }, { oldExecutor }, { true }, { oldSummaries.add(it) })
+        old.install(postHog)
+        oldExecutor.runHeld()
+
+        // the old owner's clear is still queued when the replacement writes its summary
+        old.uninstall()
+        val replacement = install()
+        oldExecutor.runHeld()
+
+        assertEquals(1, oldSummaries.size)
+        assertEquals(1, summaries.size)
+        assertEquals(true, summaries.last().isNotEmpty())
+        replacement.onChange()
+        assertEquals(1, summaries.size)
+    }
+
+    @Test
+    fun `skips low memory kills from before the first scan even after the clock moved back`() {
+        context.getSharedPreferences("posthog-native-crash", Context.MODE_PRIVATE).edit().clear().commit()
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = wallClockMs + 5_000)
+
+        install()
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(wallClockMs + 5_000, lowMemoryWatermark())
+    }
+
+    @Test
     fun `does not restore a session whose user is unknown`() {
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,
