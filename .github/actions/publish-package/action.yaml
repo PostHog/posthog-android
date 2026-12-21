@@ -38,7 +38,8 @@ runs:
         PACKAGE_NAME: ${{ inputs.name }}
         TAG_PREFIX: ${{ inputs.tag-prefix }}
       run: |
-        CURRENT_VERSION=$(node -p "require('./${PACKAGE_NAME}/package.json').version")
+        set -euo pipefail
+        CURRENT_VERSION=$(node -p "require('./' + process.argv[1] + '/package.json').version" "$PACKAGE_NAME")
         {
           echo "RELEASE_PACKAGE_NAME=$PACKAGE_NAME"
           echo "RELEASE_PACKAGE_VERSION=${CURRENT_VERSION:-unknown}"
@@ -50,7 +51,7 @@ runs:
         fi
 
         TAG="${TAG_PREFIX}-v${CURRENT_VERSION}"
-        if git rev-parse "$TAG" >/dev/null 2>&1; then
+        if git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
           echo "Tag $TAG already exists - no new version to release"
           echo "has-new-version=false" >> "$GITHUB_OUTPUT"
         else
@@ -91,6 +92,7 @@ runs:
         RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
         PACKAGE_NAME: ${{ inputs.name }}
       run: |
+        set -euo pipefail
         git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
         git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
 
@@ -100,18 +102,14 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
+        TAG_PREFIX: ${{ inputs.tag-prefix }}
         CHANGELOG_FILE: ${{ inputs.changelog }}
       run: |
-        # Read the latest changelog entry, skipping "## Next" and the version header line
-        # e.g. given: ## Next\n\n# 3.32.1 - 2026-02-19\n\n- no user facing changes\n\n## 3.31.0 ...
-        # it extracts: - no user facing changes
-        LAST_CHANGELOG_ENTRY=$(awk -v defText="see CHANGELOG.md" '
-          /^## Next/ { next }
-          /^#+ [0-9]/ { if (found_version) exit; found_version=1; next }
-          found_version && /^## / { exit }
-          found_version { print }
-          END { if (!found_version) print defText }
-        ' "$CHANGELOG_FILE" | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac)
+        set -euo pipefail
+        RELEASE_NOTES=$(node scripts/extract-release-notes.cjs \
+          --changelog "$CHANGELOG_FILE" \
+          --tag-prefix "$TAG_PREFIX" \
+          --release-tag "$RELEASE_TAG")
         gh api \
           --method POST \
           -H "Accept: application/vnd.github+json" \
@@ -120,7 +118,7 @@ runs:
           -f tag_name="$RELEASE_TAG" \
           -f target_commitish='main' \
           -f name="$RELEASE_TAG" \
-          -f body="$LAST_CHANGELOG_ENTRY" \
+          -f body="$RELEASE_NOTES" \
           -F draft=false \
           -F prerelease=false \
           -F generate_release_notes=false

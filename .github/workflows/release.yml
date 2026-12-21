@@ -170,9 +170,114 @@ jobs:
                         "alertContext": "The version bump/changelog step failed before approval."
                       }
 
+    # Runs unsigned dry-release builds against the prepared patch in a credential-free job
+    # before requesting approval or pushing the version bump to main, so Gradle/plugin/packaging
+    # failures never leave an unpublished ghost version on main.
+    dry-release:
+        name: Dry release
+        needs: prepare-release
+        if: needs.prepare-release.outputs.changed == 'true'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: main
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - name: Download release patch
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+              with:
+                  name: ${{ needs.prepare-release.outputs.artifact }}
+                  path: ${{ runner.temp }}/release
+
+            - name: Apply release patch
+              env:
+                  PATCH_FILE: ${{ runner.temp }}/release/release.patch
+                  EXPECTED_PATCH_SHA256: ${{ needs.prepare-release.outputs.patch-sha256 }}
+                  SOURCE: ${{ needs.prepare-release.outputs.source }}
+              run: |
+                  set -euo pipefail
+                  [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+                  git checkout --detach "$SOURCE"
+                  echo "$EXPECTED_PATCH_SHA256  $PATCH_FILE" | sha256sum --check --strict
+                  git apply "$PATCH_FILE"
+
+            - name: 'Set up Java 17'
+              uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+              with:
+                  java-version: '17'
+                  distribution: 'temurin'
+
+            - name: Setup environment
+              uses: ./.github/actions/setup
+              with:
+                  install: false
+
+            - name: Dry release changed packages
+              env:
+                  CI: 'false'
+                  GRADLE_OPTS: -Dorg.gradle.daemon=false
+              run: |
+                  set -euo pipefail
+                  PACKAGES=(
+                    "posthog:core:dryReleaseCore"
+                    "posthog-android:android:dryReleaseAndroid"
+                    "posthog-android-surveys-compose:surveysCompose:dryReleaseSurveysCompose"
+                    "posthog-server:server:dryReleaseServer"
+                    "posthog-server-openfeature:serverOpenFeature:dryReleaseServerOpenFeature"
+                    "posthog-maven-plugin:mavenPlugin:dryReleaseMavenPlugin"
+                    "posthog-android-gradle-plugin:androidPlugin:dryReleaseAndroidPlugin"
+                  )
+
+                  for entry in "${PACKAGES[@]}"; do
+                    IFS=':' read -r pkg tag_prefix dry_target <<< "$entry"
+                    version=$(node -p "require('./' + process.argv[1] + '/package.json').version" "$pkg")
+                    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+                      echo "::error::Invalid or missing version '$version' for $pkg"
+                      exit 1
+                    fi
+                    tag="${tag_prefix}-v${version}"
+                    if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+                      echo "Skipping $pkg ($tag already exists)"
+                      continue
+                    fi
+                    {
+                      echo "RELEASE_PACKAGE_NAME=$pkg"
+                      echo "RELEASE_PACKAGE_VERSION=$version"
+                    } >> "$GITHUB_ENV"
+                    echo "Running $dry_target for $pkg $version..."
+                    make "$dry_target"
+                  done
+
+            - name: Send failure event to PostHog
+              if: ${{ failure() }}
+              continue-on-error: true
+              uses: PostHog/posthog-github-action@e2b4660315e1cdf938f7917358f25e47f566535e # v2.0.0
+              with:
+                  posthog-token: '${{ secrets.POSTHOG_PROJECT_API_KEY }}'
+                  event: 'posthog-sdk-github-release-workflow-failure'
+                  properties: >-
+                      {
+                        "commitSha": "${{ github.sha }}",
+                        "jobStatus": "${{ job.status }}",
+                        "ref": "${{ github.ref }}",
+                        "repository": "${{ github.repository }}",
+                        "sdk": "posthog-android",
+                        "jobName": "dry-release",
+                        "packageName": "${{ env.RELEASE_PACKAGE_NAME || 'unknown' }}",
+                        "packageVersion": "${{ env.RELEASE_PACKAGE_VERSION || 'unknown' }}",
+                        "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+                        "alertText": ":rotating_light: Failed to dry-release ${{ env.RELEASE_PACKAGE_NAME || 'posthog-android' }}@${{ env.RELEASE_PACKAGE_VERSION || 'unknown' }} :rotating_light:",
+                        "alertContext": "The pre-approval dry release failed before approval."
+                      }
+
     notify-approval-needed:
         name: Notify Slack - Approval Needed
-        needs: prepare-release
+        needs: [prepare-release, dry-release]
         if: needs.prepare-release.outputs.changed == 'true'
         uses: PostHog/.github/.github/workflows/notify-approval-needed.yml@5ba5d24966f2c416ca792654638e4ce6f19f545b
         with:
@@ -206,9 +311,9 @@ jobs:
     # Release secrets are only available after that approval.
     release:
         name: Release packages
-        needs: [prepare-release, notify-approval-needed]
+        needs: [prepare-release, dry-release, notify-approval-needed]
         runs-on: ubuntu-latest
-        if: always() && !cancelled() && needs.prepare-release.result == 'success' && needs.prepare-release.outputs.changed == 'true'
+        if: always() && !cancelled() && needs.prepare-release.result == 'success' && needs.dry-release.result == 'success' && needs.prepare-release.outputs.changed == 'true'
         environment: 'Release'
         permissions:
             contents: write
