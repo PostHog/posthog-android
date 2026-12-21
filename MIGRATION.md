@@ -681,7 +681,7 @@ These apply to analytics and AI event requests, unless a bullet names session re
 - **`maxRetries`.** `maxRetries` is renamed to `pushNotificationSubscriptionMaxRetries`, with no deprecated alias. It only limits push-notification subscription retries.
 - **Request size.** A request carries at most `maxBatchSize` events and about 5 MiB. The SDK sends as soon as about 5 MiB of events is queued, even before `flushAt` is reached. In 3.x.x, batches were limited by event count only.
 - **Event size.** There's no size limit for one analytics event in the SDK, as in 3.x.x. An event larger than about 5 MiB is sent in a request of its own.
-- **413 responses.** A 413 still halves the batch until it fits, as in 3.x.x. An event that gets a 413 on its own is dropped.
+- **413 responses.** A 413 still halves the batch until it fits, as in 3.x.x. An event that gets a 413 on its own is dropped, except an AI event with content, which is first sent once more without it.
 
 ### Plan your rollback
 
@@ -740,7 +740,7 @@ PostHog.captureAi(
 )
 ```
 
-- **Return value.** `captureAi` returns the event's uuid, or `null` when the event isn't queued. That happens when the SDK is disabled or opted out, the event name is empty, `beforeSend` dropped it, or it's over the size limit.
+- **Return value.** `captureAi` returns the event's uuid, or `null` when the event isn't queued. That happens when the SDK is disabled or opted out, the event name is empty, `beforeSend` dropped it, or it's still over the size limit without its content.
 - **Queue limits.** Once 100 AI events (`captureAiMaxQueueSize`) or 50 MiB are queued, the oldest are dropped. The count includes events still waiting to be written to disk during a slow upload.
 - **Event size.** The SDK learns the largest AI event your project accepts from PostHog (12 MB of properties until PostHog says otherwise) and keeps it for the next launch. A serialized event over that limit plus 64 KiB, measured before `encryption`, is sent without its content (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`), with `$ai_content_removal_reason` and `$ai_event_bytes_before_removal` set. An event PostHog refuses for its size is sent once more the same way. With `debug` on, the SDK logs event names and sizes, never the content.
 - **A different size limit.** Set `captureAiMaxEventBytes` (at most 48000000) to the largest AI event you want to send, as bytes of serialized properties; the SDK adds 64 KiB for the fields around them, so the same value lets up to 64 KiB more through than it did before. PostHog can lower it, never raise it: set it above 12 MB only when your project has a higher limit, until the SDK learns it.

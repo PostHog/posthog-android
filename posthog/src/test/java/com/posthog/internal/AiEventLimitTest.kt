@@ -65,6 +65,32 @@ internal class AiEventLimitTest {
     }
 
     @Test
+    fun `a cap observed while the preferences are unavailable keeps other tokens' caps and is stored once they are available`() {
+        AiEventLimit(config("token_a")).observe("5000000")
+        var available = false
+        val locked =
+            object : PostHogPreferences by preferences {
+                override fun isAvailable(): Boolean = available
+
+                override fun getValue(
+                    key: String,
+                    defaultValue: Any?,
+                ): Any? = if (available) preferences.getValue(key, defaultValue) else defaultValue
+            }
+        val limit = AiEventLimit(PostHogConfig("token_b").apply { cachePreferences = locked })
+
+        limit.observe("13000000")
+        assertEquals(13_000_000L + headroom, limit.maxEventBytes)
+        assertEquals(5_000_000L + headroom, AiEventLimit(config("token_a")).maxEventBytes)
+        assertEquals(12_000_000L + headroom, AiEventLimit(config("token_b")).maxEventBytes)
+
+        available = true
+        limit.observe("13000000")
+        assertEquals(5_000_000L + headroom, AiEventLimit(config("token_a")).maxEventBytes)
+        assertEquals(13_000_000L + headroom, AiEventLimit(config("token_b")).maxEventBytes)
+    }
+
+    @Test
     fun `a malformed value leaves the learned cap unchanged`() {
         val limit = AiEventLimit(config())
         limit.observe("13000000")

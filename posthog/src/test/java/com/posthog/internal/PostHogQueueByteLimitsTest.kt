@@ -297,4 +297,71 @@ internal class PostHogQueueByteLimitsTest {
         assertEquals(listOf(listOf("a")), sent)
         assertTrue(original.parentFile.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
     }
+
+    @Test
+    fun `a replace cut off after the original was moved aside restores the original on reload`() {
+        val first = queue(maxQueueSize = 1)
+        connected = false
+        first.add(record("a", 40))
+        executor.awaitExecution()
+        val original = first.dequeList.single()
+        val backup = File(original.parentFile, "${original.name}.bak")
+        assertTrue(original.renameTo(backup))
+        File(original.parentFile, "${original.name}.tmp").writeText("partial")
+
+        val reloaded = queue(maxQueueSize = 1, prefix = storagePrefix)
+        connected = true
+        reloaded.flush()
+        executor.awaitExecution()
+
+        assertEquals(listOf(listOf("a")), sent)
+        assertTrue(original.parentFile.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `a replace cut off after the new file was in place drops the leftover original on reload`() {
+        val first = queue(maxQueueSize = 1)
+        connected = false
+        first.add(record("b", 40))
+        executor.awaitExecution()
+        val replaced = first.dequeList.single()
+        File(replaced.parentFile, "${replaced.name}.bak").writeText(record("a", 40))
+
+        val reloaded = queue(maxQueueSize = 1, prefix = storagePrefix)
+        connected = true
+        reloaded.flush()
+        executor.awaitExecution()
+
+        assertEquals(listOf(listOf("b")), sent)
+        assertTrue(replaced.parentFile.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `a file is replaced where a rename can't overwrite an existing file`() {
+        val dir = tmpDir.newFolder()
+        val target = File(dir, "a.event").apply { writeText("old") }
+        val source = NoOverwriteRenameFile(File(dir, "a.event.tmp").path).apply { writeText("new") }
+
+        assertTrue(replaceFile(source, target))
+
+        assertEquals("new", target.readText())
+        assertEquals(listOf("a.event"), dir.list()!!.toList())
+    }
+
+    @Test
+    fun `a failed replace keeps the original file`() {
+        val dir = tmpDir.newFolder()
+        val target = File(dir, "a.event").apply { writeText("old") }
+        val source = NoOverwriteRenameFile(File(dir, "missing.tmp").path)
+
+        assertEquals(false, replaceFile(source, target))
+
+        assertEquals("old", target.readText())
+        assertEquals(listOf("a.event"), dir.list()!!.toList())
+    }
+
+    // Renames as Windows does: never over an existing file.
+    private class NoOverwriteRenameFile(path: String) : File(path) {
+        override fun renameTo(dest: File): Boolean = !dest.exists() && super.renameTo(dest)
+    }
 }

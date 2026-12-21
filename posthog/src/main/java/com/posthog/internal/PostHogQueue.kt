@@ -506,7 +506,7 @@ public class PostHogQueue<Record>(
             val modified = file.lastModified()
             val os = config.encryption?.encrypt(temp.outputStream()) ?: temp.outputStream()
             os.use { spec.encode(record, it) }
-            if (!temp.renameTo(file)) {
+            if (!replaceFile(temp, file)) {
                 throw IOException("could not replace the file")
             }
             file.setLastModified(modified)
@@ -525,12 +525,13 @@ public class PostHogQueue<Record>(
     }
 
     /**
-     * [entry] without the content that made it too large, written over its file, or null when it has
-     * none or can't be stored, so the refusal stands.
+     * [entry] without the content that made it too large, written over its file when that works, or
+     * null when it has none to remove, so the refusal stands.
      */
     private fun stripContentForResend(entry: Pair<File, Record>): Pair<File, Record>? {
         val stripped = spec.stripContent?.invoke(entry.second) ?: return null
-        if (!rewriteFile(entry.first, stripped)) return null
+        // Sent stripped even when the rewrite fails; the file then keeps the original, stripped again if refused again.
+        rewriteFile(entry.first, stripped)
         config.logger.log("${spec.describe(entry.second)} is too large, sending it again without its content.")
         return entry.first to stripped
     }
@@ -554,7 +555,8 @@ public class PostHogQueue<Record>(
      * Sends [batch] and removes the delivered records. Returns true in [SendOutcome.retried] when the
      * server asked to retry some of them: those files stay queued and the rest are deleted. The records
      * capture refused for their size stay queued too, stripped: with the retried ones when there are
-     * any, so they wait with them, otherwise in [SendOutcome.resend], for the caller to send at once.
+     * any, so they go again in the same request, otherwise in [SendOutcome.resend], for the caller to
+     * send at once.
      */
     @Throws(PostHogApiError::class, IOException::class)
     private fun sendRecordsOnce(batch: List<Pair<File, Record>>): SendOutcome<Record> {
@@ -590,10 +592,9 @@ public class PostHogQueue<Record>(
                 }
                 if (retained.isNotEmpty()) {
                     partialRetryAfterSeconds = result.retryAfterSeconds
-                    // Only the retried files go again as one request, so it keeps its identity; the
-                    // stripped ones stay queued and follow in a later window.
-                    keepForRetry(retained)
                     kept = retained + resend.map { it.first }
+                    // The retried and stripped files go again as one request, so it keeps its identity.
+                    keepForRetry(kept)
                     resend = emptyList()
                 }
                 if (retained.isEmpty()) {
@@ -790,10 +791,15 @@ public class PostHogQueue<Record>(
             return emptyList()
         }
 
+        // A rewrite cut off by a crash leaves its temporary file next to the intact original, or, where
+        // a rename can't replace a file, the original moved aside as a backup.
+        (dir.listFiles() ?: emptyArray()).filter { it.name.endsWith(BACKUP_SUFFIX) }.forEach { backup ->
+            val original = File(backup.parentFile, backup.name.removeSuffix(BACKUP_SUFFIX))
+            if (original.existsSafely(config) || !backup.renameTo(original)) backup.deleteSafely(config)
+        }
         val listed = dir.listFiles() ?: emptyArray()
-        // A rewrite cut off by a crash leaves its temporary file next to the intact original.
         listed.filter { it.name.endsWith(REWRITE_SUFFIX) }.forEach { it.deleteSafely(config) }
-        val files = listed.filterNot { it.name.endsWith(REWRITE_SUFFIX) }.toMutableList()
+        val files = listed.filterNot { it.name.endsWith(REWRITE_SUFFIX) || it.name.endsWith(BACKUP_SUFFIX) }.toMutableList()
         if (files.isEmpty()) {
             return emptyList()
         }
@@ -891,6 +897,28 @@ public class PostHogQueue<Record>(
 }
 
 private const val REWRITE_SUFFIX = ".tmp"
+private const val BACKUP_SUFFIX = ".bak"
+
+/**
+ * Moves [source] over [target]. Where a rename can't replace an existing file, as on Windows,
+ * [target] is moved aside first and put back if [source] can't take its place. Returns false, with
+ * [target] as it was, when that fails.
+ */
+internal fun replaceFile(
+    source: File,
+    target: File,
+): Boolean {
+    if (source.renameTo(target)) return true
+    if (!target.exists()) return false
+    val backup = File(target.parentFile, "${target.name}$BACKUP_SUFFIX")
+    if (!target.renameTo(backup)) return false
+    if (source.renameTo(target)) {
+        backup.delete()
+        return true
+    }
+    backup.renameTo(target)
+    return false
+}
 
 private class SendOutcome<Record>(
     val retried: Boolean,

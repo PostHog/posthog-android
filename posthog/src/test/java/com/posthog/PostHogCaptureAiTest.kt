@@ -14,6 +14,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.FilterInputStream
 import java.io.FilterOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
@@ -659,10 +660,14 @@ internal class PostHogCaptureAiTest {
 
         flushAi(sut)
 
-        val first = events(takeRequest(http)).single()
-        val second = events(takeRequest(http)).single()
+        val firstRequest = takeRequest(http)
+        val secondRequest = takeRequest(http)
+        val first = events(firstRequest).single()
+        val second = events(secondRequest).single()
         assertEquals("prompt", first.properties()["\$ai_input"])
         assertEquals(uuid.toString(), second["uuid"])
+        assertEquals(firstRequest.headers["PostHog-Request-Id"], secondRequest.headers["PostHog-Request-Id"])
+        assertEquals("2", secondRequest.headers["PostHog-Attempt"])
         assertNull(second.properties()["\$ai_input"])
         assertEquals("gpt-5", second.properties()["\$ai_model"])
         assertEquals("event_too_large", second.properties()["\$ai_content_removal_reason"])
@@ -670,7 +675,82 @@ internal class PostHogCaptureAiTest {
         assertEquals(2, http.requestCount)
         assertTrue(aiQueueFiles().isEmpty())
         assertTrue(logger.messages.none { it.startsWith("Flushing failed") })
+        assertTrue(logger.messages.none { it.contains("dropped") && it.contains("ai_event_too_big") }, logger.messages.toString())
         assertEquals(5_000_000, learnedCap())
+    }
+
+    @Test
+    fun `an event refused for size that cannot be resent is still logged as dropped`() {
+        val http = httpServers.mockHttp(total = 0)
+        val sut = getSut(http) { flushAt = 100 }
+        val uuid = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_model" to "gpt-5")))
+        http.enqueue(aiResponse(code = 200, entries = arrayOf(uuid to tooBig(limit = 100, size = 200))))
+
+        flushAi(sut)
+
+        assertEquals(1, http.requestCount)
+        assertTrue(logger.messages.any { it.contains("1 dropped") && it.contains("ai_event_too_big: 1") }, logger.messages.toString())
+    }
+
+    // succeeds for the event's first write and fails every rewrite
+    private fun failingRewriteEncryption(): PostHogEncryption {
+        var encryptCalls = 0
+        return object : PostHogEncryption {
+            override fun encrypt(outputStream: OutputStream): OutputStream {
+                if (++encryptCalls > 1) throw IOException("No space left on device")
+                return outputStream
+            }
+
+            override fun decrypt(inputStream: InputStream): InputStream = inputStream
+        }
+    }
+
+    @Test
+    fun `an event refused for size is still sent without its content when its file can't be rewritten`() {
+        val http = httpServers.mockHttp(total = 0)
+        val sut =
+            getSut(http) {
+                flushAt = 100
+                encryption = failingRewriteEncryption()
+            }
+        val uuid = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "prompt", "\$ai_model" to "gpt-5")))
+        aiExecutor.awaitExecution()
+        http.enqueue(aiResponse(code = 200, entries = arrayOf(uuid to tooBig(limit = 5_000_000, size = 5_100_000))))
+        http.enqueue(aiResponse(entries = arrayOf(uuid to "{\"result\":\"ok\"}")))
+
+        flushAi(sut)
+
+        assertEquals(2, http.requestCount, "queue files left: ${aiQueueFiles().size}")
+        takeRequest(http)
+        val resent = events(takeRequest(http)).single()
+        assertEquals(uuid.toString(), resent["uuid"])
+        assertNull(resent.properties()["\$ai_input"])
+        assertEquals("event_too_large", resent.properties()["\$ai_content_removal_reason"])
+        assertTrue(aiQueueFiles().isEmpty())
+    }
+
+    @Test
+    fun `a 413 for one AI event still sends it without its content when its file can't be rewritten`() {
+        val http = httpServers.mockHttp(total = 0)
+        val sut =
+            getSut(http) {
+                flushAt = 100
+                encryption = failingRewriteEncryption()
+            }
+        val uuid = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "prompt", "\$ai_model" to "gpt-5")))
+        aiExecutor.awaitExecution()
+        http.enqueue(MockResponse().setResponseCode(413))
+        http.enqueue(aiResponse(entries = arrayOf(uuid to "{\"result\":\"ok\"}")))
+
+        flushAi(sut)
+
+        assertEquals(2, http.requestCount, "queue files left: ${aiQueueFiles().size}")
+        takeRequest(http)
+        val resent = events(takeRequest(http)).single()
+        assertEquals(uuid.toString(), resent["uuid"])
+        assertNull(resent.properties()["\$ai_input"])
+        assertEquals("event_too_large", resent.properties()["\$ai_content_removal_reason"])
+        assertTrue(aiQueueFiles().isEmpty())
     }
 
     @Test
@@ -725,8 +805,13 @@ internal class PostHogCaptureAiTest {
         val uuid = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "prompt")))
 
         flushAi(sut)
-        assertEquals(uuid.toString(), events(takeRequest(http).also { assertEquals("/i/v1/ai/events", it.path) }).single()["uuid"])
-        val second = events(takeRequest(http)).single()
+        val firstRequest = takeRequest(http)
+        assertEquals("/i/v1/ai/events", firstRequest.path)
+        assertEquals(uuid.toString(), events(firstRequest).single()["uuid"])
+        val secondRequest = takeRequest(http)
+        assertEquals(firstRequest.headers["PostHog-Request-Id"], secondRequest.headers["PostHog-Request-Id"])
+        assertEquals("2", secondRequest.headers["PostHog-Attempt"])
+        val second = events(secondRequest).single()
         assertEquals(uuid.toString(), second["uuid"])
         assertNull(second.properties()["\$ai_input"])
         assertEquals(2, http.requestCount)
@@ -750,7 +835,7 @@ internal class PostHogCaptureAiTest {
     }
 
     @Test
-    fun `an event refused for size waits behind the retried events, which keep their request identity`() =
+    fun `an event refused for size goes again with the retried events, under their request identity`() =
         mixedRetryAndRefusal(
             encrypted = false,
         )
@@ -768,8 +853,7 @@ internal class PostHogCaptureAiTest {
         val refused = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "prompt")))
         val retried = assertNotNull(sut.captureAi("\$ai_generation", properties = mapOf("\$ai_input" to "other")))
         http.enqueue(aiResponse(entries = arrayOf(refused to tooBig(limit = 100, size = 200), retried to "{\"result\":\"retry\"}")))
-        http.enqueue(aiResponse(entries = arrayOf(retried to "{\"result\":\"ok\"}")))
-        http.enqueue(aiResponse(entries = arrayOf(refused to "{\"result\":\"ok\"}")))
+        http.enqueue(aiResponse(entries = arrayOf(retried to "{\"result\":\"ok\"}", refused to "{\"result\":\"ok\"}")))
 
         flushAi(sut)
 
@@ -787,12 +871,12 @@ internal class PostHogCaptureAiTest {
         flushAi(sut)
 
         val second = takeRequest(http)
-        val third = takeRequest(http)
-        assertEquals(listOf(retried.toString()), events(second).map { it["uuid"] })
+        val sent = events(second)
+        assertEquals(2, http.requestCount)
+        assertEquals(setOf(refused.toString(), retried.toString()), sent.map { it["uuid"] }.toSet())
         assertEquals(first.headers["PostHog-Request-Id"], second.headers["PostHog-Request-Id"])
         assertEquals("2", second.headers["PostHog-Attempt"])
-        val resent = events(third).single()
-        assertEquals(refused.toString(), resent["uuid"])
+        val resent = sent.single { it["uuid"] == refused.toString() }
         assertNull(resent.properties()["\$ai_input"])
         assertEquals("event_too_large", resent.properties()["\$ai_content_removal_reason"])
         assertTrue(aiQueueFiles().isEmpty())

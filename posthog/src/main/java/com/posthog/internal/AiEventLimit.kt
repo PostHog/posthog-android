@@ -95,26 +95,35 @@ internal class AiEventLimit(private val config: PostHogConfig) {
             return cap + AI_EVENT_HEADROOM_BYTES
         }
 
+    @Volatile
+    private var persistedCap: Long? = null
+
     /** Takes the cap capture reported, ignoring a [value] that is not a valid one. */
     fun observe(value: Any?) {
         val cap = parseAiMaxEventBytes(value) ?: return
-        val previous = learnedCap
         observedCap = cap
-        if (previous != cap) {
-            try {
-                config.cachePreferences?.let { preferences ->
-                    val others = storedEntries(preferences).filterNot { it.startsWith(tokenPrefix) }
-                    preferences.setValue(AI_EVENT_CAP, (others + "$tokenPrefix$cap").toSet())
-                }
-            } catch (e: Throwable) {
-                config.logger.log("Failed to keep the AI event cap: $e.")
-            }
-        }
+        persist(cap)
         val option = option
         if (option != null && cap < option && warned.compareAndSet(false, true)) {
             config.logger.logWarning(
                 "captureAiMaxEventBytes is $option bytes but this project's cap is $cap; larger AI events lose their content.",
             )
+        }
+    }
+
+    // Skipped while the store is unreadable: the entries of other tokens can't be read to keep them then.
+    private fun persist(cap: Long) {
+        val preferences = config.cachePreferences ?: return
+        try {
+            if (!preferences.isAvailable() || (persistedCap ?: storedCap) == cap) return
+            // Other instances can share the preferences, so the read-modify-write is serialized on them.
+            synchronized(preferences) {
+                val others = storedEntries(preferences).filterNot { it.startsWith(tokenPrefix) }
+                preferences.setValue(AI_EVENT_CAP, (others + "$tokenPrefix$cap").toSet())
+            }
+            persistedCap = cap
+        } catch (e: Throwable) {
+            config.logger.log("Failed to keep the AI event cap: $e.")
         }
     }
 }
