@@ -3,7 +3,7 @@ plugins {
     kotlin("android")
     id("org.jetbrains.kotlin.plugin.compose")
     // androidx.appfunctions code generation
-    id("com.google.devtools.ksp") version "2.1.21-2.0.2"
+    id("com.google.devtools.ksp") version "2.3.15"
     // so we don't upload mappings from our release builds on CI
     if (!PosthogBuildConfig.isCI()) {
         id("com.posthog.android")
