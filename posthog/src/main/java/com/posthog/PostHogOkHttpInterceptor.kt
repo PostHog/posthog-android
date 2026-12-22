@@ -77,8 +77,8 @@ public class PostHogOkHttpInterceptor(
 
     private fun captureLifecycleToken(): NetworkLifecycleToken {
         val instance = resolvePostHogInstance()
-        val generation = (instance as? PostHog)?.currentNetworkLifecycleGeneration()
         val config = instance.getConfig<PostHogConfig>()
+        val generation = config?.networkLifecycleGeneration?.get()
         return NetworkLifecycleToken(instance, generation, config)
     }
 
@@ -87,11 +87,11 @@ public class PostHogOkHttpInterceptor(
         if (current !== token.instance) {
             return false
         }
-        val currentGeneration = (current as? PostHog)?.currentNetworkLifecycleGeneration()
-        if (currentGeneration != token.generation) {
+        val currentConfig = current.getConfig<PostHogConfig>()
+        if (currentConfig !== token.config) {
             return false
         }
-        return current.getConfig<PostHogConfig>() === token.config
+        return currentConfig?.networkLifecycleGeneration?.get() == token.generation
     }
 
     private fun currentTimeMillis(config: PostHogConfig?): Long {
@@ -112,7 +112,9 @@ public class PostHogOkHttpInterceptor(
                 !request.header("Upgrade").equals("websocket", ignoreCase = true) &&
                 !isOwnIngestionRequest(request.url, config)
         } catch (e: Throwable) {
-            config?.logger?.log("Failed to decide whether to record a network request: $e")
+            runCatching {
+                config?.logger?.log("Failed to decide whether to record a network request: $e")
+            }
             false
         }
     }
@@ -141,8 +143,10 @@ public class PostHogOkHttpInterceptor(
             }
             captureNetworkEvent(request, response, start, currentTimeMillis(config), lifecycleToken)
         } catch (e: Throwable) {
-            if (isLifecycleCurrent(lifecycleToken)) {
-                config?.logger?.log("Failed to record a network request: $e")
+            runCatching {
+                if (isLifecycleCurrent(lifecycleToken)) {
+                    config?.logger?.log("Failed to record a network request: $e")
+                }
             }
         }
     }

@@ -1,11 +1,13 @@
 package com.posthog
 
 import com.posthog.internal.PostHogDateProvider
+import com.posthog.internal.PostHogLogger
 import com.posthog.internal.PostHogMemoryPreferences
 import com.posthog.internal.PostHogPreferences
 import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
 import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogThreadFactory
+import com.posthog.internal.replay.RREvent
 import okhttp3.Cache
 import okhttp3.Dns
 import okhttp3.HttpUrl
@@ -1429,97 +1431,319 @@ internal class PostHogOkHttpInterceptorTest {
     }
 
     @Test
-    fun `a custom PostHogInterface wrapper discards requests crossing optOut or close and setup without rereading old clock`() {
-        val clockCalls = AtomicInteger(0)
-        val clock = countingDateProvider(clockCalls)
-        val capturedOptOut = java.util.Collections.synchronizedList(mutableListOf<String>())
-        withRecording(
-            configure = {
-                dateProvider = clock
-                addBeforeSend {
-                    capturedOptOut.add(it.event)
-                    it
+    fun `a custom PostHogInterface wrapper discards failing and succeeding requests crossing reset`() {
+        val configServer =
+            MockWebServer().apply {
+                dispatcher = configDispatcher()
+                start()
+            }
+        try {
+            listOf(null, IOException("network down")).forEach { failure ->
+                val captured = java.util.Collections.synchronizedList(mutableListOf<PostHogEvent>())
+                withRecording(
+                    ownHost = { configServer.rootUrl() },
+                    configure = {
+                        addBeforeSend {
+                            captured.add(it)
+                            it
+                        }
+                    },
+                ) { r ->
+                    val wrapper = DelegatingPostHog(r.postHog)
+                    val config = wrapper.getConfig<PostHogConfig>()!!
+                    val client =
+                        OkHttpClient.Builder()
+                            .dns(LOOPBACK_DNS)
+                            .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = wrapper))
+                            .addInterceptor(
+                                Interceptor { chain ->
+                                    if (chain.request().url.encodedPath == "/user-a") {
+                                        wrapper.reset()
+                                        wrapper.identify("user-b")
+                                        val loaded = CountDownLatch(1)
+                                        config.remoteConfigHolder!!.loadRemoteConfig(
+                                            distinctId = wrapper.distinctId(),
+                                            anonymousId = null,
+                                            groups = null,
+                                            internalOnFeatureFlags = { loaded.countDown() },
+                                        )
+                                        assertTrue(loaded.await(5, TimeUnit.SECONDS))
+                                        assertTrue(config.remoteConfigHolder!!.isCaptureNetworkTimingEnabled())
+                                        assertTrue(wrapper.isSessionReplayActive())
+                                        if (failure != null) throw failure
+                                    }
+                                    chain.proceed(chain.request())
+                                },
+                            )
+                            .build()
+                    try {
+                        if (failure != null) {
+                            val thrown = assertFailsWith<IOException> { client.fetch(r.get("/user-a")) }
+                            assertSame(failure, thrown)
+                        } else {
+                            assertEquals(200, client.fetch(r.get("/user-a")))
+                        }
+                        assertTrue(r.items().isEmpty())
+                        assertTrue(captured.none { it.event == PostHogEventName.SNAPSHOT.event })
+
+                        assertEquals(200, client.fetch(r.get("/user-b")))
+                        val snapshot = captured.single { it.event == PostHogEventName.SNAPSHOT.event }
+                        assertEquals(r.server.url("/user-b").toString(), snapshot.snapshotItems().single()["name"])
+                    } finally {
+                        client.shutdown()
+                    }
                 }
-            },
-        ) { r ->
-            r.server.enqueue(MockResponse().setBody("opted-out"))
-            val wrapper = DelegatingPostHog(r.postHog)
+            }
+        } finally {
+            configServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `a custom PostHogInterface wrapper discards failing and succeeding requests crossing optOut and optIn`() {
+        listOf(null, IOException("network down")).forEach { failure ->
+            val captured = java.util.Collections.synchronizedList(mutableListOf<PostHogEvent>())
+            withRecording(
+                configure = {
+                    cachePreferences?.setValue(SESSION_REPLAY, emptyMap<String, String>())
+                    addBeforeSend {
+                        captured.add(it)
+                        it
+                    }
+                },
+            ) { r ->
+                r.postHog.startSessionReplay()
+                r.server.enqueue(MockResponse().setBody("before"))
+                r.server.enqueue(MockResponse().setBody("after"))
+                val wrapper = DelegatingPostHog(r.postHog)
+                val client =
+                    OkHttpClient.Builder()
+                        .dns(LOOPBACK_DNS)
+                        .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = wrapper))
+                        .addInterceptor(
+                            Interceptor { chain ->
+                                if (chain.request().url.encodedPath == "/before-opt-out") {
+                                    wrapper.optOut()
+                                    wrapper.optIn()
+                                    assertFalse(wrapper.isOptOut())
+                                    assertTrue(wrapper.isSessionReplayActive())
+                                    if (failure != null) throw failure
+                                }
+                                chain.proceed(chain.request())
+                            },
+                        )
+                        .build()
+                try {
+                    if (failure != null) {
+                        val thrown = assertFailsWith<IOException> { client.fetch(r.get("/before-opt-out")) }
+                        assertSame(failure, thrown)
+                    } else {
+                        assertEquals(200, client.fetch(r.get("/before-opt-out")))
+                    }
+                    assertTrue(r.items().isEmpty())
+                    assertTrue(captured.none { it.event == PostHogEventName.SNAPSHOT.event })
+
+                    assertEquals(200, client.fetch(r.get("/after-opt-in")))
+                    val snapshot = captured.single { it.event == PostHogEventName.SNAPSHOT.event }
+                    assertEquals(r.server.url("/after-opt-in").toString(), snapshot.snapshotItems().single()["name"])
+                } finally {
+                    client.shutdown()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a custom PostHogInterface wrapper discards failing and succeeding requests crossing close and setup with the same config`() {
+        listOf(null, IOException("network down")).forEach { failure ->
+            withServer { server ->
+                server.dispatcher = okDispatcher()
+                val clockCalls = AtomicInteger(0)
+                val clock = countingDateProvider(clockCalls)
+                val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+                val captured = java.util.Collections.synchronizedList(mutableListOf<PostHogEvent>())
+                val sameConfig =
+                    singletonConfig(server.rootUrl(), "phc_same_config", replay, dateProvider = clock).apply {
+                        addBeforeSend {
+                            captured.add(it)
+                            it
+                        }
+                    }
+                val wrapper = DelegatingPostHog(PostHog)
+                val client =
+                    OkHttpClient.Builder()
+                        .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = wrapper))
+                        .addInterceptor(
+                            Interceptor { chain ->
+                                if (chain.request().url.encodedPath == "/wrapper-before-reinit") {
+                                    wrapper.close()
+                                    wrapper.setup(sameConfig)
+                                    wrapper.startSession()
+                                    assertTrue(wrapper.isSessionReplayActive())
+                                    if (failure != null) throw failure
+                                }
+                                chain.proceed(chain.request())
+                            },
+                        )
+                        .build()
+                try {
+                    wrapper.setup(sameConfig)
+                    wrapper.startSession()
+                    assertTrue(wrapper.isSessionReplayActive())
+                    clockCalls.set(0)
+
+                    val request = Request.Builder().url(server.url("/wrapper-before-reinit")).build()
+                    if (failure != null) {
+                        val thrown = assertFailsWith<IOException> { client.fetch(request) }
+                        assertSame(failure, thrown)
+                    } else {
+                        assertEquals(200, client.fetch(request))
+                    }
+                    assertEquals(1, clockCalls.get())
+                    assertTrue(replay.replayEvents.isEmpty())
+                    assertTrue(captured.none { it.event == PostHogEventName.SNAPSHOT.event })
+
+                    assertEquals(200, client.fetch(Request.Builder().url(server.url("/wrapper-after-reinit")).build()))
+                    val snapshot = captured.single { it.event == PostHogEventName.SNAPSHOT.event }
+                    assertEquals(server.url("/wrapper-after-reinit").toString(), snapshot.snapshotItems().single()["name"])
+                } finally {
+                    client.shutdown()
+                    PostHog.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a throwing getConfig during recordNetworkEvent on a failing request preserves the original exception`() =
+        withRecording { r ->
+            val failGetConfig = AtomicBoolean(false)
+            val getConfigFailures = AtomicInteger(0)
+            val wrapper =
+                object : PostHogInterface by r.postHog {
+                    override fun <T : PostHogConfig> getConfig(): T? {
+                        if (failGetConfig.get()) {
+                            getConfigFailures.incrementAndGet()
+                            throw IllegalStateException("getConfig failed")
+                        }
+                        return r.postHog.getConfig()
+                    }
+                }
+            val failure = IOException("network down")
             val client =
                 OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
                     .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = wrapper))
                     .addInterceptor(
-                        Interceptor { chain ->
-                            wrapper.optOut()
-                            chain.proceed(chain.request())
+                        Interceptor {
+                            failGetConfig.set(true)
+                            throw failure
                         },
                     )
                     .build()
             try {
-                clockCalls.set(0)
-                assertEquals(200, client.fetch(r.get("/wrapper-opt-out")))
-                assertEquals(1, clockCalls.get())
+                val thrown = assertFailsWith<IOException> { client.fetch(r.get("/fail")) }
+                assertSame(failure, thrown)
+                assertTrue(getConfigFailures.get() >= 2)
                 assertTrue(r.items().isEmpty())
-                assertTrue(PostHogEventName.SNAPSHOT.event !in capturedOptOut)
             } finally {
+                failGetConfig.set(false)
                 client.shutdown()
             }
         }
 
-        withServer { server ->
-            server.dispatcher = okDispatcher()
-            val clockACalls = AtomicInteger(0)
-            val clockA = countingDateProvider(clockACalls)
-            val replayA = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
-            val replayB = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
-            val capturedA = java.util.Collections.synchronizedList(mutableListOf<String>())
-            val capturedB = java.util.Collections.synchronizedList(mutableListOf<String>())
-            val configA =
-                singletonConfig(server.rootUrl(), "phc_project_a", replayA, dateProvider = clockA).apply {
-                    addBeforeSend {
-                        capturedA.add(it.event)
-                        it
+    @Test
+    fun `a throwing logger during recordNetworkEvent on a failing request preserves the original exception`() {
+        val failLogger = AtomicBoolean(false)
+        val logged = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val caller = Thread.currentThread()
+        val handlerFailures = AtomicInteger(0)
+        val throwingLogger =
+            object : PostHogLogger {
+                override fun log(message: String) {
+                    if (failLogger.get() && Thread.currentThread() === caller) {
+                        logged.add(message)
+                        throw IllegalStateException("logger failed")
                     }
                 }
-            val configB =
-                singletonConfig(server.rootUrl(), "phc_project_b", replayB).apply {
-                    addBeforeSend {
-                        capturedB.add(it.event)
-                        it
+
+                override fun isEnabled(): Boolean = true
+            }
+        withRecording(configure = { logger = throwingLogger }) { r ->
+            r.replay.onIsActive = {
+                if (failLogger.get() && Thread.currentThread() === caller) {
+                    handlerFailures.incrementAndGet()
+                    throw IllegalStateException("handler failed")
+                }
+            }
+            val failure = IOException("network down")
+            r.withClient(
+                inner =
+                    Interceptor {
+                        failLogger.set(true)
+                        throw failure
+                    },
+            ) { client ->
+                try {
+                    val thrown = assertFailsWith<IOException> { client.fetch(r.get("/fail")) }
+                    assertSame(failure, thrown)
+                } finally {
+                    failLogger.set(false)
+                }
+            }
+            assertEquals(1, handlerFailures.get())
+            assertTrue(logged.single().contains("Failed to record a network request"))
+            assertTrue(r.items().isEmpty())
+        }
+    }
+
+    @Test
+    fun `a throwing logger during shouldRecord does not abort the request`() {
+        val failLogger = AtomicBoolean(false)
+        val optOutCalls = AtomicInteger(0)
+        val logged = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val caller = Thread.currentThread()
+        val throwingLogger =
+            object : PostHogLogger {
+                override fun log(message: String) {
+                    if (failLogger.get() && Thread.currentThread() === caller) {
+                        logged.add(message)
+                        throw IllegalStateException("logger failed")
                     }
                 }
-            val wrapper = DelegatingPostHog(PostHog)
+
+                override fun isEnabled(): Boolean = true
+            }
+        withRecording(configure = { logger = throwingLogger }) { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val wrapper =
+                object : PostHogInterface by r.postHog {
+                    override fun isOptOut(): Boolean {
+                        if (failLogger.get() && Thread.currentThread() === caller) {
+                            optOutCalls.incrementAndGet()
+                            throw IllegalStateException("optOut failed")
+                        }
+                        return r.postHog.isOptOut()
+                    }
+                }
             val client =
                 OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
                     .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = wrapper))
-                    .addInterceptor(
-                        Interceptor { chain ->
-                            if (chain.request().url.encodedPath == "/wrapper-project-a") {
-                                PostHog.close()
-                                PostHog.setup(configB)
-                                PostHog.startSession()
-                            }
-                            chain.proceed(chain.request())
-                        },
-                    )
                     .build()
             try {
-                PostHog.setup(configA)
-                PostHog.startSession()
-                clockACalls.set(0)
-
-                assertEquals(200, client.fetch(Request.Builder().url(server.url("/wrapper-project-a")).build()))
-                assertEquals(1, clockACalls.get())
-                assertTrue(replayA.replayEvents.isEmpty())
-                assertTrue(replayB.replayEvents.isEmpty())
-                assertTrue(PostHogEventName.SNAPSHOT.event !in capturedA)
-                assertTrue(PostHogEventName.SNAPSHOT.event !in capturedB)
-
-                assertEquals(200, client.fetch(Request.Builder().url(server.url("/wrapper-project-b")).build()))
-                assertEquals(1, capturedB.count { it == PostHogEventName.SNAPSHOT.event })
+                failLogger.set(true)
+                client.newCall(r.get("/ok")).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("ok", response.body?.string())
+                }
             } finally {
+                failLogger.set(false)
                 client.shutdown()
-                PostHog.close()
             }
+            assertEquals(1, optOutCalls.get())
+            assertTrue(logged.single().contains("Failed to decide whether to record a network request"))
+            assertTrue(r.items().isEmpty())
         }
     }
 
@@ -1977,3 +2201,17 @@ private class SizeCase(
 )
 
 private fun Map<String, Any?>.long(key: String): Long = (this[key] as Number).toLong()
+
+private fun PostHogEvent.snapshotItems(): List<Map<String, Any?>> {
+    @Suppress("UNCHECKED_CAST")
+    val events = properties?.get("\$snapshot_data") as? List<RREvent> ?: return emptyList()
+    return events.flatMap { event ->
+        val data = event.data as? Map<*, *> ?: return@flatMap emptyList()
+        if (data["plugin"] != "rrweb/network@1") {
+            emptyList()
+        } else {
+            @Suppress("UNCHECKED_CAST")
+            ((data["payload"] as Map<*, *>)["requests"] as List<Map<String, Any?>>)
+        }
+    }
+}
