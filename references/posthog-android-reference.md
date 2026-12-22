@@ -203,6 +203,8 @@ val httpClient = OkHttpClient.Builder()
 
 Use exact hostnames, with no protocol, path, port or wildcard subdomain. Matching requests include `X-POSTHOG-DISTINCT-ID` and `X-POSTHOG-SESSION-ID` only when their values are available.
 
+With session replay, the interceptor also records network timing. The SDK's own ingestion requests and WebSocket upgrades are not recorded, and the user name and password are removed from the recorded URL. `duration` ends when the response body is fully read or closed (or at the response headers when there is no body to read), so a body the app never reads or closes is not recorded. `transferSize` is omitted on an early close or mid-body read failure.
+
 ### Permissions
 
 The SDK declares `android.permission.INTERNET` and `android.permission.ACCESS_NETWORK_STATE`, and Android's manifest merger adds them to your app. It doesn't declare or need an Android `Service`.
@@ -2068,6 +2070,8 @@ class PostHogOkHttpInterceptor(captureNetworkTelemetry: Boolean = true, postHog:
 Interceptor that captures network telemetry for session replay and, when PostHogConfig.tracingHeaders is configured, injects PostHog tracing headers into matching OkHttp requests.
 
 Install this interceptor on each okhttp3.OkHttpClient whose requests should be captured or annotated with tracing headers.
+
+Recorded requests exclude the SDK's own ingestion requests and WebSocket upgrades. The recorded URL has no user name or password. Recorded duration ends when the response body is fully read or closed (or at the response headers when there is no body to read), so a body that is never read or closed is not recorded.
 
 #### Parameters
 
