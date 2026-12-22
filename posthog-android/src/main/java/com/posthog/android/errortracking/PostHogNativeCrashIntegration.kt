@@ -400,8 +400,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             }
         if (!completed) {
             // A late clear could erase a summary the host app writes after uninstall. Giving up ownership
-            // makes it a no-op. The summary may keep this run's session id, which only this SDK reads.
+            // makes it a no-op. The summary may still name this run, so its saved identity is forgotten
+            // once the executor gets to it, which only touches this SDK's own storage.
             write?.cancel(false)
+            forgetRunIdentityLater()
             // Never blocks: a write that is still running holds the lock, and uninstall can be on the main
             // thread. That write gives up ownership when it finishes; the second try covers it finishing
             // between the two steps.
@@ -413,6 +415,23 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     processSummaryLock.unlock()
                 }
             }
+        }
+    }
+
+    // Queued behind whatever stalled the summary executor. Skipped if another instance of this process has
+    // since taken over the summary: the run id is process-wide, so the identity would be that owner's.
+    private fun forgetRunIdentityLater() {
+        try {
+            summaryExecutor.value.submit {
+                processSummaryLock.withLock {
+                    if (processSummaryOwner == null || processSummaryOwner === processSummaryOwnerToken) {
+                        lastRunIdentity = null
+                        runCatching { runIdentityStore.forget(currentRunId) }
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            config.logger.log("Forgetting the run identity failed: $e.")
         }
     }
 
@@ -628,6 +647,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     ) {
         // Read before the watermarks: a reason acquired after this point gets its own queued scan,
         // which reads the watermark the previous owner left.
+        val nativeGeneration = nativeScanGeneration.get()
         val scanNative = ownsNativeScanner
         val scanLowMemory = ownsLowMemoryScanner
         val activityManager = getActivityManager(context) ?: return
@@ -661,8 +681,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // A never-initialized low memory watermark is left out: its first scan skips everything older.
         optOutIntervalStore.prune(minOf(nativeWatermark, lowMemoryWatermark ?: nativeWatermark))
 
-        val nativeGeneration = nativeScanGeneration.get()
-        if (scanNative && ownsNativeScanner && isNativeCrashCaptureEnabled()) {
+        if (scanNative && ownsNativeScanner && nativeGeneration == nativeScanGeneration.get() && isNativeCrashCaptureEnabled()) {
             val crashes =
                 exitInfos
                     .filter { it.reason == ApplicationExitInfo.REASON_CRASH_NATIVE && it.timestamp > nativeWatermark }

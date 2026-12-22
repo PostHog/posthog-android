@@ -8248,6 +8248,35 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `an event from a previous run does not rotate the current session`() {
+        val http = mockHttp()
+        val url = http.url("/")
+
+        val sut = getSut(url.toString(), preloadFeatureFlags = false, reloadFeatureFlags = false)
+        val before = PostHogSessionManager.peekSessionId()
+        // the current session is past its 24 hours, so reading it through the manager would rotate it
+        val later = System.currentTimeMillis() + (1000L * 60 * 60 * 24) + 1
+        PostHogSessionManager.setDateProvider(
+            object : com.posthog.internal.PostHogDateProvider {
+                override fun currentDate() = java.util.Date(later)
+
+                override fun addSecondsToCurrentDate(seconds: Int) = java.util.Date(later + seconds * 1000L)
+
+                override fun currentTimeMillis() = later
+
+                override fun nanoTime() = System.nanoTime()
+            },
+        )
+        try {
+            sut.capture("\$exception", distinctId = "dead-user", properties = mapOf(PostHog.PREVIOUS_RUN_EVENT_KEY to true))
+            assertEquals(before, PostHogSessionManager.peekSessionId())
+        } finally {
+            PostHogSessionManager.setDateProvider(com.posthog.internal.PostHogDeviceDateProvider())
+            sut.close()
+        }
+    }
+
+    @Test
     fun `addExceptionStep attaches ordered steps to the exception event`() {
         val http = mockHttp()
         val url = http.url("/")

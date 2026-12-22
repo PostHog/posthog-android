@@ -45,13 +45,14 @@ internal class RunIdentityStore(context: Context, projectToken: String) {
         }
     }
 
-    // An exit record of [runId] then resolves to no user, so it is dropped, not misattributed.
+    // An exit record of [runId] then resolves to no user, so it is dropped, not misattributed. Throws if the
+    // removal can't be written, so the caller can fall back to clearing the summary itself.
     @SuppressLint("ApplySharedPref")
     fun forget(runId: String) {
         synchronized(lock) {
             val identities = readObjects(identityKey)
             if (identities.remove(runId) != null) {
-                write(identityKey, identities, commit = true)
+                check(write(identityKey, identities, commit = true)) { "the run identity could not be removed" }
             }
             val memory = readObjects(memoryKey)
             if (memory.remove(runId) != null) {

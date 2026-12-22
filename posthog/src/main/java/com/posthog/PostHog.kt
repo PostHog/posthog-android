@@ -1000,8 +1000,9 @@ public class PostHog private constructor(
         val propSessionId = properties?.get("\$session_id") as? String
         val sessionIdString =
             propSessionId?.takeIf { it.isNotBlank() }
-                // an event about a previous run keeps only the session it brought, never the current one
-                ?: PostHogSessionManager.getActiveSessionId()?.toString()?.takeIf { appendCurrentUserState }
+                // An event about a previous run keeps only the session it brought, and doesn't read the current
+                // one: the read can rotate an expired session.
+                ?: if (appendCurrentUserState) PostHogSessionManager.getActiveSessionId()?.toString() else null
 
         sessionIdString?.let { tempSessionId ->
             props["\$session_id"] = tempSessionId

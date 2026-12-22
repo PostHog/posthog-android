@@ -1722,6 +1722,116 @@ internal class PostHogLowMemoryKillTest {
         assertEquals(400, NativeCrashWatermarkStore(context).get())
     }
 
+    @Test(timeout = 30_000)
+    fun `a native scan that read its watermark before a handover does not report the crash again`() {
+        config.errorTrackingConfig.captureNativeCrashes = true
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+        addNativeCrash(timestamp = 400)
+        lateinit var integration: PostHogNativeCrashIntegration
+        var handedOver = false
+        val otherConfig =
+            PostHogAndroidConfig("other").apply {
+                errorTrackingConfig.captureNativeCrashes = true
+                remoteConfigHolder = mock<PostHogRemoteConfig> { on { isNativeCrashCaptureEnabled() } doReturn true }
+            }
+
+        // After this client's scan read the native watermark, native capture moves to another client, which
+        // reports the crash, then comes back here before the stalled scan resumes.
+        fun handOver() {
+            whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(false)
+            integration.onRemoteConfig(true)
+            val other = PostHogNativeCrashIntegration(context, otherConfig, { DirectExecutorService() }, { wallClockMs })
+            other.install(postHog)
+            other.uninstall()
+            whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+            integration.onRemoteConfig(true)
+        }
+        val stallingContext =
+            object : android.content.ContextWrapper(context) {
+                override fun getApplicationContext(): Context = this
+
+                override fun getSharedPreferences(
+                    name: String?,
+                    mode: Int,
+                ): android.content.SharedPreferences {
+                    val real = super.getSharedPreferences(name, mode)
+                    if (name != "posthog-native-crash") return real
+                    return object : android.content.SharedPreferences by real {
+                        // the low memory watermark is read right after the native one
+                        override fun contains(key: String?): Boolean {
+                            val onScanner = Thread.currentThread().name == "native-scan"
+                            if (key == NativeCrashWatermarkStore.LOW_MEMORY_KILL_KEY && !handedOver && onScanner) {
+                                handedOver = true
+                                handOver()
+                            }
+                            return real.contains(key)
+                        }
+                    }
+                }
+            }
+        val scanner = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "native-scan") }
+        try {
+            integration =
+                PostHogNativeCrashIntegration(
+                    stallingContext,
+                    config,
+                    { scanner },
+                    { wallClockMs },
+                    { DirectExecutorService() },
+                    { true },
+                    { },
+                )
+            installed.add(integration)
+            integration.install(postHog)
+            // the stalled scan, then the one queued when native capture came back
+            scanner.submit {}.get(10, TimeUnit.SECONDS)
+            scanner.submit {}.get(10, TimeUnit.SECONDS)
+
+            assertEquals(true, handedOver)
+            verify(
+                postHog,
+                times(1),
+            ).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        } finally {
+            scanner.shutdownNow()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun `an uninstall that times out while the executor is busy still forgets the run's identity`() {
+        PostHogSessionManager.startSession()
+        val summaryExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            val integration =
+                PostHogNativeCrashIntegration(
+                    context,
+                    config,
+                    { DirectExecutorService() },
+                    { wallClockMs },
+                    { DirectExecutorService() },
+                    { true },
+                    { },
+                    { summaryExecutor },
+                )
+            installed.add(integration)
+            integration.install(postHog)
+            summaryExecutor.submit {}.get(10, TimeUnit.SECONDS)
+            assertEquals("current-user", identities().identityFor(currentRunId())?.distinctId)
+
+            // the executor is busy outside the summary lock, as when sampling memory
+            summaryExecutor.submit { release.await(10, TimeUnit.SECONDS) }
+            integration.uninstall()
+            release.countDown()
+            summaryExecutor.submit {}.get(10, TimeUnit.SECONDS)
+
+            assertNull(identities().identityFor(currentRunId()))
+        } finally {
+            release.countDown()
+            summaryExecutor.shutdownNow()
+        }
+    }
+
     @Test
     fun `the native kill switch shuts down a client left without any scanner`() {
         // another client already owns the low memory scanner, so this one only owns the native one
