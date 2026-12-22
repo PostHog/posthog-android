@@ -1190,6 +1190,8 @@ public class PostHog private constructor(
         properties: Map<String, Any>,
         personProcessingPending: Boolean = false,
         isIdentityEvent: Boolean = false,
+        // The person processing of the run the event describes, used instead of the current state.
+        personProcessingOverride: Boolean? = null,
     ): MutableMap<String, Any?>? {
         val registered = getRegisteredOptions().let { if (isIdentityEvent) it - "process_person_profile" else it }
         val eventOptions =
@@ -1199,7 +1201,7 @@ public class PostHog private constructor(
                 registered.toMutableMap<String, Any?>().apply { options?.let { putAll(it) } }
             }
         if ((personProcessingPending && config?.personProfiles != PersonProfiles.NEVER) ||
-            hasPersonProcessing() ||
+            (personProcessingOverride ?: hasPersonProcessing()) ||
             properties["\$process_person_profile"] != null
         ) {
             return eventOptions
@@ -1469,6 +1471,8 @@ public class PostHog private constructor(
         // Even for the current user: this run's screen, flags and properties don't describe the dead run,
         // and comparing users here would race an identify() landing before the properties are read.
         val isPreviousRunEvent = properties?.get(PREVIOUS_RUN_EVENT_KEY) == true
+        // that run's person processing, if it was saved; the current user's state doesn't describe it
+        val previousRunPersonProcessing = if (isPreviousRunEvent) properties?.get(PREVIOUS_RUN_PERSON_PROCESSING_KEY) as? Boolean else null
 
         // Attach the buffered exception steps to any $exception event (unless the caller
         // already supplied them), so externally-built exceptions (e.g. from the Flutter/RN
@@ -1476,7 +1480,7 @@ public class PostHog private constructor(
         val stepsBuffer = exceptionStepsBuffer
         val effectiveProperties =
             if (isPreviousRunEvent) {
-                properties?.minus(PREVIOUS_RUN_EVENT_KEY)
+                properties?.minus(setOf(PREVIOUS_RUN_EVENT_KEY, PREVIOUS_RUN_PERSON_PROCESSING_KEY))
             } else if (event == PostHogEventName.EXCEPTION.event && stepsBuffer != null) {
                 val mutableProperties = properties?.toMutableMap() ?: mutableMapOf()
                 stepsBuffer.attachTo(mutableProperties)
@@ -1519,7 +1523,13 @@ public class PostHog private constructor(
             if (isSnapshotEvent) {
                 options?.toMutableMap()
             } else {
-                optionsForEvent(options, mergedProperties, deferPersonProcessing && requiresPersonProcessing, isIdentityEvent)
+                optionsForEvent(
+                    options,
+                    mergedProperties,
+                    deferPersonProcessing && requiresPersonProcessing,
+                    isIdentityEvent,
+                    personProcessingOverride = previousRunPersonProcessing,
+                )
             }
 
         // This capture's identity, kept through beforeSend.
@@ -3175,6 +3185,9 @@ public class PostHog private constructor(
     private fun getRegisteredOptions(): Map<String, Any> = getPreferences().getValue(REGISTERED_OPTIONS) as? Map<String, Any> ?: emptyMap()
 
     @PostHogInternal
+    override fun hasPersonProcessingForInternalUse(): Boolean = hasPersonProcessing()
+
+    @PostHogInternal
     override fun registerOptionsForWrapper(options: Map<String, Any>) {
         if (!isEnabled()) {
             return
@@ -3581,6 +3594,13 @@ public class PostHog private constructor(
         @PostHogInternal
         public const val PREVIOUS_RUN_EVENT_KEY: String = "\$posthog_internal_previous_run"
 
+        /**
+         * Whether the previous run an event describes had person processing on, so the event keeps that
+         * run's setting rather than the current one. Removed before the event is sent.
+         */
+        @PostHogInternal
+        public const val PREVIOUS_RUN_PERSON_PROCESSING_KEY: String = "\$posthog_internal_previous_run_person_processing"
+
         private var shared: PostHogInterface = PostHog()
         private var defaultSharedInstance = shared
 
@@ -3950,6 +3970,9 @@ public class PostHog private constructor(
             event: PostHogEvent,
             ai: Boolean,
         ): UUID? = shared.sendBuiltEventForWrapper(event, ai)
+
+        @PostHogInternal
+        override fun hasPersonProcessingForInternalUse(): Boolean = shared.hasPersonProcessingForInternalUse()
 
         @PostHogInternal
         override fun registerOptionsForWrapper(options: Map<String, Any>) {

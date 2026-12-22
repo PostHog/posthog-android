@@ -4,10 +4,14 @@ import android.annotation.SuppressLint
 import android.content.Context
 import org.json.JSONObject
 
-/** The user, and session if one was active, of a run of the app. */
+/**
+ * The user, and session if one was active, of a run of the app, and whether its events had person
+ * processing on.
+ */
 internal data class RunIdentity(
     val distinctId: String,
     val sessionId: String?,
+    val personProcessing: Boolean? = null,
 )
 
 /**
@@ -40,6 +44,7 @@ internal class RunIdentityStore(context: Context, projectToken: String) {
                 JSONObject().apply {
                     put(DISTINCT_ID, identity.distinctId)
                     identity.sessionId?.let { put(SESSION_ID, it) }
+                    identity.personProcessing?.let { put(PERSON_PROCESSING, it) }
                 }
             check(write(identityKey, all, commit = true)) { "the run identity could not be written" }
         }
@@ -65,7 +70,11 @@ internal class RunIdentityStore(context: Context, projectToken: String) {
         synchronized(lock) {
             val json = readObjects(identityKey)[runId] ?: return null
             val distinctId = json.optString(DISTINCT_ID).takeIf { it.isNotEmpty() } ?: return null
-            RunIdentity(distinctId, json.optString(SESSION_ID).takeIf { it.isNotEmpty() })
+            RunIdentity(
+                distinctId,
+                json.optString(SESSION_ID).takeIf { it.isNotEmpty() },
+                if (json.has(PERSON_PROCESSING)) json.optBoolean(PERSON_PROCESSING) else null,
+            )
         }
 
     // apply(): losing the last warning to a sudden kill only loses context, not attribution
@@ -115,6 +124,7 @@ internal class RunIdentityStore(context: Context, projectToken: String) {
         private const val MEMORY_KEY_PREFIX = "runMemory:"
         private const val DISTINCT_ID = "distinct_id"
         private const val SESSION_ID = "session_id"
+        private const val PERSON_PROCESSING = "person_processing"
 
         // well above the few exit records the OS keeps per app
         private const val MAX_RUNS = 32

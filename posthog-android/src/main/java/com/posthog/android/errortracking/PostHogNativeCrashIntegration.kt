@@ -934,6 +934,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             memory?.let { properties.putAll(it) }
             // The dead run's event gets none of the current run's registered properties, groups, flags or screen.
             properties[PostHog.PREVIOUS_RUN_EVENT_KEY] = true
+            identity.personProcessing?.let { properties[PostHog.PREVIOUS_RUN_PERSON_PROCESSING_KEY] = it }
         }
         // The current run's exception steps describe this run, not the one that died, and the dead run's
         // steps are not saved yet. Present but empty, so capture() does not attach the live buffer.
@@ -975,7 +976,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     // in private storage on every change, read back by a later launch's scan. Only the default process
     // records them, as SharedPreferences are not safe to write from several processes.
     private fun recordProcessStateSummary(): Future<*>? {
-        if (!canRecordConsent()) {
+        // Read once at setup, so with it off there is never a summary to write or clear.
+        if (!captureLowMemoryKills || !canRecordConsent()) {
             return null
         }
         // Android keeps a single summary per process, shared with the host app, so it is only claimed
@@ -991,6 +993,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     val enabled = isProcessSummaryEnabled()
                     val sessionId = if (enabled) PostHogSessionManager.peekSessionId()?.toString() else null
                     val distinctId = if (enabled) postHog.distinctId().takeIf { it.isNotBlank() } else null
+                    val personProcessing = if (enabled) postHog.hasPersonProcessingForInternalUse() else null
                     // A reset between the two reads could pair one user's session with another user. The
                     // reset queues its own write, which stores the consistent pair. A clear needs no identity.
                     if (enabled && PostHogSessionManager.peekSessionId()?.toString() != sessionId) {
@@ -1005,7 +1008,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                             // which the host may have written since.
                             val isAbandoned = { summaryOwnershipAbandoned || generation != summaryGeneration.get() }
                             if (!isStale()) {
-                                val identity = distinctId?.let { RunIdentity(it, sessionId) }
+                                val identity = distinctId?.let { RunIdentity(it, sessionId, personProcessing) }
                                 writeProcessSummaryLocked(enabled && isProcessSummaryEnabled(), identity, isStale, isAbandoned)
                             }
                         } finally {

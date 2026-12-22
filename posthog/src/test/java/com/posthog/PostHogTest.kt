@@ -8277,6 +8277,43 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `an event from a previous run keeps that run's person processing, not the current one`() {
+        val http = mockHttp()
+        val url = http.url("/")
+
+        val sut = getSut(url.toString(), preloadFeatureFlags = false, reloadFeatureFlags = false)
+        // the current user is anonymous, so its own events go without person processing
+        sut.capture(
+            "\$exception",
+            distinctId = "dead-user",
+            properties = mapOf(PostHog.PREVIOUS_RUN_EVENT_KEY to true, PostHog.PREVIOUS_RUN_PERSON_PROCESSING_KEY to true),
+        )
+        sut.capture(
+            "\$exception",
+            distinctId = "dead-anonymous-user",
+            properties = mapOf(PostHog.PREVIOUS_RUN_EVENT_KEY to true, PostHog.PREVIOUS_RUN_PERSON_PROCESSING_KEY to false),
+        )
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val events = mutableListOf<Map<String, Any?>>()
+        while (true) {
+            val request = http.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS) ?: break
+            events += captureV1Events(request.body.unGzip())
+        }
+        val exceptions = events.filter { it["event"] == "\$exception" }
+
+        @Suppress("UNCHECKED_CAST")
+        fun personProcessing(event: Map<String, Any?>) = (event["options"] as? Map<String, Any?>)?.get("process_person_profile")
+        assertNull(personProcessing(exceptions[0]))
+        assertEquals(false, personProcessing(exceptions[1]))
+        @Suppress("UNCHECKED_CAST")
+        val properties = exceptions[0]["properties"] as Map<String, Any?>
+        assertNull(properties[PostHog.PREVIOUS_RUN_PERSON_PROCESSING_KEY])
+
+        sut.close()
+    }
+
+    @Test
     fun `addExceptionStep attaches ordered steps to the exception event`() {
         val http = mockHttp()
         val url = http.url("/")

@@ -110,6 +110,10 @@ public class PostHogErrorTrackingConfig
          * after 30 minutes in the background, keeps its user. Android keeps one summary per
          * process, so do not enable this if your app sets its own process state summary.
          *
+         * An event linked to a previous run this way, including a native crash of the current
+         * user, does not carry the current run's registered properties, groups, feature flags,
+         * screen name or exception steps, because those describe a different run.
+         *
          * Controlled only by this SDK setting, read once at setup. It does not depend on [autoCapture]
          * or on any project setting, and remote config never enables or disables it.
          *

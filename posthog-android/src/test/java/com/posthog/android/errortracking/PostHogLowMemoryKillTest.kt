@@ -318,7 +318,7 @@ internal class PostHogLowMemoryKillTest {
         integration.onChange()
 
         assertEquals(projectHash, ProcessStateSummary.decode(summaries.last())?.projectHash)
-        assertEquals(RunIdentity("current-user", sessionId), identities().identityFor(currentRunId()))
+        assertEquals(RunIdentity("current-user", sessionId, personProcessing = false), identities().identityFor(currentRunId()))
         assertEquals(false, String(summaries.last()).contains("current-user"))
         assertEquals(false, String(summaries.last()).contains(sessionId))
     }
@@ -345,7 +345,7 @@ internal class PostHogLowMemoryKillTest {
         PostHogSessionManager.endSession()
         integration.onChange()
 
-        assertEquals(RunIdentity("current-user", null), identities().identityFor(currentRunId()))
+        assertEquals(RunIdentity("current-user", null, personProcessing = false), identities().identityFor(currentRunId()))
         assertEquals(true, summaries.last().isNotEmpty())
     }
 
@@ -2011,6 +2011,52 @@ internal class PostHogLowMemoryKillTest {
         install()
 
         assertEquals(-30_000, NativeCrashClockOffsetStore(context).offsetFor(android.os.Process.myPid()))
+    }
+
+    @Test
+    fun `saves the run's person processing and sends it with the kill`() {
+        whenever(postHog.hasPersonProcessingForInternalUse()).doReturn(true)
+        PostHogSessionManager.startSession()
+        install().onChange()
+        assertEquals(true, identities().identityFor(currentRunId())?.personProcessing)
+
+        identities().record("dead-run", RunIdentity("dead-user", null, personProcessing = true))
+        addExitRecord(
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            timestamp = 300,
+            summary = ProcessStateSummary(projectHash, runId = "dead-run"),
+        )
+        uninstallAll()
+        install()
+
+        val properties = argumentCaptor<Map<String, Any>>()
+        verify(
+            postHog,
+        ).capture(eq("\$exception"), eq("dead-user"), properties.capture(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(true, properties.firstValue[com.posthog.PostHog.PREVIOUS_RUN_PERSON_PROCESSING_KEY])
+    }
+
+    @Test
+    fun `queues no summary work on changes while low memory capture is off`() {
+        config.errorTrackingConfig.captureLowMemoryKills = false
+        val summaryExecutor = HeldExecutorService()
+        val integration =
+            PostHogNativeCrashIntegration(
+                context,
+                config,
+                { DirectExecutorService() },
+                { wallClockMs },
+                { DirectExecutorService() },
+                { true },
+                { },
+                { summaryExecutor },
+            )
+        installed.add(integration)
+        integration.install(postHog)
+
+        repeat(3) { integration.onChange() }
+
+        assertEquals(0, summaryExecutor.held.size)
     }
 
     @Test
