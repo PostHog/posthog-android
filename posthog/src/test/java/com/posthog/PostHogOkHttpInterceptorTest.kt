@@ -1,6 +1,7 @@
 package com.posthog
 
 import com.posthog.internal.PostHogMemoryPreferences
+import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
 import com.posthog.internal.PostHogThreadFactory
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -16,6 +17,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 internal class PostHogOkHttpInterceptorTest {
@@ -186,7 +188,7 @@ internal class PostHogOkHttpInterceptorTest {
     fun `network requests go to the replay handler when it batches them`() {
         val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
         val captured = java.util.Collections.synchronizedList(mutableListOf<String>())
-        withTracingSut(tracingHeaders = null, replay = replay, beforeSend = {
+        withTracingSut(tracingHeaders = null, replay = replay, cachedCapturePerformance = NETWORK_TIMING_ON, beforeSend = {
             captured.add(it.event)
             it
         }) { postHog ->
@@ -217,7 +219,7 @@ internal class PostHogOkHttpInterceptorTest {
     fun `network requests through the shared PostHog client go to the replay handler`() {
         val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
         val captured = java.util.Collections.synchronizedList(mutableListOf<String>())
-        withTracingSut(tracingHeaders = null, replay = replay, beforeSend = {
+        withTracingSut(tracingHeaders = null, replay = replay, cachedCapturePerformance = NETWORK_TIMING_ON, beforeSend = {
             captured.add(it.event)
             it
         }) { postHog ->
@@ -244,10 +246,78 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `network requests are not recorded when no remote config is loaded or cached`() {
+        val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+        val captured = java.util.Collections.synchronizedList(mutableListOf<String>())
+        withTracingSut(tracingHeaders = null, replay = replay, beforeSend = {
+            captured.add(it.event)
+            it
+        }) { postHog ->
+            postHog.startSession()
+            try {
+                assertTrue(postHog.isSessionReplayActive())
+                withServer { server ->
+                    server.enqueue(MockResponse().setBody("ok"))
+                    val client = newClient(postHog, captureNetworkTelemetry = true)
+                    try {
+                        executeRequest(client = client, server = server, host = PRIMARY_HOST)
+                    } finally {
+                        client.shutdown()
+                    }
+                }
+
+                assertTrue(replay.replayEvents.isEmpty())
+                assertTrue("\$snapshot" !in captured)
+            } finally {
+                postHog.endSession()
+            }
+        }
+    }
+
+    @Test
+    fun `network requests are not recorded before setup and still succeed`() {
+        val replay = PostHogSessionReplayHandlerFake(true)
+        val captured = java.util.Collections.synchronizedList(mutableListOf<String>())
+        withTracingSut(tracingHeaders = null, replay = replay, cachedCapturePerformance = NETWORK_TIMING_ON, beforeSend = {
+            captured.add(it.event)
+            it
+        }) { postHog ->
+            val notSetUp =
+                object : PostHogInterface by postHog {
+                    override fun <T : PostHogConfig> getConfig(): T? = null
+                }
+            notSetUp.startSession()
+            try {
+                assertNull(notSetUp.getConfig<PostHogConfig>())
+                assertTrue(notSetUp.isSessionReplayActive())
+                withServer { server ->
+                    server.enqueue(MockResponse().setBody("ok"))
+                    val client = newClient(notSetUp, captureNetworkTelemetry = true)
+                    try {
+                        val request = Request.Builder().url(server.url("/test").newBuilder().host(PRIMARY_HOST).build()).build()
+                        client.newCall(request).execute().use { response ->
+                            assertEquals(200, response.code)
+                            assertEquals("ok", response.body?.string())
+                        }
+                    } finally {
+                        client.shutdown()
+                    }
+                }
+
+                assertTrue(replay.replayEvents.isEmpty())
+                assertTrue("\$snapshot" !in captured)
+            } finally {
+                notSetUp.endSession()
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun withTracingSut(
         tracingHeaders: List<String>?,
         replay: PostHogSessionReplayHandlerFake? = null,
+        cachedCapturePerformance: Map<String, Any>? = null,
         beforeSend: PostHogBeforeSend? = null,
         block: (PostHogInterface) -> Unit,
     ) {
@@ -257,7 +327,10 @@ internal class PostHogOkHttpInterceptorTest {
                 this.tracingHeaders = tracingHeaders
                 this.storagePrefix = tmpDir.newFolder().absolutePath
                 this.replayStoragePrefix = tmpDir.newFolder().absolutePath
-                this.cachePreferences = PostHogMemoryPreferences()
+                this.cachePreferences =
+                    PostHogMemoryPreferences().apply {
+                        cachedCapturePerformance?.let { setValue(CAPTURE_PERFORMANCE, it) }
+                    }
                 this.preloadFeatureFlags = false
                 replay?.let { addIntegration(it) }
                 beforeSend?.let { addBeforeSend(it) }
@@ -299,6 +372,8 @@ internal class PostHogOkHttpInterceptorTest {
         private const val PRIMARY_HOST = "api.example.com"
         private const val OTHER_HOST = "other.example.com"
         private const val SUBDOMAIN_HOST = "sub.api.example.com"
+
+        private val NETWORK_TIMING_ON = mapOf<String, Any>("network_timing" to true)
 
         private const val DISTINCT_ID_HEADER = "X-POSTHOG-DISTINCT-ID"
         private const val SESSION_ID_HEADER = "X-POSTHOG-SESSION-ID"

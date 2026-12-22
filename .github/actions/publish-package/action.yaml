@@ -1,5 +1,5 @@
 name: "Publish package"
-description: "Publishes one package to Maven Central, then tags it and creates its GitHub release, unless its tag already exists"
+description: "Publishes one package to Maven Central and tags it if its tag is missing, then creates its GitHub release if missing"
 
 inputs:
   name:
@@ -38,7 +38,8 @@ runs:
         PACKAGE_NAME: ${{ inputs.name }}
         TAG_PREFIX: ${{ inputs.tag-prefix }}
       run: |
-        CURRENT_VERSION=$(node -p "require('./${PACKAGE_NAME}/package.json').version")
+        set -euo pipefail
+        CURRENT_VERSION=$(node -p "require('./' + process.argv[1] + '/package.json').version" "$PACKAGE_NAME")
         {
           echo "RELEASE_PACKAGE_NAME=$PACKAGE_NAME"
           echo "RELEASE_PACKAGE_VERSION=${CURRENT_VERSION:-unknown}"
@@ -50,14 +51,16 @@ runs:
         fi
 
         TAG="${TAG_PREFIX}-v${CURRENT_VERSION}"
-        if git rev-parse "$TAG" >/dev/null 2>&1; then
+        {
+          echo "version=$CURRENT_VERSION"
+          echo "tag=$TAG"
+        } >> "$GITHUB_OUTPUT"
+        if git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
           echo "Tag $TAG already exists - no new version to release"
           echo "has-new-version=false" >> "$GITHUB_OUTPUT"
         else
           echo "Tag $TAG does not exist - new version detected: $CURRENT_VERSION"
           echo "has-new-version=true" >> "$GITHUB_OUTPUT"
-          echo "version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
         fi
 
     - name: Dry release ${{ inputs.name }}
@@ -91,27 +94,46 @@ runs:
         RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
         PACKAGE_NAME: ${{ inputs.name }}
       run: |
+        set -euo pipefail
         git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
         git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
 
     - name: Create GitHub release for ${{ inputs.name }}
-      if: steps.detect-version.outputs.has-new-version == 'true'
+      if: steps.detect-version.outputs.tag != ''
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
+        TAG_PREFIX: ${{ inputs.tag-prefix }}
         CHANGELOG_FILE: ${{ inputs.changelog }}
       run: |
-        # Read the latest changelog entry, skipping "## Next" and the version header line
-        # e.g. given: ## Next\n\n# 3.32.1 - 2026-02-19\n\n- no user facing changes\n\n## 3.31.0 ...
-        # it extracts: - no user facing changes
-        LAST_CHANGELOG_ENTRY=$(awk -v defText="see CHANGELOG.md" '
-          /^## Next/ { next }
-          /^#+ [0-9]/ { if (found_version) exit; found_version=1; next }
-          found_version && /^## / { exit }
-          found_version { print }
-          END { if (!found_version) print defText }
-        ' "$CHANGELOG_FILE" | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac)
+        set -euo pipefail
+        headers_out=$(mktemp)
+        err_out=$(mktemp)
+        trap 'rm -f "$headers_out" "$err_out"' EXIT
+
+        status=0
+        gh api -i \
+          -H "Accept: application/vnd.github+json" \
+          -H "X-GitHub-Api-Version: 2022-11-28" \
+          "/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+          >"$headers_out" 2>"$err_out" || status=$?
+
+        http_status=$(awk 'NR==1 { sub(/\r$/, ""); if (/^HTTP\/[0-9.]+ [0-9][0-9][0-9]([[:space:]]|$)/) print $2 }' "$headers_out")
+        if [ "$status" -eq 0 ] && [[ "$http_status" =~ ^2[0-9]{2}$ ]]; then
+          echo "GitHub release $RELEASE_TAG already exists - skipping"
+          exit 0
+        fi
+        if [ "$http_status" != "404" ]; then
+          echo "Failed to check GitHub release $RELEASE_TAG (exit=${status}, http=${http_status:-unknown})" >&2
+          cat "$err_out" >&2
+          exit 1
+        fi
+
+        RELEASE_NOTES=$(node scripts/extract-release-notes.cjs \
+          --changelog "$CHANGELOG_FILE" \
+          --tag-prefix "$TAG_PREFIX" \
+          --release-tag "$RELEASE_TAG")
         gh api \
           --method POST \
           -H "Accept: application/vnd.github+json" \
@@ -120,7 +142,7 @@ runs:
           -f tag_name="$RELEASE_TAG" \
           -f target_commitish='main' \
           -f name="$RELEASE_TAG" \
-          -f body="$LAST_CHANGELOG_ENTRY" \
+          -f body="$RELEASE_NOTES" \
           -F draft=false \
           -F prerelease=false \
           -F generate_release_notes=false
