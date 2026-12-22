@@ -1,0 +1,37 @@
+[
+  {
+    "name": "posthog",
+    "tagPrefix": "core",
+    "dryReleaseTask": ":posthog:publishToMavenLocal"
+  },
+  {
+    "name": "posthog-android",
+    "tagPrefix": "android",
+    "dryReleaseTask": ":posthog-android:publishToMavenLocal"
+  },
+  {
+    "name": "posthog-android-surveys-compose",
+    "tagPrefix": "surveysCompose",
+    "dryReleaseTask": ":posthog-android-surveys-compose:publishToMavenLocal"
+  },
+  {
+    "name": "posthog-server",
+    "tagPrefix": "server",
+    "dryReleaseTask": ":posthog-server:publishToMavenLocal"
+  },
+  {
+    "name": "posthog-server-openfeature",
+    "tagPrefix": "serverOpenFeature",
+    "dryReleaseTask": ":posthog-server-openfeature:publishToMavenLocal"
+  },
+  {
+    "name": "posthog-maven-plugin",
+    "tagPrefix": "mavenPlugin",
+    "dryReleaseTask": ":posthog-maven-plugin:publishToMavenLocal"
+  },
+  {
+    "name": "posthog-android-gradle-plugin",
+    "tagPrefix": "androidPlugin",
+    "dryReleaseTask": ":posthog-android-gradle-plugin:publishToMavenLocal"
+  }
+]
