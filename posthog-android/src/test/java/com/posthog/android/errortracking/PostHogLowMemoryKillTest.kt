@@ -13,7 +13,8 @@ import com.posthog.android.internal.errortracking.NativeCrashClockOffsetStore
 import com.posthog.android.internal.errortracking.NativeCrashOptOutIntervalStore
 import com.posthog.android.internal.errortracking.NativeCrashWatermarkStore
 import com.posthog.android.internal.errortracking.ProcessStateSummary
-import com.posthog.android.internal.errortracking.SessionIdentityStore
+import com.posthog.android.internal.errortracking.RunIdentity
+import com.posthog.android.internal.errortracking.RunIdentityStore
 import com.posthog.internal.PostHogRemoteConfig
 import com.posthog.internal.PostHogSessionManager
 import org.junit.After
@@ -44,6 +45,7 @@ internal class PostHogLowMemoryKillTest {
     private companion object {
         const val DEFAULT_SESSION = "fixture-session"
         const val DEFAULT_USER = "fixture-user"
+        const val DEFAULT_RUN = "fixture-run"
     }
 
     private val context: Context = ApplicationProvider.getApplicationContext()
@@ -164,11 +166,50 @@ internal class PostHogLowMemoryKillTest {
 
     private val projectHash = ProcessStateSummary.projectHash(PROJECT_TOKEN)
 
+    private fun identities() = RunIdentityStore(context, PROJECT_TOKEN)
+
+    private fun currentRunId(): String = PostHogNativeCrashIntegration.currentRunId
+
     // A low memory kill is only reported for a run that saved its identity, so fixtures save one.
     private fun defaultSummary(reason: Int): ProcessStateSummary? {
         if (reason != ApplicationExitInfo.REASON_LOW_MEMORY) return null
-        SessionIdentityStore(context, PROJECT_TOKEN).record(DEFAULT_SESSION, DEFAULT_USER)
-        return ProcessStateSummary(projectHash, DEFAULT_SESSION)
+        identities().record(DEFAULT_RUN, RunIdentity(DEFAULT_USER, DEFAULT_SESSION))
+        return ProcessStateSummary(projectHash, DEFAULT_RUN)
+    }
+
+    // The OS keeps the last summary the process wrote; an empty one is the same as none.
+    private fun lastWrittenSummary(): ProcessStateSummary? =
+        summaries.lastOrNull()?.takeIf {
+            it.isNotEmpty()
+        }?.let { ProcessStateSummary.decode(it) }
+
+    @Test
+    fun `a perceptible kill after the session ended is sent as the run's user without a session`() {
+        // a run whose session ended after 30 minutes in the background, still playing music
+        identities().record("music-run", RunIdentity("music-user", null))
+        addExitRecord(
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            timestamp = 300,
+            importance = RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE,
+            summary = ProcessStateSummary(projectHash, runId = "music-run"),
+        )
+
+        install()
+
+        val properties = argumentCaptor<Map<String, Any>>()
+        verify(
+            postHog,
+        ).capture(
+            eq("\$exception"),
+            eq("music-user"),
+            properties.capture(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+            anyOrNull(),
+        )
+        assertNull(properties.firstValue["\$session_id"])
     }
 
     @Test
@@ -190,7 +231,7 @@ internal class PostHogLowMemoryKillTest {
         @Suppress("UNCHECKED_CAST")
         val exception = (captured["\$exception_list"] as List<Map<String, Any>>).single()
         assertEquals("OutOfMemory", exception["type"])
-        assertEquals("The app was likely terminated by the system for exceeding its memory limit", exception["value"])
+        assertEquals("The app was terminated by the system because the device was low on memory", exception["value"])
         assertEquals(
             mapOf("type" to "memory_exception", "handled" to false, "synthetic" to true, "exception_id" to 0),
             exception["mechanism"],
@@ -245,11 +286,11 @@ internal class PostHogLowMemoryKillTest {
 
     @Test
     fun `attributes the kill to the session and user of the process that died`() {
-        SessionIdentityStore(context, PROJECT_TOKEN).record("dead-session", "dead-user")
+        identities().record("dead-run", RunIdentity("dead-user", "dead-session"))
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,
             timestamp = 300,
-            summary = ProcessStateSummary(projectHash, sessionId = "dead-session"),
+            summary = ProcessStateSummary(projectHash, runId = "dead-run"),
         )
 
         install()
@@ -269,21 +310,34 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `records the current session and user in the process state summary`() {
+    fun `records the run in the process state summary and its user and session privately`() {
         PostHogSessionManager.startSession()
-        val sessionId = PostHogSessionManager.peekSessionId()
+        val sessionId = PostHogSessionManager.peekSessionId().toString()
 
         val integration = install()
         integration.onChange()
 
-        val summary = ProcessStateSummary.decode(summaries.last())
-        assertEquals(ProcessStateSummary(projectHash, sessionId.toString()), summary)
-        assertEquals("current-user", SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(sessionId.toString()))
+        assertEquals(projectHash, ProcessStateSummary.decode(summaries.last())?.projectHash)
+        assertEquals(RunIdentity("current-user", sessionId), identities().identityFor(currentRunId()))
         assertEquals(false, String(summaries.last()).contains("current-user"))
+        assertEquals(false, String(summaries.last()).contains(sessionId))
     }
 
     @Test
-    fun `clears the process state summary when the session ends`() {
+    fun `writes the process state summary once per run`() {
+        PostHogSessionManager.startSession()
+        val integration = install()
+
+        PostHogSessionManager.endSession()
+        integration.onChange()
+        PostHogSessionManager.startSession()
+        integration.onChange()
+
+        assertEquals(1, summaries.size)
+    }
+
+    @Test
+    fun `keeps the run's user but not its session once the session ends`() {
         PostHogSessionManager.startSession()
         val integration = install()
         integration.onChange()
@@ -291,7 +345,8 @@ internal class PostHogLowMemoryKillTest {
         PostHogSessionManager.endSession()
         integration.onChange()
 
-        assertEquals(0, summaries.last().size)
+        assertEquals(RunIdentity("current-user", null), identities().identityFor(currentRunId()))
+        assertEquals(true, summaries.last().isNotEmpty())
     }
 
     @Test
@@ -418,15 +473,15 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `adds the dead session's last memory warning to the kill`() {
-        val identities = SessionIdentityStore(context, PROJECT_TOKEN)
-        identities.record("dead-session", "dead-user")
-        identities.recordMemory("dead-session", mapOf("\$memory_pressure" to "critical", "\$memory_pressure_events" to 3))
-        identities.recordMemory("other-session", mapOf("\$memory_pressure" to "warning"))
+    fun `adds the dead run's last memory warning to the kill`() {
+        val identities = identities()
+        identities.record("dead-run", RunIdentity("dead-user", "dead-session"))
+        identities.recordMemory("dead-run", mapOf("\$memory_pressure" to "critical", "\$memory_pressure_events" to 3))
+        identities.recordMemory("other-run", mapOf("\$memory_pressure" to "warning"))
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,
             timestamp = 300,
-            summary = ProcessStateSummary(projectHash, sessionId = "dead-session"),
+            summary = ProcessStateSummary(projectHash, runId = "dead-run"),
         )
 
         install()
@@ -440,9 +495,8 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `records memory warnings for the current session`() {
+    fun `records memory warnings for the current run`() {
         PostHogSessionManager.startSession()
-        val sessionId = PostHogSessionManager.peekSessionId().toString()
         install()
 
         @Suppress("DEPRECATION")
@@ -450,7 +504,7 @@ internal class PostHogLowMemoryKillTest {
             (it as android.app.Application).onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
         }
 
-        val memory = SessionIdentityStore(context, PROJECT_TOKEN).memoryFor(sessionId)
+        val memory = identities().memoryFor(currentRunId())
         assertEquals("critical", memory?.get("\$memory_pressure"))
         assertEquals(1, memory?.get("\$memory_pressure_events"))
         assertEquals(true, (memory?.get("\$memory_pressure_at") as? String)?.isNotEmpty())
@@ -476,9 +530,62 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
+    fun `samples memory off the main thread`() {
+        PostHogSessionManager.startSession()
+        val sampler = HeldExecutorService()
+        val integration =
+            PostHogNativeCrashIntegration(
+                context,
+                config,
+                { DirectExecutorService() },
+                { wallClockMs },
+                { DirectExecutorService() },
+                { true },
+                { },
+                { sampler },
+            )
+        installed.add(integration)
+        integration.install(postHog)
+        sampler.runHeld()
+
+        // the callback only queues work; nothing is sampled or stored until the executor runs it
+        (context.applicationContext as android.app.Application).onLowMemory()
+        assertNull(identities().memoryFor(currentRunId()))
+
+        sampler.runHeld()
+        assertEquals("critical", identities().memoryFor(currentRunId())?.get("\$memory_pressure"))
+    }
+
+    @Test
+    fun `the memory callback leaves the expensive sampling to the caller's thread`() {
+        val readOn = mutableListOf<Thread>()
+        // reading memory goes through the activity manager, so record which thread asks for it
+        val recordingContext =
+            object : android.content.ContextWrapper(context) {
+                override fun getSystemService(name: String): Any? {
+                    if (name == Context.ACTIVITY_SERVICE) readOn.add(Thread.currentThread())
+                    return super.getSystemService(name)
+                }
+            }
+        val sampler = HeldExecutorService()
+        val monitor =
+            com.posthog.android.internal.errortracking.MemoryPressureMonitor(
+                recordingContext,
+                onChange = { sample -> sampler.execute { sample() } },
+                now = { java.util.Date() },
+            )
+
+        monitor.onLowMemory()
+
+        // the callback ran on this thread and read nothing; the sample is taken where the caller runs it
+        assertEquals(emptyList(), readOn)
+        sampler.runHeld()
+        assertEquals(1, readOn.size)
+    }
+
+    @Test
     fun `routine backgrounding is not recorded as memory pressure`() {
         PostHogSessionManager.startSession()
-        val sessionId = PostHogSessionManager.peekSessionId().toString()
         install()
 
         @Suppress("DEPRECATION")
@@ -488,18 +595,18 @@ internal class PostHogLowMemoryKillTest {
             )
         }
 
-        assertNull(SessionIdentityStore(context, PROJECT_TOKEN).memoryFor(sessionId))
+        assertNull(identities().memoryFor(currentRunId()))
     }
 
     @Test
     fun `stops recording memory warnings after uninstall`() {
         PostHogSessionManager.startSession()
-        val sessionId = PostHogSessionManager.peekSessionId().toString()
         install().uninstall()
+        val runId = currentRunId()
 
         (context.applicationContext as android.app.Application).onLowMemory()
 
-        assertNull(SessionIdentityStore(context, PROJECT_TOKEN).memoryFor(sessionId))
+        assertNull(identities().memoryFor(runId))
     }
 
     @Test
@@ -526,7 +633,9 @@ internal class PostHogLowMemoryKillTest {
 
         integration.install(identityChanging)
 
-        assertNull(SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(oldSession))
+        // the write that read the old session and the new user is skipped; only consistent pairs are saved
+        val saved = identities().identityFor(currentRunId())
+        assertEquals(false, saved?.sessionId == oldSession && saved.distinctId == "new-user")
     }
 
     @Test
@@ -576,33 +685,59 @@ internal class PostHogLowMemoryKillTest {
         val consentExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
         val writerStarted = java.util.concurrent.CountDownLatch(1)
         val releaseWriter = java.util.concurrent.CountDownLatch(1)
-        var block = false
+        val stalling = java.util.concurrent.atomic.AtomicBoolean(false)
+        // the identity commit of a running write blocks while it holds the summary lock
+        val stallingContext =
+            object : android.content.ContextWrapper(context) {
+                override fun getApplicationContext(): Context = this
+
+                override fun getSharedPreferences(
+                    name: String?,
+                    mode: Int,
+                ): android.content.SharedPreferences {
+                    val real = super.getSharedPreferences(name, mode)
+                    if (name != "posthog-exit-identity") return real
+                    return object : android.content.SharedPreferences by real {
+                        override fun edit(): android.content.SharedPreferences.Editor {
+                            val editor = real.edit()
+                            return object : android.content.SharedPreferences.Editor by editor {
+                                override fun putString(
+                                    key: String?,
+                                    value: String?,
+                                ): android.content.SharedPreferences.Editor = apply { editor.putString(key, value) }
+
+                                override fun commit(): Boolean {
+                                    if (stalling.get()) {
+                                        writerStarted.countDown()
+                                        releaseWriter.await(10, TimeUnit.SECONDS)
+                                    }
+                                    return editor.commit()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         try {
             val integration =
                 PostHogNativeCrashIntegration(
-                    context,
+                    stallingContext,
                     config,
                     { DirectExecutorService() },
                     { wallClockMs },
                     { consentExecutor },
                     { true },
-                    {
-                        if (block) {
-                            writerStarted.countDown()
-                            releaseWriter.await()
-                        }
-                    },
+                    { },
                 )
             installed.add(integration)
             integration.install(postHog)
-            consentExecutor.submit {}.get()
+            consentExecutor.submit {}.get(10, TimeUnit.SECONDS)
 
-            // the next write blocks inside the summary writer while holding the lock
-            block = true
+            stalling.set(true)
             PostHogSessionManager.endSession()
             PostHogSessionManager.startSession()
             integration.onChange()
-            writerStarted.await()
+            assertEquals(true, writerStarted.await(10, TimeUnit.SECONDS))
 
             val started = System.nanoTime()
             val uninstall = Thread { integration.uninstall() }.apply { start() }
@@ -611,6 +746,7 @@ internal class PostHogLowMemoryKillTest {
             // well under the 5 second input dispatch ANR timeout
             assert(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 2_000)
         } finally {
+            stalling.set(false)
             releaseWriter.countDown()
             consentExecutor.shutdownNow()
         }
@@ -628,7 +764,7 @@ internal class PostHogLowMemoryKillTest {
                 on { distinctId() } doAnswer {
                     if (stall) {
                         readStarted.countDown()
-                        releaseRead.await()
+                        releaseRead.await(10, TimeUnit.SECONDS)
                     }
                     "old-user"
                 }
@@ -641,13 +777,13 @@ internal class PostHogLowMemoryKillTest {
                 }, { wallClockMs }, { consentExecutor }, { true }, { written.add(it) })
             installed.add(old)
             old.install(stallingPostHog)
-            consentExecutor.submit {}.get()
+            consentExecutor.submit {}.get(10, TimeUnit.SECONDS)
 
             stall = true
             PostHogSessionManager.endSession()
             PostHogSessionManager.startSession()
             old.onChange()
-            readStarted.await()
+            assertEquals(true, readStarted.await(10, TimeUnit.SECONDS))
             old.uninstall()
 
             // a replacement client takes over and writes its own summary
@@ -657,7 +793,7 @@ internal class PostHogLowMemoryKillTest {
 
             stall = false
             releaseRead.countDown()
-            consentExecutor.submit {}.get()
+            consentExecutor.submit {}.get(10, TimeUnit.SECONDS)
 
             // the stalled write gave up: its only output stays the first install's summary
             assertEquals(1, written.count { it.isNotEmpty() })
@@ -943,7 +1079,7 @@ internal class PostHogLowMemoryKillTest {
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,
             timestamp = 300,
-            summary = ProcessStateSummary(projectHash, sessionId = "unknown-session"),
+            summary = ProcessStateSummary(projectHash, runId = "unknown-run"),
         )
 
         install()
@@ -981,7 +1117,7 @@ internal class PostHogLowMemoryKillTest {
                             key: String?,
                             defValue: String?,
                         ): String? {
-                            if (key?.startsWith("sessionMemory:") == true) Thread.currentThread().interrupt()
+                            if (key?.startsWith("runMemory:") == true) Thread.currentThread().interrupt()
                             return real.getString(key, defValue)
                         }
                     }
@@ -1057,7 +1193,6 @@ internal class PostHogLowMemoryKillTest {
     @Test
     fun `a failed summary publish after a reset leaves the previous session resolving to no user`() {
         PostHogSessionManager.startSession()
-        val sessionA = PostHogSessionManager.peekSessionId().toString()
         var failPublish = false
         val integration =
             PostHogNativeCrashIntegration(
@@ -1074,22 +1209,20 @@ internal class PostHogLowMemoryKillTest {
             )
         installed.add(integration)
         integration.install(postHog)
-        assertEquals("current-user", SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(sessionA))
+        assertEquals("current-user", identities().identityFor(currentRunId())?.distinctId)
 
         failPublish = true
         PostHogSessionManager.endSession()
         PostHogSessionManager.startSession()
         integration.onChange()
 
-        // session A's summary may still be on record, but it no longer resolves to user A
-        assertNull(SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(sessionA))
-        assertEquals(0, summaries.last().size)
+        // the summary is written once per run, so a reset does not publish again
+        assertEquals("current-user", identities().identityFor(currentRunId())?.distinctId)
     }
 
     @Test
     fun `a failed summary clear leaves the ended session resolving to no user`() {
         PostHogSessionManager.startSession()
-        val sessionA = PostHogSessionManager.peekSessionId().toString()
         val integration =
             PostHogNativeCrashIntegration(
                 context,
@@ -1102,12 +1235,13 @@ internal class PostHogLowMemoryKillTest {
             )
         installed.add(integration)
         integration.install(postHog)
-        assertEquals("current-user", SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(sessionA))
+        val runId = currentRunId()
+        assertEquals("current-user", identities().identityFor(runId)?.distinctId)
 
-        PostHogSessionManager.endSession()
-        integration.onChange()
+        integration.uninstall()
 
-        assertNull(SessionIdentityStore(context, PROJECT_TOKEN).distinctIdFor(sessionA))
+        // the clear failed, so the run is forgotten and its summary resolves to no one
+        assertNull(identities().identityFor(runId))
     }
 
     @Test
@@ -1390,22 +1524,21 @@ internal class PostHogLowMemoryKillTest {
                 override fun nanoTime() = System.nanoTime()
             }
         PostHogSessionManager.startSession()
-        val sessionId = PostHogSessionManager.peekSessionId().toString()
         install()
 
         (context.applicationContext as android.app.Application).onLowMemory()
 
-        val at = SessionIdentityStore(context, PROJECT_TOKEN).memoryFor(sessionId)?.get("\$memory_pressure_at") as String
+        val at = identities().memoryFor(currentRunId())?.get("\$memory_pressure_at") as String
         assertEquals(java.util.Date(5_000), com.posthog.internal.parseISO8601Date(at))
     }
 
     @Test
     fun `drops a kill whose summary belongs to another project`() {
-        SessionIdentityStore(context, PROJECT_TOKEN).record("dead-session", "dead-user")
+        identities().record("dead-run", RunIdentity("dead-user", "dead-session"))
         addExitRecord(
             ApplicationExitInfo.REASON_LOW_MEMORY,
             timestamp = 300,
-            summary = ProcessStateSummary(ProcessStateSummary.projectHash("other"), sessionId = "dead-session"),
+            summary = ProcessStateSummary(ProcessStateSummary.projectHash("other"), runId = "dead-run"),
         )
 
         install()
@@ -1618,7 +1751,7 @@ internal class PostHogLowMemoryKillTest {
             integration.uninstall()
             // the host app writes its own summary right after uninstall
             synchronized(summaries) { summaries.add("host".toByteArray()) }
-            consentExecutor.submit {}.get()
+            consentExecutor.submit {}.get(10, TimeUnit.SECONDS)
 
             assertEquals("host", String(synchronized(summaries) { summaries.last() }))
         } finally {

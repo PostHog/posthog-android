@@ -940,7 +940,8 @@ public class PostHog private constructor(
         groups: Map<String, String>?,
         appendSharedProps: Boolean = true,
         appendGroups: Boolean = true,
-        appendRegisteredProperties: Boolean = true,
+        // false for an event about a previous run, which must not carry the current user's state
+        appendCurrentUserState: Boolean = true,
         timestamp: Date? = null,
         isIdentityEvent: Boolean = false,
         claimReplayDebugBundle: () -> Boolean = { false },
@@ -964,7 +965,7 @@ public class PostHog private constructor(
                 props[APP_LANGUAGE] = it
             }
 
-            if (config?.sendFeatureFlagEvent == true) {
+            if (appendCurrentUserState && config?.sendFeatureFlagEvent == true) {
                 remoteConfig?.getLoadedFeatureFlags()?.let {
                     if (it.isNotEmpty()) {
                         val keys = mutableListOf<String>()
@@ -983,9 +984,10 @@ public class PostHog private constructor(
                 }
             }
 
-            stampCachedScreenName(props)
-
-            props["\$is_identified"] = isIdentified
+            if (appendCurrentUserState) {
+                stampCachedScreenName(props)
+                props["\$is_identified"] = isIdentified
+            }
             // No `$process_person_profile`: person processing is sent as the `process_person_profile`
             // option, only when it's off (see optionsForEvent). A registered or caller
             // `$process_person_profile` wins over it when the send hoists the property.
@@ -1016,7 +1018,7 @@ public class PostHog private constructor(
             props.putAll(sdkDebugProperties(sessionIdString, timestamp, claimReplayDebugBundle, readReplayDebugProperties))
 
             // Registered super properties win over everything the SDK set above.
-            val registeredPrefs = if (appendRegisteredProperties) getPreferences().getAll() else emptyMap()
+            val registeredPrefs = if (appendCurrentUserState) getPreferences().getAll() else emptyMap()
             if (registeredPrefs.isNotEmpty()) {
                 props.putAll(registeredPrefs)
             }
@@ -1490,7 +1492,7 @@ public class PostHog private constructor(
                 appendSharedProps = !isSnapshotEvent,
                 // only append groups if not a group identify event and not a snapshot
                 appendGroups = !groupIdentify && !isPreviousRunEvent,
-                appendRegisteredProperties = !isPreviousRunEvent,
+                appendCurrentUserState = !isPreviousRunEvent,
                 timestamp = timestamp,
                 isIdentityEvent = isIdentityEvent,
                 claimReplayDebugBundle = { isReplayDebugEvent(event) && claimReplayDebugBundle() },

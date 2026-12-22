@@ -4,22 +4,22 @@ import java.security.MessageDigest
 
 /**
  * What a process stores in its own exit record through
- * `ActivityManager.setProcessStateSummary`, so a later launch can attribute a
- * crash or kill of that process to the session it happened in.
+ * `ActivityManager.setProcessStateSummary`, once per run, so a later launch can
+ * attribute a crash or kill of that process to the run it happened in.
  *
  * Only opaque values go here: the distinct id can hold personal data and the
- * OS keeps exit records outside the SDK's storage, so it is resolved from
- * [SessionIdentityStore] instead. Exit records belong to the app, not to a
- * PostHog project, so the summary carries a hash of the project token.
+ * OS keeps exit records outside the SDK's storage, so the run's identity is
+ * resolved from [RunIdentityStore] instead. Exit records belong to the app, not
+ * to a PostHog project, so the summary carries a hash of the project token.
  */
 internal data class ProcessStateSummary(
     val projectHash: String,
-    val sessionId: String,
+    val runId: String,
 ) {
-    fun encode(): ByteArray = "$VERSION$SEPARATOR$projectHash$SEPARATOR$sessionId".toByteArray(Charsets.UTF_8)
+    fun encode(): ByteArray = "$VERSION$SEPARATOR$projectHash$SEPARATOR$runId".toByteArray(Charsets.UTF_8)
 
     companion object {
-        private const val VERSION = "3"
+        private const val VERSION = "4"
         private const val SEPARATOR = '\n'
         private const val PROJECT_HASH_BYTES = 4
 
@@ -36,7 +36,7 @@ internal data class ProcessStateSummary(
             if (parts.size != 3 || parts[0] != VERSION || parts[2].isEmpty()) {
                 return null
             }
-            return ProcessStateSummary(projectHash = parts[1], sessionId = parts[2])
+            return ProcessStateSummary(projectHash = parts[1], runId = parts[2])
         }
     }
 }

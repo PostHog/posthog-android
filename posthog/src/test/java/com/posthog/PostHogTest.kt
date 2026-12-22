@@ -8183,6 +8183,41 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `an event from a previous run does not carry the current user's flags, identified state or screen`() {
+        val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
+        http.enqueue(MockResponse().setBody(""))
+        val url = http.url("/")
+
+        val sut = getSut(url.toString(), preloadFeatureFlags = false)
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+        http.takeRequest()
+        sut.identify("current-user")
+        sut.screen("Checkout")
+
+        sut.capture(
+            "\$exception",
+            distinctId = "dead-user",
+            properties = mapOf("\$exception_level" to "fatal", PostHog.PREVIOUS_RUN_EVENT_KEY to true),
+        )
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val events = mutableListOf<com.posthog.PostHogEvent>()
+        while (true) {
+            val request = http.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS) ?: break
+            events += serializer.deserialize<PostHogBatchEvent>(request.body.unGzip().reader()).batch
+        }
+        val event = events.first { it.event == "\$exception" }
+        assertEquals("dead-user", event.distinctId)
+        assertNull(event.properties!!["\$feature/4535-funnel-bar-viz"])
+        assertNull(event.properties!!["\$active_feature_flags"])
+        assertNull(event.properties!!["\$is_identified"])
+        assertNull(event.properties!!["\$screen_name"])
+
+        sut.close()
+    }
+
+    @Test
     fun `addExceptionStep attaches ordered steps to the exception event`() {
         val http = mockHttp()
         val url = http.url("/")

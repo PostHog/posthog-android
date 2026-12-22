@@ -16,10 +16,15 @@ import java.util.Date
  *
  * Android 14 stopped sending the running-app trim levels, so on newer devices
  * only [ComponentCallbacks2.onLowMemory] and the background levels arrive.
+ *
+ * The callbacks arrive on the main thread, right when memory is short, so they
+ * only fix the level, count and time. [onChange] gets a function that takes the
+ * full sample, to call on a background thread: reading the footprint walks the
+ * process's memory maps.
  */
 internal class MemoryPressureMonitor(
     private val context: Context,
-    private val onChange: (Map<String, Any>) -> Unit,
+    private val onChange: (sample: () -> Map<String, Any>) -> Unit,
     private val now: () -> Date,
 ) : ComponentCallbacks2 {
     private val lock = Any()
@@ -64,19 +69,23 @@ internal class MemoryPressureMonitor(
         }
     }
 
-    // Held from counting through delivery, so an older sample cannot overwrite a newer one.
+    // Held from counting through hand-off, so samples are queued in the order they happened.
     private fun recordUnsafe(pressure: String) {
         synchronized(lock) {
             events++
-            val memory =
-                mutableMapOf<String, Any>(
-                    PRESSURE_KEY to pressure,
-                    PRESSURE_EVENTS_KEY to events,
-                    PRESSURE_AT_KEY to formatISO8601Date(now()),
-                )
-            footprintBytes()?.let { memory[FOOTPRINT_KEY] = it }
-            availableBytes()?.let { memory[AVAILABLE_KEY] = it }
-            onChange(memory)
+            val count = events
+            val at = formatISO8601Date(now())
+            onChange {
+                val memory =
+                    mutableMapOf<String, Any>(
+                        PRESSURE_KEY to pressure,
+                        PRESSURE_EVENTS_KEY to count,
+                        PRESSURE_AT_KEY to at,
+                    )
+                footprintBytes()?.let { memory[FOOTPRINT_KEY] = it }
+                availableBytes()?.let { memory[AVAILABLE_KEY] = it }
+                memory
+            }
         }
     }
 

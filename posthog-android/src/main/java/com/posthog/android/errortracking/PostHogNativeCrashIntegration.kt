@@ -24,7 +24,8 @@ import com.posthog.android.internal.errortracking.NativeCrashEventCoercer
 import com.posthog.android.internal.errortracking.NativeCrashOptOutIntervalStore
 import com.posthog.android.internal.errortracking.NativeCrashWatermarkStore
 import com.posthog.android.internal.errortracking.ProcessStateSummary
-import com.posthog.android.internal.errortracking.SessionIdentityStore
+import com.posthog.android.internal.errortracking.RunIdentity
+import com.posthog.android.internal.errortracking.RunIdentityStore
 import com.posthog.android.internal.errortracking.TombstoneParser
 import com.posthog.android.internal.getActivityManager
 import com.posthog.internal.PostHogSessionManager
@@ -32,6 +33,7 @@ import com.posthog.internal.PostHogThreadFactory
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.Date
+import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -78,7 +80,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     // own thread: an opt-out queued behind them could otherwise be lost if the process dies.
     private val summaryExecutor: Lazy<ExecutorService>
     private val optOutIntervalStore by lazy { NativeCrashOptOutIntervalStore(context, config.projectToken) }
-    private val sessionIdentityStore by lazy { SessionIdentityStore(context, config.projectToken) }
+    private val runIdentityStore by lazy { RunIdentityStore(context, config.projectToken) }
     private var executor: ExecutorService? = null
     private var postHog: PostHogInterface? = null
     private var timeChangedReceiver: BroadcastReceiver? = null
@@ -105,13 +107,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
 
     private fun isScanCancelled(): Boolean = currentScanCancellation.get()?.get() == true || Thread.currentThread().isInterrupted
 
-    // Only touched on the consent executor's single thread.
-    private var lastProcessIdentity: Pair<String, String>? = null
-
-    // Set on the caller's thread before an identity write is queued, so a later disable always
-    // queues the clear behind it.
-    @Volatile
-    private var processSummaryMayBeSet = false
+    // Only touched on the summary executor's single thread.
+    private var lastRunIdentity: RunIdentity? = null
 
     // The process-wide scanner guards this instance owns, so only the owner can
     // release them on uninstall. One per reason, so an instance capturing only
@@ -169,6 +166,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         @Volatile
         private var pendingExitRecordForCurrentPid = false
 
+        // Identifies this process in its exit record, so a later launch finds this run's identity.
+        internal val currentRunId: String = UUID.randomUUID().toString()
+
         // Serializes summary writes from every instance, each on its own executor, with the
         // instance that last wrote one, so an old owner never clears a newer owner's summary.
         private val processSummaryLock = java.util.concurrent.locks.ReentrantLock()
@@ -183,7 +183,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         private const val EXCEPTION_STEPS_KEY = "\$exception_steps"
 
         private const val LOW_MEMORY_EXCEPTION_TYPE = "OutOfMemory"
-        private const val LOW_MEMORY_EXCEPTION_VALUE = "The app was likely terminated by the system for exceeding its memory limit"
+
+        // Not the iOS text: Android kills on device-wide pressure, not a per-app limit, and the OS confirms the kill.
+        private const val LOW_MEMORY_EXCEPTION_VALUE = "The app was terminated by the system because the device was low on memory"
         private const val LOW_MEMORY_EXCEPTION_SOURCE = "android.low_memory_kill"
 
         // the thread exits when idle, since nothing ever shuts this executor down
@@ -333,13 +335,12 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         try {
             val monitor =
                 // the SDK clock, the same time base the kill's timestamp is shifted onto
-                MemoryPressureMonitor(context, now = { config.dateProvider.currentDate() }, onChange = { memory ->
-                    val sessionId = PostHogSessionManager.peekSessionId()?.toString() ?: return@MemoryPressureMonitor
+                MemoryPressureMonitor(context, now = { config.dateProvider.currentDate() }, onChange = { sample ->
                     try {
-                        // off the main thread, where memory callbacks arrive
+                        // off the main thread, where memory callbacks arrive; a single thread keeps the order
                         summaryExecutor.value.submit {
                             try {
-                                sessionIdentityStore.recordMemory(sessionId, memory)
+                                runIdentityStore.recordMemory(currentRunId, sample())
                             } catch (e: Throwable) {
                                 config.logger.log("Recording the memory pressure failed: $e.")
                             }
@@ -847,15 +848,16 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         currentClockOffsetMs: Long,
         stillEnabled: () -> Boolean,
     ): Boolean {
-        // The dead run's identity, so the event joins its session and replay instead of the current one.
-        // The session is only restored together with its user, never paired with the current user.
-        val sessionId =
+        // The dead run's identity, so the event joins its user and, if one was active, session and replay
+        // instead of the current ones. The session is only restored together with its user.
+        val runId =
             ProcessStateSummary.decode(exitInfo.processStateSummary)
                 ?.takeIf { it.projectHash == ProcessStateSummary.projectHash(config.projectToken) }
-                ?.sessionId
-        val distinctId = sessionId?.let { sessionIdentityStore.distinctIdFor(it) }
+                ?.runId
+        val identity = runId?.let { runIdentityStore.identityFor(it) }
+        val distinctId = identity?.distinctId
         val isLowMemoryKill = exitInfo.reason == ApplicationExitInfo.REASON_LOW_MEMORY
-        val memory = if (isLowMemoryKill && distinctId != null) sessionIdentityStore.memoryFor(sessionId) else null
+        val memory = if (isLowMemoryKill && identity != null) runIdentityStore.memoryFor(runId) else null
         val timestamp = Date(exitInfo.timestamp + (clockOffsets.offsetFor(exitInfo.pid) ?: currentClockOffsetMs))
         // After every lookup that can block, before anything is captured or acknowledged: uninstall or the
         // kill switch may have landed meanwhile.
@@ -870,8 +872,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             config.logger.log("Skipping a low memory kill whose run saved no identity.")
             return true
         }
-        if (sessionId != null && distinctId != null) {
-            properties["\$session_id"] = sessionId
+        if (identity != null) {
+            identity.sessionId?.let { properties["\$session_id"] = it }
             memory?.let { properties.putAll(it) }
             // Another user than the current one: their run's event must not get this user's registered
             // properties or groups.
@@ -915,21 +917,16 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
 
     private fun isProcessSummaryEnabled(): Boolean = ownsLowMemoryScanner && isLowMemoryKillCaptureEnabled()
 
-    // Stores the current session id in this process's exit record and its distinct id in private
-    // storage, read back by a later launch's scan. Only the default process records them, as
-    // SharedPreferences are not safe to write from several processes.
+    // Stores this run's id in its exit record, once per ownership, and the run's current user and session
+    // in private storage on every change, read back by a later launch's scan. Only the default process
+    // records them, as SharedPreferences are not safe to write from several processes.
     private fun recordProcessStateSummary(): Future<*>? {
         if (!canRecordConsent()) {
             return null
         }
         // Android keeps a single summary per process, shared with the host app, so it is only claimed
-        // by the instance scanning low memory kills, while that capture is on. Turning it off clears
-        // what the SDK wrote.
-        if (isProcessSummaryEnabled()) {
-            processSummaryMayBeSet = true
-        } else if (!processSummaryMayBeSet) {
-            return null
-        }
+        // by the instance scanning low memory kills, while that capture is on. Releasing it clears what
+        // the SDK wrote.
         val postHog = postHog ?: return null
         return try {
             val generation = summaryGeneration.get()
@@ -953,7 +950,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                             // which the host may have written since.
                             val isAbandoned = { summaryOwnershipAbandoned || generation != summaryGeneration.get() }
                             if (!isStale()) {
-                                writeProcessSummaryLocked(enabled && isProcessSummaryEnabled(), sessionId, distinctId, isStale, isAbandoned)
+                                val identity = distinctId?.let { RunIdentity(it, sessionId) }
+                                writeProcessSummaryLocked(enabled && isProcessSummaryEnabled(), identity, isStale, isAbandoned)
                             }
                         } finally {
                             releaseAbandonedSummaryOwnership()
@@ -979,17 +977,16 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
     }
 
-    // The summary may still name the previous session and user, which would claim this run's exit. Caller
+    // The summary may still name this run, whose saved identity would then claim a later exit. Caller
     // holds processSummaryLock.
     private fun abandonPublishedIdentity(isAbandoned: () -> Boolean) {
-        val previous = lastProcessIdentity
-        lastProcessIdentity = null
+        lastRunIdentity = null
         if (processSummaryOwner !== processSummaryOwnerToken) {
             return
         }
         processSummaryOwner = null
-        // Forgetting the session works even if the summary cannot be cleared: it then resolves to no user.
-        previous?.let { runCatching { sessionIdentityStore.forget(it.first) } }
+        // Forgetting the run works even if the summary cannot be cleared: it then resolves to no user.
+        runCatching { runIdentityStore.forget(currentRunId) }
         // not after uninstall gave the summary back to the host
         if (!isAbandoned()) {
             runCatching { processStateSummaryWriter(ByteArray(0)) }
@@ -999,45 +996,54 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     // Caller holds processSummaryLock.
     private fun writeProcessSummaryLocked(
         enabled: Boolean,
-        sessionId: String?,
-        distinctId: String?,
+        identity: RunIdentity?,
         isStale: () -> Boolean,
         isAbandoned: () -> Boolean,
     ) {
-        if (!enabled && processSummaryOwner !== processSummaryOwnerToken) {
-            // another instance owns the summary now, or nothing was written
-            lastProcessIdentity = null
-            return
-        }
-        val identity = if (enabled && sessionId != null && distinctId != null) sessionId to distinctId else null
-        if (identity == lastProcessIdentity && processSummaryOwner === processSummaryOwnerToken) {
-            return
-        }
-        if (identity == null) {
-            // an empty summary, so an exit now is not attributed to the previous session
-            try {
-                processStateSummaryWriter(ByteArray(0))
-            } catch (e: Throwable) {
-                abandonPublishedIdentity(isAbandoned)
-                throw e
+        val owner = processSummaryOwner === processSummaryOwnerToken
+        if (!enabled) {
+            // Released: clear what this instance wrote, if anything. Another instance may own it now.
+            lastRunIdentity = null
+            if (!owner) {
+                return
             }
-        } else {
             try {
-                // the mapping first, so a summary on record always resolves
-                sessionIdentityStore.record(identity.first, identity.second)
-                // the commit above can block past an uninstall that has since let the host take the summary back
-                if (isStale()) {
-                    return
+                runIdentityStore.forget(currentRunId)
+                // the commit above can block past an uninstall that has since given the summary back to the host
+                if (!isAbandoned()) {
+                    processStateSummaryWriter(ByteArray(0))
                 }
-                processStateSummaryWriter(
-                    ProcessStateSummary(ProcessStateSummary.projectHash(config.projectToken), identity.first).encode(),
-                )
+                processSummaryOwner = null
             } catch (e: Throwable) {
                 abandonPublishedIdentity(isAbandoned)
                 throw e
             }
+            return
         }
-        lastProcessIdentity = identity
-        processSummaryOwner = if (identity == null) null else processSummaryOwnerToken
+        if (identity == lastRunIdentity && owner) {
+            return
+        }
+        try {
+            // The run's identity first, so the summary on record always resolves. Without a user, the run
+            // is forgotten so its exit is dropped; the summary can stay, it then resolves to no one.
+            if (identity == null) {
+                runIdentityStore.forget(currentRunId)
+            } else {
+                runIdentityStore.record(currentRunId, identity)
+            }
+            // the commit above can block past an uninstall that has since let the host take the summary back
+            if (isStale()) {
+                return
+            }
+            if (!owner) {
+                // the run id never changes, so the summary is only written when this instance takes it over
+                processStateSummaryWriter(ProcessStateSummary(ProcessStateSummary.projectHash(config.projectToken), currentRunId).encode())
+                processSummaryOwner = processSummaryOwnerToken
+            }
+        } catch (e: Throwable) {
+            abandonPublishedIdentity(isAbandoned)
+            throw e
+        }
+        lastRunIdentity = identity
     }
 }
