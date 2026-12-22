@@ -356,11 +356,22 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             val monitor =
                 // the SDK clock, the same time base the kill's timestamp is shifted onto
                 MemoryPressureMonitor(context, now = { config.dateProvider.currentDate() }, onChange = { sample ->
+                    // Bound to this installation: uninstall bumps the generation, and a callback already being
+                    // dispatched must not save a sample after uninstall forgot the run.
+                    val generation = summaryGeneration.get()
                     try {
                         // off the main thread, where memory callbacks arrive; a single thread keeps the order
                         summaryExecutor.value.submit {
                             try {
-                                runIdentityStore.recordMemory(currentRunId, sample())
+                                if (generation != summaryGeneration.get()) {
+                                    return@submit
+                                }
+                                val memory = sample()
+                                processSummaryLock.withLock {
+                                    if (generation == summaryGeneration.get()) {
+                                        runIdentityStore.recordMemory(currentRunId, memory)
+                                    }
+                                }
                             } catch (e: Throwable) {
                                 config.logger.log("Recording the memory pressure failed: $e.")
                             }
@@ -987,8 +998,9 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                     }
                     processSummaryLock.withLock {
                         try {
-                            // an identity write from before uninstall stopped owning the summary is stale
-                            val isStale = { enabled && (generation != summaryGeneration.get() || summaryOwnershipAbandoned) }
+                            // A write queued before uninstall stopped owning the summary is obsolete: the clear
+                            // queued by uninstall comes after it and does the cleanup.
+                            val isStale = { generation != summaryGeneration.get() || (enabled && summaryOwnershipAbandoned) }
                             // A clear or recovery write after uninstall gave up waiting must not touch the summary,
                             // which the host may have written since.
                             val isAbandoned = { summaryOwnershipAbandoned || generation != summaryGeneration.get() }

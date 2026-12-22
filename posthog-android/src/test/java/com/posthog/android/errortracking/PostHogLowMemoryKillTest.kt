@@ -1832,6 +1832,79 @@ internal class PostHogLowMemoryKillTest {
         }
     }
 
+    @Test(timeout = 30_000)
+    fun `an identity update still queued at uninstall does not stop the uninstall clear`() {
+        PostHogSessionManager.startSession()
+        val summaryExecutor =
+            java.util.concurrent.ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue())
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val written = java.util.Collections.synchronizedList(mutableListOf<ByteArray>())
+        try {
+            val integration =
+                PostHogNativeCrashIntegration(
+                    context,
+                    config,
+                    { DirectExecutorService() },
+                    { wallClockMs },
+                    { DirectExecutorService() },
+                    { true },
+                    { written.add(it) },
+                    { summaryExecutor },
+                )
+            installed.add(integration)
+            integration.install(postHog)
+            summaryExecutor.submit {}.get(10, TimeUnit.SECONDS)
+            assertEquals(true, written.last().isNotEmpty())
+
+            // an update is queued, then uninstall queues its clear behind it; both run within uninstall's wait
+            summaryExecutor.submit { gate.await(10, TimeUnit.SECONDS) }
+            PostHogSessionManager.endSession()
+            integration.onChange()
+            val uninstall = Thread { integration.uninstall() }.apply { start() }
+            while (summaryExecutor.queue.size < 2) {
+                Thread.sleep(5)
+            }
+            gate.countDown()
+            uninstall.join(5_000)
+
+            assertEquals(0, written.last().size)
+        } finally {
+            gate.countDown()
+            summaryExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `a memory sample that arrives after uninstall is not saved`() {
+        PostHogSessionManager.startSession()
+        val summaryExecutor = HeldExecutorService()
+        val integration =
+            PostHogNativeCrashIntegration(
+                context,
+                config,
+                { DirectExecutorService() },
+                { wallClockMs },
+                { DirectExecutorService() },
+                { true },
+                { },
+                { summaryExecutor },
+            )
+        installed.add(integration)
+        integration.install(postHog)
+        summaryExecutor.runHeld()
+
+        // the callback queued its sample just before uninstall forgot the run
+        (context.applicationContext as android.app.Application).onLowMemory()
+        val lateSample = summaryExecutor.held.toList()
+        summaryExecutor.held.clear()
+        val uninstall = Thread { integration.uninstall() }.apply { start() }
+        uninstall.join(2_000)
+        summaryExecutor.runHeld()
+        lateSample.forEach { it.run() }
+
+        assertNull(identities().memoryFor(currentRunId()))
+    }
+
     @Test
     fun `the native kill switch shuts down a client left without any scanner`() {
         // another client already owns the low memory scanner, so this one only owns the native one
