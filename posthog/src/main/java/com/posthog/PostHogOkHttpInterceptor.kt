@@ -1,13 +1,16 @@
 package com.posthog
 
+import com.posthog.internal.PostHogNetworkTimingResponseBody
 import com.posthog.internal.replay.RRPluginEvent
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import java.io.IOException
 import java.net.HttpURLConnection.HTTP_NOT_MODIFIED
+import java.net.HttpURLConnection.HTTP_NO_CONTENT
 
 /**
  * Interceptor that captures network telemetry for session replay and, when
@@ -18,7 +21,9 @@ import java.net.HttpURLConnection.HTTP_NOT_MODIFIED
  * annotated with tracing headers.
  *
  * Recorded requests exclude the SDK's own ingestion requests and WebSocket upgrades. The recorded
- * URL has no user name or password.
+ * URL has no user name or password. Recorded duration ends when the response body is fully read or
+ * closed (or at the response headers when there is no body to read), so a body that is never read
+ * or closed is not recorded.
  *
  * @param captureNetworkTelemetry Whether to capture network timing telemetry for session replay.
  * @param postHog Optional SDK instance to use; when omitted, the global [PostHog] singleton is used.
@@ -33,40 +38,55 @@ public class PostHogOkHttpInterceptor(
     private val currentPostHog: PostHogInterface
         get() = postHog ?: PostHog
 
-    private val isSessionReplayActive: Boolean
-        get() = postHog?.isSessionReplayActive() ?: PostHog.isSessionReplayActive()
-
-    private val isNetworkCaptureEnabled: Boolean
-        get() {
-            val config = currentPostHog.getConfig<PostHogConfig>() ?: return false
-            val remoteConfig = config.remoteConfigHolder
-            return remoteConfig?.isCaptureNetworkTimingEnabled() ?: false
-        }
+    private fun isNetworkCaptureEnabled(config: PostHogConfig?): Boolean {
+        val remoteConfig = config?.remoteConfigHolder ?: return false
+        return remoteConfig.isCaptureNetworkTimingEnabled()
+    }
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val lifecycleToken = captureLifecycleToken()
         val request = addPostHogTracingHeaders(chain.request())
 
-        val config = lifecycleToken.config
-        if (!shouldRecord(request, config)) {
+        if (!shouldRecord(request, lifecycleToken)) {
             return chain.proceed(request)
         }
 
-        val start = currentTimeMillis(config)
+        val start = currentTimeMillis(lifecycleToken.config)
         val response =
             try {
                 chain.proceed(request)
             } catch (e: IOException) {
-                recordNetworkEvent(request, null, start, config, lifecycleToken)
+                recordNetworkEvent(request, null, start, lifecycleToken)
                 throw e
             } catch (e: RuntimeException) {
-                recordNetworkEvent(request, null, start, config, lifecycleToken)
+                recordNetworkEvent(request, null, start, lifecycleToken)
                 throw e
             }
 
-        recordNetworkEvent(request, response, start, config, lifecycleToken)
+        if (!canRecordSafely(lifecycleToken)) {
+            return response
+        }
 
-        return response
+        val body = response.body
+        if (body == null || !hasBodyToRead(request, response, body)) {
+            recordNetworkEvent(request, response, start, lifecycleToken)
+            return response
+        }
+
+        return try {
+            val wrappedBody =
+                PostHogNetworkTimingResponseBody(body) { incomplete ->
+                    recordNetworkEvent(request, response, start, lifecycleToken, incomplete = incomplete)
+                }
+            response.newBuilder().body(wrappedBody).build()
+        } catch (e: Throwable) {
+            runCatching {
+                if (isLifecycleCurrent(lifecycleToken)) {
+                    lifecycleToken.config?.logger?.log("Failed to wrap response body for network telemetry: $e")
+                }
+            }
+            response
+        }
     }
 
     private fun resolvePostHogInstance(): PostHogInterface {
@@ -101,18 +121,42 @@ public class PostHogOkHttpInterceptor(
         } ?: System.currentTimeMillis()
     }
 
-    private fun shouldRecord(
-        request: Request,
-        config: PostHogConfig?,
-    ): Boolean {
-        return try {
+    private fun canRecord(lifecycleToken: NetworkLifecycleToken): Boolean {
+        return isLifecycleCurrent(lifecycleToken) &&
             captureNetworkTelemetry &&
-                !currentPostHog.isOptOut() &&
-                !request.header("Upgrade").equals("websocket", ignoreCase = true) &&
-                !isOwnIngestionRequest(request.url, config)
+            !lifecycleToken.instance.isOptOut() &&
+            isNetworkCaptureEnabled(lifecycleToken.config) &&
+            lifecycleToken.instance.isSessionReplayActive()
+    }
+
+    private fun canRecordSafely(lifecycleToken: NetworkLifecycleToken): Boolean {
+        return try {
+            canRecord(lifecycleToken)
         } catch (e: Throwable) {
             runCatching {
-                config?.logger?.log("Failed to decide whether to record a network request: $e")
+                if (isLifecycleCurrent(lifecycleToken)) {
+                    lifecycleToken.config?.logger?.log("Failed to check network telemetry recording gates: $e")
+                }
+            }
+            false
+        }
+    }
+
+    private fun shouldRecord(
+        request: Request,
+        lifecycleToken: NetworkLifecycleToken,
+    ): Boolean {
+        return try {
+            isLifecycleCurrent(lifecycleToken) &&
+                captureNetworkTelemetry &&
+                !lifecycleToken.instance.isOptOut() &&
+                !request.header("Upgrade").equals("websocket", ignoreCase = true) &&
+                !isOwnIngestionRequest(request.url, lifecycleToken.config)
+        } catch (e: Throwable) {
+            runCatching {
+                if (isLifecycleCurrent(lifecycleToken)) {
+                    lifecycleToken.config?.logger?.log("Failed to decide whether to record a network request: $e")
+                }
             }
             false
         }
@@ -133,18 +177,18 @@ public class PostHogOkHttpInterceptor(
         request: Request,
         response: Response?,
         start: Long,
-        config: PostHogConfig?,
         lifecycleToken: NetworkLifecycleToken,
+        incomplete: Boolean = false,
     ) {
         try {
-            if (!isLifecycleCurrent(lifecycleToken) || lifecycleToken.instance.isOptOut()) {
+            if (!canRecord(lifecycleToken)) {
                 return
             }
-            captureNetworkEvent(request, response, start, currentTimeMillis(config), lifecycleToken)
+            captureNetworkEvent(request, response, start, currentTimeMillis(lifecycleToken.config), lifecycleToken, incomplete)
         } catch (e: Throwable) {
             runCatching {
                 if (isLifecycleCurrent(lifecycleToken)) {
-                    config?.logger?.log("Failed to record a network request: $e")
+                    lifecycleToken.config?.logger?.log("Failed to record a network request: $e")
                 }
             }
         }
@@ -156,12 +200,10 @@ public class PostHogOkHttpInterceptor(
         start: Long,
         end: Long,
         lifecycleToken: NetworkLifecycleToken,
+        incomplete: Boolean = false,
     ) {
-        if (!isLifecycleCurrent(lifecycleToken)) {
-            return
-        }
-        // do not capture network events if locally or remotely disabled, or if session replay is disabled
-        if (!captureNetworkTelemetry || !isNetworkCaptureEnabled || !isSessionReplayActive || lifecycleToken.instance.isOptOut()) {
+        // do not capture network events if lifecycle changed, opted out, locally or remotely disabled, or replay is disabled
+        if (!canRecord(lifecycleToken)) {
             return
         }
         val url = request.url.newBuilder().username("").password("").build().toString()
@@ -173,8 +215,10 @@ public class PostHogOkHttpInterceptor(
 
         if (response != null) {
             requestMap["responseStatus"] = response.code
-            transferSizeOf(request, response)?.let {
-                requestMap["transferSize"] = it
+            if (!incomplete) {
+                transferSizeOf(request, response)?.let {
+                    requestMap["transferSize"] = it
+                }
             }
         }
 
@@ -193,7 +237,7 @@ public class PostHogOkHttpInterceptor(
 
         val events = listOf(RRPluginEvent("rrweb/network@1", payload, eventTimestamp))
 
-        if (!isLifecycleCurrent(lifecycleToken) || lifecycleToken.instance.isOptOut()) {
+        if (!canRecord(lifecycleToken)) {
             return
         }
 
@@ -262,6 +306,24 @@ private fun transferSizeOf(
 
     val total = requestSize + responseSize
     return if (total > 0) total else null
+}
+
+private fun hasBodyToRead(
+    request: Request,
+    response: Response,
+    body: ResponseBody,
+): Boolean {
+    if (request.method == "HEAD") {
+        return false
+    }
+    if (response.code in 100..199 || response.code == HTTP_NO_CONTENT || response.code == HTTP_NOT_MODIFIED) {
+        return false
+    }
+    return try {
+        body.contentLength() != 0L
+    } catch (_: Throwable) {
+        true
+    }
 }
 
 private const val POSTHOG_DISTINCT_ID_HEADER = "X-POSTHOG-DISTINCT-ID"
