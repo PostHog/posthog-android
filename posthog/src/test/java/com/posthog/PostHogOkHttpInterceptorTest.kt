@@ -1,13 +1,11 @@
 package com.posthog
 
 import com.posthog.internal.PostHogDateProvider
-import com.posthog.internal.PostHogLogger
-
 import com.posthog.internal.PostHogDeviceDateProvider
+import com.posthog.internal.PostHogLogger
 import com.posthog.internal.PostHogMemoryPreferences
-import com.posthog.internal.PostHogPreferences
-
 import com.posthog.internal.PostHogNetworkTimingResponseBody
+import com.posthog.internal.PostHogPreferences
 import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
 import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogThreadFactory
@@ -33,6 +31,7 @@ import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import okio.BufferedSink
 import okio.BufferedSource
+import okio.GzipSink
 import okio.Source
 import okio.Timeout
 import okio.buffer
@@ -2406,6 +2405,137 @@ internal class PostHogOkHttpInterceptorTest {
             val item = r.items().single()
             assertEquals(start, item.long("timestamp"))
             assertEquals(160L, item.long("duration"))
+            assertEquals(200, item["responseStatus"])
+            assertFalse(item.containsKey("transferSize"))
+        }
+
+    @Test
+    fun `a backward clock step during body read clamps duration to zero and replay timestamp to start`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val start = r.clock.millis
+
+            r.withClient { client ->
+                client.newCall(r.get("/backward-body-clock")).execute().use { response ->
+                    r.clock.millis = start - 50L
+                    assertEquals("ok", response.body?.string())
+                }
+            }
+
+            val replayEvent = r.replay.replayEvents.single()
+            val item = r.items().single()
+            assertEquals(start, item.long("timestamp"))
+            assertEquals(0L, item.long("duration"))
+            assertEquals(start, replayEvent.timestamp)
+        }
+
+    @Test
+    fun `opting out between request start and response headers skips wrapping and records nothing`() =
+        withRecording { r ->
+            r.server.enqueue(MockResponse().setBody("secret"))
+            val optedOut = AtomicBoolean(false)
+            val wrapper =
+                object : PostHogInterface by r.postHog {
+                    override fun isOptOut(): Boolean = optedOut.get() || r.postHog.isOptOut()
+                }
+            val client =
+                OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
+                    .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = wrapper))
+                    .addInterceptor { chain ->
+                        optedOut.set(true)
+                        chain.proceed(chain.request())
+                    }
+                    .build()
+            try {
+                client.newCall(r.get("/opt-out-before-headers")).execute().use { response ->
+                    assertFalse(response.body is PostHogNetworkTimingResponseBody)
+                    assertEquals("secret", response.body?.string())
+                }
+            } finally {
+                client.shutdown()
+            }
+
+            assertTrue(r.items().isEmpty())
+        }
+
+    @Test
+    fun `a truncated fixed-length body hitting EOF early keeps status and omits transfer size`() =
+        withRecording { r ->
+            val truncatedBody =
+                object : ResponseBody() {
+                    private val inner =
+                        object : Source {
+                            private var sent = false
+
+                            override fun read(
+                                sink: Buffer,
+                                byteCount: Long,
+                            ): Long {
+                                if (sent) {
+                                    return -1L
+                                }
+                                sent = true
+                                sink.write(ByteArray(500))
+                                return 500L
+                            }
+
+                            override fun timeout(): Timeout = Timeout.NONE
+
+                            override fun close() = Unit
+                        }.buffer()
+
+                    override fun contentType(): MediaType? = null
+
+                    override fun contentLength(): Long = 1_000L
+
+                    override fun source(): BufferedSource = inner
+                }
+            val truncatedResponse =
+                Interceptor { chain ->
+                    val response = chain.proceed(chain.request())
+                    response.newBuilder().body(truncatedBody).build()
+                }
+            r.server.enqueue(MockResponse().setResponseCode(200))
+
+            r.withClient(inner = truncatedResponse) { client ->
+                client.newCall(r.get("/truncated-fixed")).execute().use { response ->
+                    assertFailsWith<IOException> {
+                        response.body?.bytes()
+                    }
+                }
+            }
+
+            val item = r.items().single()
+            assertEquals(200, item["responseStatus"])
+            assertFalse(item.containsKey("transferSize"))
+        }
+
+    @Test
+    fun `a transparently gzipped response reads completely with unknown length and omits transfer size`() =
+        withRecording { r ->
+            val payload = "hello gzip ".repeat(50)
+            val gzipped =
+                Buffer().also { buffer ->
+                    GzipSink(buffer).buffer().use { sink ->
+                        sink.writeUtf8(payload)
+                    }
+                }
+            r.server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Encoding", "gzip")
+                    .setBody(gzipped),
+            )
+
+            r.withClient { client ->
+                client.newCall(r.get("/gzip")).execute().use { response ->
+                    assertEquals(-1L, response.body?.contentLength())
+                    assertEquals(payload, response.body?.string())
+                }
+            }
+
+            val item = r.items().single()
             assertEquals(200, item["responseStatus"])
             assertFalse(item.containsKey("transferSize"))
         }

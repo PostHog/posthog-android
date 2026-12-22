@@ -175,6 +175,47 @@ internal class PostHogNetworkTimingResponseBodyTest {
     }
 
     @Test
+    fun `records as incomplete on EOF before contentLength`() {
+        val events = mutableListOf<Boolean>()
+        val delegate =
+            object : ResponseBody() {
+                private val inner =
+                    object : Source {
+                        private var sent = false
+
+                        override fun read(
+                            sink: Buffer,
+                            byteCount: Long,
+                        ): Long {
+                            if (sent) {
+                                return -1L
+                            }
+                            sent = true
+                            sink.write(ByteArray(500))
+                            return 500L
+                        }
+
+                        override fun timeout(): Timeout = Timeout.NONE
+
+                        override fun close() = Unit
+                    }.buffer()
+
+                override fun contentType(): MediaType? = null
+
+                override fun contentLength(): Long = 1_000L
+
+                override fun source(): BufferedSource = inner
+            }
+        val wrapped = PostHogNetworkTimingResponseBody(delegate) { events.add(it) }
+
+        assertEquals(500, wrapped.source().readByteArray().size)
+        assertEquals(listOf(true), events)
+
+        wrapped.close()
+        assertEquals(listOf(true), events)
+    }
+
+    @Test
     fun `records once when closed early without reading`() {
         val events = mutableListOf<Boolean>()
         val wrapped = PostHogNetworkTimingResponseBody("hello world".toResponseBody()) { events.add(it) }

@@ -46,9 +46,9 @@ internal class PostHogNetworkTimingResponseBody(
                             finish(incomplete = true)
                             throw e
                         }
-                    if (bytesRead == -1L ||
-                        (expectedLength > 0L && bytesRead > 0L && totalBytesRead.addAndGet(bytesRead) >= expectedLength)
-                    ) {
+                    if (bytesRead == -1L) {
+                        finish(incomplete = expectedLength > 0L && totalBytesRead.get() < expectedLength)
+                    } else if (expectedLength > 0L && bytesRead > 0L && totalBytesRead.addAndGet(bytesRead) >= expectedLength) {
                         finish(incomplete = false)
                     }
                     return bytesRead
