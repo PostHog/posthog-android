@@ -9,6 +9,12 @@ on:
     paths:
       - '.changeset/*.md'
   workflow_dispatch:
+    inputs:
+      allow_untagged:
+        description: 'Allow bumping past an untagged version on main (use only to abandon an unrecoverable release)'
+        type: boolean
+        required: false
+        default: false
 
 # Concurrency control: only one release process can run at a time
 # This prevents race conditions if multiple releasable changesets merge simultaneously
@@ -63,11 +69,82 @@ jobs:
                   fetch-depth: 0
                   persist-credentials: false
 
+            # Prevent bumping past a previous version-bump commit whose publish failed before tagging,
+            # so maintainers finish the earlier release first instead of stranding a ghost heading in CHANGELOG.md.
+            - name: Ensure current package versions are tagged
+              env:
+                  ALLOW_UNTAGGED: ${{ inputs.allow_untagged == true }}
+              run: |
+                  set -euo pipefail
+                  if ! packages=$(jq -er '.[] | [.name, .tagPrefix] | @tsv' scripts/release-packages.json) || [ -z "$packages" ]; then
+                    echo "::error::No packages found in scripts/release-packages.json"
+                    exit 1
+                  fi
+
+                  UNTAGGED=()
+                  UNTAGGED_RECORDS=()
+                  while IFS=$'\t' read -r pkg tag_prefix; do
+                    if [ -z "$pkg" ] || [ -z "$tag_prefix" ]; then
+                      echo "::error::Malformed entry in scripts/release-packages.json"
+                      exit 1
+                    fi
+                    version=$(jq -r '.version // empty' "$pkg/package.json")
+                    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+                      echo "::error::Invalid or missing version '$version' for $pkg"
+                      exit 1
+                    fi
+                    if [ -z "$(git tag -l "${tag_prefix}-v*")" ]; then
+                      echo "Skipping $pkg (no prior ${tag_prefix}-v* tags yet)"
+                      continue
+                    fi
+                    tag="${tag_prefix}-v${version}"
+                    if ! git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+                      UNTAGGED+=("$pkg@$version (missing tag $tag)")
+                      UNTAGGED_RECORDS+=("$pkg:$version")
+                    fi
+                  done <<< "$packages"
+
+                  if [ "${#UNTAGGED[@]}" -gt 0 ]; then
+                    printf -v summary '%s, ' "${UNTAGGED[@]}"
+                    summary="${summary%, }"
+                    if [ "$ALLOW_UNTAGGED" = "true" ]; then
+                      echo "::warning::Proceeding with allow_untagged=true past untagged version(s) on main: $summary"
+                      mkdir -p "$RUNNER_TEMP/release"
+                      printf '%s\n' "${UNTAGGED_RECORDS[@]}" > "$RUNNER_TEMP/release/untagged-pre-bump.txt"
+                    else
+                      echo "::error::Untagged package version(s) found on main: $summary. Check Maven Central first: if already published, push the missing tag on the version bump commit and create its GitHub release by hand; otherwise re-run the failed jobs of the earlier Release workflow to finish publishing them first, or merge a changeset for each untagged package and manually dispatch Release with allow_untagged=true to abandon an unrecoverable version."
+                      exit 1
+                    fi
+                  fi
+
             - name: Setup environment
               uses: ./.github/actions/setup
 
             - name: Update versions and changelogs
               run: pnpm changeset version
+
+            - name: Ensure abandoned untagged versions were bumped
+              if: inputs.allow_untagged == true
+              run: |
+                  set -euo pipefail
+                  untagged_file="$RUNNER_TEMP/release/untagged-pre-bump.txt"
+                  if [ ! -s "$untagged_file" ]; then
+                    exit 0
+                  fi
+                  UNBUMPED=()
+                  while IFS=':' read -r pkg old_version; do
+                    [ -n "$pkg" ] || continue
+                    new_version=$(jq -r '.version // empty' "$pkg/package.json")
+                    if [ "$new_version" = "$old_version" ]; then
+                      UNBUMPED+=("$pkg@$old_version")
+                    fi
+                  done < "$untagged_file"
+                  if [ "${#UNBUMPED[@]}" -gt 0 ]; then
+                    printf -v summary '%s, ' "${UNBUMPED[@]}"
+                    summary="${summary%, }"
+                    echo "::error::allow_untagged=true requires a pending changeset to bump each abandoned package ($summary); otherwise publishing would still release the abandoned version. Merge a changeset for those package(s) first, or re-run the failed jobs of the earlier Release workflow."
+                    exit 1
+                  fi
 
             - name: Sync versions to gradle.properties
               run: |
@@ -170,9 +247,124 @@ jobs:
                         "alertContext": "The version bump/changelog step failed before approval."
                       }
 
+    # Runs unsigned publishToMavenLocal builds against the prepared patch without release
+    # credentials before requesting approval or pushing the version bump to main, so
+    # deterministic Gradle, plugin, and packaging failures are caught before approval.
+    dry-release:
+        name: Dry release
+        needs: prepare-release
+        if: needs.prepare-release.outputs.changed == 'true'
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        permissions:
+            contents: read
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: main
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - name: Download release patch
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+              with:
+                  name: ${{ needs.prepare-release.outputs.artifact }}
+                  path: ${{ runner.temp }}/release
+
+            - name: Apply release patch
+              env:
+                  PATCH_FILE: ${{ runner.temp }}/release/release.patch
+                  EXPECTED_PATCH_SHA256: ${{ needs.prepare-release.outputs.patch-sha256 }}
+                  SOURCE: ${{ needs.prepare-release.outputs.source }}
+              run: |
+                  set -euo pipefail
+                  [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+                  git checkout --detach "$SOURCE"
+                  echo "$EXPECTED_PATCH_SHA256  $PATCH_FILE" | sha256sum --check --strict
+                  git apply "$PATCH_FILE"
+
+            - name: 'Set up Java 17'
+              uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+              with:
+                  java-version: '17'
+                  distribution: 'temurin'
+
+            - name: Dry release changed packages
+              env:
+                  CI: 'false'
+                  GRADLE_OPTS: -Dorg.gradle.daemon=false
+              run: |
+                  set -euo pipefail
+                  if ! packages=$(jq -er '.[] | [.name, .tagPrefix, .dryReleaseTask] | @tsv' scripts/release-packages.json) || [ -z "$packages" ]; then
+                    echo "::error::No packages found in scripts/release-packages.json"
+                    exit 1
+                  fi
+
+                  TASKS=()
+                  CHANGED_NAMES=()
+                  CHANGED_VERSIONS=()
+                  while IFS=$'\t' read -r pkg tag_prefix gradle_task; do
+                    if [ -z "$pkg" ] || [ -z "$tag_prefix" ] || [ -z "$gradle_task" ]; then
+                      echo "::error::Malformed entry in scripts/release-packages.json"
+                      exit 1
+                    fi
+                    version=$(jq -r '.version // empty' "$pkg/package.json")
+                    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+                      {
+                        echo "RELEASE_PACKAGE_NAME=$pkg"
+                        echo "RELEASE_PACKAGE_VERSION=unknown"
+                      } >> "$GITHUB_ENV"
+                      echo "::error::Invalid or missing version '$version' for $pkg"
+                      exit 1
+                    fi
+                    tag="${tag_prefix}-v${version}"
+                    if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null; then
+                      echo "Skipping $pkg ($tag already exists)"
+                      continue
+                    fi
+                    CHANGED_NAMES+=("$pkg")
+                    CHANGED_VERSIONS+=("$version")
+                    TASKS+=("$gradle_task")
+                  done <<< "$packages"
+
+                  if [ "${#TASKS[@]}" -eq 0 ]; then
+                    echo "No untagged packages to dry-release"
+                    exit 0
+                  fi
+
+                  {
+                    echo "RELEASE_PACKAGE_NAME=$(IFS=,; echo "${CHANGED_NAMES[*]}")"
+                    echo "RELEASE_PACKAGE_VERSION=$(IFS=,; echo "${CHANGED_VERSIONS[*]}")"
+                  } >> "$GITHUB_ENV"
+                  echo "Running unsigned dry release tasks: ${TASKS[*]}"
+                  ./gradlew "${TASKS[@]}"
+
+            - name: Send failure event to PostHog
+              if: ${{ failure() }}
+              continue-on-error: true
+              uses: PostHog/posthog-github-action@e2b4660315e1cdf938f7917358f25e47f566535e # v2.0.0
+              with:
+                  posthog-token: '${{ secrets.POSTHOG_PROJECT_API_KEY }}'
+                  event: 'posthog-sdk-github-release-workflow-failure'
+                  properties: >-
+                      {
+                        "commitSha": "${{ github.sha }}",
+                        "jobStatus": "${{ job.status }}",
+                        "ref": "${{ github.ref }}",
+                        "repository": "${{ github.repository }}",
+                        "sdk": "posthog-android",
+                        "jobName": "dry-release",
+                        "packageName": "${{ env.RELEASE_PACKAGE_NAME || 'unknown' }}",
+                        "packageVersion": "${{ env.RELEASE_PACKAGE_VERSION || 'unknown' }}",
+                        "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+                        "alertText": ":rotating_light: Failed to dry-release ${{ env.RELEASE_PACKAGE_NAME || 'posthog-android' }}@${{ env.RELEASE_PACKAGE_VERSION || 'unknown' }} :rotating_light:",
+                        "alertContext": "The pre-approval dry release failed before approval."
+                      }
+
     notify-approval-needed:
         name: Notify Slack - Approval Needed
-        needs: prepare-release
+        needs: [prepare-release, dry-release]
         if: needs.prepare-release.outputs.changed == 'true'
         uses: PostHog/.github/.github/workflows/notify-approval-needed.yml@5ba5d24966f2c416ca792654638e4ce6f19f545b
         with:
@@ -206,9 +398,9 @@ jobs:
     # Release secrets are only available after that approval.
     release:
         name: Release packages
-        needs: [prepare-release, notify-approval-needed]
+        needs: [prepare-release, dry-release, notify-approval-needed]
         runs-on: ubuntu-latest
-        if: always() && !cancelled() && needs.prepare-release.result == 'success' && needs.prepare-release.outputs.changed == 'true'
+        if: always() && !cancelled() && needs.prepare-release.result == 'success' && needs.dry-release.result == 'success' && needs.prepare-release.outputs.changed == 'true'
         environment: 'Release'
         permissions:
             contents: write

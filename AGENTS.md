@@ -17,7 +17,7 @@ PostHog Android SDK monorepo. Kotlin-first, targets JVM and Android.
 
 ## Validation
 
-Prefer Make wrappers; see [development commands](./CONTRIBUTING.md#development-commands) for focused tests and formatting. Select JVM, Android or Compose survey checks for the affected module/behavior; Markdown-only edits need documentation checks, not SDK builds/tests.
+Prefer Make wrappers; see [development commands](./CONTRIBUTING.md#development-commands) for focused tests and formatting. Select JVM, Android or Compose survey checks for the affected module/behavior; Markdown-only edits need documentation checks, not SDK builds/tests. For changes to release scripts, release workflows, the `publish-package` action, `scripts/release-packages.json`, Makefile release targets, or `pnpm-workspace.yaml`, run `node --test scripts/*.test.cjs` locally.
 
 ## Code style
 
