@@ -899,6 +899,8 @@ internal class PostHogLowMemoryKillTest {
             consentExecutor.submit {}.get(10, TimeUnit.SECONDS)
 
             assertEquals("host", String(written.last()))
+            // the summary still names this run, which must resolve to no one now
+            assertNull(identities().identityFor(currentRunId()))
         } finally {
             releaseCommit.countDown()
             consentExecutor.shutdownNow()
@@ -1685,6 +1687,39 @@ internal class PostHogLowMemoryKillTest {
         assertEquals(1, identities().memoryFor(currentRunId())?.get("\$memory_pressure_events"))
         (context.applicationContext as android.app.Application).onLowMemory()
         assertEquals(2, identities().memoryFor(currentRunId())?.get("\$memory_pressure_events"))
+    }
+
+    @Test
+    fun `a native scan that outlives a native-only release stops even if native capture comes back`() {
+        config.errorTrackingConfig.captureNativeCrashes = true
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+        addNativeCrash(timestamp = 400)
+        addNativeCrash(timestamp = 500)
+        lateinit var integration: PostHogNativeCrashIntegration
+        var flipped = false
+        // the first crash is captured, then the kill switch fires and native capture comes back mid-scan
+        whenever(postHog.capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())).then {
+            if (!flipped) {
+                flipped = true
+                whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(false)
+                integration.onRemoteConfig(true)
+                whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+            }
+            Unit
+        }
+        val scanner = HeldExecutorService()
+        integration =
+            PostHogNativeCrashIntegration(context, config, { scanner }, { wallClockMs }, { DirectExecutorService() }, { true }, { })
+        installed.add(integration)
+        integration.install(postHog)
+        val firstScan = scanner.held.toList()
+        scanner.held.clear()
+
+        firstScan.forEach { it.run() }
+
+        // only the crash before the release; the second one is left for the next native owner
+        verify(postHog, times(1)).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(400, NativeCrashWatermarkStore(context).get())
     }
 
     @Test

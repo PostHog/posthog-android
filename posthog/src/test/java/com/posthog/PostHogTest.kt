@@ -8218,6 +8218,36 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `an event from a previous run keeps its own session and never gets the current one`() {
+        val http = mockHttp()
+        val url = http.url("/")
+
+        val sut = getSut(url.toString(), preloadFeatureFlags = false, reloadFeatureFlags = false)
+        assertNotNull(sut.getSessionId())
+
+        sut.capture("\$exception", distinctId = "dead-user", properties = mapOf(PostHog.PREVIOUS_RUN_EVENT_KEY to true))
+        sut.capture(
+            "\$exception",
+            distinctId = "dead-user",
+            properties = mapOf(PostHog.PREVIOUS_RUN_EVENT_KEY to true, "\$session_id" to "dead-session"),
+        )
+        queueExecutor.shutdownAndAwaitTermination()
+
+        // capture v1 sends the session at the event's root
+        val events = mutableListOf<Map<String, Any?>>()
+        while (true) {
+            val request = http.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS) ?: break
+            events += captureV1Events(request.body.unGzip())
+        }
+        val exceptions = events.filter { it["event"] == "\$exception" }
+        assertEquals(2, exceptions.size)
+        assertNull(exceptions[0]["session_id"])
+        assertEquals("dead-session", exceptions[1]["session_id"])
+
+        sut.close()
+    }
+
+    @Test
     fun `addExceptionStep attaches ordered steps to the exception event`() {
         val http = mockHttp()
         val url = http.url("/")

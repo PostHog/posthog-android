@@ -102,6 +102,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     @Volatile
     private var scanCancellation = AtomicBoolean(false)
 
+    // Bumped when only the native scanner is released, so a native scan that outlived it stops even if
+    // native capture is turned on again before it resumes.
+    private val nativeScanGeneration = java.util.concurrent.atomic.AtomicInteger()
+
     // The token of the installation the scan running on this thread belongs to.
     private val currentScanCancellation = ThreadLocal<AtomicBoolean>()
 
@@ -324,6 +328,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         } catch (e: Throwable) {
             config.logger.log("Waiting for the native crash scan failed: $e.")
         }
+        nativeScanGeneration.incrementAndGet()
         ownsNativeScanner = false
         nativeScannerInstalled.set(false)
     }
@@ -656,13 +661,16 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // A never-initialized low memory watermark is left out: its first scan skips everything older.
         optOutIntervalStore.prune(minOf(nativeWatermark, lowMemoryWatermark ?: nativeWatermark))
 
+        val nativeGeneration = nativeScanGeneration.get()
         if (scanNative && ownsNativeScanner && isNativeCrashCaptureEnabled()) {
             val crashes =
                 exitInfos
                     .filter { it.reason == ApplicationExitInfo.REASON_CRASH_NATIVE && it.timestamp > nativeWatermark }
                     // oldest first, so events arrive in crash order
                     .sortedBy { it.timestamp }
-            scanNativeCrashes(postHog, crashes, nativeWatermarkStore, clockOffsets, currentClockOffsetMs)
+            scanNativeCrashes(postHog, crashes, nativeWatermarkStore, clockOffsets, currentClockOffsetMs) {
+                nativeGeneration == nativeScanGeneration.get() && isNativeCrashCaptureEnabled()
+            }
         }
 
         // uninstall interrupts the scanner
@@ -686,6 +694,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         watermarkStore: NativeCrashWatermarkStore,
         clockOffsets: NativeCrashClockOffsetStore,
         currentClockOffsetMs: Long,
+        stillOwned: () -> Boolean,
     ) {
         if (crashes.isEmpty()) {
             return
@@ -710,7 +719,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         for ((index, exitInfo) in crashes.withIndex()) {
             // uninstall interrupts the scanner and the kill switch can turn capture off mid-scan;
             // stop before capturing or acknowledging more records
-            if (isScanCancelled() || !isNativeCrashCaptureEnabled()) {
+            if (isScanCancelled() || !stillOwned()) {
                 return
             }
 
@@ -752,7 +761,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                         properties,
                         clockOffsets,
                         currentClockOffsetMs,
-                    ) { isNativeCrashCaptureEnabled() }
+                    ) { stillOwned() }
                 ) {
                     return
                 }
@@ -1046,8 +1055,12 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             } else {
                 runIdentityStore.record(currentRunId, identity)
             }
-            // the commit above can block past an uninstall that has since let the host take the summary back
+            // The commit above can block past an uninstall that has since let the host take the summary back.
+            // The summary may still name this run, so the identity just saved is forgotten again; the host's
+            // summary is left alone.
             if (isStale()) {
+                lastRunIdentity = null
+                runCatching { runIdentityStore.forget(currentRunId) }
                 return
             }
             if (!owner) {
