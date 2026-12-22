@@ -66,6 +66,10 @@ object PosthogBuildConfig {
 
         val OKHTTP = "4.12.1"
         val OPENFEATURE = "1.23.0"
+
+        // the oldest Spring Boot the starter supports, and the newest one it is tested on
+        val SPRING_BOOT_3 = "3.5.16"
+        val SPRING_BOOT_4 = "4.2.0"
         val OKIO = "3.11.0"
         val CURTAINS = "1.2.5"
         val ANDROIDX_CORE = "1.5.0"

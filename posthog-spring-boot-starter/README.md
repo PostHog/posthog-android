@@ -1,0 +1,51 @@
+# posthog-spring-boot-starter
+
+PostHog [error tracking](https://posthog.com/docs/error-tracking) for Spring Boot. It captures the exceptions that Spring catches before they reach the JVM, and creates the `posthog-server` client for you. It requires Spring Boot 3.5 or later, or 4.x, and Java 17.
+
+```kotlin
+implementation("com.posthog:posthog-spring-boot-starter:<version>")
+```
+
+```properties
+posthog.project-token=<ph_project_token>
+posthog.host=https://us.i.posthog.com
+```
+
+The environment variables `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST` work too. Without a token the client does nothing, so tests and local runs need no setup.
+
+Inject `PostHogInterface` to capture events or evaluate feature flags.
+
+## What it captures
+
+| Where | Captured |
+| --- | --- |
+| Spring MVC | exceptions of controllers, filters and views, and asynchronous results |
+| WebFlux | errors of handlers, functional routes and filters, and errors Reactor drops |
+| `@Async` | methods that don't return a `Future`, with the visitor of the request that started them |
+| `@Scheduled` and `TaskScheduler` beans | tasks that throw |
+| Startup | the exception that stopped the application |
+| Other threads | exceptions that end a thread |
+
+It doesn't change responses, logs or your own exception handlers. It leaves out responses below 500, such as 404s, validation errors and denied access, and visitors who disconnect. When your code already passes an exception to `captureException` and throws it on, it sends no second event.
+
+Each request exception carries the method, the route pattern, the status, and the person and session of the visitor. These come from the [tracing headers](https://posthog.com/docs/libraries/js/config#tracing-headers) posthog-js adds to requests, or from its cookie on page loads. Nothing about a visitor is sent when the consent cookie says they opted out.
+
+## Options
+
+| Property | Default | |
+| --- | --- | --- |
+| `posthog.enabled` | `true` | When `false`, the client does nothing. |
+| `posthog.project-token` | `POSTHOG_PROJECT_TOKEN` | |
+| `posthog.host` | `POSTHOG_HOST`, else US Cloud | |
+| `posthog.personal-api-key` | | Only for local evaluation of feature flags. |
+| `posthog.error-tracking.enabled` | `true` | |
+| `posthog.error-tracking.in-app-includes` | the packages Spring Boot scans | Package prefixes of your code. |
+| `posthog.request-context.enabled` | `true` | Reads the visitor from the headers and the cookie. |
+
+For any other option, declare a `PostHogConfigCustomizer` bean. To build the client yourself, declare a `PostHogInterface` bean: the starter then uses yours. Set `captureUncaughtExceptions(true)` on it to keep the last row of the first table.
+
+## Limits
+
+- In WebFlux, a 5xx that your own `@ExceptionHandler` answers isn't captured. Call `captureException` there.
+- In WebFlux, events you capture yourself don't get the visitor of the request. Pass the distinct ID.
+- Kafka and RabbitMQ listeners aren't covered.

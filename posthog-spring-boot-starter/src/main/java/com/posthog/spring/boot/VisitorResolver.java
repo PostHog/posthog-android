@@ -1,0 +1,109 @@
+package com.posthog.spring.boot;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.posthog.server.PostHogRequestContext;
+import com.posthog.server.PostHogRequestContextData;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.UnaryOperator;
+
+/**
+ * Reads the visitor of a request: the tracing headers posthog-js adds to fetches, else the cookie it
+ * sets, which is all a page load carries. A visitor who opted out stays unknown.
+ */
+final class VisitorResolver {
+
+    private static final Duration SESSION_IDLE_LIMIT = Duration.ofMinutes(30);
+    private static final Duration SESSION_LENGTH_LIMIT = Duration.ofHours(24);
+    private static final Set<String> OPTED_OUT_VALUES = Set.of("0", "false", "no");
+
+    private final boolean enabled;
+    private final Clock clock;
+
+    VisitorResolver(boolean enabled, Clock clock) {
+        this.enabled = enabled;
+        this.clock = clock;
+    }
+
+    /** Resolves with the given lookups for a header and a cookie, which return null when it is absent. */
+    Visitor resolve(String projectToken, UnaryOperator<String> header, UnaryOperator<String> cookie) {
+        if (!enabled) {
+            return Visitor.UNKNOWN;
+        }
+        // The cookies are named after the project, because several projects can share a parent domain.
+        String consent = projectToken == null ? null : cookie.apply("__ph_opt_in_out_" + projectToken);
+        if (consent != null && OPTED_OUT_VALUES.contains(consent.trim().toLowerCase(Locale.ROOT))) {
+            return Visitor.OPTED_OUT;
+        }
+        Visitor fromHeaders = visitor(
+                header.apply(PostHogRequestContext.DISTINCT_ID_HEADER),
+                header.apply(PostHogRequestContext.SESSION_ID_HEADER),
+                true);
+        if (fromHeaders != Visitor.UNKNOWN) {
+            return fromHeaders;
+        }
+        String state = projectToken == null ? null : cookie.apply(cookieName(projectToken));
+        return state == null ? Visitor.UNKNOWN : fromCookie(state);
+    }
+
+    private static String cookieName(String projectToken) {
+        return "ph_" + projectToken.replace("+", "PL").replace("/", "SL").replace("=", "EQ") + "_posthog";
+    }
+
+    private Visitor fromCookie(String value) {
+        try {
+            // encodeURIComponent wrote the value, and it never writes a space as "+".
+            String json = URLDecoder.decode(value.replace("+", "%2B"), StandardCharsets.UTF_8);
+            JsonObject state = JsonParser.parseString(json).getAsJsonObject();
+            boolean identified = "identified".equals(text(state.get("$user_state")));
+            return visitor(text(state.get("distinct_id")), liveSession(state.get("$sesid")), identified);
+        } catch (RuntimeException e) {
+            // The visitor controls the cookie, so it can hold anything.
+            return Visitor.UNKNOWN;
+        }
+    }
+
+    /** posthog-js keeps [last activity, ID, start] and starts a new session once one of the limits passes. */
+    private String liveSession(JsonElement session) {
+        if (session == null || !session.isJsonArray() || session.getAsJsonArray().size() < 3) {
+            return null;
+        }
+        JsonArray parts = session.getAsJsonArray();
+        String id = text(parts.get(1));
+        if (id == null || !isNumber(parts.get(0)) || !isNumber(parts.get(2))) {
+            return null;
+        }
+        long now = clock.millis();
+        boolean live = now - parts.get(0).getAsLong() <= SESSION_IDLE_LIMIT.toMillis()
+                && now - parts.get(2).getAsLong() <= SESSION_LENGTH_LIMIT.toMillis();
+        return live ? id : null;
+    }
+
+    private static boolean isNumber(JsonElement element) {
+        return element.isJsonPrimitive() && element.getAsJsonPrimitive().isNumber();
+    }
+
+    private static String text(JsonElement element) {
+        return element != null && element.isJsonPrimitive() ? element.getAsString() : null;
+    }
+
+    /** The SDK trims, cleans and caps header values. Cookie values are as untrusted, so they take the same way. */
+    private static Visitor visitor(String distinctId, String sessionId, boolean identified) {
+        Map<String, String> headers = new HashMap<>();
+        headers.put(PostHogRequestContext.DISTINCT_ID_HEADER, distinctId);
+        headers.put(PostHogRequestContext.SESSION_ID_HEADER, sessionId);
+        PostHogRequestContextData clean = PostHogRequestContext.fromHeaders(headers);
+        return clean.getDistinctId() == null && clean.getSessionId() == null
+                ? Visitor.UNKNOWN
+                : new Visitor(clean.getDistinctId(), clean.getSessionId(), identified, false);
+    }
+}

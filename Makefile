@@ -38,6 +38,9 @@ dryReleaseServer:
 dryReleaseServerOpenFeature:
 	./gradlew :posthog-server-openfeature:publishToMavenLocal
 
+dryReleaseSpringBootStarter:
+	./gradlew :posthog-spring-boot-starter:publishToMavenLocal
+
 dryReleaseMavenPlugin:
 	./gradlew :posthog-maven-plugin:publishToMavenLocal
 
@@ -61,6 +64,9 @@ releaseServer:
 
 releaseServerOpenFeature:
 	./gradlew :posthog-server-openfeature:publishToSonatype closeAndReleaseSonatypeStagingRepository
+
+releaseSpringBootStarter:
+	./gradlew :posthog-spring-boot-starter:publishToSonatype closeAndReleaseSonatypeStagingRepository
 
 releaseMavenPlugin:
 	./gradlew :posthog-maven-plugin:publishToSonatype closeAndReleaseSonatypeStagingRepository

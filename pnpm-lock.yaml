@@ -26,6 +26,8 @@ importers:
 
   posthog-server-openfeature: {}
 
+  posthog-spring-boot-starter: {}
+
 packages:
 
   '@changesets/apply-release-plan@8.2.0':
