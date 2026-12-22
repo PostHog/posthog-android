@@ -601,8 +601,8 @@ public class PostHogQueue<Record>(
                     config.logger.log("Flushed ${records.size} ${spec.recordsLabel} successfully.")
                 } else {
                     config.logger.log(
-                        "Flushed ${records.size - retained.size} of ${records.size} ${spec.recordsLabel}, " +
-                            "keeping ${retained.size} for retry.",
+                        "Flushed ${records.size - kept.size} of ${records.size} ${spec.recordsLabel}, " +
+                            "keeping ${kept.size} for retry.",
                     )
                 }
             }

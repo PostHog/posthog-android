@@ -860,6 +860,7 @@ internal class PostHogCaptureAiTest {
         val first = takeRequest(http)
         assertEquals(1, http.requestCount)
         assertEquals(2, aiQueueFiles().size)
+        assertTrue(logger.messages.contains("Flushed 0 of 2 AI events, keeping 2 for retry."))
         if (!encrypted) {
             val stored = aiQueueFiles().map { it.readText() }
             assertEquals(1, stored.count { it.contains("event_too_large") })

@@ -133,9 +133,17 @@ internal class AiEventLimit(private val config: PostHogConfig) {
  * were, or null when it has none left to remove, which also means it was stripped before.
  */
 internal fun PostHogConfig.withoutAiContent(event: PostHogEvent): PostHogEvent? {
-    val properties = event.properties ?: return null
-    if (AI_CONTENT_PROPERTIES.none { it in properties }) return null
-    val bytesBefore = serializedSize(properties)
+    val properties = event.properties?.takeIf(::hasAiContent) ?: return null
+    return withoutAiContent(event, properties, bytesBefore = serializedSize(properties))
+}
+
+private fun hasAiContent(properties: Map<String, Any>): Boolean = AI_CONTENT_PROPERTIES.any { it in properties }
+
+private fun withoutAiContent(
+    event: PostHogEvent,
+    properties: Map<String, Any>,
+    bytesBefore: Long,
+): PostHogEvent {
     val stripped = LinkedHashMap(properties)
     AI_CONTENT_PROPERTIES.forEach { stripped.remove(it) }
     stripped["\$ai_content_removal_reason"] = "event_too_large"
@@ -153,6 +161,24 @@ internal fun PostHogConfig.withoutAiContentWithin(
 ): PostHogEvent? {
     val stripped = withoutAiContent(event) ?: return null
     return stripped.takeIf { serializedSize(it, stopAfter = limit) <= limit }
+}
+
+/**
+ * Whether [withoutAiContentWithin] returns an event, mostly without serializing the content it removes:
+ * the byte count it records takes 1 to 19 digits, so only a size between those widths needs the real one.
+ */
+internal fun PostHogConfig.fitsWithoutAiContent(
+    event: PostHogEvent,
+    limit: Long,
+): Boolean {
+    val properties = event.properties?.takeIf(::hasAiContent) ?: return false
+
+    fun fitsWith(bytesBefore: Long) = serializedSize(withoutAiContent(event, properties, bytesBefore), stopAfter = limit) <= limit
+    return when {
+        fitsWith(Long.MAX_VALUE) -> true
+        !fitsWith(0L) -> false
+        else -> withoutAiContentWithin(event, limit) != null
+    }
 }
 
 /**

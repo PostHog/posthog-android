@@ -406,10 +406,7 @@ public class PostHogApi(
         return SendResult(retryUuids, parseRetryAfter(response), sizeRefusedUuids)
     }
 
-    private fun canResendWithoutContent(event: PostHogEvent): Boolean {
-        val limit = aiEventLimit.maxEventBytes
-        return config.withoutAiContentWithin(event, limit) != null
-    }
+    private fun canResendWithoutContent(event: PostHogEvent): Boolean = config.fitsWithoutAiContent(event, aiEventLimit.maxEventBytes)
 
     private fun readCaptureV1Results(response: Response): Map<*, *>? {
         return try {
