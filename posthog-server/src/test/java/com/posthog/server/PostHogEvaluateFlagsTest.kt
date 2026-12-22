@@ -240,11 +240,39 @@ internal class PostHogEvaluateFlagsTest {
         assertEquals(true, props["\$feature/a"])
         assertEquals(false, props["\$feature/b"])
 
-        @Suppress("UNCHECKED_CAST")
-        val active = props["\$active_feature_flags"] as? List<String>
-        assertNotNull(active)
-        assertTrue(active.contains("a"))
-        assertFalse(active.contains("b"))
+        assertFalse(props.containsKey("\$active_feature_flags"))
+
+        postHog.close()
+        mockServer.shutdown()
+    }
+
+    @Test
+    fun `capture with flags snapshot keeps a caller-supplied active_feature_flags value`() {
+        val mockServer = MockWebServer()
+        mockServer.enqueue(jsonResponse(createMultipleFlagsResponse("a" to true)))
+        mockServer.enqueue(MockResponse().setResponseCode(200))
+        mockServer.start()
+
+        val postHog =
+            PostHog.with(
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                    .host(mockServer.url("/").toString())
+                    .flushAt(1)
+                    .build(),
+            )
+
+        val snapshot = postHog.evaluateFlags("user-1")
+        postHog.capture(
+            distinctId = "user-1",
+            event = "purchase",
+            properties = mapOf("\$active_feature_flags" to listOf("custom")),
+            flags = snapshot,
+        )
+
+        val requests = drainRequests(mockServer)
+        val props = requests.first { it.path?.contains("/batch") == true }.parseBatch().eventProperties("purchase")
+        assertEquals(true, props["\$feature/a"])
+        assertEquals(listOf("custom"), props["\$active_feature_flags"])
 
         postHog.close()
         mockServer.shutdown()

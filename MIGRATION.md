@@ -151,7 +151,6 @@ In 4.x.x, a flag whose variant is an empty string reads as disabled everywhere. 
 
 - **Flag results.** `getFeatureFlagResult()` and `getAllFeatureFlags()` return `enabled = false` for it. 3.x.x returned `true`.
 - **Loaded flags.** `PostHogFeatureFlagsLoaded` leaves it out of `flags` and `variants`.
-- **Captured events.** Captured events leave it out of `$active_feature_flags`.
 - **Variant values.** `variant`, `getFeatureFlag()`, and the event's `$feature/<key>` property still return `""`.
 
 PostHog no longer accepts empty variants for new flags, so only flags created earlier through the API, MCP, or Terraform are affected.

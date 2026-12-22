@@ -202,9 +202,8 @@ public class PostHogCaptureOptions private constructor(
         /**
          * When true, enriches the event with all evaluated feature flags.
          *
-         * Adds `$feature/{flagName}` properties for each flag and `$active_feature_flags` array
-         * containing names of all truthy flags. Prefer evaluating flags once and passing [flags]
-         * when you need to attach flag information to a capture.
+         * Adds `$feature/{flagName}` properties for each flag. Prefer evaluating flags once and
+         * passing [flags] when you need to attach flag information to a capture.
          *
          * @param appendFeatureFlags Whether to evaluate and attach feature flag properties.
          * @return This builder.
@@ -218,8 +217,8 @@ public class PostHogCaptureOptions private constructor(
         /**
          * Attach a snapshot returned by [PostHogInterface.evaluateFlags].
          *
-         * The capture event will be enriched with `$feature/<key>` properties and
-         * `$active_feature_flags` from the snapshot without making another `/flags` request.
+         * The capture event will be enriched with `$feature/<key>` properties from the snapshot
+         * without making another `/flags` request.
          * Mutually exclusive with [appendFeatureFlags]; the snapshot wins when both are supplied.
          *
          * @param flags Pre-evaluated feature flag snapshot, or null to clear it.

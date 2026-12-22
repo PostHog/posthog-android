@@ -834,11 +834,7 @@ internal class PostHogTest {
         assertEquals("Matched condition set 3", theEvent.properties!!["\$feature_flag_reason"])
         assertEquals(true, theEvent.properties!!["\$feature_flag_has_experiment"])
 
-        @Suppress("UNCHECKED_CAST")
-        val theFlags = theEvent.properties!!["\$active_feature_flags"] as List<String>
-        assertTrue(theFlags.contains("4535-funnel-bar-viz"))
-        assertTrue(theFlags.contains("splashScreenName"))
-        assertFalse(theFlags.contains("IAmInactive"))
+        assertFalse(theEvent.properties!!.containsKey("\$active_feature_flags"))
 
         assertEquals("4535-funnel-bar-viz", theEvent.properties!!["\$feature_flag"])
         assertEquals(true, theEvent.properties!!["\$feature_flag_response"])
@@ -847,7 +843,7 @@ internal class PostHogTest {
     }
 
     @Test
-    fun `captured events leave a flag with an empty variant out of active_feature_flags`() {
+    fun `captured events keep an empty variant flag value and omit active_feature_flags`() {
         val flags =
             File("src/test/resources/json/basic-flags-with-non-active-flags.json").readText()
                 .replace("\"variant\": \"SplashV2\"", "\"variant\": \"\"")
@@ -864,8 +860,9 @@ internal class PostHogTest {
 
         val batch = serializer.deserialize<PostHogBatchEvent>(http.takeRequest().body.unGzip().reader())
         val properties = batch.batch.first().properties!!
+        assertEquals(true, properties["\$feature/4535-funnel-bar-viz"])
         assertEquals("", properties["\$feature/splashScreenName"])
-        assertEquals(listOf("4535-funnel-bar-viz"), properties["\$active_feature_flags"])
+        assertFalse(properties.containsKey("\$active_feature_flags"))
 
         sut.close()
     }
@@ -971,7 +968,7 @@ internal class PostHogTest {
         assertNotNull(theEvent.uuid)
 
         // strict allowlist: everything else (super props, context envelope, $feature/<key>
-        // enumeration, $active_feature_flags, $is_identified, ...) is stripped
+        // enumeration, $is_identified, ...) is stripped
         val expectedKeys =
             setOf(
                 "\$feature_flag",
@@ -1277,7 +1274,7 @@ internal class PostHogTest {
         assertEquals("\$feature_flag_called", theEvent.event)
         assertEquals(true, theEvent.properties!!["\$feature_flag_has_experiment"])
         assertEquals(true, theEvent.properties!!["\$feature/4535-funnel-bar-viz"])
-        assertTrue(theEvent.properties!!.containsKey("\$active_feature_flags"))
+        assertTrue(theEvent.properties!!.containsKey("\$is_identified"))
         assertEquals("disabled", theEvent.properties!!["\$recording_status"])
         assertFalse(theEvent.properties!!.containsKey("\$sdk_debug_session_start"))
         assertFalse(theEvent.properties!!.containsKey("\$sdk_debug_pending_queue_size"))
@@ -1324,7 +1321,7 @@ internal class PostHogTest {
         assertEquals("\$feature_flag_called", theEvent.event)
         assertFalse(theEvent.properties!!.containsKey("\$feature_flag_has_experiment"))
         assertEquals("SplashV2", theEvent.properties!!["\$feature/splashScreenName"])
-        assertTrue(theEvent.properties!!.containsKey("\$active_feature_flags"))
+        assertTrue(theEvent.properties!!.containsKey("\$is_identified"))
 
         sut.close()
     }
@@ -1367,7 +1364,7 @@ internal class PostHogTest {
         val theEvent = batch.batch.first()
         assertEquals("\$feature_flag_called", theEvent.event)
         assertEquals(false, theEvent.properties!!["\$feature_flag_has_experiment"])
-        assertTrue(theEvent.properties!!.containsKey("\$active_feature_flags"))
+        assertTrue(theEvent.properties!!.containsKey("\$is_identified"))
 
         sut.close()
     }
@@ -1579,7 +1576,38 @@ internal class PostHogTest {
         assertEquals(true, props["\$feature/cached-flag"])
         assertEquals("blue", props["\$feature/cached-variant"])
         assertEquals(false, props["\$feature/off-flag"])
-        assertEquals(setOf("cached-flag", "cached-variant"), (props["\$active_feature_flags"] as List<*>).toSet())
+        assertFalse(props.containsKey("\$active_feature_flags"))
+    }
+
+    @Test
+    fun `caller-supplied active_feature_flags values are sent unchanged`() {
+        val http = mockHttp()
+        val cache = PostHogMemoryPreferences().apply { setValue(FEATURE_FLAGS, mapOf("cached-flag" to true)) }
+        val sut = getSut(http.url("/").toString(), preloadFeatureFlags = false, cachePreferences = cache)
+        remoteConfigExecutor.awaitExecution()
+
+        sut.capture("event", properties = mapOf("\$active_feature_flags" to listOf("custom")))
+        queueExecutor.awaitExecution()
+        val captured =
+            serializer.deserialize<PostHogBatchEvent>(
+                assertNotNull(http.takeRequest(5, TimeUnit.SECONDS)).body.unGzip().reader(),
+            )
+        val capturedProps = captured.batch.single { it.event == "event" }.properties.orEmpty()
+        assertEquals(true, capturedProps["\$feature/cached-flag"])
+        assertEquals(listOf("custom"), capturedProps["\$active_feature_flags"])
+
+        sut.register("\$active_feature_flags", listOf("registered"))
+        sut.capture("event")
+        queueExecutor.awaitExecution()
+        val registered =
+            serializer.deserialize<PostHogBatchEvent>(
+                assertNotNull(http.takeRequest(5, TimeUnit.SECONDS)).body.unGzip().reader(),
+            )
+        val registeredProps = registered.batch.single { it.event == "event" }.properties.orEmpty()
+        assertEquals(listOf("registered"), registeredProps["\$active_feature_flags"])
+
+        sut.close()
+        http.shutdown()
     }
 
     @Test
@@ -1749,9 +1777,7 @@ internal class PostHogTest {
 
         assertEquals(true, theEvent.properties!!["\$feature/4535-funnel-bar-viz"])
 
-        @Suppress("UNCHECKED_CAST")
-        val theFlags = theEvent.properties!!["\$active_feature_flags"] as List<String>
-        assertTrue(theFlags.contains("4535-funnel-bar-viz"))
+        assertFalse(theEvent.properties!!.containsKey("\$active_feature_flags"))
 
         assertEquals("4535-funnel-bar-viz", theEvent.properties!!["\$feature_flag"])
         assertEquals(true, theEvent.properties!!["\$feature_flag_response"])
@@ -1801,9 +1827,7 @@ internal class PostHogTest {
 
         assertEquals("SplashV2", theEvent.properties!!["\$feature/splashScreenName"])
 
-        @Suppress("UNCHECKED_CAST")
-        val theFlags = theEvent.properties!!["\$active_feature_flags"] as List<String>
-        assertTrue(theFlags.contains("splashScreenName"))
+        assertFalse(theEvent.properties!!.containsKey("\$active_feature_flags"))
 
         assertEquals("splashScreenName", theEvent.properties!!["\$feature_flag"])
         assertEquals("SplashV2", theEvent.properties!!["\$feature_flag_response"])
@@ -4501,9 +4525,7 @@ internal class PostHogTest {
 
         assertEquals(true, theEvent.properties!!["\$feature/4535-funnel-bar-viz"])
 
-        @Suppress("UNCHECKED_CAST")
-        val theFlags = theEvent.properties!!["\$active_feature_flags"] as List<String>
-        assertTrue(theFlags.contains("4535-funnel-bar-viz"))
+        assertFalse(theEvent.properties!!.containsKey("\$active_feature_flags"))
 
         assertEquals("4535-funnel-bar-viz", theEvent.properties!!["\$feature_flag"])
         assertEquals(true, theEvent.properties!!["\$feature_flag_response"])

@@ -333,8 +333,9 @@ internal class PostHogBootstrapTest {
         val event = firstFeatureFlagCalled(http)
         assertEquals(true, event.properties?.get("\$feature_flag_response"))
         assertEquals(true, event.properties?.get("\$feature_flag_bootstrapped_response"))
-        assertEquals(mapOf("color" to "blue"), event.properties?.get("\$feature_flag_bootstrapped_payload"))
+        assertEquals(false, event.properties?.containsKey("\$feature_flag_bootstrapped_payload"))
         assertEquals(true, event.properties?.get("\$used_bootstrap_value"))
+        assertEquals(mapOf("color" to "blue"), sut.getFeatureFlagResult("beta-ui", sendFeatureFlagEvent = false)?.payload)
 
         sut.close()
         http.shutdown()

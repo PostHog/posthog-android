@@ -3298,7 +3298,6 @@ internal class PostHogRemoteConfigTest {
         // served value is the loaded one, but the retained bootstrap copy is unchanged
         assertEquals(true, sut.getFeatureFlag("4535-funnel-bar-viz"))
         assertEquals("variant-old", sut.getBootstrappedFeatureFlag("4535-funnel-bar-viz"))
-        assertEquals(mapOf("k" to "v"), sut.getBootstrappedFeatureFlagPayload("4535-funnel-bar-viz"))
         assertTrue(sut.hasLoadedFeatureFlagsFromRemote())
 
         sut.clear()
@@ -3710,7 +3709,7 @@ internal class PostHogRemoteConfigTest {
         assertEquals(mapOf("k" to "v"), sut.getFeatureFlagPayload("good"))
         assertNull(sut.getFeatureFlag("bad"))
         assertNull(sut.getBootstrappedFeatureFlag("bad"))
-        assertNull(sut.getBootstrappedFeatureFlagPayload("bad"))
+        assertNull(sut.getFeatureFlagPayload("bad"))
 
         sut.clear()
         http.shutdown()

@@ -23,9 +23,6 @@
     "$app_build": "1",
     "myProperty": "myValue",
     "$feature/4535-funnel-bar-viz": true,
-    "$active_feature_flags": [
-      "4535-funnel-bar-viz"
-    ],
     "$screen_name": "sreeenn"
   },
   "distinct_id": "my_identify"

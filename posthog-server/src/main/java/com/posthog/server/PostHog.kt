@@ -723,22 +723,11 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             return props
         }
 
-        val activeFlags = mutableListOf<String>()
         for ((key, flag) in flags) {
             val flagValue: Any = flag.variant ?: flag.enabled
             // User-supplied `$feature/<key>` overrides generated value (matches Python behavior).
             props.putIfAbsent("\$feature/$key", flagValue)
-            val isActive =
-                when (flagValue) {
-                    is Boolean -> flagValue
-                    is String -> flagValue.isNotEmpty()
-                    else -> true
-                }
-            if (isActive) {
-                activeFlags.add(key)
-            }
         }
-        props.putIfAbsent("\$active_feature_flags", activeFlags)
 
         return props
     }
