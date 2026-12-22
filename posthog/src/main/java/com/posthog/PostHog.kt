@@ -1464,6 +1464,8 @@ public class PostHog private constructor(
 
         // An event about a previous run (a crash or kill found on this launch) belongs to that run's
         // user, so none of the current user's steps, registered properties or groups are attached.
+        // Even for the current user: this run's screen, flags and properties don't describe the dead run,
+        // and comparing users here would race an identify() landing before the properties are read.
         val isPreviousRunEvent = properties?.get(PREVIOUS_RUN_EVENT_KEY) == true
 
         // Attach the buffered exception steps to any $exception event (unless the caller

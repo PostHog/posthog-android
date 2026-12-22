@@ -1449,7 +1449,7 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `a kill of the current user's own run keeps the current context`() {
+    fun `a kill of the current user's own run is marked too`() {
         whenever(postHog.distinctId()).doReturn(DEFAULT_USER)
         addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
 
@@ -1468,7 +1468,7 @@ internal class PostHogLowMemoryKillTest {
             anyOrNull(),
             anyOrNull(),
         )
-        assertNull(properties.firstValue[com.posthog.PostHog.PREVIOUS_RUN_EVENT_KEY])
+        assertEquals(true, properties.firstValue[com.posthog.PostHog.PREVIOUS_RUN_EVENT_KEY])
     }
 
     @Test
@@ -1667,6 +1667,24 @@ internal class PostHogLowMemoryKillTest {
         addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 600)
         install()
         verify(postHog).capture(eq("\$exception"), anyOrNull(), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+    }
+
+    @Test
+    fun `the native kill switch keeps the low memory run state and warning count`() {
+        config.errorTrackingConfig.captureNativeCrashes = true
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(true)
+        PostHogSessionManager.startSession()
+        val integration = install()
+        (context.applicationContext as android.app.Application).onLowMemory()
+        assertEquals(1, identities().memoryFor(currentRunId())?.get("\$memory_pressure_events"))
+
+        whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(false)
+        integration.onRemoteConfig(true)
+
+        // the warning survives, and the next one continues the count
+        assertEquals(1, identities().memoryFor(currentRunId())?.get("\$memory_pressure_events"))
+        (context.applicationContext as android.app.Application).onLowMemory()
+        assertEquals(2, identities().memoryFor(currentRunId())?.get("\$memory_pressure_events"))
     }
 
     @Test

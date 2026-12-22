@@ -313,6 +313,21 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         releaseScanners()
     }
 
+    // The kill switch only covers native crashes, so local-only low memory capture, its memory monitor and
+    // the run's saved state keep going. The running scan checks native capture before each record, and the
+    // previous scan finishes before the guard is released, so the next owner doesn't race it.
+    private fun releaseNativeScannerOnly() {
+        try {
+            executor?.submit {}?.get(1, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: Throwable) {
+            config.logger.log("Waiting for the native crash scan failed: $e.")
+        }
+        ownsNativeScanner = false
+        nativeScannerInstalled.set(false)
+    }
+
     private fun releaseScanners() {
         val ownedLowMemory = ownsLowMemoryScanner
         if (ownsNativeScanner) {
@@ -474,9 +489,12 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             return
         }
         if (ownsNativeScanner && !isNativeCrashCaptureEnabled()) {
-            // Stops the in-flight scan before the native guard is released. The kill switch only
-            // covers native crashes, so local-only low memory capture is installed again below.
-            uninstall()
+            if (ownsLowMemoryScanner) {
+                releaseNativeScannerOnly()
+            } else {
+                // Stops the in-flight scan before the native guard is released.
+                uninstall()
+            }
         }
         if (isNativeCrashCaptureEnabled() || isLowMemoryKillCaptureEnabled()) {
             postHog?.let { install(it) }
@@ -875,11 +893,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (identity != null) {
             identity.sessionId?.let { properties["\$session_id"] = it }
             memory?.let { properties.putAll(it) }
-            // Another user than the current one: their run's event must not get this user's registered
-            // properties or groups.
-            if (distinctId != postHog.distinctId()) {
-                properties[PostHog.PREVIOUS_RUN_EVENT_KEY] = true
-            }
+            // The dead run's event gets none of the current run's registered properties, groups, flags or screen.
+            properties[PostHog.PREVIOUS_RUN_EVENT_KEY] = true
         }
         // The current run's exception steps describe this run, not the one that died, and the dead run's
         // steps are not saved yet. Present but empty, so capture() does not attach the live buffer.
