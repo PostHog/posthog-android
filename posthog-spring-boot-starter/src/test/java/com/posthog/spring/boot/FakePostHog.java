@@ -25,10 +25,11 @@ final class FakePostHog implements AutoCloseable {
         server.createContext("/", exchange -> {
             try (InputStream raw = exchange.getRequestBody()) {
                 if (exchange.getRequestURI().getPath().contains("batch")) {
-                    boolean zipped = "gzip".equals(exchange.getRequestHeaders().getFirst("Content-Encoding"));
-                    InputStreamReader body = new InputStreamReader(zipped ? new GZIPInputStream(raw) : raw, StandardCharsets.UTF_8);
-                    for (JsonElement event : JsonParser.parseReader(body).getAsJsonObject().getAsJsonArray("batch")) {
-                        events.add(event.getAsJsonObject());
+                    try (InputStream unzipped = new GZIPInputStream(raw);
+                            InputStreamReader body = new InputStreamReader(unzipped, StandardCharsets.UTF_8)) {
+                        for (JsonElement event : JsonParser.parseReader(body).getAsJsonObject().getAsJsonArray("batch")) {
+                            events.add(event.getAsJsonObject());
+                        }
                     }
                 }
             }

@@ -11,6 +11,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplicat
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication.Type;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 
 /** Gives servlet requests a PostHog context and captures the exceptions that end in a 5xx response. */
 @AutoConfiguration(after = PostHogErrorTrackingAutoConfiguration.class)
@@ -20,8 +21,14 @@ public class PostHogServletAutoConfiguration {
 
     @Bean
     PostHogServletFilter postHogServletFilter(
-            PostHogInterface postHog, PostHogProperties properties, ObjectProvider<ExceptionReporter> reporter) {
-        VisitorResolver visitors = new VisitorResolver(properties.getRequestContext().isEnabled(), Clock.systemUTC());
+            PostHogInterface postHog,
+            PostHogProperties properties,
+            Environment environment,
+            ObjectProvider<ExceptionReporter> reporter) {
+        VisitorResolver visitors = new VisitorResolver(
+                properties.getRequestContext().isEnabled(),
+                () -> PostHogClientFactory.projectToken(postHog, properties, environment),
+                Clock.systemUTC());
         return new PostHogServletFilter(postHog, visitors, reporter.getIfAvailable());
     }
 

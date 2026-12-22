@@ -14,6 +14,7 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 /**
@@ -27,20 +28,27 @@ final class VisitorResolver {
     private static final Set<String> OPTED_OUT_VALUES = Set.of("0", "false", "no");
 
     private final boolean enabled;
+    private final Supplier<String> projectToken;
     private final Clock clock;
 
-    VisitorResolver(boolean enabled, Clock clock) {
+    VisitorResolver(boolean enabled, Supplier<String> projectToken, Clock clock) {
         this.enabled = enabled;
+        this.projectToken = projectToken;
         this.clock = clock;
     }
 
     /** Resolves with the given lookups for a header and a cookie, which return null when it is absent. */
-    Visitor resolve(String projectToken, UnaryOperator<String> header, UnaryOperator<String> cookie) {
+    Visitor resolve(UnaryOperator<String> header, UnaryOperator<String> cookie) {
         if (!enabled) {
             return Visitor.UNKNOWN;
         }
-        // The cookies are named after the project, because several projects can share a parent domain.
-        String consent = projectToken == null ? null : cookie.apply("__ph_opt_in_out_" + projectToken);
+        String token = projectToken.get();
+        if (token == null) {
+            // The cookies are named after the project, because several projects can share a parent domain. So
+            // without the token there is no telling whether the visitor opted out.
+            return Visitor.OPTED_OUT;
+        }
+        String consent = cookie.apply("__ph_opt_in_out_" + token);
         if (consent != null && OPTED_OUT_VALUES.contains(consent.trim().toLowerCase(Locale.ROOT))) {
             return Visitor.OPTED_OUT;
         }
@@ -51,7 +59,7 @@ final class VisitorResolver {
         if (fromHeaders != Visitor.UNKNOWN) {
             return fromHeaders;
         }
-        String state = projectToken == null ? null : cookie.apply(cookieName(projectToken));
+        String state = cookie.apply(cookieName(token));
         return state == null ? Visitor.UNKNOWN : fromCookie(state);
     }
 

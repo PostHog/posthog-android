@@ -1,48 +1,87 @@
 package com.posthog.spring.boot;
 
 import com.posthog.spring.boot.ExceptionReporter.Boundary;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
+import java.lang.reflect.Field;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.function.Consumer;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.springframework.beans.factory.DisposableBean;
+import org.springframework.util.ReflectionUtils;
 import reactor.core.Exceptions;
 import reactor.core.publisher.Hooks;
 
 /**
  * Captures the errors that arrive when nobody listens any more, such as those of a {@code subscribe()}
  * without an error consumer. Reactor's hooks are global to the JVM and can't be removed one by one, so
- * there is one hook that serves the application context that runs now.
+ * all application contexts share one hook.
  */
 final class DroppedErrors implements DisposableBean {
 
     private static final Log logger = LogFactory.getLog("reactor.core.publisher.Operators");
-    private static final AtomicBoolean installed = new AtomicBoolean();
-    private static final AtomicReference<ExceptionReporter> current = new AtomicReference<>();
+    private static final Consumer<Throwable> HOOK = DroppedErrors::onErrorDropped;
+    private static final Set<ExceptionReporter> reporters = new CopyOnWriteArraySet<>();
+    private static final Field installedHook = installedHook();
+    private static boolean installed;
 
     private final ExceptionReporter reporter;
 
     DroppedErrors(ExceptionReporter reporter) {
         this.reporter = reporter;
-        current.set(reporter);
-        if (installed.compareAndSet(false, true)) {
-            Hooks.onErrorDropped(DroppedErrors::onErrorDropped);
+        reporters.add(reporter);
+        install();
+    }
+
+    private static synchronized void install() {
+        // The application can reset Reactor's hooks, which removes this one too.
+        if (!installed || installedHook != null && ReflectionUtils.getField(installedHook, null) == null) {
+            Hooks.onErrorDropped(HOOK);
+            installed = true;
         }
     }
 
     private static void onErrorDropped(Throwable error) {
-        ExceptionReporter reporter = current.get();
         Throwable exception =
                 Exceptions.isErrorCallbackNotImplemented(error) && error.getCause() != null ? error.getCause() : error;
-        if (reporter != null && !ClientDisconnect.caused(exception)) {
-            reporter.report(exception, Boundary.ERROR_DROPPED);
+        // Two contexts can send to two projects, and nothing tells which of them the error belongs to.
+        if (reporters.size() == 1 && !ClientDisconnect.caused(exception)) {
+            reporters.forEach(reporter -> reporter.report(exception, Boundary.ERROR_DROPPED));
         }
-        // Reactor only writes this line when there is no hook.
-        logger.error("Operator called default onErrorDropped", error);
+        if (isOnlyHook()) {
+            // What Reactor does itself when there is no hook. A hook of the application decides for itself.
+            logger.error("Operator called default onErrorDropped", error);
+        }
+    }
+
+    private static boolean isOnlyHook() {
+        return installedHook == null || ReflectionUtils.getField(installedHook, null) == HOOK;
+    }
+
+    /** Reactor has no getter for the hook. Without this field, the error is logged once more than needed. */
+    private static Field installedHook() {
+        try {
+            Field field = ReflectionUtils.findField(Hooks.class, "onErrorDroppedHook");
+            if (field != null) {
+                ReflectionUtils.makeAccessible(field);
+            }
+            return field;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static synchronized void uninstall() {
+        // Resetting removes every hook, so only when there is no other.
+        if (reporters.isEmpty() && installedHook != null && isOnlyHook()) {
+            Hooks.resetOnErrorDropped();
+            installed = false;
+        }
     }
 
     @Override
     public void destroy() {
-        current.compareAndSet(reporter, null);
+        reporters.remove(reporter);
+        uninstall();
     }
 }

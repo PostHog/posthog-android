@@ -39,6 +39,7 @@ public class PostHogAutoConfiguration {
             return new PostHog();
         }
         customizers.orderedStream().forEach(customizer -> customizer.customize(config));
+        StartupFailureListener.remember(beanFactory, config);
         return PostHog.with(config);
     }
 

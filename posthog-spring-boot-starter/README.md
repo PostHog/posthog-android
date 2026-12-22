@@ -30,6 +30,8 @@ It doesn't change responses, logs or your own exception handlers. It leaves out 
 
 Each request exception carries the method, the route pattern, the status, and the person and session of the visitor. These come from the [tracing headers](https://posthog.com/docs/libraries/js/config#tracing-headers) posthog-js adds to requests, or from its cookie on page loads. Nothing about a visitor is sent when the consent cookie says they opted out.
 
+The headers and the cookie come from the browser, so they don't prove who the visitor is. `evaluateFlags()` uses them when you pass no distinct ID: pass the ID of the signed-in user when a flag decides about access.
+
 ## Options
 
 | Property | Default | |
@@ -42,10 +44,12 @@ Each request exception carries the method, the route pattern, the status, and th
 | `posthog.error-tracking.in-app-includes` | the packages Spring Boot scans | Package prefixes of your code. |
 | `posthog.request-context.enabled` | `true` | Reads the visitor from the headers and the cookie. |
 
-For any other option, declare a `PostHogConfigCustomizer` bean. To build the client yourself, declare a `PostHogInterface` bean: the starter then uses yours. Set `captureUncaughtExceptions(true)` on it to keep the last row of the first table.
+For any other option, declare a `PostHogConfigCustomizer` bean. To build the client yourself, declare a `PostHogInterface` bean: the starter then uses yours. Set `captureUncaughtExceptions(true)` on it to keep the last row of the first table. If the bean wraps the client, set `posthog.project-token` too: the starter needs the token to find the consent cookie, and sends nothing about visitors without it.
 
 ## Limits
 
 - In WebFlux, a 5xx that your own `@ExceptionHandler` answers isn't captured. Call `captureException` there.
 - In WebFlux, events you capture yourself don't get the visitor of the request. Pass the distinct ID.
 - Kafka and RabbitMQ listeners aren't covered.
+- When the application stops before the client starts, the exception isn't captured if you have a `PostHogConfigCustomizer` or a client bean of your own, because its `beforeSend` hooks can't run.
+- Errors that Reactor drops aren't captured while two applications run in one JVM.

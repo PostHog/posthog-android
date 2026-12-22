@@ -1,6 +1,7 @@
 package com.posthog.spring.boot;
 
 import com.posthog.spring.boot.ExceptionReporter.Boundary;
+import java.util.Objects;
 import java.util.function.Consumer;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
@@ -46,24 +47,48 @@ final class TaskSchedulerPostProcessor implements BeanPostProcessor {
             logger.warn("PostHog can't capture the errors of " + scheduler.getClass().getName() + ": " + e.getMessage());
             return;
         }
+        boolean startsThreads = scheduler instanceof SimpleAsyncTaskScheduler;
         setErrorHandler.accept(exception -> {
-            reporter.getObject().report(exception, Boundary.SCHEDULED);
-            (current != null ? current : TaskUtils.getDefaultErrorHandler(!runsOnce())).handleError(exception);
+            Run run = current != null ? Run.REPEATED : currentRun(startsThreads);
+            // Spring rethrows this one, it ends the thread, and the uncaught exception handler captures it.
+            if (run != Run.ONCE_ON_ITS_OWN_THREAD) {
+                reporter.getObject().report(exception, Boundary.SCHEDULED);
+            }
+            (current != null ? current : TaskUtils.getDefaultErrorHandler(run == Run.REPEATED)).handleError(exception);
         });
+    }
+
+    private enum Run {
+        REPEATED,
+        ONCE_IN_A_FUTURE,
+        ONCE_ON_ITS_OWN_THREAD
     }
 
     /**
      * Without a handler, Spring logs the error of a repeating task and also rethrows the one of a one-time
-     * task, for whoever holds its Future. A handler isn't told which of the two it serves, but the stack
-     * is: FutureTask runs a one-time task with run(), a periodic one with runAndReset(), and
-     * ReschedulingRunnable runs the ones with a trigger, such as cron.
+     * task, for its Future or its thread. A handler isn't told which it serves, but the stack is:
+     * FutureTask runs a one-time task with run() and a periodic one with runAndReset(), ReschedulingRunnable
+     * runs the ones with a trigger, such as cron, and SimpleAsyncTaskScheduler has a method of its own
+     * between a scheduled task and the handler.
+     *
+     * @param startsThreads whether the scheduler runs a task that isn't scheduled on a new thread, without a
+     *     Future
      */
-    private static boolean runsOnce() {
+    private static Run currentRun(boolean startsThreads) {
         return StackWalker.getInstance().walk(frames -> frames
-                .filter(frame -> frame.getClassName().equals("java.util.concurrent.FutureTask")
-                        || frame.getClassName().endsWith(".ReschedulingRunnable"))
+                .map(TaskSchedulerPostProcessor::runOf)
+                .filter(Objects::nonNull)
                 .findFirst()
-                .map(frame -> frame.getMethodName().equals("run") && !frame.getClassName().endsWith(".ReschedulingRunnable"))
-                .orElse(false));
+                .orElse(startsThreads ? Run.ONCE_ON_ITS_OWN_THREAD : Run.REPEATED));
+    }
+
+    private static Run runOf(StackWalker.StackFrame frame) {
+        String type = frame.getClassName();
+        if (type.equals("java.util.concurrent.FutureTask")) {
+            return frame.getMethodName().equals("run") ? Run.ONCE_IN_A_FUTURE : Run.REPEATED;
+        }
+        boolean scheduled = type.endsWith(".ReschedulingRunnable")
+                || type.endsWith(".SimpleAsyncTaskScheduler") && frame.getMethodName().equals("shutdownAwareErrorHandler");
+        return scheduled ? Run.REPEATED : null;
     }
 }

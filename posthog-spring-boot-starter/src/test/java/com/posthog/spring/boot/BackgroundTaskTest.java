@@ -1,6 +1,7 @@
 package com.posthog.spring.boot;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -121,6 +122,24 @@ public class BackgroundTaskTest {
     public void capturesOnTheSchedulerOfVirtualThreads() throws Exception {
         try (TestApp app = TestApp.start(WebApplicationType.NONE, SimpleScheduler.class)) {
             assertTrue(app.postHog.exceptions("simple run", 2).size() >= 2);
+        }
+    }
+
+    @Test
+    public void aTaskOnAThreadOfItsOwnStillEndsIt() throws Exception {
+        Thread.UncaughtExceptionHandler original = Thread.getDefaultUncaughtExceptionHandler();
+        List<String> ended = new CopyOnWriteArrayList<>();
+        Thread.setDefaultUncaughtExceptionHandler((thread, exception) -> ended.add(exception.getMessage()));
+        try (TestApp app = TestApp.start(WebApplicationType.NONE, SimpleScheduler.class)) {
+            app.context.getBean(SimpleAsyncTaskScheduler.class).execute(() -> {
+                throw new IllegalStateException("task on its own thread");
+            });
+
+            assertEquals("onuncaughtexception unhandled", app.postHog.exception("task on its own thread").mechanism());
+            assertTrue(ended.contains("task on its own thread"));
+            assertFalse(ended.contains("simple run"));
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(original);
         }
     }
 

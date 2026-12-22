@@ -31,7 +31,8 @@ final class TestApp implements AutoCloseable {
     static TestApp start(WebApplicationType type, Class<?> application, String... properties) throws IOException {
         FakePostHog postHog = new FakePostHog();
         try {
-            return new TestApp(postHog, builder(type, application, postHog, properties).run());
+            return new TestApp(
+                    postHog, builder(type, application, postHog, properties).sources(SendAtOnce.class).run());
         } catch (RuntimeException e) {
             postHog.close();
             throw e;
@@ -46,7 +47,7 @@ final class TestApp implements AutoCloseable {
                 "posthog.project-token=" + TOKEN,
                 "posthog.host=" + postHog.url()));
         all.addAll(List.of(properties));
-        return new SpringApplicationBuilder(application, SendAtOnce.class).web(type).properties(all.toArray(String[]::new));
+        return new SpringApplicationBuilder(application).web(type).properties(all.toArray(String[]::new));
     }
 
     HttpResponse<String> get(String path, String... headers) throws IOException, InterruptedException {

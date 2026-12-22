@@ -19,7 +19,7 @@ public class VisitorResolverTest {
     private static final String CONSENT = "__ph_opt_in_out_" + TOKEN;
 
     private final VisitorResolver resolver =
-            new VisitorResolver(true, Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));
+            new VisitorResolver(true, () -> TOKEN, Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));
 
     @Test
     public void headersWinOverTheCookie() {
@@ -78,12 +78,18 @@ public class VisitorResolverTest {
 
     @Test
     public void nothingIsReadWhenTheRequestContextIsOff() {
-        VisitorResolver off = new VisitorResolver(false, Clock.systemUTC());
-        assertEquals(Visitor.UNKNOWN, off.resolve(TOKEN, name -> "user", name -> "user"));
+        VisitorResolver off = new VisitorResolver(false, () -> TOKEN, Clock.systemUTC());
+        assertEquals(Visitor.UNKNOWN, off.resolve(name -> "user", name -> "user"));
+    }
+
+    @Test
+    public void withoutATokenTheVisitorCountsAsOptedOut() {
+        VisitorResolver unsure = new VisitorResolver(true, () -> null, Clock.systemUTC());
+        assertEquals(Visitor.OPTED_OUT, unsure.resolve(name -> "user", name -> "0"));
     }
 
     private Visitor resolve(Map<String, String> headers, Map<String, String> cookies) {
-        return resolver.resolve(TOKEN, headers::get, cookies::get);
+        return resolver.resolve(headers::get, cookies::get);
     }
 
     static String state(String distinctId, String userState, long lastActivity, long start) {

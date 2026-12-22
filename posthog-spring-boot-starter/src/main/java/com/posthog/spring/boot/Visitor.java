@@ -7,7 +7,7 @@ import com.posthog.server.PostHogRequestContextData;
  *
  * @param identified whether the ID may be used for every event of the request. An anonymous ID only goes on
  *     exceptions, which never create a person.
- * @param optedOut whether the visitor declined tracking, so nothing about them may be sent
+ * @param optedOut whether the visitor declined tracking, or may have, so nothing about them may be sent
  */
 record Visitor(String distinctId, String sessionId, boolean identified, boolean optedOut) {
 

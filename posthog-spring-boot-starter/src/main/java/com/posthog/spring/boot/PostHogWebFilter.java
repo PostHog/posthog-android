@@ -1,7 +1,5 @@
 package com.posthog.spring.boot;
 
-import com.posthog.server.PostHog;
-import com.posthog.server.PostHogInterface;
 import com.posthog.spring.boot.ExceptionReporter.Boundary;
 import java.util.HashMap;
 import java.util.Map;
@@ -25,12 +23,10 @@ final class PostHogWebFilter implements WebFilter, Ordered {
 
     private static final String ROUTE = "org.springframework.web.reactive.HandlerMapping.bestMatchingPattern";
 
-    private final PostHogInterface postHog;
     private final VisitorResolver visitors;
     private final ExceptionReporter reporter;
 
-    PostHogWebFilter(PostHogInterface postHog, VisitorResolver visitors, ExceptionReporter reporter) {
-        this.postHog = postHog;
+    PostHogWebFilter(VisitorResolver visitors, ExceptionReporter reporter) {
         this.visitors = visitors;
         this.reporter = reporter;
     }
@@ -51,8 +47,7 @@ final class PostHogWebFilter implements WebFilter, Ordered {
             return;
         }
         ServerHttpRequest request = exchange.getRequest();
-        String token = postHog instanceof PostHog client ? client.getProjectToken() : null;
-        Visitor visitor = visitors.resolve(token, request.getHeaders()::getFirst, name -> cookie(request, name));
+        Visitor visitor = visitors.resolve(request.getHeaders()::getFirst, name -> cookie(request, name));
         Map<String, Object> properties = new HashMap<>();
         properties.put("$request_method", request.getMethod().name());
         properties.put("$response_status_code", status);

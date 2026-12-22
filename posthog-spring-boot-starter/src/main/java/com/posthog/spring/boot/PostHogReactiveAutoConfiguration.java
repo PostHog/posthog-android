@@ -7,6 +7,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication.Type;
 import org.springframework.context.annotation.Bean;
+import org.springframework.core.env.Environment;
 
 /** Captures the exceptions of WebFlux requests, and the errors Reactor drops. */
 @AutoConfiguration(after = PostHogErrorTrackingAutoConfiguration.class)
@@ -16,9 +17,15 @@ public class PostHogReactiveAutoConfiguration {
 
     @Bean
     PostHogWebFilter postHogWebFilter(
-            PostHogInterface postHog, PostHogProperties properties, ExceptionReporter reporter) {
-        VisitorResolver visitors = new VisitorResolver(properties.getRequestContext().isEnabled(), Clock.systemUTC());
-        return new PostHogWebFilter(postHog, visitors, reporter);
+            PostHogInterface postHog,
+            PostHogProperties properties,
+            Environment environment,
+            ExceptionReporter reporter) {
+        VisitorResolver visitors = new VisitorResolver(
+                properties.getRequestContext().isEnabled(),
+                () -> PostHogClientFactory.projectToken(postHog, properties, environment),
+                Clock.systemUTC());
+        return new PostHogWebFilter(visitors, reporter);
     }
 
     @Bean

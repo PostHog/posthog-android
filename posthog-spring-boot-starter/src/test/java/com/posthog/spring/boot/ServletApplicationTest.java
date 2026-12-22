@@ -117,6 +117,16 @@ public class ServletApplicationTest {
     }
 
     @Test
+    public void aCallableKeepsTheVisitorAndIsNotReportedTwice() throws Exception {
+        assertEquals(500, app.get("/callable/captured", VISITOR).statusCode());
+
+        CapturedException exception = app.postHog.exception("callable captured it");
+        assertNull(exception.get("$exception_source"));
+        assertEquals("user-1", exception.distinctId());
+        assertEquals("session-1", exception.get("$session_id"));
+    }
+
+    @Test
     public void leavesExpectedErrorsAlone() throws Exception {
         assertEquals(404, app.get("/annotated-404").statusCode());
         assertEquals(409, app.get("/handled/409").statusCode());
@@ -269,6 +279,15 @@ public class ServletApplicationTest {
         Callable<String> callable() {
             return () -> {
                 throw new IllegalStateException("callable failed");
+            };
+        }
+
+        @GetMapping("/callable/captured")
+        Callable<String> capturedCallable() {
+            return () -> {
+                IllegalStateException exception = new IllegalStateException("callable captured it");
+                postHog.captureException(exception);
+                throw exception;
             };
         }
 
