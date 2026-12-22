@@ -53,6 +53,7 @@ internal class PostHogFeatureFlagCache(
         requestId: String? = null,
         evaluatedAt: Long? = null,
         error: String? = null,
+        minimalFlagCalledEvents: Boolean = false,
     ): FeatureFlagCacheEntry {
         val currentTime = System.currentTimeMillis()
         val entry =
@@ -63,6 +64,7 @@ internal class PostHogFeatureFlagCache(
                 requestId = requestId,
                 evaluatedAt = evaluatedAt,
                 error = error,
+                minimalFlagCalledEvents = minimalFlagCalledEvents,
             )
 
         cache[key] = entry

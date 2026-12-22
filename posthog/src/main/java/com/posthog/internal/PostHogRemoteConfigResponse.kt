@@ -14,7 +14,7 @@ public open class PostHogRemoteConfigResponse(
     public val hasFeatureFlags: Boolean? = false,
     // its either a boolean (false = disabled) or a map with "autocaptureExceptions" key
     public val errorTracking: Any? = false,
-    // its either a boolean (false = disabled) or a map with "network_timing" key
+    // its either a boolean or a map with "network_timing" key
     public val capturePerformance: Any? = false,
     // a map with an "appIds" list: the app_ids this project can accept push registrations for.
     // Defaults to null, not false: absent means the server predates the key, which is not the

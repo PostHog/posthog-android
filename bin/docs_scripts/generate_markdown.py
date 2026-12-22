@@ -187,9 +187,10 @@ def reference(caps: dict[str, str], current: bool) -> list[str]:
             md = entry(page, label)
             (tagged.setdefault(found, []) if found else mine).append(md)
         (utils if cls == "PostHog" else clients).append((cls, mine))
-    for page in sorted(folder("posthog-android/com.posthog.android").glob("*.html")):
-        if page.name != "index.html":  # Top-level functions, like the Compose modifier.
-            utils[0][1].append(entry(page, title(page)))
+    for package in ("com.posthog.android", "com.posthog.android.appfunctions"):
+        for page in sorted(folder(f"posthog-android/{package}").glob("*.html")):
+            if page.name != "index.html":  # Top-level functions, like the Compose modifier.
+                utils[0][1].append(entry(page, title(page)))
     if current and (stale := sorted(set(mapped) - labels)):
         raise SystemExit(f"docs/capabilities.json names no member: {stale}")
     out = []

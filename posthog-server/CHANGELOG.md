@@ -1,5 +1,17 @@
 ## Next
 
+## 2.32.0
+
+### Minor Changes
+
+- 5bec350: Make the shared flag definition cache provider more robust. Cached data without a `flags` list, or with a flag whose key is missing, blank or not a string, or that has no filters, is ignored instead of clearing loaded definitions. `minimal_flag_called_events` is kept when definitions pass through the cache, and only a JSON `true` turns it on: any other value counts as off and no longer drops the cached definitions. `$feature_flag_called` events are now minimal when the flag is not linked to an experiment and the source that evaluated it enables minimal events: the definitions (from the API or the cache) for locally evaluated flags read from an `evaluateFlags` snapshot, and the `/flags` response for flags evaluated remotely. The deprecated single-flag getters still send full events for locally evaluated flags. A `PostHogFeatureFlagEvaluations` snapshot keeps the setting it was evaluated with. A failed cache read after a `304 Not Modified` response no longer rewrites the cache. Provider failures are logged as warnings even when debug logging is off. Methods of `PostHogBlockingFlagDefinitionCacheProvider` now run on their own threads, so the 10 second provider timeout applies to them. While a timed-out call is still running, later calls fail right away instead of waiting for the timeout again. An instance without a personal API key no longer logs key messages when the cache is empty.
+
+## 2.31.1
+
+### Patch Changes
+
+- 5276f00: Send the events still queued when the app exits without calling `close()`, or while `close()` is still running. This works for a normal exit, `System.exit`, SIGTERM, SIGINT and an uncaught exception on the main thread. The exit code doesn't change. If PostHog can't be reached, the exit can take up to 5 seconds longer. `close()` now also waits for a flush that is already running and then sends the rest, where it used to drop those events.
+
 ## 2.31.0
 
 ### Minor Changes

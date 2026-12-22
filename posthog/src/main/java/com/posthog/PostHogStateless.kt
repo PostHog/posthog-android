@@ -285,6 +285,23 @@ public open class PostHogStateless protected constructor(
         groups: Map<String, String>?,
         timestamp: Date?,
     ) {
+        captureStatelessEvent(event, distinctId, properties, userProperties, userPropertiesSetOnce, groups, timestamp)
+    }
+
+    /**
+     * [captureStateless] with the minimal `$feature_flag_called` gate of the evaluation that produced
+     * the event. A null [minimalFlagCalledEvents] uses [isMinimalFlagCalledEventsEnabled].
+     */
+    private fun captureStatelessEvent(
+        event: String,
+        distinctId: String,
+        properties: Map<String, Any>?,
+        userProperties: Map<String, Any>?,
+        userPropertiesSetOnce: Map<String, Any>?,
+        groups: Map<String, String>?,
+        timestamp: Date?,
+        minimalFlagCalledEvents: Boolean? = null,
+    ) {
         try {
             if (!isEnabled()) {
                 return
@@ -309,7 +326,12 @@ public open class PostHogStateless protected constructor(
                     appendGroups = !groupIdentify,
                 )
 
-            val eventProperties = minimizeIfFeatureFlagCalled(event, mergedProperties.toMutableMap())
+            val eventProperties =
+                minimizeIfFeatureFlagCalled(
+                    event,
+                    mergedProperties.toMutableMap(),
+                    minimalFlagCalledEvents ?: isMinimalFlagCalledEventsEnabled(),
+                )
 
             val postHogEvent =
                 buildEvent(
@@ -624,14 +646,19 @@ public open class PostHogStateless protected constructor(
         return false
     }
 
-    private fun sendFeatureFlagCalled(
+    /**
+     * Sends `$feature_flag_called` for a value read through the stateless getters. The server SDK
+     * overrides it to read every property and the minimal-event gate from one cache entry.
+     */
+    @PostHogInternal
+    protected open fun sendFeatureFlagCalled(
         distinctId: String,
         key: String,
         value: Any?,
-        groups: Map<String, String>? = null,
-        personProperties: Map<String, Any?>? = null,
-        groupProperties: Map<String, Map<String, Any?>>? = null,
-        sendFeatureFlagEvent: Boolean? = null,
+        groups: Map<String, String>?,
+        personProperties: Map<String, Any?>?,
+        groupProperties: Map<String, Map<String, Any?>>?,
+        sendFeatureFlagEvent: Boolean?,
     ) {
         val effectiveSendFeatureFlagEvent = sendFeatureFlagEvent ?: config?.sendFeatureFlagEvent ?: true
         if (!effectiveSendFeatureFlagEvent) return
@@ -662,6 +689,9 @@ public open class PostHogStateless protected constructor(
      *
      * `groups` is mixed into the dedup key so group-scoped flags fire a separate event for each
      * group a user is evaluated under, instead of dedup-ing across groups.
+     *
+     * [minimalFlagCalledEvents] is the minimal-event gate of the evaluation that produced the value,
+     * or null to use [isMinimalFlagCalledEventsEnabled].
      */
     @PostHogInternal
     @JvmOverloads
@@ -671,6 +701,7 @@ public open class PostHogStateless protected constructor(
         value: Any?,
         properties: Map<String, Any>,
         groups: Map<String, String>? = null,
+        minimalFlagCalledEvents: Boolean? = null,
     ) {
         val isNewlySeen = featureFlagsCalled?.add(distinctId, key, value, groups) ?: false
         if (!isNewlySeen) return
@@ -680,7 +711,16 @@ public open class PostHogStateless protected constructor(
         props["\$feature_flag"] = key
         props["\$feature_flag_response"] = value ?: ""
 
-        captureStateless(PostHogEventName.FEATURE_FLAG_CALLED.event, distinctId, properties = props, groups = groups)
+        captureStatelessEvent(
+            PostHogEventName.FEATURE_FLAG_CALLED.event,
+            distinctId,
+            properties = props,
+            userProperties = null,
+            userPropertiesSetOnce = null,
+            groups = groups,
+            timestamp = null,
+            minimalFlagCalledEvents = minimalFlagCalledEvents,
+        )
     }
 
     /**
@@ -693,11 +733,12 @@ public open class PostHogStateless protected constructor(
     internal fun minimizeIfFeatureFlagCalled(
         event: String,
         properties: MutableMap<String, Any>,
+        minimalFlagCalledEvents: Boolean = isMinimalFlagCalledEventsEnabled(),
     ): MutableMap<String, Any> {
         if (event != PostHogEventName.FEATURE_FLAG_CALLED.event) {
             return properties
         }
-        if (!isMinimalFlagCalledEventsEnabled()) {
+        if (!minimalFlagCalledEvents) {
             return properties
         }
         if (properties["\$feature_flag_has_experiment"] != false) {
@@ -740,7 +781,7 @@ public open class PostHogStateless protected constructor(
         val failed =
             result == null &&
                 featureFlags?.getFeatureFlagDetails(key, distinctId, groups, personProperties, groupProperties)?.failed == true
-        sendFeatureFlagCalled(distinctId, key, if (failed) null else flagValue, groups, personProperties, groupProperties)
+        sendFeatureFlagCalled(distinctId, key, if (failed) null else flagValue, groups, personProperties, groupProperties, null)
         return flagValue
     }
 

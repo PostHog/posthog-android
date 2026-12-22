@@ -207,6 +207,10 @@ Use exact hostnames, with no protocol, path, port or wildcard subdomain. Matchin
 
 The SDK declares `android.permission.INTERNET` and `android.permission.ACCESS_NETWORK_STATE`, and Android's manifest merger adds them to your app. It doesn't declare or need an Android `Service`.
 
+### Google Play Data safety form
+
+Releasing on Google Play? See [what the store asks for](https://posthog.com/docs/session-replay/mobile#app-store-and-google-play-requirements), including which data types to declare for PostHog.
+
 ### Older versions
 
 These docs cover version 4.x.x. To check your version, look at the `com.posthog:posthog-android` line in your Gradle files, or run `./gradlew dependencies` and search for `posthog-android`.
@@ -1026,6 +1030,72 @@ Excludes this element and its descendants from automatic interaction events. Cha
 #### Parameters
 
 - `isEnabled`: Whether to exclude the subtree. Defaults to true; false has no effect.
+
+### `captureAppFunction`
+
+```kotlin
+@RequiresApi(value = 36)@JvmOverloadsfun PostHogInterface.captureAppFunction(request: ExecuteAppFunctionRequest, callingPackage: String, callback: OutcomeReceiver<ExecuteAppFunctionResponse, AppFunctionException>, parameters: Map<String, Any>? = null): OutcomeReceiver<ExecuteAppFunctionResponse, AppFunctionException>
+```
+
+Wraps the result callback of a platform `AppFunctionService.onExecuteFunction` so the call is captured when you report its outcome.
+
+Records the function id, the calling package (API 36 only; API 37+ passes an empty one), the duration (from this call to the callback), whether it failed with the `AppFunctionException` error code as a label such as `invalid_argument`, and on API 37+ why it was called (`$app_action_interaction_type`, such as `user_query`). Your outcome is forwarded to callback unchanged, and only the first one is captured. When the caller cancels through the `CancellationSignal`, report it with `onError(AppFunctionException(ERROR_CANCELLED, ...))` so the call is recorded as `cancelled`.
+
+Default: no parameters are captured. Pass the values you want in parameters; they're sent as `$app_action_parameters`.
+
+Set PostHog up in `Application.onCreate`: the system can start your process for a call without opening an activity, and calls that run before setup aren't captured.
+
+```kotlin
+import com.posthog.android.appfunctions.captureAppFunction
+
+override fun onExecuteFunction(
+    request: ExecuteAppFunctionRequest,
+    callingPackage: String,
+    signingInfo: SigningInfo,
+    cancellationSignal: CancellationSignal,
+    callback: OutcomeReceiver<ExecuteAppFunctionResponse, AppFunctionException>,
+) {
+    val captured = PostHog.captureAppFunction(request, callingPackage, callback)
+    captured.onResult(createTask(request))
+}
+```
+
+#### Return
+
+a callback to report the outcome to instead of callback.
+
+#### Parameters
+
+- `request`: the request the system passed in.
+- `callingPackage`: the package of the app or agent that called the function.
+- `callback`: the callback the system passed in.
+- `parameters`: values to record; `null` by default.
+
+---
+
+Runs block and captures `$app_action_invoked` for it, for use inside an `androidx.appfunctions` `@AppFunctionDeclaration` function.
+
+Records functionId as `$app_action_name`, the duration, and whether it failed. A specific `androidx.appfunctions` exception gets the platform path's label, such as `invalid_argument` for `AppFunctionInvalidArgumentException`, and a cancellation `cancelled`; any other exception is recorded by its class name, which minified builds obfuscate. Whatever block returns or throws reaches the caller unchanged. Works in `suspend` functions too. The calling package is not available on this path.
+
+Default: no parameters are captured. Pass parameters to record them under `$app_action_parameters`.
+
+Set PostHog up in `Application.onCreate`: the system can start your process for a call without opening an activity, and calls that run before setup aren't captured.
+
+```kotlin
+import com.posthog.android.appfunctions.captureAppFunction
+
+@AppFunctionDeclaration
+suspend fun createNote(title: String): Note =
+    PostHog.captureAppFunction(NotesAppFunctionService.FUNCTION_ID_CREATE_NOTE) {
+        notes.create(title)
+    }
+```
+
+#### Parameters
+
+- `functionId`: the function's identifier, as the caller sees it: the generated `FUNCTION_ID_*` constant of your service.
+- `parameters`: values to record; `null` by default.
+- `block`: the function body.
 
 ## PostHogAndroid
 
