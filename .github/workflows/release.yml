@@ -76,21 +76,18 @@ jobs:
                   ALLOW_UNTAGGED: ${{ inputs.allow_untagged == true }}
               run: |
                   set -euo pipefail
-                  PACKAGES=(
-                    "posthog:core"
-                    "posthog-android:android"
-                    "posthog-android-surveys-compose:surveysCompose"
-                    "posthog-server:server"
-                    "posthog-server-openfeature:serverOpenFeature"
-                    "posthog-maven-plugin:mavenPlugin"
-                    "posthog-android-gradle-plugin:androidPlugin"
-                  )
+                  if ! packages=$(jq -er '.[] | [.name, .tagPrefix] | @tsv' scripts/release-packages.json) || [ -z "$packages" ]; then
+                    echo "::error::No packages found in scripts/release-packages.json"
+                    exit 1
+                  fi
 
                   UNTAGGED=()
                   UNTAGGED_RECORDS=()
-                  for entry in "${PACKAGES[@]}"; do
-                    pkg="${entry%%:*}"
-                    tag_prefix="${entry#*:}"
+                  while IFS=$'\t' read -r pkg tag_prefix; do
+                    if [ -z "$pkg" ] || [ -z "$tag_prefix" ]; then
+                      echo "::error::Malformed entry in scripts/release-packages.json"
+                      exit 1
+                    fi
                     version=$(jq -r '.version // empty' "$pkg/package.json")
                     if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
                       echo "::error::Invalid or missing version '$version' for $pkg"
@@ -105,7 +102,7 @@ jobs:
                       UNTAGGED+=("$pkg@$version (missing tag $tag)")
                       UNTAGGED_RECORDS+=("$pkg:$version")
                     fi
-                  done
+                  done <<< "$packages"
 
                   if [ "${#UNTAGGED[@]}" -gt 0 ]; then
                     printf -v summary '%s, ' "${UNTAGGED[@]}"
@@ -115,7 +112,7 @@ jobs:
                       mkdir -p "$RUNNER_TEMP/release"
                       printf '%s\n' "${UNTAGGED_RECORDS[@]}" > "$RUNNER_TEMP/release/untagged-pre-bump.txt"
                     else
-                      echo "::error::Untagged package version(s) found on main: $summary. Re-run the failed jobs of the earlier Release workflow to finish publishing them first, or merge a changeset for each untagged package and manually dispatch Release with allow_untagged=true to abandon an unrecoverable version."
+                      echo "::error::Untagged package version(s) found on main: $summary. Check Maven Central first: if already published, push the missing tag on the version bump commit and create its GitHub release by hand; otherwise re-run the failed jobs of the earlier Release workflow to finish publishing them first, or merge a changeset for each untagged package and manually dispatch Release with allow_untagged=true to abandon an unrecoverable version."
                       exit 1
                     fi
                   fi
@@ -299,24 +296,19 @@ jobs:
                   GRADLE_OPTS: -Dorg.gradle.daemon=false
               run: |
                   set -euo pipefail
-                  PACKAGES=(
-                    "posthog:core::posthog:publishToMavenLocal"
-                    "posthog-android:android::posthog-android:publishToMavenLocal"
-                    "posthog-android-surveys-compose:surveysCompose::posthog-android-surveys-compose:publishToMavenLocal"
-                    "posthog-server:server::posthog-server:publishToMavenLocal"
-                    "posthog-server-openfeature:serverOpenFeature::posthog-server-openfeature:publishToMavenLocal"
-                    "posthog-maven-plugin:mavenPlugin::posthog-maven-plugin:publishToMavenLocal"
-                    "posthog-android-gradle-plugin:androidPlugin::posthog-android-gradle-plugin:publishToMavenLocal"
-                  )
+                  if ! packages=$(jq -er '.[] | [.name, .tagPrefix, .dryReleaseTask] | @tsv' scripts/release-packages.json) || [ -z "$packages" ]; then
+                    echo "::error::No packages found in scripts/release-packages.json"
+                    exit 1
+                  fi
 
                   TASKS=()
                   CHANGED_NAMES=()
                   CHANGED_VERSIONS=()
-                  for entry in "${PACKAGES[@]}"; do
-                    pkg="${entry%%:*}"
-                    rest="${entry#*:}"
-                    tag_prefix="${rest%%:*}"
-                    gradle_task="${rest#*:}"
+                  while IFS=$'\t' read -r pkg tag_prefix gradle_task; do
+                    if [ -z "$pkg" ] || [ -z "$tag_prefix" ] || [ -z "$gradle_task" ]; then
+                      echo "::error::Malformed entry in scripts/release-packages.json"
+                      exit 1
+                    fi
                     version=$(jq -r '.version // empty' "$pkg/package.json")
                     if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
                       {
@@ -334,7 +326,7 @@ jobs:
                     CHANGED_NAMES+=("$pkg")
                     CHANGED_VERSIONS+=("$version")
                     TASKS+=("$gradle_task")
-                  done
+                  done <<< "$packages"
 
                   if [ "${#TASKS[@]}" -eq 0 ]; then
                     echo "No untagged packages to dry-release"
