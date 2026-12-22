@@ -1,10 +1,12 @@
 package com.posthog.server
 
 import com.posthog.FeatureFlagResult
+import com.posthog.PostHogInternal
 import com.posthog.PostHogStateless
 import com.posthog.errortracking.PostHogErrorTrackingAutoCaptureIntegration
 import com.posthog.internal.FeatureFlag
 import com.posthog.internal.PostHogLogger
+import com.posthog.internal.errortracking.PostHogThrowable
 import com.posthog.server.internal.EvaluationsHost
 import com.posthog.server.internal.KnownAbsentPropertyKeys
 import com.posthog.server.internal.POSTHOG_META_PROPERTIES_FILE
@@ -15,6 +17,7 @@ import com.posthog.server.internal.addExitFlushHook
 import com.posthog.server.internal.loadBuildMetaFromClasspath
 import com.posthog.server.internal.removeExitFlushHook
 import com.posthog.server.internal.withActiveTraceContext
+import java.lang.ref.WeakReference
 
 @Suppress("DEPRECATION")
 public class PostHog : PostHogStateless(), PostHogInterface {
@@ -52,6 +55,40 @@ public class PostHog : PostHogStateless(), PostHogInterface {
      */
     @Volatile
     private var buildReleaseId: String? = null
+
+    /** The last exception the app itself captured on each thread, see [consumeReportedByApp]. */
+    private val reportedByApp = ThreadLocal<WeakReference<Throwable>?>()
+
+    /**
+     * The project token of the running client, or null before setup and after [close].
+     *
+     * Not part of the public API; visible only because of the multi-module architecture.
+     */
+    @PostHogInternal
+    public val projectToken: String?
+        get() = if (isEnabled()) getConfig<com.posthog.PostHogConfig>()?.projectToken else null
+
+    /**
+     * Whether [exception] is the last one the app passed to [captureException] on this thread. A
+     * framework integration asks before it captures an exception that reached it, so an app that
+     * captures and rethrows sends one event. The answer is given once: an exception instance the
+     * app reuses is reported again the next time it is thrown.
+     *
+     * Not part of the public API; visible only because of the multi-module architecture.
+     */
+    @PostHogInternal
+    public fun consumeReportedByApp(exception: Throwable): Boolean {
+        if (reportedByApp.get()?.get() !== exception) return false
+        reportedByApp.remove()
+        return true
+    }
+
+    private fun rememberReportedByApp(exception: Throwable) {
+        // A PostHogThrowable comes from an SDK integration, not from the app.
+        if (exception !is PostHogThrowable) {
+            reportedByApp.set(WeakReference(exception))
+        }
+    }
 
     override fun <T : PostHogConfig> setup(config: T) {
         // Hold setupLock across the whole lifecycle so the enabled-transition check and the handler
@@ -629,6 +666,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             return
         }
 
+        rememberReportedByApp(exception)
         val captureContext = PostHogRequestContext.resolveCaptureContext(distinctId, properties)
         super.captureExceptionStateless(
             exception,
@@ -647,6 +685,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         }
 
         try {
+            rememberReportedByApp(exception)
             val captureContext = PostHogRequestContext.resolveCaptureContext(distinctId, options.properties)
 
             // captureExceptionStateless cannot carry groups/timestamp, so this overload takes the

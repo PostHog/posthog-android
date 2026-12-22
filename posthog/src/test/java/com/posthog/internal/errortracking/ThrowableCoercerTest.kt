@@ -297,4 +297,20 @@ internal class ThrowableCoercerTest {
         val frames = coercer.fromThrowableToPostHogProperties(t).exceptionList()[0].frames()
         assertTrue(frames.all { it["in_app"] == true })
     }
+
+    @Test
+    fun `a PostHogThrowable decides the mechanism, the handled state and the level`() {
+        val cause = throwableWith("boom", arrayOf(frame("com.app.A", "a")))
+
+        val properties =
+            coercer.fromThrowableToPostHogProperties(
+                PostHogThrowable(cause, isFatal = false, handled = true, mechanism = "middleware"),
+            )
+
+        val exception = properties.exceptionList().single()
+        assertEquals("RuntimeException", exception["type"])
+        assertEquals("middleware", exception.mechanism()["type"])
+        assertEquals(true, exception.mechanism()["handled"])
+        assertEquals("error", properties["\$exception_level"])
+    }
 }

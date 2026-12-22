@@ -2,6 +2,7 @@ package com.posthog.server
 
 import com.posthog.PostHogOnFeatureFlags
 import com.posthog.internal.PostHogFeatureFlagsInterface
+import com.posthog.internal.errortracking.PostHogThrowable
 import com.posthog.server.internal.FeatureFlagError
 import com.posthog.server.internal.PostHogFeatureFlags
 import com.posthog.server.internal.PostHogMemoryQueue
@@ -1638,5 +1639,50 @@ internal class PostHogTest {
 
         postHog.close()
         mockServer.shutdown()
+    }
+
+    @Test
+    fun `consumeReportedByApp answers once for the exception the app captured on this thread`() {
+        val postHog = PostHog()
+        postHog.setup(PostHogConfig.builder(TEST_PROJECT_TOKEN).host("http://localhost:1").build())
+        val reported = RuntimeException("reported")
+
+        assertFalse(postHog.consumeReportedByApp(reported))
+        postHog.captureException(reported)
+        assertFalse(postHog.consumeReportedByApp(RuntimeException("another")))
+        var onOtherThread = true
+        Thread { onOtherThread = postHog.consumeReportedByApp(reported) }.apply { start() }.join()
+        assertFalse(onOtherThread)
+        assertTrue(postHog.consumeReportedByApp(reported))
+        assertFalse(postHog.consumeReportedByApp(reported))
+
+        postHog.captureException(reported, "user", PostHogCaptureOptions.builder().build())
+        assertTrue(postHog.consumeReportedByApp(reported))
+
+        postHog.close()
+    }
+
+    @Test
+    fun `an exception an integration captures does not count as reported by the app`() {
+        val postHog = PostHog()
+        postHog.setup(PostHogConfig.builder(TEST_PROJECT_TOKEN).host("http://localhost:1").build())
+        val exception = RuntimeException("boom")
+
+        postHog.captureException(PostHogThrowable(exception, handled = false, mechanism = "middleware"))
+
+        assertFalse(postHog.consumeReportedByApp(exception))
+        postHog.close()
+    }
+
+    @Test
+    fun `projectToken is only known while the client runs`() {
+        val postHog = PostHog()
+        assertNull(postHog.projectToken)
+
+        postHog.setup(PostHogConfig.builder(TEST_PROJECT_TOKEN).host("http://localhost:1").build())
+        assertEquals(TEST_PROJECT_TOKEN, postHog.projectToken)
+
+        postHog.close()
+        assertNull(postHog.projectToken)
     }
 }
