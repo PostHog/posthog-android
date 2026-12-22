@@ -441,10 +441,10 @@ public class PostHogQueue<Record>(
                 val inputStream = config.encryption?.decrypt(file.inputStream()) ?: file.inputStream()
                 inputStream.use {
                     val record = spec.decode(it)
-                    record?.let { theRecord ->
-                        records.add(file to theRecord)
-                    } ?: run {
+                    if (record == null) {
                         deleteFileSafely(file)
+                    } else {
+                        fitToSizeLimit(file, record)?.let { fitted -> records.add(file to fitted) }
                     }
                 }
             } catch (e: Throwable) {
@@ -468,15 +468,104 @@ public class PostHogQueue<Record>(
     }
 
     /**
-     * Sends [batch] and removes the delivered records. Returns true when the server asked to retry
-     * some of them: those files stay queued and the rest are deleted.
+     * The record to send in place of [record] read from [file]: [record] when it fits the endpoint's
+     * size limit, else a smaller copy that replaces it on disk. Null when it can't be made to fit, and
+     * then its file is deleted.
+     */
+    private fun fitToSizeLimit(
+        file: File,
+        record: Record,
+    ): Record? {
+        val fit = spec.fitToSizeLimit ?: return record
+        val limit = spec.sizeLimitBytes?.invoke()
+        if (limit != null && file.length() <= limit) return record
+        val fitted = fit(record)
+        if (fitted == null) {
+            removeFromDeque(listOf(file))
+            file.deleteSafely(config)
+            config.logger.log("Dropping ${spec.describe(record)}: it is over the size limit.")
+            return null
+        }
+        if (fitted !== record) {
+            // On a failed rewrite the file keeps the original, which the next read fits again.
+            rewriteFile(file, fitted)
+        }
+        return fitted
+    }
+
+    /**
+     * Replaces [file] with [record], through a temporary file so a crash keeps the old one, and keeps
+     * its modified time so the queue order holds. Returns false, leaving [file] as it was, when that fails.
+     */
+    private fun rewriteFile(
+        file: File,
+        record: Record,
+    ): Boolean {
+        val temp = File(file.parentFile, "${file.name}$REWRITE_SUFFIX")
+        try {
+            val modified = file.lastModified()
+            val os = config.encryption?.encrypt(temp.outputStream()) ?: temp.outputStream()
+            os.use { spec.encode(record, it) }
+            if (!replaceFile(temp, file)) {
+                throw IOException("could not replace the file")
+            }
+            file.setLastModified(modified)
+            if (trackBytes) {
+                synchronized(dequeLock) {
+                    uncountBytes(file)
+                    countBytes(file, file.length())
+                }
+            }
+            return true
+        } catch (e: Throwable) {
+            config.logger.log("${spec.describe(record)}: ${file.name} failed to be rewritten: $e.")
+            temp.deleteSafely(config)
+            return false
+        }
+    }
+
+    /**
+     * [entry] without the content that made it too large, written over its file when that works, or
+     * null when it has none to remove, so the refusal stands.
+     */
+    private fun stripContentForResend(entry: Pair<File, Record>): Pair<File, Record>? {
+        val stripped = spec.stripContent?.invoke(entry.second) ?: return null
+        // Sent stripped even when the rewrite fails; the file then keeps the original, stripped again if refused again.
+        rewriteFile(entry.first, stripped)
+        config.logger.log("${spec.describe(entry.second)} is too large, sending it again without its content.")
+        return entry.first to stripped
+    }
+
+    /**
+     * Sends [batch], then once more any record capture refused for its size, stripped of its content.
+     * A record is stripped once, so this ends after at most two sends of it. Returns true when the
+     * server asked to retry some records, as [sendRecordsOnce] does.
      */
     @Throws(PostHogApiError::class, IOException::class)
     private fun sendRecords(batch: List<Pair<File, Record>>): Boolean {
+        var current = batch
+        while (true) {
+            val outcome = sendRecordsOnce(current)
+            if (outcome.resend.isEmpty()) return outcome.retried
+            current = outcome.resend
+        }
+    }
+
+    /**
+     * Sends [batch] and removes the delivered records. Returns true in [SendOutcome.retried] when the
+     * server asked to retry some of them: those files stay queued and the rest are deleted. The records
+     * capture refused for their size stay queued too, stripped: with the retried ones when there are
+     * any, so they go again in the same request, otherwise in [SendOutcome.resend], for the caller to
+     * send at once.
+     */
+    @Throws(PostHogApiError::class, IOException::class)
+    private fun sendRecordsOnce(batch: List<Pair<File, Record>>): SendOutcome<Record> {
         val files = batch.map { it.first }
         val records = batch.map { it.second }
         var deleteFiles = true
         var retained = emptyList<File>()
+        var kept = emptyList<File>()
+        var resend = emptyList<Pair<File, Record>>()
         try {
             if (records.isNotEmpty()) {
                 config.logger.log("Flushing ${records.size} ${spec.recordsLabel}.")
@@ -484,38 +573,65 @@ public class PostHogQueue<Record>(
                 val result = spec.send(records)
 
                 val recordId = spec.recordId
-                if (result.retryIds.isNotEmpty() && recordId != null) {
-                    // One copy per id: capture drops an id's later copies in a batch for good.
-                    retained =
-                        batch
-                            .filter { (_, record) -> recordId(record)?.let { it in result.retryIds } == true }
-                            .distinctBy { (_, record) -> recordId(record) }
-                            .map { it.first }
-                    if (retained.isNotEmpty()) {
-                        partialRetryAfterSeconds = result.retryAfterSeconds
-                        keepForRetry(retained)
+                if (recordId != null) {
+                    if (result.retryIds.isNotEmpty()) {
+                        // One copy per id: capture drops an id's later copies in a batch for good.
+                        retained =
+                            batch
+                                .filter { (_, record) -> recordId(record)?.let { it in result.retryIds } == true }
+                                .distinctBy { (_, record) -> recordId(record) }
+                                .map { it.first }
                     }
+                    if (result.sizeRefusedIds.isNotEmpty()) {
+                        resend =
+                            batch
+                                .filter { (_, record) -> recordId(record)?.let { it in result.sizeRefusedIds } == true }
+                                .distinctBy { (_, record) -> recordId(record) }
+                                .mapNotNull(::stripContentForResend)
+                    }
+                }
+                if (retained.isNotEmpty()) {
+                    partialRetryAfterSeconds = result.retryAfterSeconds
+                    kept = retained + resend.map { it.first }
+                    // The retried and stripped files go again as one request, so it keeps its identity.
+                    keepForRetry(kept)
+                    resend = emptyList()
                 }
                 if (retained.isEmpty()) {
                     config.logger.log("Flushed ${records.size} ${spec.recordsLabel} successfully.")
                 } else {
                     config.logger.log(
-                        "Flushed ${records.size - retained.size} of ${records.size} ${spec.recordsLabel}, " +
-                            "keeping ${retained.size} for retry.",
+                        "Flushed ${records.size - kept.size} of ${records.size} ${spec.recordsLabel}, " +
+                            "keeping ${kept.size} for retry.",
                     )
                 }
             }
         } catch (e: PostHogApiError) {
-            deleteFiles = deleteFilesIfAPIError(e, batchLimits, records.size, config.logger, spec.isRetriableStatusCode, spec.recordsLabel)
+            val stripped = if (e.statusCode == 413 && records.size == 1) stripContentForResend(batch.single()) else null
+            if (stripped != null) {
+                // The one record was refused for its size, so it goes again stripped, as a refusal in the results does.
+                deleteFiles = false
+                resend = listOf(stripped)
+            } else {
+                deleteFiles =
+                    deleteFilesIfAPIError(
+                        e,
+                        batchLimits,
+                        records.size,
+                        config.logger,
+                        spec.isRetriableStatusCode,
+                        spec.recordsLabel,
+                    )
 
-            // only re-throw if retriable (files kept), so executeWithRetry
-            // can track retryCount and apply backoff
-            if (!deleteFiles) {
-                // A 413 halves the batch instead, so the next request carries fewer records.
-                if (spec.isRetriableStatusCode(e.statusCode)) {
-                    keepForRetry(files)
+                // only re-throw if retriable (files kept), so executeWithRetry
+                // can track retryCount and apply backoff
+                if (!deleteFiles) {
+                    // A 413 halves the batch instead, so the next request carries fewer records.
+                    if (spec.isRetriableStatusCode(e.statusCode)) {
+                        keepForRetry(files)
+                    }
+                    throw e
                 }
-                throw e
             }
         } catch (e: IOException) {
             deleteFiles = false
@@ -524,7 +640,7 @@ public class PostHogQueue<Record>(
             throw e
         } finally {
             if (deleteFiles) {
-                val delivered = files - retained.toSet()
+                val delivered = files - (kept + resend.map { it.first }).toSet()
                 removeFromDeque(delivered)
 
                 delivered.forEach {
@@ -532,7 +648,7 @@ public class PostHogQueue<Record>(
                 }
             }
         }
-        return retained.isNotEmpty()
+        return SendOutcome(retained.isNotEmpty(), resend)
     }
 
     private fun keepForRetry(files: List<File>) {
@@ -675,7 +791,15 @@ public class PostHogQueue<Record>(
             return emptyList()
         }
 
-        val files = (dir.listFiles() ?: emptyArray()).toMutableList()
+        // A rewrite cut off by a crash leaves its temporary file next to the intact original, or, where
+        // a rename can't replace a file, the original moved aside as a backup.
+        (dir.listFiles() ?: emptyArray()).filter { it.name.endsWith(BACKUP_SUFFIX) }.forEach { backup ->
+            val original = File(backup.parentFile, backup.name.removeSuffix(BACKUP_SUFFIX))
+            if (original.existsSafely(config) || !backup.renameTo(original)) backup.deleteSafely(config)
+        }
+        val listed = dir.listFiles() ?: emptyArray()
+        listed.filter { it.name.endsWith(REWRITE_SUFFIX) }.forEach { it.deleteSafely(config) }
+        val files = listed.filterNot { it.name.endsWith(REWRITE_SUFFIX) || it.name.endsWith(BACKUP_SUFFIX) }.toMutableList()
         if (files.isEmpty()) {
             return emptyList()
         }
@@ -771,6 +895,35 @@ public class PostHogQueue<Record>(
         @PostHogVisibleForTesting
         get() = synchronized(pendingLock) { pendingTasks }
 }
+
+private const val REWRITE_SUFFIX = ".tmp"
+private const val BACKUP_SUFFIX = ".bak"
+
+/**
+ * Moves [source] over [target]. Where a rename can't replace an existing file, as on Windows,
+ * [target] is moved aside first and put back if [source] can't take its place. Returns false, with
+ * [target] as it was, when that fails.
+ */
+internal fun replaceFile(
+    source: File,
+    target: File,
+): Boolean {
+    if (source.renameTo(target)) return true
+    if (!target.exists()) return false
+    val backup = File(target.parentFile, "${target.name}$BACKUP_SUFFIX")
+    if (!target.renameTo(backup)) return false
+    if (source.renameTo(target)) {
+        backup.delete()
+        return true
+    }
+    backup.renameTo(target)
+    return false
+}
+
+private class SendOutcome<Record>(
+    val retried: Boolean,
+    val resend: List<Pair<File, Record>> = emptyList(),
+)
 
 internal class BatchLimits(
     var cap: Int,

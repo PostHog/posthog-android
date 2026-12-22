@@ -1,12 +1,15 @@
 package com.posthog
 
 import com.posthog.errortracking.PostHogErrorTrackingAutoCaptureIntegration
+import com.posthog.internal.AI_MAX_EVENT_BYTES_CEILING
+import com.posthog.internal.AiEventLimit
 import com.posthog.internal.EndpointSpec
 import com.posthog.internal.PostHogApi
 import com.posthog.internal.PostHogApiEndpoint
 import com.posthog.internal.PostHogDefaultPersonPropertiesProvider
 import com.posthog.internal.PostHogNoOpLogger
 import com.posthog.internal.PostHogOnRemoteConfigLoaded
+import com.posthog.internal.PostHogPreferences.Companion.AI_EVENT_CAP
 import com.posthog.internal.PostHogPreferences.Companion.ALL_INTERNAL_KEYS
 import com.posthog.internal.PostHogPreferences.Companion.ANONYMOUS_ID
 import com.posthog.internal.PostHogPreferences.Companion.BUILD
@@ -34,16 +37,15 @@ import com.posthog.internal.PostHogSendCachedEventsIntegration
 import com.posthog.internal.PostHogSerializer
 import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
-import com.posthog.internal.captureAiMaxStoredEventBytes
 import com.posthog.internal.errortracking.PostHogExceptionStepsBuffer
 import com.posthog.internal.executeSafely
 import com.posthog.internal.fillLibraryIdentity
+import com.posthog.internal.fitAiEvent
 import com.posthog.internal.logIntegrationFailure
 import com.posthog.internal.personPropertiesContext
 import com.posthog.internal.replay.PostHogReplayCrashIntegration
 import com.posthog.internal.replay.PostHogSessionReplayHandler
 import com.posthog.internal.replay.RREvent
-import com.posthog.internal.serializedSize
 import com.posthog.internal.sortMapRecursively
 import com.posthog.internal.surveys.PostHogSurveysHandler
 import com.posthog.logs.PostHogLogRecord
@@ -175,6 +177,9 @@ public class PostHog private constructor(
     // The AI lane never shares a queue, executor or retry state with analytics events.
     @Volatile
     private var aiQueue: PostHogQueue<PostHogEvent>? = null
+
+    @Volatile
+    private var aiEventLimit: AiEventLimit? = null
 
     private var pushSubscriptionManager: PostHogPushSubscriptionManager? = null
 
@@ -388,7 +393,7 @@ public class PostHog private constructor(
                         EndpointSpec.logs(config, api, config.logsStoragePrefix),
                         logsExecutor,
                     )
-                val aiEventBytesCeiling = PostHogConfig.DEFAULT_CAPTURE_AI_MAX_EVENT_BYTES
+                val aiEventBytesCeiling = AI_MAX_EVENT_BYTES_CEILING
                 if (config.captureAiMaxEventBytes > aiEventBytesCeiling) {
                     config.logger.log(
                         "captureAiMaxEventBytes ${config.captureAiMaxEventBytes} is over the " +
@@ -473,6 +478,7 @@ public class PostHog private constructor(
                 this.replayQueue = replayQueue
                 this.logsQueue = logsQueue
                 this.aiQueue = aiQueue
+                this.aiEventLimit = api.aiEventLimit
                 this.pushSubscriptionManager =
                     PostHogPushSubscriptionManager(
                         config,
@@ -1278,23 +1284,27 @@ public class PostHog private constructor(
     }
 
     /**
-     * Hands [event] to [aiQueue] unless, serialized and before [PostHogConfig.encryption], it's over
-     * the AI event limit or the queue is shut down. Runs on the caller's
-     * thread so captureAi can return null; writing stops at the limit, but the properties JSON tree is
-     * built in full first. Logs the name and size only: AI properties can hold prompts and media.
+     * Hands [event] to [aiQueue], without its AI content when it is over the AI event limit, unless
+     * it is still over the limit then, or the queue is shut down. Sizes are measured serialized and
+     * before [PostHogConfig.encryption]. Runs on the caller's thread so captureAi can return null;
+     * writing stops at the limit, but the properties JSON tree is built in full first. Logs the name
+     * and size only: AI properties can hold prompts and media.
      */
     private fun queueAiEvent(
         aiQueue: PostHogQueue<PostHogEvent>,
         event: PostHogEvent,
     ): Boolean {
         val config = config ?: return false
-        val limit = config.captureAiMaxStoredEventBytes
-        val bytes = config.serializedSize(event, stopAfter = limit)
-        if (bytes > limit) {
-            config.logger.log("Dropping AI event ${event.event} of more than $limit bytes, over the limit.")
-            return false
+        val limit = aiEventLimit?.maxEventBytes ?: return false
+        val (fitted, bytes) =
+            config.fitAiEvent(event, limit) ?: run {
+                config.logger.log("Dropping AI event ${event.event} of more than $limit bytes, over the limit.")
+                return false
+            }
+        if (fitted !== event) {
+            config.logger.log("AI event ${event.event} is over the $limit byte limit, sending it without its content.")
         }
-        if (!aiQueue.addMeasured(event, bytes)) {
+        if (!aiQueue.addMeasured(fitted, bytes)) {
             config.logger.log("Dropping AI event ${event.event} of $bytes bytes, the AI queue is shut down.")
             return false
         }
@@ -3084,6 +3094,7 @@ public class PostHog private constructor(
                 SURVEYS,
                 PUSH_OPENED_MESSAGE_IDS,
                 PUSH_SUBSCRIPTION_REJECTED,
+                AI_EVENT_CAP,
             )
         // preserve the ANONYMOUS_ID if reuseAnonymousId is enabled (for preserving a guest user
         // account on the device)

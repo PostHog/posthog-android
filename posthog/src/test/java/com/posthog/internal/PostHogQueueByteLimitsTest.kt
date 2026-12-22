@@ -8,6 +8,7 @@ import com.posthog.shutdownAndAwaitTermination
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -49,8 +50,11 @@ internal class PostHogQueueByteLimitsTest {
         maxQueueBytes: Long? = null,
         flushAt: Int = 50,
         maxQueueSize: Int = 1000,
+        sizeLimit: Long? = null,
+        failSends: Boolean = false,
+        prefix: String = tmpDir.newFolder().absolutePath,
     ): PostHogQueue<String> {
-        storagePrefix = tmpDir.newFolder().absolutePath
+        storagePrefix = prefix
         config =
             PostHogConfig(PROJECT_TOKEN).apply {
                 logger = this@PostHogQueueByteLimitsTest.logger
@@ -72,9 +76,12 @@ internal class PostHogQueueByteLimitsTest {
                 describe = { record -> "blob ${record.trimEnd('x')}" },
                 send = { records ->
                     sent.add(records.map { it.trimEnd('x') })
+                    if (failSends) throw IOException("offline")
                     SendResult()
                 },
                 isRetriableStatusCode = { false },
+                sizeLimitBytes = sizeLimit?.let { limit -> { limit } },
+                fitToSizeLimit = sizeLimit?.let { limit -> { record -> if (record.length > limit) record.take(60) else record } },
                 maxBatchBytes = maxBatchBytes,
                 maxQueueBytes = maxQueueBytes,
             )
@@ -227,16 +234,20 @@ internal class PostHogQueueByteLimitsTest {
     }
 
     @Test
-    fun `the AI event limit can only be lowered and non-positive settings use the defaults`() {
+    fun `the AI event limit starts at 12 MB, can be lowered or raised by the option, and a non-positive option leaves it unset`() {
         val config = PostHogConfig(PROJECT_TOKEN)
         val api = PostHogApi(config)
+        val headroom = 64L * 1024
 
+        assertEquals(12_000_000L + headroom, api.aiEventLimit.maxEventBytes)
         config.captureAiMaxEventBytes = 1024
-        assertEquals(1024L, config.captureAiMaxStoredEventBytes)
-        config.captureAiMaxEventBytes = 16 * 1024 * 1024
-        assertEquals(8L * 1024 * 1024 + 64 * 1024, config.captureAiMaxStoredEventBytes)
+        assertEquals(1024L + headroom, api.aiEventLimit.maxEventBytes)
+        config.captureAiMaxEventBytes = 30_000_000
+        assertEquals(30_000_000L + headroom, api.aiEventLimit.maxEventBytes)
+        config.captureAiMaxEventBytes = 50_000_000
+        assertEquals(48_000_000L + headroom, api.aiEventLimit.maxEventBytes)
         config.captureAiMaxEventBytes = 0
-        assertEquals(8L * 1024 * 1024 + 64 * 1024, config.captureAiMaxStoredEventBytes)
+        assertEquals(12_000_000L + headroom, api.aiEventLimit.maxEventBytes)
 
         config.captureAiMaxQueueSize = 0
         assertEquals(100, EndpointSpec.ai(config, api, null).maxQueueSize(config))
@@ -247,5 +258,110 @@ internal class PostHogQueueByteLimitsTest {
         assertEquals(60, config.effectiveCaptureAiTimeoutSeconds)
         config.captureAiTimeout = 5
         assertEquals(5, config.effectiveCaptureAiTimeoutSeconds)
+    }
+
+    @Test
+    fun `a record over the size limit is shrunk on disk and counted with its new size, one under it is left alone`() {
+        val sut = queue(maxBatchBytes = 1000, sizeLimit = 100, failSends = true)
+        connected = false
+        sut.add(record("a", 40))
+        sut.add(record("b", 200))
+        executor.awaitExecution()
+        connected = true
+
+        sut.flush()
+        executor.awaitExecution()
+
+        assertEquals(listOf(40L, 60L), sut.dequeList.map { it.length() })
+        assertEquals(100L, sut.queuedBytesForTesting)
+        assertTrue(sut.dequeList.none { it.name.endsWith(".tmp") })
+    }
+
+    @Test
+    fun `a rewrite cut off by a crash is ignored on reload and the original is kept`() {
+        val first = queue(maxQueueSize = 1)
+        connected = false
+        first.add(record("a", 40))
+        executor.awaitExecution()
+        val original = first.dequeList.single()
+        File(original.parentFile, "${original.name}.tmp").apply {
+            writeText("partial")
+            setLastModified(original.lastModified() + 1000)
+        }
+
+        val reloaded = queue(maxQueueSize = 1, prefix = storagePrefix)
+        connected = true
+        reloaded.flush()
+        executor.awaitExecution()
+
+        assertEquals(listOf(listOf("a")), sent)
+        assertTrue(original.parentFile.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
+    }
+
+    @Test
+    fun `a replace cut off after the original was moved aside restores the original on reload`() {
+        val first = queue(maxQueueSize = 1)
+        connected = false
+        first.add(record("a", 40))
+        executor.awaitExecution()
+        val original = first.dequeList.single()
+        val backup = File(original.parentFile, "${original.name}.bak")
+        assertTrue(original.renameTo(backup))
+        File(original.parentFile, "${original.name}.tmp").writeText("partial")
+
+        val reloaded = queue(maxQueueSize = 1, prefix = storagePrefix)
+        connected = true
+        reloaded.flush()
+        executor.awaitExecution()
+
+        assertEquals(listOf(listOf("a")), sent)
+        assertTrue(original.parentFile.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `a replace cut off after the new file was in place drops the leftover original on reload`() {
+        val first = queue(maxQueueSize = 1)
+        connected = false
+        first.add(record("b", 40))
+        executor.awaitExecution()
+        val replaced = first.dequeList.single()
+        File(replaced.parentFile, "${replaced.name}.bak").writeText(record("a", 40))
+
+        val reloaded = queue(maxQueueSize = 1, prefix = storagePrefix)
+        connected = true
+        reloaded.flush()
+        executor.awaitExecution()
+
+        assertEquals(listOf(listOf("b")), sent)
+        assertTrue(replaced.parentFile.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `a file is replaced where a rename can't overwrite an existing file`() {
+        val dir = tmpDir.newFolder()
+        val target = File(dir, "a.event").apply { writeText("old") }
+        val source = NoOverwriteRenameFile(File(dir, "a.event.tmp").path).apply { writeText("new") }
+
+        assertTrue(replaceFile(source, target))
+
+        assertEquals("new", target.readText())
+        assertEquals(listOf("a.event"), dir.list()!!.toList())
+    }
+
+    @Test
+    fun `a failed replace keeps the original file`() {
+        val dir = tmpDir.newFolder()
+        val target = File(dir, "a.event").apply { writeText("old") }
+        val source = NoOverwriteRenameFile(File(dir, "missing.tmp").path)
+
+        assertEquals(false, replaceFile(source, target))
+
+        assertEquals("old", target.readText())
+        assertEquals(listOf("a.event"), dir.list()!!.toList())
+    }
+
+    // Renames as Windows does: never over an existing file.
+    private class NoOverwriteRenameFile(path: String) : File(path) {
+        override fun renameTo(dest: File): Boolean = !dest.exists() && super.renameTo(dest)
     }
 }

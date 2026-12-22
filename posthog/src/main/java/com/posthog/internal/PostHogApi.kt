@@ -51,6 +51,7 @@ public class PostHogApi(
         private const val ERROR_BODY_PEEK_BYTES = 2048L
         private const val CAPTURE_V1_ANALYTICS_PATH = "/i/v1/analytics/events"
         private const val CAPTURE_V1_AI_PATH = "/i/v1/ai/events"
+        private const val AI_EVENT_TOO_BIG = "ai_event_too_big"
         private const val CAPTURE_V1_MAX_REDIRECTS = 5
         private const val CAPTURE_V1_MAX_PENDING_RETRIES = 16
         private const val CAPTURE_V1_MAX_RESULTS_BYTES = 1024L * 1024L
@@ -141,6 +142,8 @@ public class PostHogApi(
     }
 
     private val captureV1Lock = Any()
+
+    internal val aiEventLimit: AiEventLimit by lazy { AiEventLimit(config) }
 
     // The identity of each capture v1 request whose events are still to be retried, keyed by endpoint
     // path and uuid set, so a send of other events in between keeps it. Holds the most recent
@@ -245,6 +248,11 @@ public class PostHogApi(
                 // The status only: the results name event uuids.
                 config.logger.log("Response ${response.request.url}: ${response.code}")
 
+                // Every status carries it, so an error response teaches the cap too.
+                if (path == CAPTURE_V1_AI_PATH) {
+                    aiEventLimit.observe(response.header(CAPTURE_AI_MAX_EVENT_BYTES_HEADER))
+                }
+
                 if (response.code == 404 && warnedCaptureNotFound.compareAndSet(false, true)) {
                     config.logger.logWarning(
                         "${response.request.url.withoutCredentials()} returned 404. Events stay queued and are retried. " +
@@ -324,7 +332,10 @@ public class PostHogApi(
         identity: CaptureV1RequestIdentity,
     ): SendResult {
         if (!response.isSuccessful) {
-            if (!isCaptureV1RetriableStatusCode(response.code)) {
+            // A lone AI event refused for its size goes again without its content as the batch's next attempt.
+            val loneAiEvent = events.singleOrNull()?.takeIf { path == CAPTURE_V1_AI_PATH }
+            val sizeResend = response.code == 413 && loneAiEvent != null && canResendWithoutContent(loneAiEvent)
+            if (!isCaptureV1RetriableStatusCode(response.code) && !sizeResend) {
                 clearCaptureV1Retry(path, identity)
             }
             throw PostHogApiError(response.code, response.message, response.body, parseRetryAfter(response))
@@ -340,18 +351,28 @@ public class PostHogApi(
         }
 
         val retryUuids = mutableSetOf<String>()
+        // Refused for their size and sent again without their content, so they are not reported as dropped.
+        val sizeRefusedUuids = mutableSetOf<String>()
         // Drop counts by the server's `details` tag, an opaque string.
         val droppedByDetails = sortedMapOf<String, Int>()
         var duplicatesDropped = 0
         // Events missing from the results count as delivered. The uuids are read once, so a repeated
         // uuid's later copies (`duplicates_dropped`) are counted, not given the kept copy's verdict.
-        for (uuid in events.mapNotNullTo(LinkedHashSet()) { it.uuid?.toString() }) {
+        val firstCopies = LinkedHashMap<String, PostHogEvent>()
+        events.forEach { event -> event.uuid?.toString()?.let { if (it !in firstCopies) firstCopies[it] = event } }
+        for ((uuid, event) in firstCopies) {
             val entry = results[uuid] as? Map<*, *> ?: continue
             when (entry["result"]) {
                 "retry" -> retryUuids.add(uuid)
                 "drop" -> {
-                    val details = (entry["details"] as? String)?.let(::cleanDropReason) ?: "no details"
-                    droppedByDetails[details] = (droppedByDetails[details] ?: 0) + 1
+                    if (path == CAPTURE_V1_AI_PATH && entry["details"] == AI_EVENT_TOO_BIG) {
+                        aiEventLimit.observe(entry["limit"])
+                        if (canResendWithoutContent(event)) sizeRefusedUuids.add(uuid)
+                    }
+                    if (uuid !in sizeRefusedUuids) {
+                        val details = (entry["details"] as? String)?.let(::cleanDropReason) ?: "no details"
+                        droppedByDetails[details] = (droppedByDetails[details] ?: 0) + 1
+                    }
                 }
             }
             // Clamped to the batch size, so a malformed count can't overflow the sum.
@@ -374,14 +395,18 @@ public class PostHogApi(
             )
         }
 
+        // The size resends ride the next attempt with the retried events.
+        val nextAttempt = retryUuids + sizeRefusedUuids
         synchronized(captureV1Lock) {
             captureV1PendingRetry.remove(path to identity.uuids)
-            if (retryUuids.isNotEmpty()) {
-                putCaptureV1PendingRetry(path to retryUuids, identity.copy(uuids = retryUuids))
+            if (nextAttempt.isNotEmpty()) {
+                putCaptureV1PendingRetry(path to nextAttempt, identity.copy(uuids = nextAttempt))
             }
         }
-        return SendResult(retryUuids, parseRetryAfter(response))
+        return SendResult(retryUuids, parseRetryAfter(response), sizeRefusedUuids)
     }
+
+    private fun canResendWithoutContent(event: PostHogEvent): Boolean = config.fitsWithoutAiContent(event, aiEventLimit.maxEventBytes)
 
     private fun readCaptureV1Results(response: Response): Map<*, *>? {
         return try {
