@@ -78,4 +78,4 @@ sdk_compliance_adapter/
 - [Test Harness Repository](https://github.com/PostHog/posthog-sdk-test-harness)
 - [Adapter Guide](https://github.com/PostHog/posthog-sdk-test-harness/blob/main/ADAPTER_GUIDE.md)
 - [Contract Specification](https://github.com/PostHog/posthog-sdk-test-harness/blob/main/CONTRACT.yaml)
-- [Browser SDK Adapter](https://github.com/PostHog/posthog-js/tree/main/packages/browser/sdk_compliance_adapter) (Reference)
+- [Browser SDK Adapter](https://github.com/PostHog/posthog-js/tree/main/compliance/browser) (Reference)
