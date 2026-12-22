@@ -18,6 +18,8 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.schedule
 import kotlin.math.min
 
@@ -51,7 +53,18 @@ internal class PostHogMemoryQueue(
 
     private var isFlushing = AtomicBoolean(false)
 
+    // Counts shutdown flushes waiting for the flag, so add()-driven flushes stop re-taking it.
+    private val shutdownFlushWaiters = AtomicInteger(0)
+
+    // Lets a shutdown flush tell a retry pause set while it waited from one already in place.
+    private val failedAttempts = AtomicLong(0)
+
     private val delay: Long get() = (config.flushIntervalSeconds * 1000).toLong()
+
+    // Lets close() keep the exit hook only when an interrupt cut its own shutdown flush short.
+    @Volatile
+    internal var shutdownFlushCutShort: Boolean = false
+        private set
 
     override val size: Int
         get() = synchronized(eventsLock) { events.size }
@@ -140,29 +153,85 @@ internal class PostHogMemoryQueue(
     private fun nonFatalVictimIndexLocked(): Int = events.indexOfFirst { !it.isFatalExceptionEvent() }
 
     override fun flush() {
-        flush(ignoreRetryPause = false)
+        flush(isShutdown = false)
     }
 
     override fun flushForShutdown() {
-        flush(ignoreRetryPause = true)
+        shutdownFlushCutShort = false
+        // An interrupted caller would otherwise skip the wait and the synchronous drain.
+        val wasInterrupted = Thread.interrupted()
+        try {
+            flush(isShutdown = true)
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt()
+            }
+        }
     }
 
-    private fun flush(ignoreRetryPause: Boolean) {
-        if (isFlushing.getAndSet(true)) {
+    private fun flush(isShutdown: Boolean) {
+        val failedBefore = failedAttempts.get()
+        val mustWait = isFlushing.getAndSet(true)
+        if (mustWait) {
             config.logger.log("Queue is flushing.")
-            return
+            if (!isShutdown || !awaitFlushInProgress()) {
+                return
+            }
         }
+
+        // A flush that failed while we waited was the one attempt, so its retry pause counts.
+        val ignoreRetryPause = isShutdown && failedAttempts.get() == failedBefore
 
         // dispatch on the executor so this is ordered after any in-flight add() calls
         // rather than racing ahead of them and seeing an empty queue
-        executor.submitSyncSafely {
-            try {
-                while (isAboveThreshold(1) && canFlushBatch(ignoreRetryPause) && executeBatch()) {
-                    // Keep draining eligible, successful batches until the queue is empty.
+        val drain =
+            Runnable {
+                try {
+                    while (isAboveThreshold(1) && canFlushBatch(ignoreRetryPause) && executeBatch()) {
+                        // Keep draining eligible, successful batches until the queue is empty.
+                    }
+                } finally {
+                    isFlushing.set(false)
                 }
-            } finally {
-                isFlushing.set(false)
             }
+        if (isShutdown) {
+            drainForShutdown(drain)
+        } else {
+            executor.submitSyncSafely(drain)
+        }
+    }
+
+    // An interrupt is the caller's only way to cut close() short, so honor it, but say what it costs.
+    private fun drainForShutdown(drain: Runnable) {
+        try {
+            executor.submit(drain).get()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            warnShutdownInterrupted()
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    private fun warnShutdownInterrupted() {
+        shutdownFlushCutShort = true
+        config.logger.logWarning("Shutdown flush was interrupted, so some events may not be sent yet.")
+    }
+
+    private fun awaitFlushInProgress(): Boolean {
+        shutdownFlushWaiters.incrementAndGet()
+        try {
+            while (isFlushing.getAndSet(true)) {
+                try {
+                    Thread.sleep(FLUSH_POLL_MS)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    warnShutdownInterrupted()
+                    return false
+                }
+            }
+            return true
+        } finally {
+            shutdownFlushWaiters.decrementAndGet()
         }
     }
 
@@ -222,7 +291,7 @@ internal class PostHogMemoryQueue(
             if (isFlushing.getAndSet(true)) {
                 config.logger.log("Queue is flushing.")
                 try {
-                    Thread.sleep(FATAL_DRAIN_POLL_MS)
+                    Thread.sleep(FLUSH_POLL_MS)
                 } catch (e: InterruptedException) {
                     // the executor is being shut down; an escaping exception on this thread would
                     // land in the default uncaught handler — us
@@ -360,6 +429,10 @@ internal class PostHogMemoryQueue(
     }
 
     private fun flushBatch() {
+        if (shutdownFlushWaiters.get() > 0) {
+            return
+        }
+
         if (!canFlushBatch()) {
             config.logger.log("Cannot flush the queue.")
             return
@@ -387,6 +460,7 @@ internal class PostHogMemoryQueue(
 
             retry = true
             retryCount++
+            failedAttempts.incrementAndGet()
         } finally {
             calculateDelay(retry)
         }
@@ -459,7 +533,7 @@ internal class PostHogMemoryQueue(
         // bounded panic-hook flush. Bounded so telemetry can never hang a dying process.
         internal const val FATAL_FLUSH_TIMEOUT_MS = 2_000L
 
-        // How often the fatal drain re-checks a flush held by another thread.
-        private const val FATAL_DRAIN_POLL_MS = 10L
+        // How often the fatal drain and a shutdown flush re-check a flush held by another thread.
+        private const val FLUSH_POLL_MS = 10L
     }
 }

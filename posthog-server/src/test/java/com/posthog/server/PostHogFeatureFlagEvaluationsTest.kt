@@ -29,6 +29,7 @@ internal class PostHogFeatureFlagEvaluationsTest {
             value: Any?,
             properties: Map<String, Any>,
             groups: Map<String, String>?,
+            minimalFlagCalledEvents: Boolean,
         ) {
             captures.add(RecordedCall(distinctId, key, value, properties, groups))
         }

@@ -39,8 +39,7 @@ public class PostHogOkHttpInterceptor(
         get() = postHog ?: PostHog
 
     private fun isNetworkCaptureEnabled(config: PostHogConfig?): Boolean {
-        val remoteConfig = config?.remoteConfigHolder ?: return true
-        // if remote config hasn't loaded yet, default to true (don't block locally enabled capture)
+        val remoteConfig = config?.remoteConfigHolder ?: return false
         return remoteConfig.isCaptureNetworkTimingEnabled()
     }
 
