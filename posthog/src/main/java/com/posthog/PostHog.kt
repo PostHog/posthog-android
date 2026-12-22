@@ -519,6 +519,7 @@ public class PostHog private constructor(
                 applyBootstrapIfNeeded(config)
 
                 clearWrapperBuilds()
+                config.networkLifecycleGeneration.incrementAndGet()
                 super.enabled = true
 
                 // Captured before any user callout below (integrations, session hooks), any of
@@ -808,10 +809,13 @@ public class PostHog private constructor(
                     return
                 }
 
+                config?.networkLifecycleGeneration?.incrementAndGet()
+
                 // flush pending events before tearing down so queued data isn't lost
                 flush()
 
                 enabled = false
+                config?.networkLifecycleGeneration?.incrementAndGet()
 
                 config?.let { config ->
                     projectTokens.remove(config.projectToken)
@@ -2053,12 +2057,14 @@ public class PostHog private constructor(
             }
 
             if (wasOptedOut) {
+                config?.networkLifecycleGeneration?.incrementAndGet()
                 // rotate even if the linked flag or remote config then holds replay off, so a later start
                 // doesn't resume the session that was active while opted out
                 if (sessionReplayWanted) {
                     PostHogSessionManager.endSession()
                     PostHogSessionManager.startSession()
                 }
+                config?.networkLifecycleGeneration?.incrementAndGet()
                 installIntegrations(resumeSessionReplay = false, startSessionReplay = sessionReplayWanted, surveys = surveys)
                 // the uninstall on optOut dropped the stop hold with the rest of the handler's state; put it
                 // back before the remote config below, or any later automatic start, can restart replay the
@@ -2096,6 +2102,7 @@ public class PostHog private constructor(
             if (!isEnabled()) {
                 return
             }
+            config?.networkLifecycleGeneration?.incrementAndGet()
             val wasOptedOut = isOptedOut()
             if (!wasOptedOut) config.notifyIntegrationsChanged()
             synchronized(optOutLock) {
@@ -2106,6 +2113,7 @@ public class PostHog private constructor(
                 optOutLoaded = true
                 exceptionStepsBuffer?.clear()
             }
+            config?.networkLifecycleGeneration?.incrementAndGet()
 
             if (!wasOptedOut) {
                 uninstallIntegrations()
@@ -3049,6 +3057,7 @@ public class PostHog private constructor(
             return
         }
 
+        config?.networkLifecycleGeneration?.incrementAndGet()
         config.notifyIntegrationsChanged()
         resetGeneration++
         // Capture the logging-out identity before preferences are cleared, so the push token can be
@@ -3112,6 +3121,7 @@ public class PostHog private constructor(
         }
 
         endSession()
+        config?.networkLifecycleGeneration?.incrementAndGet()
         startSession()
 
         // See the setup() call site: hydrate opt-out before the manager reads the raw config field.
@@ -3548,6 +3558,7 @@ public class PostHog private constructor(
     }
 
     public companion object : PostHogInterface {
+        @Volatile
         private var shared: PostHogInterface = PostHog()
         private var defaultSharedInstance = shared
 
@@ -3942,6 +3953,8 @@ public class PostHog private constructor(
         }
 
         internal fun captureReplayEvents(events: List<RREvent>): Boolean = (shared as? PostHog)?.captureReplayEvents(events) == true
+
+        internal fun sharedInstance(): PostHogInterface = shared
 
         override fun startSessionReplay(resumeCurrent: Boolean) {
             shared.startSessionReplay(resumeCurrent)

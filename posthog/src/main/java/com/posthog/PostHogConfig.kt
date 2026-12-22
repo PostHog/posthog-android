@@ -26,6 +26,7 @@ import java.net.Proxy
 import java.util.UUID
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The SDK Config
@@ -521,6 +522,11 @@ public open class PostHogConfig(
         get() {
             return "$sdkName/$sdkVersion"
         }
+
+    // Incremented on reset(), optOut(), effective optIn(), close(), and setup() so network timing
+    // records started before an identity or SDK lifecycle change are discarded, including through
+    // custom PostHogInterface wrappers.
+    internal val networkLifecycleGeneration: AtomicLong = AtomicLong(0L)
 
     @PostHogInternal
     public var legacyStoragePrefix: String? = null
