@@ -111,6 +111,6 @@ The `:posthog-android` module is a thin wrapper that adds Android-specific featu
 ## References
 
 - [Test Harness Repository](https://github.com/PostHog/posthog-sdk-test-harness)
-- [Browser SDK Adapter](../../posthog-js/packages/browser/sdk_compliance_adapter/) - Reference implementation
+- [Browser SDK Adapter](https://github.com/PostHog/posthog-js/tree/main/compliance/browser) - Reference implementation
 - [Adapter Guide](https://github.com/PostHog/posthog-sdk-test-harness/blob/main/ADAPTER_GUIDE.md)
 - [Contract Specification](https://github.com/PostHog/posthog-sdk-test-harness/blob/main/CONTRACT.yaml)
