@@ -78,6 +78,7 @@ private const val REPLAY_DEBUG_PROPERTIES_INTERVAL_MILLIS = 30_000L
 // How long a crashing thread waits for the replay executor to send its pending batch: bounded, so a
 // busy executor can't hold up the app's own crash handling.
 private const val CRASH_REPLAY_SEND_TIMEOUT_MS = 300L
+private const val CRASH_NETWORK_CAPTURE_WAIT_MS = 100L
 
 // Kept on every event because the app reads them per event; the rest of the replay debug bundle is throttled.
 private val REQUIRED_REPLAY_DEBUG_PROPERTY_KEYS =
@@ -253,6 +254,7 @@ public class PostHog private constructor(
     private var hasCompletedInitialSetup = false
     private var maxReplayActivationGeneration = 0L
     private var maxStopGeneration = 0L
+    private var maxExplicitStopGeneration = 0L
 
     private fun bumpNetworkLifecycleGeneration(cfg: PostHogConfig? = config): Long {
         val next = networkLifecycleGeneration.incrementAndGet()
@@ -313,15 +315,24 @@ public class PostHog private constructor(
             val wasReplayActive = isSessionReplayActive()
             sessionReplayHandler?.let {
                 it.onFeatureFlagsLoaded()
-                // an explicit stopSessionReplay holds until the app asks to start again
-                if (isSessionReplayConfigEnabled() && sessionReplayWanted) {
+                // an explicit stopSessionReplay holds until the app asks to start again;
+                // an in-progress automatic session rotation already owns its main-thread restart
+                if (isSessionReplayConfigEnabled() &&
+                    sessionReplayWanted &&
+                    config?.replayNetworkState?.isSessionRotationInProgress() != true
+                ) {
                     // start will bail if session replay is already active anyway
                     startSessionReplayInternal(resumeCurrent = true)
                 }
             }
+            val observedEpoch = config?.replayNetworkState?.currentTransitionEpoch()
             val nowReplayActive = isSessionReplayActive()
             if (wasReplayActive && !nowReplayActive) {
-                config?.replayNetworkState?.onReplayDeactivated()
+                config?.replayNetworkState?.reconcileActiveState(
+                    currentlyActiveFromInstance = false,
+                    allowActivation = false,
+                    observedTransitionEpoch = observedEpoch,
+                )
             } else if (!wasReplayActive && nowReplayActive) {
                 config?.replayNetworkState?.onReplayActivated()
             }
@@ -595,6 +606,7 @@ public class PostHog private constructor(
                 config.replayNetworkState.resetForSetup(
                     minReplayActivationGeneration = maxReplayActivationGeneration,
                     minStopGeneration = maxStopGeneration,
+                    minExplicitStopGeneration = maxExplicitStopGeneration,
                 )
                 pushSubscriptionManager?.retryPending()
 
@@ -665,14 +677,18 @@ public class PostHog private constructor(
                     config.logger.log("Integration ${integration.javaClass.name} onRemoteConfig failed: $e.")
                 }
             }
+            val observedEpoch = config.replayNetworkState.currentTransitionEpoch()
             val nowReplayActive = isSessionReplayActive()
             if (wasReplayActive && !nowReplayActive) {
-                config.replayNetworkState.onReplayDeactivated()
+                config.replayNetworkState.reconcileActiveState(
+                    currentlyActiveFromInstance = false,
+                    allowActivation = false,
+                    observedTransitionEpoch = observedEpoch,
+                )
             } else if (!wasReplayActive && nowReplayActive) {
                 config.replayNetworkState.onReplayActivated()
-            } else {
-                config.replayNetworkState.notifyMirrorListener()
             }
+            config.replayNetworkState.notifyMirrorListener()
         }
     }
 
@@ -889,6 +905,8 @@ public class PostHog private constructor(
                         maxOf(maxReplayActivationGeneration, cfg.replayNetworkState.getReplayActivationGeneration())
                     maxStopGeneration =
                         maxOf(maxStopGeneration, cfg.replayNetworkState.getStopGeneration())
+                    maxExplicitStopGeneration =
+                        maxOf(maxExplicitStopGeneration, cfg.replayNetworkState.getExplicitStopGeneration())
                     cfg.replayNetworkState.notifyMirrorListener()
                     cfg.replayNetworkState.bindStateSupplier(null)
                     cfg.replayNetworkState.setMirrorListenerWithoutPush(null)
@@ -3529,7 +3547,9 @@ public class PostHog private constructor(
     public fun captureReplayEvents(
         events: List<RREvent>,
         sessionId: String?,
-    ): Boolean = sessionReplayHandler?.captureReplayEvents(events, sessionId) == true
+        dropOnNonExplicitStop: Boolean = true,
+        onConsumed: (() -> Unit)? = null,
+    ): Boolean = sessionReplayHandler?.captureReplayEvents(events, sessionId, dropOnNonExplicitStop, onConsumed) == true
 
     // For the uncaught exception handler, before its flush: the replay's pending batch would
     // otherwise die with the process.
@@ -3539,13 +3559,12 @@ public class PostHog private constructor(
         try {
             val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CRASH_REPLAY_SEND_TIMEOUT_MS)
             val remainingBeforeProcessorMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
-            if (remainingBeforeProcessorMs > 0) {
-                config?.replayNetworkCaptureProcessor?.awaitIdle(remainingBeforeProcessorMs)
+            val networkWaitMs = minOf(CRASH_NETWORK_CAPTURE_WAIT_MS, remainingBeforeProcessorMs)
+            if (networkWaitMs > 0) {
+                config?.replayNetworkCaptureProcessor?.awaitIdle(networkWaitMs)
             }
             val remainingBeforeSendMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
-            if (remainingBeforeSendMs > 0) {
-                handler.sendPendingReplayEvents(remainingBeforeSendMs)
-            }
+            handler.sendPendingReplayEvents(maxOf(1L, remainingBeforeSendMs))
             // The send only hands the batch to the replay queue, which writes it to disk on its own
             // executor: wait for that too, within the same budget.
             val remainingNanos = deadlineNs - System.nanoTime()
@@ -3709,7 +3728,7 @@ public class PostHog private constructor(
         networkLifecycleGenerationAtStart: Long? = null,
     ): Boolean {
         return try {
-            if (!isEnabled() || isOptOut() || !isSessionReplayActive()) {
+            if (!isEnabled() || isOptOut()) {
                 return false
             }
             if (remoteConfig?.isCaptureNetworkTimingEnabled() != true) {
@@ -3721,6 +3740,7 @@ public class PostHog private constructor(
             ) {
                 return false
             }
+            val capturedSessionId = getSessionId()?.toString() ?: return false
             val mirror = getReplayNetworkMirrorState()
             if (!mirror.replayActive || !mirror.captureNetworkTimingRemotely) {
                 return false
@@ -3772,8 +3792,11 @@ public class PostHog private constructor(
                         eventTimestamp,
                     ),
                 )
-            if (!captureReplayEvents(events)) {
-                events.capture(this)
+            if (!captureReplayEvents(events, capturedSessionId)) {
+                if (!isSessionReplayActive()) {
+                    return false
+                }
+                events.capture(this, capturedSessionId)
             }
             true
         } catch (e: Throwable) {

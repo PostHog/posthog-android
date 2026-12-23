@@ -12,6 +12,7 @@ import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.internal.gzip
 import com.posthog.internal.replay.RREvent
+import okhttp3.Authenticator
 import okhttp3.Cache
 import okhttp3.Dns
 import okhttp3.HttpUrl
@@ -28,6 +29,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.Route
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.Dispatcher
@@ -60,6 +62,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -2896,7 +2899,7 @@ internal class PostHogOkHttpInterceptorTest {
                 maskCapturedNetworkRequestProvider = {
                     PostHogMaskCapturedNetworkRequest { captured ->
                         seen.set(
-                            captured.copy(
+                            captured.cloneForTest(
                                 requestHeaders = captured.requestHeaders?.toMutableMap(),
                                 responseHeaders = captured.responseHeaders?.toMutableMap(),
                             ),
@@ -3064,7 +3067,7 @@ internal class PostHogOkHttpInterceptorTest {
                         if (captured.url.contains("/login")) {
                             null
                         } else {
-                            captured.copy(url = captured.url.substringBefore("?"))
+                            captured.cloneForTest(url = captured.url.substringBefore("?"))
                         }
                     }
                 }
@@ -3107,7 +3110,7 @@ internal class PostHogOkHttpInterceptorTest {
                                 put("Authorization", "[MixedCasePreserved]")
                             }
                         retainedHeaders = customReqHeaders
-                        captured.copy(
+                        captured.cloneForTest(
                             url = "https://placeholder@api.example.com/rewritten#kept-fragment",
                             method = "PATCH",
                             statusCode = 202,
@@ -3922,7 +3925,7 @@ internal class PostHogOkHttpInterceptorTest {
         withBodyRecording(
             maskCallback =
                 PostHogMaskCapturedNetworkRequest { captured ->
-                    callbackObserved.add(captured.copy())
+                    callbackObserved.add(captured.cloneForTest())
                     captured
                 },
         ) { r ->
@@ -4264,7 +4267,7 @@ internal class PostHogOkHttpInterceptorTest {
             maskCallback =
                 PostHogMaskCapturedNetworkRequest { captured ->
                     observedInputs.add(captured.requestBody to captured.responseBody)
-                    captured.copy(
+                    captured.cloneForTest(
                         requestBody = captured.requestBody?.replace(""","password":"secret"""", ""),
                         responseBody = captured.responseBody?.replace(""","password":"secret"""", ""),
                     )
@@ -4380,7 +4383,7 @@ internal class PostHogOkHttpInterceptorTest {
                     captureNetworkBodiesProvider = { true }
                     maskCapturedNetworkRequestProvider = {
                         PostHogMaskCapturedNetworkRequest { captured ->
-                            callbackObserved.add(captured.copy())
+                            callbackObserved.add(captured.cloneForTest())
                             captured
                         }
                     }
@@ -5013,7 +5016,7 @@ internal class PostHogOkHttpInterceptorTest {
                     captureNetworkBodiesProvider = { true }
                     maskCapturedNetworkRequestProvider = {
                         PostHogMaskCapturedNetworkRequest { captured ->
-                            callbackObserved.add(captured.copy())
+                            callbackObserved.add(captured.cloneForTest())
                             captured
                         }
                     }
@@ -6614,6 +6617,844 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `enabling remote recordHeaders and recordBody mid-flight leaves in-flight request without headers or bodies`() {
+        val configServer = MockWebServer().apply { start() }
+        val callbackObserved = Collections.synchronizedList(mutableListOf<PostHogCapturedNetworkRequest>())
+        try {
+            configServer.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "capturePerformance":{"network_timing":true},
+                        "sessionRecording":{"networkPayloadCapture":{"recordHeaders":true,"recordBody":true}}
+                    }""",
+                ),
+            )
+            withRecording(
+                ownHost = { configServer.rootUrl() },
+                configure = {
+                    cachePreferences?.setValue(
+                        SESSION_REPLAY,
+                        mapOf("networkPayloadCapture" to mapOf("recordHeaders" to false, "recordBody" to false)),
+                    )
+                    captureNetworkHeadersProvider = { true }
+                    captureNetworkBodiesProvider = { true }
+                    maskCapturedNetworkRequestProvider = {
+                        PostHogMaskCapturedNetworkRequest { captured ->
+                            callbackObserved.add(captured)
+                            captured
+                        }
+                    }
+                },
+            ) { r ->
+                val config = r.postHog.getConfig<PostHogConfig>()!!
+                assertFalse(config.remoteConfigHolder!!.isSessionRecordingNetworkHeadersEnabled())
+                assertFalse(config.remoteConfigHolder!!.isSessionRecordingNetworkBodyEnabled())
+
+                val appServer = MockWebServer().apply { start() }
+                try {
+                    appServer.enqueue(
+                        MockResponse()
+                            .setHeader("Content-Type", "application/json")
+                            .setHeader("X-Server", "s1")
+                            .setBody("""{"ok":true}"""),
+                    )
+                    appServer.enqueue(
+                        MockResponse()
+                            .setHeader("Content-Type", "application/json")
+                            .setHeader("X-Server", "s2")
+                            .setBody("""{"after":true}"""),
+                    )
+
+                    val reqBody = CountingRequestBody("""{"mid":true}""", "application/json".toMediaType())
+                    val copierCalls = AtomicInteger(0)
+                    val enablePayloadsDuringProceed =
+                        Interceptor { chain ->
+                            if (chain.request().url.encodedPath == "/mid-enable") {
+                                val loaded = CountDownLatch(1)
+                                config.remoteConfigHolder!!.loadRemoteConfig(
+                                    distinctId = r.postHog.distinctId(),
+                                    anonymousId = null,
+                                    groups = null,
+                                    internalOnFeatureFlags = { loaded.countDown() },
+                                )
+                                assertTrue(loaded.await(5, TimeUnit.SECONDS))
+                                assertTrue(config.remoteConfigHolder!!.isSessionRecordingNetworkHeadersEnabled())
+                                assertTrue(config.remoteConfigHolder!!.isSessionRecordingNetworkBodyEnabled())
+                            }
+                            chain.proceed(chain.request())
+                        }
+
+                    r.withClient(
+                        inner = enablePayloadsDuringProceed,
+                        interceptorConfigure = { interceptor ->
+                            interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                                copierCalls.incrementAndGet()
+                                source.copyTo(target, offset, byteCount)
+                            }
+                        },
+                    ) { client ->
+                        val firstReq =
+                            Request.Builder()
+                                .url(appServer.url("/mid-enable"))
+                                .header("Content-Type", "application/json")
+                                .header("X-Client", "c1")
+                                .post(reqBody)
+                                .build()
+                        assertEquals(200, client.fetch(firstReq))
+                        assertEquals(
+                            0,
+                            copierCalls.get(),
+                            "Response body of in-flight request must not be copied when body capture started off",
+                        )
+
+                        val secondReq =
+                            Request.Builder()
+                                .url(appServer.url("/after-enable"))
+                                .header("Content-Type", "application/json")
+                                .header("X-Client", "c2")
+                                .post("""{"second":true}""".toRequestBody("application/json".toMediaType()))
+                                .build()
+                        assertEquals(200, client.fetch(secondReq))
+                        assertTrue(copierCalls.get() >= 1)
+                    }
+
+                    assertEquals(1, reqBody.writeToCount.get())
+                    val items = r.items()
+                    assertEquals(2, items.size)
+
+                    val firstItem = items[0]
+                    assertEquals(appServer.url("/mid-enable").toString(), firstItem["name"])
+                    assertFalse(firstItem.containsKey("requestHeaders"))
+                    assertFalse(firstItem.containsKey("responseHeaders"))
+                    assertFalse(firstItem.containsKey("requestBody"))
+                    assertFalse(firstItem.containsKey("responseBody"))
+
+                    val firstObserved = callbackObserved[0]
+                    assertNull(firstObserved.requestHeaders)
+                    assertNull(firstObserved.responseHeaders)
+                    assertNull(firstObserved.requestBody)
+                    assertNull(firstObserved.responseBody)
+
+                    val secondItem = items[1]
+                    assertEquals(appServer.url("/after-enable").toString(), secondItem["name"])
+                    assertTrue(secondItem.containsKey("requestHeaders"))
+                    assertTrue(secondItem.containsKey("responseHeaders"))
+                    assertEquals("""{"second":true}""", secondItem["requestBody"])
+                    assertEquals("""{"after":true}""", secondItem["responseBody"])
+                } finally {
+                    appServer.shutdown()
+                }
+            }
+        } finally {
+            configServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `enabling local captureNetworkHeaders or captureNetworkBodies mid-flight leaves in-flight request without headers or bodies`() {
+        val localHeadersEnabled = AtomicBoolean(false)
+        val localBodiesEnabled = AtomicBoolean(false)
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+                captureNetworkHeadersProvider = { localHeadersEnabled.get() }
+                captureNetworkBodiesProvider = { localBodiesEnabled.get() }
+            },
+        ) { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setHeader("X-Server", "s1")
+                    .setBody("""{"first":true}"""),
+            )
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setHeader("X-Server", "s2")
+                    .setBody("""{"second":true}"""),
+            )
+
+            val enableLocallyDuringProceed =
+                Interceptor { chain ->
+                    if (chain.request().url.encodedPath == "/local-mid") {
+                        localHeadersEnabled.set(true)
+                        localBodiesEnabled.set(true)
+                    }
+                    chain.proceed(chain.request())
+                }
+
+            r.withClient(inner = enableLocallyDuringProceed) { client ->
+                val firstReq =
+                    Request.Builder()
+                        .url(r.server.url("/local-mid"))
+                        .header("X-Client", "c1")
+                        .post("""{"req":1}""".toRequestBody("application/json".toMediaType()))
+                        .build()
+                assertEquals(200, client.fetch(firstReq))
+
+                val secondReq =
+                    Request.Builder()
+                        .url(r.server.url("/local-after"))
+                        .header("X-Client", "c2")
+                        .post("""{"req":2}""".toRequestBody("application/json".toMediaType()))
+                        .build()
+                assertEquals(200, client.fetch(secondReq))
+            }
+
+            val items = r.items()
+            assertEquals(2, items.size)
+            assertFalse(items[0].containsKey("requestHeaders"))
+            assertFalse(items[0].containsKey("responseHeaders"))
+            assertFalse(items[0].containsKey("requestBody"))
+            assertFalse(items[0].containsKey("responseBody"))
+
+            assertTrue(items[1].containsKey("requestHeaders"))
+            assertTrue(items[1].containsKey("responseHeaders"))
+            assertEquals("""{"req":2}""", items[1]["requestBody"])
+            assertEquals("""{"second":true}""", items[1]["responseBody"])
+        }
+    }
+
+    @Test
+    fun `enabling remote network_timing mid-flight omits headers and bodies even when payloads started true`() {
+        val configServer = MockWebServer().apply { start() }
+        try {
+            configServer.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "capturePerformance":{"network_timing":true},
+                        "sessionRecording":{"networkPayloadCapture":{"recordHeaders":true,"recordBody":true}}
+                    }""",
+                ),
+            )
+            withRecording(
+                ownHost = { configServer.rootUrl() },
+                configure = {
+                    cachePreferences?.setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to false))
+                    cachePreferences?.setValue(
+                        SESSION_REPLAY,
+                        mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                    )
+                    captureNetworkHeadersProvider = { true }
+                    captureNetworkBodiesProvider = { true }
+                },
+            ) { r ->
+                val config = r.postHog.getConfig<PostHogConfig>()!!
+                assertFalse(config.remoteConfigHolder!!.isCaptureNetworkTimingEnabled())
+
+                val appServer = MockWebServer().apply { start() }
+                try {
+                    appServer.enqueue(
+                        MockResponse()
+                            .setHeader("Content-Type", "application/json")
+                            .setHeader("X-Server", "s1")
+                            .setBody("""{"ok":true}"""),
+                    )
+
+                    val enableTimingDuringProceed =
+                        Interceptor { chain ->
+                            val loaded = CountDownLatch(1)
+                            config.remoteConfigHolder!!.loadRemoteConfig(
+                                distinctId = r.postHog.distinctId(),
+                                anonymousId = null,
+                                groups = null,
+                                internalOnFeatureFlags = { loaded.countDown() },
+                            )
+                            assertTrue(loaded.await(5, TimeUnit.SECONDS))
+                            assertTrue(config.remoteConfigHolder!!.isCaptureNetworkTimingEnabled())
+                            chain.proceed(chain.request())
+                        }
+
+                    r.withClient(inner = enableTimingDuringProceed) { client ->
+                        val req =
+                            Request.Builder()
+                                .url(appServer.url("/timing-mid"))
+                                .header("X-Client", "c1")
+                                .post("""{"req":1}""".toRequestBody("application/json".toMediaType()))
+                                .build()
+                        assertEquals(200, client.fetch(req))
+                    }
+
+                    val item = r.items().single()
+                    assertEquals(appServer.url("/timing-mid").toString(), item["name"])
+                    assertFalse(item.containsKey("requestHeaders"))
+                    assertFalse(item.containsKey("responseHeaders"))
+                    assertFalse(item.containsKey("requestBody"))
+                    assertFalse(item.containsKey("responseBody"))
+                } finally {
+                    appServer.shutdown()
+                }
+            }
+        } finally {
+            configServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `authenticator retry unwraps original multipart body while retaining auth header and tag`() {
+        withBodyRecording { r ->
+            val upstreamBodies = Collections.synchronizedList(mutableListOf<RequestBody?>())
+            val authAttempts = AtomicInteger(0)
+            val authenticator =
+                object : Authenticator {
+                    override fun authenticate(
+                        route: Route?,
+                        response: Response,
+                    ): Request? {
+                        if (authAttempts.incrementAndGet() > 1) return null
+                        return response.request.newBuilder()
+                            .header("Authorization", "Bearer refreshed-token")
+                            .build()
+                    }
+                }
+
+            val client =
+                OkHttpClient.Builder()
+                    .authenticator(authenticator)
+                    .addInterceptor { chain ->
+                        val resp = chain.proceed(chain.request())
+                        upstreamBodies.add(resp.request.body)
+                        resp
+                    }
+                    .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = r.postHog))
+                    .build()
+
+            try {
+                val multipart =
+                    MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("note", "hello")
+                        .build()
+
+                r.server.enqueue(MockResponse().setResponseCode(401).setBody("unauthorized"))
+                r.server.enqueue(
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/plain")
+                        .setBody("authenticated"),
+                )
+
+                val request =
+                    Request.Builder()
+                        .url(r.server.url("/upload"))
+                        .tag(String::class.java, "upload-tag")
+                        .post(multipart)
+                        .build()
+
+                client.newCall(request).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("authenticated", response.body?.string())
+                    assertEquals("Bearer refreshed-token", response.request.header("Authorization"))
+                    assertEquals("upload-tag", response.request.tag(String::class.java))
+                    assertSame(multipart, response.request.body)
+                }
+                assertSame(multipart, upstreamBodies.single())
+            } finally {
+                client.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun `307 body-preserving redirect unwraps original multipart body while retaining final URL and method`() {
+        withBodyRecording { r ->
+            val client =
+                OkHttpClient.Builder()
+                    .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = r.postHog))
+                    .build()
+
+            try {
+                val multipart =
+                    MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("part", "redirected")
+                        .build()
+                val targetUrl = r.server.url("/redirected-post")
+                r.server.enqueue(MockResponse().setResponseCode(307).addHeader("Location", targetUrl.toString()))
+                r.server.enqueue(MockResponse().setResponseCode(200).setBody("ok-307"))
+
+                val request =
+                    Request.Builder()
+                        .url(r.server.url("/start-307"))
+                        .tag(String::class.java, "redirect-tag")
+                        .post(multipart)
+                        .build()
+
+                client.newCall(request).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("ok-307", response.body?.string())
+                    assertEquals("/redirected-post", response.request.url.encodedPath)
+                    assertEquals("POST", response.request.method)
+                    assertEquals("redirect-tag", response.request.tag(String::class.java))
+                    assertSame(multipart, response.request.body)
+                }
+            } finally {
+                client.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun `disabling dynamic captureNetworkTelemetryProvider mid-flight before response headers arrive drops recording`() {
+        val telemetryEnabled = AtomicBoolean(true)
+        withBodyRecording { r ->
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("ok-body"))
+            r.server.enqueue(MockResponse().setResponseCode(204))
+
+            val disableBeforeHeaders =
+                Interceptor { chain ->
+                    if (chain.request().url.encodedPath.startsWith("/drop-")) {
+                        telemetryEnabled.set(false)
+                    }
+                    if (chain.request().url.encodedPath == "/drop-io-error") {
+                        throw IOException("network failed after telemetry disabled")
+                    }
+                    chain.proceed(chain.request())
+                }
+
+            val client =
+                OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
+                    .addInterceptor(
+                        PostHogOkHttpInterceptor(
+                            captureNetworkTelemetryProvider = { telemetryEnabled.get() },
+                            postHog = r.postHog,
+                        ),
+                    )
+                    .addInterceptor(disableBeforeHeaders)
+                    .build()
+
+            try {
+                client.newCall(r.get("/drop-with-body")).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertFalse(response.body is PostHogNetworkTimingResponseBody)
+                    assertEquals("ok-body", response.body?.string())
+                }
+
+                telemetryEnabled.set(true)
+                client.newCall(r.get("/drop-no-body")).execute().use { response ->
+                    assertEquals(204, response.code)
+                }
+
+                telemetryEnabled.set(true)
+                assertFailsWith<IOException> {
+                    client.fetch(r.get("/drop-io-error"))
+                }
+            } finally {
+                client.shutdown()
+            }
+
+            assertTrue(r.items().isEmpty())
+        }
+    }
+
+    @Test
+    fun `disabling dynamic captureNetworkTelemetryProvider after headers stops mid-stream response body copy and drops on EOF`() {
+        val telemetryEnabled = AtomicBoolean(true)
+        val copierCalls = AtomicInteger(0)
+        val chunk1 = "chunk1-".toByteArray(Charsets.UTF_8)
+        val chunk2 = "chunk2-".toByteArray(Charsets.UTF_8)
+        val chunk3 = "chunk3".toByteArray(Charsets.UTF_8)
+
+        withBodyRecording { r ->
+            val interceptor =
+                PostHogOkHttpInterceptor(
+                    captureNetworkTelemetryProvider = { telemetryEnabled.get() },
+                    postHog = r.postHog,
+                ).apply {
+                    responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                }
+            val threeChunkInterceptor =
+                Interceptor { chain ->
+                    var step = 0
+                    val chunkedSource =
+                        object : Source {
+                            override fun read(
+                                sink: Buffer,
+                                byteCount: Long,
+                            ): Long {
+                                return when (step++) {
+                                    0 -> {
+                                        sink.write(chunk1)
+                                        chunk1.size.toLong()
+                                    }
+                                    1 -> {
+                                        sink.write(chunk2)
+                                        chunk2.size.toLong()
+                                    }
+                                    2 -> {
+                                        sink.write(chunk3)
+                                        chunk3.size.toLong()
+                                    }
+                                    else -> -1L
+                                }
+                            }
+
+                            override fun timeout(): Timeout = Timeout.NONE
+
+                            override fun close() = Unit
+                        }
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", "text/plain")
+                        .body(chunkedSource.buffer().asResponseBody("text/plain".toMediaType(), -1L))
+                        .build()
+                }
+
+            val client =
+                OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
+                    .addInterceptor(interceptor)
+                    .addInterceptor(threeChunkInterceptor)
+                    .build()
+
+            try {
+                client.newCall(r.get("/stream-mid-disable")).execute().use { response ->
+                    val source = response.body!!.source()
+                    val firstBuf = Buffer()
+                    assertEquals(chunk1.size.toLong(), source.read(firstBuf, 64))
+                    assertEquals("chunk1-", firstBuf.readUtf8())
+                    assertEquals(1, copierCalls.get())
+
+                    telemetryEnabled.set(false)
+
+                    val rest = source.readUtf8()
+                    assertEquals("chunk2-chunk3", rest)
+                }
+            } finally {
+                client.shutdown()
+            }
+
+            assertEquals(1, copierCalls.get(), "Response body copying must stop once captureNetworkTelemetryProvider turns false")
+            assertTrue(r.items().isEmpty())
+        }
+    }
+
+    @Test
+    fun `disabling dynamic captureNetworkTelemetryProvider before and during maskCapturedNetworkRequest drops both records`() {
+        val telemetryEnabled = AtomicBoolean(true)
+        val enteredBlocker = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val preMaskCallbackCalls = AtomicInteger(0)
+        val duringMaskCallbackCalls = AtomicInteger(0)
+
+        try {
+            withBodyRecording(
+                maskCallback =
+                    PostHogMaskCapturedNetworkRequest { captured ->
+                        when {
+                            captured.url.endsWith("/blocker") -> {
+                                enteredBlocker.countDown()
+                                assertTrue(releaseBlocker.await(5, TimeUnit.SECONDS))
+                            }
+                            captured.url.endsWith("/queued-before-mask") -> {
+                                preMaskCallbackCalls.incrementAndGet()
+                            }
+                            captured.url.endsWith("/flip-during-mask") -> {
+                                duringMaskCallbackCalls.incrementAndGet()
+                                telemetryEnabled.set(false)
+                            }
+                        }
+                        captured
+                    },
+            ) { r ->
+                r.server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("one"))
+                r.server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("two"))
+                r.server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("three"))
+
+                val client =
+                    OkHttpClient.Builder()
+                        .dns(LOOPBACK_DNS)
+                        .addInterceptor(
+                            PostHogOkHttpInterceptor(
+                                captureNetworkTelemetryProvider = { telemetryEnabled.get() },
+                                postHog = r.postHog,
+                            ),
+                        )
+                        .build()
+
+                try {
+                    assertEquals(200, client.fetch(r.get("/blocker")))
+                    assertTrue(enteredBlocker.await(5, TimeUnit.SECONDS))
+
+                    assertEquals(200, client.fetch(r.get("/queued-before-mask")))
+
+                    // Flip false while /blocker is inside mask callback and /queued-before-mask has not entered it yet.
+                    telemetryEnabled.set(false)
+                    releaseBlocker.countDown()
+                    r.awaitIdle()
+
+                    assertEquals(0, preMaskCallbackCalls.get(), "Queued item must be dropped before maskCapturedNetworkRequest runs")
+                    assertTrue(r.itemsWithoutAwait().isEmpty())
+
+                    // Re-enable and verify flipping false inside maskCapturedNetworkRequest also drops the record.
+                    telemetryEnabled.set(true)
+                    assertEquals(200, client.fetch(r.get("/flip-during-mask")))
+                    r.awaitIdle()
+
+                    assertEquals(1, duringMaskCallbackCalls.get())
+                    assertTrue(r.itemsWithoutAwait().isEmpty())
+                } finally {
+                    client.shutdown()
+                }
+            }
+        } finally {
+            releaseBlocker.countDown()
+        }
+    }
+
+    @Test
+    fun `enabling dynamic captureNetworkTelemetryProvider mid-flight skips in-flight request and records subsequent request`() {
+        val telemetryEnabled = AtomicBoolean(false)
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+                captureNetworkBodiesProvider = { true }
+            },
+        ) { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setHeader("X-Server", "s1")
+                    .setBody("""{"first":true}"""),
+            )
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setHeader("X-Server", "s2")
+                    .setBody("""{"second":true}"""),
+            )
+
+            val enableDuringFirstProceed =
+                Interceptor { chain ->
+                    if (chain.request().url.encodedPath == "/starts-false") {
+                        telemetryEnabled.set(true)
+                    }
+                    chain.proceed(chain.request())
+                }
+
+            val client =
+                OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
+                    .addInterceptor(
+                        PostHogOkHttpInterceptor(
+                            captureNetworkTelemetryProvider = { telemetryEnabled.get() },
+                            postHog = r.postHog,
+                        ),
+                    )
+                    .addInterceptor(enableDuringFirstProceed)
+                    .build()
+
+            try {
+                val firstReq =
+                    Request.Builder()
+                        .url(r.server.url("/starts-false"))
+                        .header("X-Client", "c1")
+                        .post("""{"req":1}""".toRequestBody("application/json".toMediaType()))
+                        .build()
+                assertEquals(200, client.fetch(firstReq))
+                assertTrue(r.items().isEmpty())
+
+                val secondReq =
+                    Request.Builder()
+                        .url(r.server.url("/starts-true"))
+                        .header("X-Client", "c2")
+                        .post("""{"req":2}""".toRequestBody("application/json".toMediaType()))
+                        .build()
+                assertEquals(200, client.fetch(secondReq))
+            } finally {
+                client.shutdown()
+            }
+
+            val item = r.items().single()
+            assertEquals(r.server.url("/starts-true").toString(), item["name"])
+            assertTrue(item.containsKey("requestHeaders"))
+            assertTrue(item.containsKey("responseHeaders"))
+            assertEquals("""{"req":2}""", item["requestBody"])
+            assertEquals("""{"second":true}""", item["responseBody"])
+        }
+    }
+
+    @Test
+    fun `toggling captureNetworkTelemetryProvider true-false-true mid-flight drops request when off-generation bumps`() {
+        val telemetryEnabled = AtomicBoolean(true)
+        val offGeneration = AtomicLong(0L)
+
+        fun setTelemetry(enabled: Boolean) {
+            if (!enabled) {
+                offGeneration.incrementAndGet()
+            }
+            telemetryEnabled.set(enabled)
+        }
+
+        withBodyRecording(
+            maskCallback =
+                PostHogMaskCapturedNetworkRequest { captured ->
+                    if (captured.url.endsWith("/toggle-in-mask")) {
+                        setTelemetry(false)
+                        setTelemetry(true)
+                    }
+                    captured
+                },
+        ) { r ->
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"step":1}"""))
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"step":2}"""))
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"step":3}"""))
+
+            val toggleDuringProceed =
+                Interceptor { chain ->
+                    if (chain.request().url.encodedPath == "/toggle-in-proceed") {
+                        setTelemetry(false)
+                        setTelemetry(true)
+                    }
+                    chain.proceed(chain.request())
+                }
+
+            val client =
+                OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
+                    .addInterceptor(
+                        PostHogOkHttpInterceptor(
+                            captureNetworkTelemetryProvider = { telemetryEnabled.get() },
+                            captureNetworkTelemetryOffGenerationProvider = { offGeneration.get() },
+                            postHog = r.postHog,
+                        ),
+                    )
+                    .addInterceptor(toggleDuringProceed)
+                    .build()
+
+            try {
+                assertEquals(200, client.fetch(r.get("/toggle-in-proceed")))
+                assertTrue(telemetryEnabled.get())
+                assertEquals(1L, offGeneration.get())
+                assertTrue(r.items().isEmpty())
+
+                assertEquals(200, client.fetch(r.get("/toggle-in-mask")))
+                r.awaitIdle()
+                assertTrue(telemetryEnabled.get())
+                assertEquals(2L, offGeneration.get())
+                assertTrue(r.itemsWithoutAwait().isEmpty())
+
+                assertEquals(200, client.fetch(r.get("/fresh-after-toggle")))
+            } finally {
+                client.shutdown()
+            }
+
+            val item = r.items().single()
+            assertEquals(r.server.url("/fresh-after-toggle").toString(), item["name"])
+            assertEquals("""{"step":3}""", item["responseBody"])
+        }
+    }
+
+    @Test
+    fun `throwing telemetry or off-generation provider fails closed without affecting HTTP response`() {
+        val throwTelemetryAtStart = AtomicBoolean(true)
+        val throwTelemetryMidFlight = AtomicBoolean(false)
+        val throwGenerationAtStart = AtomicBoolean(false)
+        val throwGenerationMidFlight = AtomicBoolean(false)
+
+        withBodyRecording { r ->
+            repeat(5) { index ->
+                r.server.enqueue(
+                    MockResponse()
+                        .setHeader("Content-Type", "text/plain")
+                        .setBody("resp-${index + 1}"),
+                )
+            }
+
+            val flipMidFlightThrows =
+                Interceptor { chain ->
+                    when (chain.request().url.encodedPath) {
+                        "/telemetry-throws-mid-flight" -> throwTelemetryMidFlight.set(true)
+                        "/generation-throws-mid-flight" -> throwGenerationMidFlight.set(true)
+                    }
+                    chain.proceed(chain.request())
+                }
+
+            val client =
+                OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
+                    .addInterceptor(
+                        PostHogOkHttpInterceptor(
+                            captureNetworkTelemetryProvider = {
+                                if (throwTelemetryAtStart.get() || throwTelemetryMidFlight.get()) {
+                                    throw IllegalStateException("telemetry provider boom")
+                                }
+                                true
+                            },
+                            captureNetworkTelemetryOffGenerationProvider = {
+                                if (throwGenerationAtStart.get() || throwGenerationMidFlight.get()) {
+                                    throw IllegalStateException("off-generation provider boom")
+                                }
+                                7L
+                            },
+                            postHog = r.postHog,
+                        ),
+                    )
+                    .addInterceptor(flipMidFlightThrows)
+                    .build()
+
+            try {
+                // 1. Telemetry provider throws at start
+                client.newCall(r.get("/telemetry-throws-at-start")).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    assertEquals("resp-1", resp.body?.string())
+                }
+                throwTelemetryAtStart.set(false)
+
+                // 2. Telemetry provider throws mid-flight
+                client.newCall(r.get("/telemetry-throws-mid-flight")).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    assertEquals("resp-2", resp.body?.string())
+                }
+                throwTelemetryMidFlight.set(false)
+
+                // 3. Off-generation provider throws at start
+                throwGenerationAtStart.set(true)
+                client.newCall(r.get("/generation-throws-at-start")).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    assertEquals("resp-3", resp.body?.string())
+                }
+                throwGenerationAtStart.set(false)
+
+                // 4. Off-generation provider throws mid-flight
+                client.newCall(r.get("/generation-throws-mid-flight")).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    assertEquals("resp-4", resp.body?.string())
+                }
+                throwGenerationMidFlight.set(false)
+
+                assertTrue(r.items().isEmpty())
+
+                // 5. Subsequent request when both providers succeed records normally
+                client.newCall(r.get("/providers-healthy")).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    assertEquals("resp-5", resp.body?.string())
+                }
+            } finally {
+                client.shutdown()
+            }
+
+            val item = r.items().single()
+            assertEquals(r.server.url("/providers-healthy").toString(), item["name"])
+            assertEquals("resp-5", item["responseBody"])
+        }
+    }
+
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,
         block: (Recording) -> Unit,
@@ -7193,6 +8034,31 @@ private class SizeCase(
 )
 
 private fun Map<String, Any?>.long(key: String): Long = (this[key] as Number).toLong()
+
+private fun PostHogCapturedNetworkRequest.cloneForTest(
+    url: String = this.url,
+    method: String = this.method,
+    statusCode: Int? = this.statusCode,
+    requestHeaders: MutableMap<String, String>? = this.requestHeaders,
+    responseHeaders: MutableMap<String, String>? = this.responseHeaders,
+    requestBody: String? = this.requestBody,
+    responseBody: String? = this.responseBody,
+    timestamp: Long = this.timestamp,
+    duration: Long = this.duration,
+    transferSize: Long? = this.transferSize,
+): PostHogCapturedNetworkRequest =
+    PostHogCapturedNetworkRequest(
+        url = url,
+        method = method,
+        statusCode = statusCode,
+        requestHeaders = requestHeaders,
+        responseHeaders = responseHeaders,
+        requestBody = requestBody,
+        responseBody = responseBody,
+        timestamp = timestamp,
+        duration = duration,
+        transferSize = transferSize,
+    )
 
 private fun PostHogEvent.snapshotItems(): List<Map<String, Any?>> {
     @Suppress("UNCHECKED_CAST")

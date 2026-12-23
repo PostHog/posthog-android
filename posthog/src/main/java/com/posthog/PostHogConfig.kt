@@ -591,7 +591,9 @@ public open class PostHogConfig(
         PostHogReplayNetworkCaptureProcessor()
 
     init {
-        replayNetworkState.bindStopCleanup { replayNetworkCaptureProcessor.clearPending() }
+        replayNetworkState.bindStopCleanup { explicit ->
+            replayNetworkCaptureProcessor.clearPending(onlyNonExplicitStopScoped = !explicit)
+        }
     }
 
     /**

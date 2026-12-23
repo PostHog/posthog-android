@@ -91,6 +91,7 @@ import com.posthog.internal.PostHogRemoteConfig
 import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.internal.replay.PostHogReplayNetworkMirrorState
+import com.posthog.internal.replay.PostHogWrapperNetworkStartState
 import com.posthog.internal.replay.RREvent
 import com.posthog.internal.replay.RREventType
 import com.posthog.internal.replay.RRFullSnapshotEvent
@@ -107,8 +108,10 @@ import curtains.OnRootViewsChangedListener
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
@@ -11222,6 +11225,2014 @@ internal class PostHogReplayIntegrationTest {
             PostHogSessionManager.endSession()
             PostHogSessionManager.setDateProvider(com.posthog.internal.PostHogDeviceDateProvider())
             com.posthog.vendor.uuid.TimeBasedEpochGenerator.setDateProvider(com.posthog.internal.PostHogDeviceDateProvider())
+        }
+    }
+
+    @Test
+    fun `timing-only request completing after linked flag turns off and on is recorded`() {
+        val integrationExecutor = createReplayExecutor()
+        val postHogServer = MockWebServer().apply { start() }
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val linkedFlagEnabled = AtomicBoolean(true)
+        val requestStarted = CountDownLatch(1)
+        val releaseResponse = CountDownLatch(1)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        postHogServer.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path.contains("/config") ->
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody(
+                                    """
+                                    {
+                                      "hasFeatureFlags": true,
+                                      "capturePerformance": {"network_timing": true},
+                                      "sessionRecording": {
+                                        "endpoint": "/s/",
+                                        "linkedFlag": "rec-flag",
+                                        "networkPayloadCapture": {"recordHeaders": false, "recordBody": false}
+                                      }
+                                    }
+                                    """.trimIndent(),
+                                )
+                        path.contains("/flags") ->
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody("""{"featureFlags":{"rec-flag":${linkedFlagEnabled.get()}}}""")
+                        else -> MockResponse().setResponseCode(200).setBody("{}")
+                    }
+                }
+            }
+
+        appServer.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    requestStarted.countDown()
+                    assertTrue(releaseResponse.await(5, TimeUnit.SECONDS))
+                    return MockResponse().setResponseCode(200).setBody("ok")
+                }
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "linkedFlag" to "rec-flag",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to false, "recordBody" to false),
+                    ),
+                )
+                setValue("featureFlags", mapOf("rec-flag" to true))
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, postHogServer.url("/").toString()).apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = true
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkHeaders = false
+                sessionReplayConfig.captureNetworkBodies = false
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            val deadlineInitial = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (config.remoteConfigHolder?.hasRemoteConfigFetched() != true && System.nanoTime() < deadlineInitial) {
+                Thread.sleep(10)
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            val initialStopGen = config.replayNetworkState.getStopGeneration()
+
+            val requestThread =
+                Thread {
+                    val req = Request.Builder().url(appServer.url("/timing-only").newBuilder().host("api.example.com").build()).build()
+                    client.newCall(req).execute().use { resp ->
+                        assertEquals("ok", resp.body?.string())
+                    }
+                }
+            requestThread.start()
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+
+            linkedFlagEnabled.set(false)
+            val offDone = CountDownLatch(1)
+            postHog.reloadFeatureFlags { offDone.countDown() }
+            assertTrue(offDone.await(5, TimeUnit.SECONDS))
+            integration.onRemoteConfig(loaded = true)
+            config.replayNetworkState.onReplayDeactivated()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(integration.isActive())
+            assertTrue(config.replayNetworkState.getStopGeneration() > initialStopGen)
+
+            linkedFlagEnabled.set(true)
+            val onDone = CountDownLatch(1)
+            postHog.reloadFeatureFlags { onDone.countDown() }
+            assertTrue(onDone.await(5, TimeUnit.SECONDS))
+            integration.onRemoteConfig(loaded = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            config.replayNetworkState.onReplayActivated()
+            assertTrue(integration.isActive())
+
+            releaseResponse.countDown()
+            requestThread.join(5_000L)
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(1, capturedSnapshots.size, "Timing-only request should survive non-explicit linked-flag stop and restart")
+        } finally {
+            releaseResponse.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            postHogServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `payload-enabled request completing after linked flag turns off and on is dropped`() {
+        val integrationExecutor = createReplayExecutor()
+        val postHogServer = MockWebServer().apply { start() }
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val linkedFlagEnabled = AtomicBoolean(true)
+        val requestStarted = CountDownLatch(1)
+        val releaseResponse = CountDownLatch(1)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        postHogServer.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path.contains("/config") ->
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody(
+                                    """
+                                    {
+                                      "hasFeatureFlags": true,
+                                      "capturePerformance": {"network_timing": true},
+                                      "sessionRecording": {
+                                        "endpoint": "/s/",
+                                        "linkedFlag": "rec-flag",
+                                        "networkPayloadCapture": {"recordHeaders": true, "recordBody": false}
+                                      }
+                                    }
+                                    """.trimIndent(),
+                                )
+                        path.contains("/flags") ->
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody("""{"featureFlags":{"rec-flag":${linkedFlagEnabled.get()}}}""")
+                        else -> MockResponse().setResponseCode(200).setBody("{}")
+                    }
+                }
+            }
+
+        appServer.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    requestStarted.countDown()
+                    assertTrue(releaseResponse.await(5, TimeUnit.SECONDS))
+                    return MockResponse().setResponseCode(200).setBody("ok")
+                }
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "linkedFlag" to "rec-flag",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to false),
+                    ),
+                )
+                setValue("featureFlags", mapOf("rec-flag" to true))
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, postHogServer.url("/").toString()).apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = true
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = false
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            val deadlineInitial = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (config.remoteConfigHolder?.hasRemoteConfigFetched() != true && System.nanoTime() < deadlineInitial) {
+                Thread.sleep(10)
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            val requestThread =
+                Thread {
+                    val req = Request.Builder().url(appServer.url("/headers-on").newBuilder().host("api.example.com").build()).build()
+                    client.newCall(req).execute().use { resp ->
+                        assertEquals("ok", resp.body?.string())
+                    }
+                }
+            requestThread.start()
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+
+            linkedFlagEnabled.set(false)
+            val offDone = CountDownLatch(1)
+            postHog.reloadFeatureFlags { offDone.countDown() }
+            assertTrue(offDone.await(5, TimeUnit.SECONDS))
+            integration.onRemoteConfig(loaded = true)
+            config.replayNetworkState.onReplayDeactivated()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(integration.isActive())
+
+            linkedFlagEnabled.set(true)
+            val onDone = CountDownLatch(1)
+            postHog.reloadFeatureFlags { onDone.countDown() }
+            assertTrue(onDone.await(5, TimeUnit.SECONDS))
+            integration.onRemoteConfig(loaded = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            config.replayNetworkState.onReplayActivated()
+            assertTrue(integration.isActive())
+
+            releaseResponse.countDown()
+            requestThread.join(5_000L)
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(0, capturedSnapshots.size)
+        } finally {
+            releaseResponse.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            postHogServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `timing-only request completing after explicit stopSessionReplay and restart is dropped`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val requestStarted = CountDownLatch(1)
+        val releaseResponse = CountDownLatch(1)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        appServer.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    requestStarted.countDown()
+                    assertTrue(releaseResponse.await(5, TimeUnit.SECONDS))
+                    return MockResponse().setResponseCode(200).setBody("ok")
+                }
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordHeaders" to false, "recordBody" to false)),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            val requestThread =
+                Thread {
+                    val req = Request.Builder().url(appServer.url("/explicit-stop").newBuilder().host("api.example.com").build()).build()
+                    client.newCall(req).execute().use { resp ->
+                        assertEquals("ok", resp.body?.string())
+                    }
+                }
+            requestThread.start()
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+
+            postHog.stopSessionReplay()
+            assertFalse(integration.isActive())
+            postHog.startSessionReplay(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            releaseResponse.countDown()
+            requestThread.join(5_000L)
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(0, capturedSnapshots.size)
+        } finally {
+            releaseResponse.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `session-B record queued during rotation survives when main-thread restart completes before replay executor runs`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val executorBlocked = CountDownLatch(1)
+        val releaseExecutor = CountDownLatch(1)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            integrationExecutor.submit {
+                executorBlocked.countDown()
+                releaseExecutor.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(executorBlocked.await(5, TimeUnit.SECONDS))
+
+            val sessionB = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionB)
+            assertFalse(integration.isActive())
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+            val epochDuringRotation = config.replayQueueHolder!!.bufferEpoch
+
+            appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val req = Request.Builder().url(appServer.url("/race-after-restart").newBuilder().host("api.example.com").build()).build()
+            client.newCall(req).execute().use { assertEquals("""{"ok":true}""", it.body?.string()) }
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            val epochAfterRestart = config.replayQueueHolder!!.bufferEpoch
+            assertNotEquals(epochDuringRotation, epochAfterRestart)
+
+            releaseExecutor.countDown()
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(1, capturedSnapshots.size, "Session-B record queued before restart completed was dropped")
+            assertEquals(sessionB.toString(), capturedSnapshots.single().properties?.get("\$session_id"))
+        } finally {
+            releaseExecutor.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `unrelated clearBuffer during or after automatic session rotation still drops stale session-B record`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val executorBlocked = CountDownLatch(1)
+        val releaseExecutor = CountDownLatch(1)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            integrationExecutor.submit {
+                executorBlocked.countDown()
+                releaseExecutor.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(executorBlocked.await(5, TimeUnit.SECONDS))
+
+            val sessionB = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionB)
+            assertFalse(integration.isActive())
+
+            appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val req = Request.Builder().url(appServer.url("/cleared-during-rotation").newBuilder().host("api.example.com").build()).build()
+            client.newCall(req).execute().use { assertEquals("""{"ok":true}""", it.body?.string()) }
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+
+            // Unrelated buffer clear advances bufferEpoch beyond the pre-restart epoch before restart completes.
+            config.replayQueueHolder!!.clearBuffer()
+
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            releaseExecutor.countDown()
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(0, capturedSnapshots.size, "Expected unrelated clearBuffer to invalidate queued session-B batch")
+        } finally {
+            releaseExecutor.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `unrelated clearBuffer after automatic session rotation restart drops stale deferred session-B record`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val executorBlocked = CountDownLatch(1)
+        val releaseExecutor = CountDownLatch(1)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            val sessionB = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionB)
+            assertFalse(integration.isActive())
+
+            // Let executor defer the batch into rotationDeferredBatches before restart.
+            appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val req = Request.Builder().url(appServer.url("/deferred-clear-after").newBuilder().host("api.example.com").build()).build()
+            client.newCall(req).execute().use { assertEquals("""{"ok":true}""", it.body?.string()) }
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            // Block executor so drainRotationDeferredBatches queues behind it, then restart and clearBuffer() after restart.
+            integrationExecutor.submit {
+                executorBlocked.countDown()
+                releaseExecutor.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(executorBlocked.await(5, TimeUnit.SECONDS))
+
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            config.replayQueueHolder!!.clearBuffer()
+
+            releaseExecutor.countDown()
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(0, capturedSnapshots.size, "Expected post-restart clearBuffer to invalidate drained session-B batch")
+        } finally {
+            releaseExecutor.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `back-to-back automatic session rotations before main runs preserve deferred session-C record`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val executorBlocked = CountDownLatch(1)
+        val releaseExecutor = CountDownLatch(1)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            val sessionB = UUID.randomUUID()
+            val sessionC = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionB)
+            PostHogSessionManager.setSessionId(sessionC)
+            assertFalse(integration.isActive())
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+
+            // Defer sessionC batch at epoch E1 before main runs both queued restarts.
+            appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val req = Request.Builder().url(appServer.url("/back-to-back").newBuilder().host("api.example.com").build()).build()
+            client.newCall(req).execute().use { assertEquals("""{"ok":true}""", it.body?.string()) }
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            // Block executor across both main-thread restarts (E1 -> E2 -> E3) so the drained E1 batch runs after E3.
+            integrationExecutor.submit {
+                executorBlocked.countDown()
+                releaseExecutor.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(executorBlocked.await(5, TimeUnit.SECONDS))
+
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            releaseExecutor.countDown()
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(1, capturedSnapshots.size, "Expected deferred session-C batch to survive back-to-back restarts")
+            assertEquals(sessionC.toString(), capturedSnapshots.single().properties?.get("\$session_id"))
+        } finally {
+            releaseExecutor.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `pending body bytes and memory cap hold across blocked replay executor handoff`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val executorBlocked = CountDownLatch(1)
+        val releaseExecutor = CountDownLatch(1)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to false, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkBodies = true
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            integrationExecutor.submit {
+                executorBlocked.countDown()
+                releaseExecutor.await(10, TimeUnit.SECONDS)
+            }
+            assertTrue(executorBlocked.await(5, TimeUnit.SECONDS))
+
+            val oneMbJson = "{\"d\":\"" + "x".repeat(1_000_000 - 8) + "\"}"
+            assertEquals(1_000_000, oneMbJson.toByteArray(Charsets.UTF_8).size)
+
+            repeat(18) { idx ->
+                appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody(oneMbJson))
+                val req = Request.Builder().url(appServer.url("/large-$idx").newBuilder().host("api.example.com").build()).build()
+                client.newCall(req).execute().use { resp ->
+                    assertEquals(1_000_000, resp.body?.string()?.length)
+                }
+                assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            }
+
+            val pendingWhileBlocked = config.replayNetworkCaptureProcessor.pendingBodyBytes
+            val recordsWhileBlocked = config.replayNetworkCaptureProcessor.pendingRecordCount
+            releaseExecutor.countDown()
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(
+                16_000_000L,
+                pendingWhileBlocked,
+                "Expected pendingBodyBytes to remain charged while bodies wait in blocked replay executor queue",
+            )
+            assertEquals(16, recordsWhileBlocked)
+            assertTrue(
+                capturedSnapshots.size <= 16,
+                "Expected >16MB overflow records to be dropped while replay executor was blocked, but delivered ${capturedSnapshots.size}",
+            )
+            assertEquals(0L, config.replayNetworkCaptureProcessor.pendingBodyBytes)
+            assertEquals(0, config.replayNetworkCaptureProcessor.pendingRecordCount)
+        } finally {
+            releaseExecutor.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `failed session rotation releases retained body bytes for deferred network batches`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer().apply { start() }
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to false, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkBodies = true
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            val sessionB = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionB)
+            assertFalse(integration.isActive())
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+
+            val payload = "{\"d\":\"" + "x".repeat(100_000 - 8) + "\"}"
+            appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody(payload))
+            val req = Request.Builder().url(appServer.url("/deferred-fail").newBuilder().host("api.example.com").build()).build()
+            client.newCall(req).execute().use { assertEquals(100_000, it.body?.string()?.length) }
+
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(100_000L, config.replayNetworkCaptureProcessor.pendingBodyBytes)
+            assertEquals(1, config.replayNetworkCaptureProcessor.pendingRecordCount)
+
+            // Disable session replay before main looper runs rotation restart so rotation fails.
+            postHog.stopSessionReplay()
+            shadowOf(Looper.getMainLooper()).idle()
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(0L, config.replayNetworkCaptureProcessor.pendingBodyBytes)
+            assertEquals(0, config.replayNetworkCaptureProcessor.pendingRecordCount)
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `wrapper record submitted during paused automatic session rotation is preserved`() {
+        val integrationExecutor = createReplayExecutor()
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            val startMirror = postHog.getReplayNetworkMirrorState()
+            assertTrue(startMirror.replayActive)
+
+            val sessionB = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionB)
+            assertFalse(postHog.isSessionReplayActive())
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+
+            val accepted =
+                postHog.captureWrapperNetworkReplayRecord(
+                    requestItem =
+                        mapOf(
+                            "name" to "https://api.example.com/wrapper-during-rotation",
+                            "method" to "POST",
+                            "requestHeaders" to mapOf("x-client" to "rn"),
+                            "responseBody" to """{"ok":true}""",
+                            "timestamp" to 1_000L,
+                            "duration" to 25L,
+                            "initiatorType" to "fetch",
+                            "entryType" to "resource",
+                        ),
+                    eventTimestamp = 1_025L,
+                    startState = PostHogWrapperNetworkStartState.ACTIVE,
+                    replayActivationGenerationAtStart = startMirror.replayActivationGeneration,
+                    stopGenerationAtStart = startMirror.stopGeneration,
+                    networkLifecycleGenerationAtStart = startMirror.networkLifecycleGeneration,
+                )
+
+            shadowOf(Looper.getMainLooper()).idle()
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertTrue(accepted, "Expected wrapper record during continuous session rotation to be accepted")
+            assertEquals(1, capturedSnapshots.size, "Expected deferred wrapper record to emit once rotation resumed")
+            assertEquals(sessionB.toString(), capturedSnapshots.single().properties?.get("\$session_id"))
+        } finally {
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `wrapper record submitted during paused automatic session rotation is dropped when rotation fails or consent opts out`() {
+        val integrationExecutor = createReplayExecutor()
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            val startMirror = postHog.getReplayNetworkMirrorState()
+
+            val sessionB = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionB)
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+
+            // Stale generation is still rejected during rotation.
+            val rejectedStaleGen =
+                postHog.captureWrapperNetworkReplayRecord(
+                    requestItem =
+                        mapOf(
+                            "name" to "https://api.example.com/stale",
+                            "method" to "GET",
+                            "timestamp" to 1_000L,
+                            "duration" to 5L,
+                        ),
+                    eventTimestamp = 1_005L,
+                    startState = PostHogWrapperNetworkStartState.ACTIVE,
+                    replayActivationGenerationAtStart = startMirror.replayActivationGeneration + 1L,
+                    stopGenerationAtStart = startMirror.stopGeneration,
+                    networkLifecycleGenerationAtStart = startMirror.networkLifecycleGeneration,
+                )
+            assertFalse(rejectedStaleGen)
+
+            // Valid record queued during rotation is dropped when opt-out happens before rotation completes.
+            val accepted =
+                postHog.captureWrapperNetworkReplayRecord(
+                    requestItem =
+                        mapOf(
+                            "name" to "https://api.example.com/optout",
+                            "method" to "GET",
+                            "timestamp" to 1_000L,
+                            "duration" to 5L,
+                        ),
+                    eventTimestamp = 1_005L,
+                    startState = PostHogWrapperNetworkStartState.ACTIVE,
+                    replayActivationGenerationAtStart = startMirror.replayActivationGeneration,
+                    stopGenerationAtStart = startMirror.stopGeneration,
+                    networkLifecycleGenerationAtStart = startMirror.networkLifecycleGeneration,
+                )
+            assertTrue(accepted)
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            postHog.optOut()
+            shadowOf(Looper.getMainLooper()).idle()
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(0, capturedSnapshots.size)
+        } finally {
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `idle session rotation inside onFeatureFlagsLoaded does not deactivate replay or drop in-flight network record`() {
+        val integrationExecutor = createReplayExecutor()
+        val postHogServer = MockWebServer().apply { start() }
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val requestStarted = CountDownLatch(1)
+        val releaseResponse = CountDownLatch(1)
+        val failFlags = AtomicBoolean(false)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        var nowMs = 1_700_000_000_000L
+        val fakeClock =
+            object : PostHogDateProvider {
+                override fun currentDate(): Date = Date(nowMs)
+
+                override fun addSecondsToCurrentDate(seconds: Int): Date = Date(nowMs + seconds * 1000L)
+
+                override fun currentTimeMillis(): Long = nowMs
+
+                override fun nanoTime(): Long = nowMs * 1_000_000L
+            }
+        PostHogSessionManager.setDateProvider(fakeClock)
+        com.posthog.vendor.uuid.TimeBasedEpochGenerator.setDateProvider(fakeClock)
+        PostHogSessionManager.setAppInBackground(false)
+
+        postHogServer.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path.contains("/config") ->
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody(
+                                    """
+                                    {
+                                      "hasFeatureFlags": true,
+                                      "capturePerformance": {"network_timing": true},
+                                      "sessionRecording": {
+                                        "endpoint": "/s/",
+                                        "version": 2,
+                                        "triggerGroups": [{"id": "g1", "name": "g1", "sampleRate": 1.0, "conditions": {}}],
+                                        "networkPayloadCapture": {"recordHeaders": true, "recordBody": true}
+                                      }
+                                    }
+                                    """.trimIndent(),
+                                )
+                        path.contains("/flags") ->
+                            if (failFlags.get()) {
+                                MockResponse().setResponseCode(500).setBody("error")
+                            } else {
+                                MockResponse().setResponseCode(200).setBody("""{"featureFlags":{"any-flag":true}}""")
+                            }
+                        else -> MockResponse().setResponseCode(200).setBody("{}")
+                    }
+                }
+            }
+
+        appServer.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    requestStarted.countDown()
+                    assertTrue(releaseResponse.await(5, TimeUnit.SECONDS))
+                    return MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "application/json")
+                        .setBody("""{"ok":true}""")
+                }
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "version" to 2,
+                        "triggerGroups" to
+                            listOf(
+                                mapOf(
+                                    "id" to "g1",
+                                    "name" to "g1",
+                                    "sampleRate" to 1.0,
+                                    "conditions" to emptyMap<String, Any>(),
+                                ),
+                            ),
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, postHogServer.url("/").toString()).apply {
+                dateProvider = fakeClock
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = true
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            val deadlineInitial = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (config.remoteConfigHolder?.hasRemoteConfigFetched() != true && System.nanoTime() < deadlineInitial) {
+                Thread.sleep(10)
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive(), "Replay must be active before flags reload")
+            val sessionA = postHog.getSessionId()!!.toString()
+            val initialStopGen = config.replayNetworkState.getStopGeneration()
+
+            val requestThread =
+                Thread {
+                    val req =
+                        Request.Builder()
+                            .url(appServer.url("/mid-callback-rotation").newBuilder().host("api.example.com").build())
+                            .build()
+                    client.newCall(req).execute().use { resp ->
+                        assertEquals("""{"ok":true}""", resp.body?.string())
+                    }
+                }
+            requestThread.start()
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+
+            // 500 on /flags enters startSessionReplayOnFeatureFlagsLoaded() where onFeatureFlagsLoaded()
+            // rotates the 31m-idle session via trigger-group re-evaluation.
+            failFlags.set(true)
+            nowMs += 31L * 60L * 1000L
+            val reloadDone = CountDownLatch(1)
+            postHog.reloadFeatureFlags { reloadDone.countDown() }
+            assertTrue(reloadDone.await(5, TimeUnit.SECONDS))
+
+            val sessionB = PostHogSessionManager.peekSessionId()?.toString()
+            assertTrue(sessionB != null && sessionB != sessionA, "Expected idle session rotation during flags reload")
+            assertEquals(initialStopGen, config.replayNetworkState.getStopGeneration())
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            assertFalse(config.replayNetworkState.isSessionRotationInProgress())
+
+            releaseResponse.countDown()
+            requestThread.join(5_000L)
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(initialStopGen, config.replayNetworkState.getStopGeneration())
+            assertEquals(1, capturedSnapshots.size, "Expected in-flight network record to emit after rotation")
+        } finally {
+            releaseResponse.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            postHogServer.shutdown()
+            PostHogSessionManager.endSession()
+            PostHogSessionManager.setDateProvider(PostHogDeviceDateProvider())
+            com.posthog.vendor.uuid.TimeBasedEpochGenerator.setDateProvider(PostHogDeviceDateProvider())
+        }
+    }
+
+    @Test
+    fun `reloadFeatureFlags during in-flight automatic session rotation does not hijack rotation or bump activation generation`() {
+        val integrationExecutor = createReplayExecutor()
+        val postHogServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+
+        postHogServer.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path.contains("/config") ->
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody(
+                                    """
+                                    {
+                                      "hasFeatureFlags": true,
+                                      "capturePerformance": {"network_timing": true},
+                                      "sessionRecording": {
+                                        "endpoint": "/s/",
+                                        "networkPayloadCapture": {"recordHeaders": true, "recordBody": true}
+                                      }
+                                    }
+                                    """.trimIndent(),
+                                )
+                        path.contains("/flags") ->
+                            MockResponse().setResponseCode(200).setBody("""{"featureFlags":{"any-flag":true}}""")
+                        else -> MockResponse().setResponseCode(200).setBody("{}")
+                    }
+                }
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, postHogServer.url("/").toString()).apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = true
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                sessionReplay = true
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+
+        try {
+            val deadlineInitial = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (config.remoteConfigHolder?.hasRemoteConfigFetched() != true && System.nanoTime() < deadlineInitial) {
+                Thread.sleep(10)
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            val startMirror = postHog.getReplayNetworkMirrorState()
+            assertTrue(startMirror.replayActive)
+
+            val sessionB = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionB)
+            assertFalse(integration.isActive())
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+
+            // Background flags reload while rotation restart is still queued on main must not hijack rotation.
+            val reloadDone = CountDownLatch(1)
+            postHog.reloadFeatureFlags { reloadDone.countDown() }
+            assertTrue(reloadDone.await(5, TimeUnit.SECONDS))
+
+            assertFalse(integration.isActive(), "Background flags reload must not hijack queued main-thread rotation restart")
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+            assertEquals(
+                startMirror.replayActivationGeneration,
+                config.replayNetworkState.getReplayActivationGeneration(),
+            )
+            assertEquals(
+                startMirror.stopGeneration,
+                config.replayNetworkState.getStopGeneration(),
+            )
+
+            // Wrapper record started before rotation remains valid across the flags reload and emits after main runs.
+            val accepted =
+                postHog.captureWrapperNetworkReplayRecord(
+                    requestItem =
+                        mapOf(
+                            "name" to "https://api.example.com/after-flags-reload-during-rotation",
+                            "method" to "GET",
+                            "requestHeaders" to mapOf("x-client" to "rn"),
+                            "timestamp" to 1_000L,
+                            "duration" to 15L,
+                        ),
+                    eventTimestamp = 1_015L,
+                    startState = PostHogWrapperNetworkStartState.ACTIVE,
+                    replayActivationGenerationAtStart = startMirror.replayActivationGeneration,
+                    stopGenerationAtStart = startMirror.stopGeneration,
+                    networkLifecycleGenerationAtStart = startMirror.networkLifecycleGeneration,
+                )
+            assertTrue(accepted)
+
+            shadowOf(Looper.getMainLooper()).idle()
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertTrue(integration.isActive())
+            assertFalse(config.replayNetworkState.isSessionRotationInProgress())
+            assertEquals(
+                startMirror.replayActivationGeneration,
+                config.replayNetworkState.getReplayActivationGeneration(),
+            )
+            assertEquals(
+                startMirror.stopGeneration,
+                config.replayNetworkState.getStopGeneration(),
+            )
+            assertEquals(1, capturedSnapshots.size)
+            assertEquals(sessionB.toString(), capturedSnapshots.single().properties?.get("\$session_id"))
+        } finally {
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            postHogServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `trigger group activation after rotation restart preserves deferred session-B network record`() {
+        runTriggerGroupAfterRotationRestartScenario(deferBeforeRestart = true)
+    }
+
+    @Test
+    fun `trigger group activation after rotation restart preserves directly queued session-B network record`() {
+        runTriggerGroupAfterRotationRestartScenario(deferBeforeRestart = false)
+    }
+
+    private fun runTriggerGroupAfterRotationRestartScenario(deferBeforeRestart: Boolean) {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val executorBlocked = CountDownLatch(1)
+        val releaseExecutor = CountDownLatch(1)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "version" to 2,
+                        "triggerGroups" to
+                            listOf(
+                                mapOf(
+                                    "id" to "g1",
+                                    "name" to "always-on",
+                                    "sampleRate" to 1.0,
+                                    "conditions" to emptyMap<String, Any>(),
+                                ),
+                                mapOf(
+                                    "id" to "g2",
+                                    "name" to "event-triggered",
+                                    "sampleRate" to 1.0,
+                                    "conditions" to mapOf("events" to listOf(mapOf("name" to "activate_g2"))),
+                                ),
+                            ),
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            if (!deferBeforeRestart) {
+                integrationExecutor.submit {
+                    executorBlocked.countDown()
+                    releaseExecutor.await(5, TimeUnit.SECONDS)
+                }
+                assertTrue(executorBlocked.await(5, TimeUnit.SECONDS))
+            }
+
+            val sessionB = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionB)
+            assertFalse(integration.isActive())
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+            val epochDuringRotation = config.replayQueueHolder!!.bufferEpoch
+
+            appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val req = Request.Builder().url(appServer.url("/trigger-after-restart").newBuilder().host("api.example.com").build()).build()
+            client.newCall(req).execute().use { assertEquals("""{"ok":true}""", it.body?.string()) }
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+
+            if (deferBeforeRestart) {
+                integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+                integrationExecutor.submit {
+                    executorBlocked.countDown()
+                    releaseExecutor.await(5, TimeUnit.SECONDS)
+                }
+                assertTrue(executorBlocked.await(5, TimeUnit.SECONDS))
+            }
+
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            val epochAfterRestart = config.replayQueueHolder!!.bufferEpoch
+            assertNotEquals(epochDuringRotation, epochAfterRestart)
+
+            postHog.capture("activate_g2")
+            assertEquals(epochAfterRestart, config.replayQueueHolder!!.bufferEpoch)
+
+            releaseExecutor.countDown()
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(1, capturedSnapshots.size)
+            assertEquals(sessionB.toString(), capturedSnapshots.single().properties?.get("\$session_id"))
+        } finally {
+            releaseExecutor.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `successful 200 flags reload triggering idle session rotation preserves rotation continuity and emits in-flight network record`() {
+        val integrationExecutor = createReplayExecutor()
+        val postHogServer = MockWebServer().apply { start() }
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val requestStarted = CountDownLatch(1)
+        val releaseResponse = CountDownLatch(1)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        var nowMs = 1_700_000_000_000L
+        val fakeClock =
+            object : PostHogDateProvider {
+                override fun currentDate(): Date = Date(nowMs)
+
+                override fun addSecondsToCurrentDate(seconds: Int): Date = Date(nowMs + seconds * 1000L)
+
+                override fun currentTimeMillis(): Long = nowMs
+
+                override fun nanoTime(): Long = nowMs * 1_000_000L
+            }
+        PostHogSessionManager.setDateProvider(fakeClock)
+        com.posthog.vendor.uuid.TimeBasedEpochGenerator.setDateProvider(fakeClock)
+        PostHogSessionManager.setAppInBackground(false)
+
+        postHogServer.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path.contains("/config") ->
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setBody(
+                                    """
+                                    {
+                                      "hasFeatureFlags": true,
+                                      "capturePerformance": {"network_timing": true},
+                                      "sessionRecording": {
+                                        "endpoint": "/s/",
+                                        "version": 2,
+                                        "triggerGroups": [{"id": "g1", "name": "g1", "sampleRate": 1.0, "conditions": {}}],
+                                        "networkPayloadCapture": {"recordHeaders": true, "recordBody": true}
+                                      }
+                                    }
+                                    """.trimIndent(),
+                                )
+                        path.contains("/flags") ->
+                            MockResponse().setResponseCode(200).setBody("""{"featureFlags":{"any-flag":true}}""")
+                        else -> MockResponse().setResponseCode(200).setBody("{}")
+                    }
+                }
+            }
+
+        appServer.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    requestStarted.countDown()
+                    assertTrue(releaseResponse.await(5, TimeUnit.SECONDS))
+                    return MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "application/json")
+                        .setBody("""{"ok":true}""")
+                }
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "version" to 2,
+                        "triggerGroups" to
+                            listOf(
+                                mapOf(
+                                    "id" to "g1",
+                                    "name" to "g1",
+                                    "sampleRate" to 1.0,
+                                    "conditions" to emptyMap<String, Any>(),
+                                ),
+                            ),
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, postHogServer.url("/").toString()).apply {
+                dateProvider = fakeClock
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = true
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            val deadlineInitial = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (config.remoteConfigHolder?.hasRemoteConfigFetched() != true && System.nanoTime() < deadlineInitial) {
+                Thread.sleep(10)
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            val sessionA = postHog.getSessionId()!!.toString()
+            val initialStopGen = config.replayNetworkState.getStopGeneration()
+            val initialActGen = config.replayNetworkState.getReplayActivationGeneration()
+
+            val requestThread =
+                Thread {
+                    val req =
+                        Request.Builder()
+                            .url(appServer.url("/idle-rotation-200").newBuilder().host("api.example.com").build())
+                            .build()
+                    client.newCall(req).execute().use { resp ->
+                        assertEquals("""{"ok":true}""", resp.body?.string())
+                    }
+                }
+            requestThread.start()
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+
+            nowMs += 31L * 60L * 1000L
+            val reloadDone = CountDownLatch(1)
+            postHog.reloadFeatureFlags { reloadDone.countDown() }
+            assertTrue(reloadDone.await(5, TimeUnit.SECONDS))
+
+            val sessionB = PostHogSessionManager.peekSessionId()?.toString()
+            assertTrue(sessionB != null && sessionB != sessionA)
+            assertEquals(initialStopGen, config.replayNetworkState.getStopGeneration())
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+            assertFalse(integration.isActive())
+            assertEquals(initialActGen, config.replayNetworkState.getReplayActivationGeneration())
+
+            shadowOf(Looper.getMainLooper()).idle()
+            releaseResponse.countDown()
+            requestThread.join(5_000L)
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertTrue(integration.isActive())
+            assertFalse(config.replayNetworkState.isSessionRotationInProgress())
+            assertEquals(initialStopGen, config.replayNetworkState.getStopGeneration())
+            assertEquals(initialActGen, config.replayNetworkState.getReplayActivationGeneration())
+            assertEquals(1, capturedSnapshots.size)
+        } finally {
+            releaseResponse.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            postHogServer.shutdown()
+            PostHogSessionManager.endSession()
+            PostHogSessionManager.setDateProvider(PostHogDeviceDateProvider())
+            com.posthog.vendor.uuid.TimeBasedEpochGenerator.setDateProvider(PostHogDeviceDateProvider())
+        }
+    }
+
+    @Test
+    fun `deferred session-B network record captured before advanceBufferEpoch survives rotation restart`() {
+        runPreEpochAdvanceScenario(deferBeforeRestart = true, clearBufferAfterOnSessionIdChanged = false)
+    }
+
+    @Test
+    fun `directly queued session-B network record captured before advanceBufferEpoch survives rotation restart`() {
+        runPreEpochAdvanceScenario(deferBeforeRestart = false, clearBufferAfterOnSessionIdChanged = false)
+    }
+
+    @Test
+    fun `unrelated clearBuffer still drops session-B network record captured before advanceBufferEpoch`() {
+        runPreEpochAdvanceScenario(deferBeforeRestart = true, clearBufferAfterOnSessionIdChanged = true)
+    }
+
+    private fun runPreEpochAdvanceScenario(
+        deferBeforeRestart: Boolean,
+        clearBufferAfterOnSessionIdChanged: Boolean,
+    ) {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer().apply { start() }
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val pausedBeforeAdvanceEpoch = CountDownLatch(1)
+        val releaseBeforeAdvanceEpoch = CountDownLatch(1)
+        val executorBlocked = CountDownLatch(1)
+        val releaseExecutor = CountDownLatch(1)
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "masking" to mapOf("mobile" to mapOf("maskAllText" to true)),
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.maskAllTextInputs = true
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                logger =
+                    object : PostHogLogger {
+                        override fun log(message: String) {
+                            if (message.contains("The project setting turns on maskAllTextInputs")) {
+                                pausedBeforeAdvanceEpoch.countDown()
+                                releaseBeforeAdvanceEpoch.await(5, TimeUnit.SECONDS)
+                            }
+                        }
+
+                        override fun isEnabled(): Boolean = true
+                    }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        var rotationThread: Thread? = null
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            val epochBeforeRotation = config.replayQueueHolder!!.bufferEpoch
+
+            if (!deferBeforeRestart) {
+                integrationExecutor.submit {
+                    executorBlocked.countDown()
+                    releaseExecutor.await(5, TimeUnit.SECONDS)
+                }
+                assertTrue(executorBlocked.await(5, TimeUnit.SECONDS))
+            }
+
+            config.sessionReplayConfig.maskAllTextInputs = false
+
+            val sessionB = UUID.randomUUID()
+            rotationThread =
+                Thread {
+                    PostHogSessionManager.setSessionId(sessionB)
+                }.apply { start() }
+
+            assertTrue(pausedBeforeAdvanceEpoch.await(5, TimeUnit.SECONDS))
+            assertEquals(sessionB.toString(), PostHogSessionManager.peekSessionId()?.toString())
+            assertFalse(integration.isActive())
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+            assertEquals(epochBeforeRotation, config.replayQueueHolder!!.bufferEpoch)
+
+            appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val req = Request.Builder().url(appServer.url("/e0-gap").newBuilder().host("api.example.com").build()).build()
+            client.newCall(req).execute().use { assertEquals("""{"ok":true}""", it.body?.string()) }
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            if (deferBeforeRestart) {
+                integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            }
+
+            releaseBeforeAdvanceEpoch.countDown()
+            rotationThread.join(5_000L)
+            val epochAfterOnSessionIdChanged = config.replayQueueHolder!!.bufferEpoch
+            assertNotEquals(epochBeforeRotation, epochAfterOnSessionIdChanged)
+
+            if (clearBufferAfterOnSessionIdChanged) {
+                config.replayQueueHolder!!.clearBuffer()
+            }
+
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            val epochAfterRestart = config.replayQueueHolder!!.bufferEpoch
+            assertNotEquals(epochAfterOnSessionIdChanged, epochAfterRestart)
+
+            if (!deferBeforeRestart) {
+                releaseExecutor.countDown()
+            }
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            if (clearBufferAfterOnSessionIdChanged) {
+                assertEquals(0, capturedSnapshots.size)
+            } else {
+                assertEquals(1, capturedSnapshots.size)
+                assertEquals(sessionB.toString(), capturedSnapshots.single().properties?.get("\$session_id"))
+            }
+        } finally {
+            releaseBeforeAdvanceEpoch.countDown()
+            releaseExecutor.countDown()
+            rotationThread?.join(5_000L)
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
         }
     }
 }

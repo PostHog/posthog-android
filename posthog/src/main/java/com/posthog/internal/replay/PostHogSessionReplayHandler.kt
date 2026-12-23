@@ -66,6 +66,23 @@ public interface PostHogSessionReplayHandler {
     ): Boolean = captureReplayEvents(events)
 
     /**
+     * Variant of [captureReplayEvents] that also scopes non-explicit stop invalidation and accepts
+     * an [onConsumed] callback invoked once the handler consumes or drops the batch.
+     */
+    public fun captureReplayEvents(
+        events: List<RREvent>,
+        sessionId: String?,
+        dropOnNonExplicitStop: Boolean,
+        onConsumed: (() -> Unit)? = null,
+    ): Boolean {
+        val taken = captureReplayEvents(events, sessionId)
+        if (taken) {
+            onConsumed?.invoke()
+        }
+        return taken
+    }
+
+    /**
      * Called on the crashing thread when an uncaught exception is captured, before the flush: sends
      * the records still waiting in a batch to the replay queue. Waits at most [timeoutMs] and never
      * throws.

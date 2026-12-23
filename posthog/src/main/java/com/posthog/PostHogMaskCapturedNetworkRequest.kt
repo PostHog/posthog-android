@@ -12,9 +12,10 @@ package com.posthog
  * limits — runs before [mask] and is not reapplied to the returned [PostHogCapturedNetworkRequest].
  * Supplying this callback replaces the default body scrubber.
  *
- * Return the same (optionally mutated) or a copied [PostHogCapturedNetworkRequest] to record it,
- * or `null` to drop the network record. If [mask] throws, the record is dropped without affecting
- * the application's HTTP call and a diagnostic message is logged at most once per interceptor.
+ * Return the same (optionally mutated) or a new [PostHogCapturedNetworkRequest] instance to record
+ * it, or `null` to drop the network record. If [mask] throws, the record is dropped without
+ * affecting the application's HTTP call and a diagnostic message is logged at most once per
+ * interceptor.
  */
 public fun interface PostHogMaskCapturedNetworkRequest {
     /**

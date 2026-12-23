@@ -83,6 +83,8 @@ internal class RequestReplayStartSnapshot(
     val replayActiveAtStart: Boolean,
     val activationGenerationAtStart: Long,
     val stopGenerationAtStart: Long,
+    val explicitStopGenerationAtStart: Long = 0L,
+    val dropOnNonExplicitStop: Boolean = true,
 )
 
 @PostHogInternal
@@ -93,6 +95,7 @@ public class PostHogReplayNetworkState {
     private var explicitlyStopped: Boolean = false
     private var replayActivationGeneration: Long = 0L
     private var stopGeneration: Long = 0L
+    private var explicitStopGeneration: Long = 0L
     private var transitionEpoch: Long = 0L
     private var sessionRotationInProgress: Boolean = false
     private var mirrorNotifyInProgress: Boolean = false
@@ -107,13 +110,13 @@ public class PostHogReplayNetworkState {
     private var lastDeliveredMirrorState: PostHogReplayNetworkMirrorState? = null
 
     @Volatile
-    private var stopCleanupHook: (() -> Unit)? = null
+    private var stopCleanupHook: ((Boolean) -> Unit)? = null
 
     internal fun bindStateSupplier(supplier: (() -> PostHogReplayNetworkMirrorState)?) {
         stateSupplier = supplier
     }
 
-    internal fun bindStopCleanup(hook: (() -> Unit)?) {
+    internal fun bindStopCleanup(hook: ((Boolean) -> Unit)?) {
         stopCleanupHook = hook
     }
 
@@ -184,8 +187,8 @@ public class PostHogReplayNetworkState {
         }
     }
 
-    private fun invokeStopCleanup() {
-        runCatching { stopCleanupHook?.invoke() }
+    private fun invokeStopCleanup(explicit: Boolean) {
+        runCatching { stopCleanupHook?.invoke(explicit) }
     }
 
     private fun isEffectiveActiveLocked(currentlyActiveFromInstance: Boolean): Boolean =
@@ -221,6 +224,8 @@ public class PostHogReplayNetworkState {
     ): Boolean =
         when {
             snapshot.explicitlyStoppedAtStart || explicitlyStopped -> true
+            !snapshot.dropOnNonExplicitStop ->
+                explicitStopGeneration != snapshot.explicitStopGenerationAtStart
             stopGeneration != snapshot.stopGenerationAtStart -> true
             snapshot.replayActiveAtStart ->
                 replayActivationGeneration != snapshot.activationGenerationAtStart ||
@@ -233,11 +238,32 @@ public class PostHogReplayNetworkState {
         stopped: Boolean,
     ) {
         if (stopped) {
-            invokeStopCleanup()
+            invokeStopCleanup(explicit = false)
         }
         if (reconciled) {
             notifyMirrorListener()
         }
+    }
+
+    internal fun reconcileActiveState(
+        currentlyActiveFromInstance: Boolean,
+        allowActivation: Boolean = true,
+        observedTransitionEpoch: Long? = null,
+    ): Boolean {
+        var reconciled = false
+        var stopped = false
+        synchronized(lock) {
+            val previousStopGeneration = stopGeneration
+            reconciled =
+                reconcileActiveLocked(
+                    currentlyActiveFromInstance = currentlyActiveFromInstance,
+                    allowActivation = allowActivation,
+                    observedTransitionEpoch = observedTransitionEpoch,
+                )
+            stopped = stopGeneration != previousStopGeneration
+        }
+        postReconcile(reconciled, stopped)
+        return reconciled
     }
 
     public fun isExplicitlyStopped(): Boolean = synchronized(lock) { explicitlyStopped }
@@ -246,6 +272,8 @@ public class PostHogReplayNetworkState {
 
     public fun getStopGeneration(): Long = synchronized(lock) { stopGeneration }
 
+    public fun getExplicitStopGeneration(): Long = synchronized(lock) { explicitStopGeneration }
+
     internal fun currentTransitionEpoch(): Long = synchronized(lock) { transitionEpoch }
 
     public fun isSessionRotationInProgress(): Boolean = synchronized(lock) { sessionRotationInProgress }
@@ -253,12 +281,14 @@ public class PostHogReplayNetworkState {
     internal fun resetForSetup(
         minReplayActivationGeneration: Long = 0L,
         minStopGeneration: Long = 0L,
+        minExplicitStopGeneration: Long = 0L,
     ) {
         synchronized(lock) {
             active = false
             explicitlyStopped = false
             replayActivationGeneration = maxOf(replayActivationGeneration, minReplayActivationGeneration)
             stopGeneration = maxOf(stopGeneration, minStopGeneration)
+            explicitStopGeneration = maxOf(explicitStopGeneration, minExplicitStopGeneration)
             transitionEpoch++
             sessionRotationInProgress = false
         }
@@ -290,9 +320,10 @@ public class PostHogReplayNetworkState {
             active = false
             sessionRotationInProgress = false
             stopGeneration++
+            explicitStopGeneration++
             transitionEpoch++
         }
-        invokeStopCleanup()
+        invokeStopCleanup(explicit = true)
         notifyMirrorListener()
     }
 
@@ -332,7 +363,7 @@ public class PostHogReplayNetworkState {
                 }
             }
         if (deactivated) {
-            invokeStopCleanup()
+            invokeStopCleanup(explicit = false)
             notifyMirrorListener()
         }
     }
@@ -374,7 +405,7 @@ public class PostHogReplayNetworkState {
             }
         }
         if (stopped) {
-            invokeStopCleanup()
+            invokeStopCleanup(explicit = false)
         }
         if (shouldNotify) {
             notifyMirrorListener()
@@ -437,6 +468,8 @@ public class PostHogReplayNetworkState {
                     replayActiveAtStart = isEffectiveActiveLocked(effectiveActiveInput),
                     activationGenerationAtStart = replayActivationGeneration,
                     stopGenerationAtStart = stopGeneration,
+                    explicitStopGenerationAtStart = explicitStopGeneration,
+                    dropOnNonExplicitStop = true,
                 )
             }
         postReconcile(reconciled, stopped)
@@ -450,6 +483,8 @@ public class PostHogReplayNetworkState {
                 replayActiveAtStart = false,
                 activationGenerationAtStart = replayActivationGeneration,
                 stopGenerationAtStart = stopGeneration,
+                explicitStopGenerationAtStart = explicitStopGeneration,
+                dropOnNonExplicitStop = false,
             )
         }
 

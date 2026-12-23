@@ -197,11 +197,22 @@ public class PostHogReplayIntegration(
         val epoch: Long?,
         val sendNow: Boolean,
         val expectedStopGeneration: Long?,
+        val dropOnNonExplicitStop: Boolean,
         val capturedSessionId: String,
+        val onConsumed: (() -> Unit)?,
+    )
+
+    private class RotationEpochBridge(
+        val sessionId: String,
+        val preRestartEpochs: Set<Long>,
+        val postRestartEpoch: Long,
     )
 
     // Guarded by decorViews.
     private val rotationDeferredBatches = ArrayDeque<RotationDeferredBatch>()
+
+    // Guarded by decorViews.
+    private var rotationEpochBridge: RotationEpochBridge? = null
 
     private val textPasswordVariations =
         setOf(
@@ -1119,64 +1130,101 @@ public class PostHogReplayIntegration(
      * pending before them. Any thread.
      */
     @PostHogInternal
-    override fun captureReplayEvents(events: List<RREvent>): Boolean = captureReplayEvents(events, sessionId = null)
+    override fun captureReplayEvents(events: List<RREvent>): Boolean =
+        captureReplayEvents(events, sessionId = null, dropOnNonExplicitStop = true, onConsumed = null)
 
     @PostHogInternal
     override fun captureReplayEvents(
         events: List<RREvent>,
         sessionId: String?,
+    ): Boolean = captureReplayEvents(events, sessionId = sessionId, dropOnNonExplicitStop = true, onConsumed = null)
+
+    @PostHogInternal
+    override fun captureReplayEvents(
+        events: List<RREvent>,
+        sessionId: String?,
+        dropOnNonExplicitStop: Boolean,
+        onConsumed: (() -> Unit)?,
     ): Boolean {
-        if (events.isEmpty()) return true
+        if (events.isEmpty()) {
+            onConsumed?.invoke()
+            return true
+        }
         val replayState = config.replayNetworkState
-        if (replayState.isExplicitlyStopped()) return true
-        val stopGeneration = replayState.getStopGeneration()
+        if (replayState.isExplicitlyStopped()) {
+            onConsumed?.invoke()
+            return true
+        }
+        val expectedStopGeneration =
+            if (dropOnNonExplicitStop) {
+                replayState.getStopGeneration()
+            } else {
+                replayState.getExplicitStopGeneration()
+            }
         // Taken with the records, so a replay buffer cleared before they reach the batch drops them.
         val epoch = replayQueue?.bufferEpoch ?: 0
         try {
             executor.submit {
+                var deferred = false
                 try {
-                    bufferReplayEvents(
-                        events,
-                        epoch,
-                        sendNow = true,
-                        expectedStopGeneration = stopGeneration,
-                        capturedSessionId = sessionId,
-                    )
+                    deferred =
+                        bufferReplayEvents(
+                            events,
+                            epoch,
+                            sendNow = true,
+                            expectedStopGeneration = expectedStopGeneration,
+                            dropOnNonExplicitStop = dropOnNonExplicitStop,
+                            capturedSessionId = sessionId,
+                            onConsumed = onConsumed,
+                        )
                 } catch (e: Throwable) {
                     config.logger.log("Buffering replay events failed: $e.")
+                } finally {
+                    if (!deferred) {
+                        onConsumed?.invoke()
+                    }
                 }
             }
         } catch (e: Throwable) {
             config.logger.log("Scheduling replay events failed: $e.")
+            onConsumed?.invoke()
         }
         return true
     }
 
     // [epoch] null reads it now, after the session lookup, which can rotate the session and clear
     // the replay buffer. [sendNow] sends the batch with these records instead of waiting.
+    // Returns true iff ownership of [onConsumed] was transferred to [rotationDeferredBatches].
     private fun bufferReplayEvents(
         events: List<RREvent>,
         epoch: Long?,
         sendNow: Boolean,
         expectedStopGeneration: Long? = null,
+        dropOnNonExplicitStop: Boolean = true,
         capturedSessionId: String? = null,
-        refreshEpochForCurrentSession: Boolean = false,
-    ) {
+        onConsumed: (() -> Unit)? = null,
+    ): Boolean {
         batchThread = Thread.currentThread()
         // The same lookup PostHog.capture made per event, so the batch keeps the records' session.
         val activeSessionId = PostHogSessionManager.getActiveSessionId()?.toString()
-        if (capturedSessionId == null && activeSessionId == null) return
+        if (capturedSessionId == null && activeSessionId == null) return false
         // Null once uninstalled (close, opt-out): nothing could send a batch started now.
-        val client = postHog ?: return
+        val client = postHog ?: return false
         var queue = replayQueue
         var recordEpoch = epoch ?: queue?.bufferEpoch ?: 0
         var emitForRotatedSession = false
         synchronized(decorViews) {
             val replayState = config.replayNetworkState
-            if (expectedStopGeneration != null &&
-                (replayState.isExplicitlyStopped() || replayState.getStopGeneration() != expectedStopGeneration)
-            ) {
-                return
+            if (expectedStopGeneration != null) {
+                val currentStopGeneration =
+                    if (dropOnNonExplicitStop) {
+                        replayState.getStopGeneration()
+                    } else {
+                        replayState.getExplicitStopGeneration()
+                    }
+                if (replayState.isExplicitlyStopped() || currentStopGeneration != expectedStopGeneration) {
+                    return false
+                }
             }
             if (!isActive()) {
                 if (capturedSessionId != null &&
@@ -1190,23 +1238,34 @@ public class PostHogReplayIntegration(
                                 epoch = epoch,
                                 sendNow = sendNow,
                                 expectedStopGeneration = expectedStopGeneration,
+                                dropOnNonExplicitStop = dropOnNonExplicitStop,
                                 capturedSessionId = capturedSessionId,
+                                onConsumed = onConsumed,
                             ),
                         )
+                        return true
                     }
                 }
-                return
+                return false
             } else if (capturedSessionId != null && (replaySessionId != capturedSessionId || activeSessionId != capturedSessionId)) {
                 emitForRotatedSession = true
             } else if (activeSessionId == null || replaySessionId != activeSessionId) {
-                return
-            } else if (refreshEpochForCurrentSession && capturedSessionId == replaySessionId) {
-                queue = replayQueue
-                recordEpoch = queue?.bufferEpoch ?: 0
+                return false
+            } else if (capturedSessionId != null && capturedSessionId == replaySessionId) {
+                val bridge = rotationEpochBridge
+                val currentQueue = replayQueue
+                if (bridge != null &&
+                    bridge.sessionId == capturedSessionId &&
+                    recordEpoch in bridge.preRestartEpochs &&
+                    currentQueue?.bufferEpoch == bridge.postRestartEpoch
+                ) {
+                    queue = currentQueue
+                    recordEpoch = bridge.postRestartEpoch
+                }
             }
         }
         if (emitForRotatedSession) {
-            val rotatedSessionId = capturedSessionId ?: return
+            val rotatedSessionId = capturedSessionId ?: return false
             val (lastRotatedId, lastRotatedQualified) =
                 synchronized(bufferingLock) {
                     lastRotatedSessionId to lastRotatedSessionPassedMinimumDuration
@@ -1214,12 +1273,12 @@ public class PostHogReplayIntegration(
             val shouldBypassBuffer =
                 if (rotatedSessionId == lastRotatedId) {
                     if (!lastRotatedQualified) {
-                        return
+                        return false
                     }
                     true
                 } else {
                     if (recordEpoch != (queue?.bufferEpoch ?: 0)) {
-                        return
+                        return false
                     }
                     false
                 }
@@ -1253,9 +1312,9 @@ public class PostHogReplayIntegration(
                     timestamp = Date(events.first().timestamp),
                 )
             }
-            return
+            return false
         }
-        val sessionId = activeSessionId ?: return
+        val sessionId = activeSessionId ?: return false
         if (pendingEvents.isNotEmpty() && (sessionId != pendingSessionId || recordEpoch != pendingEpoch)) {
             sendPendingEvents()
         }
@@ -1271,10 +1330,11 @@ public class PostHogReplayIntegration(
         // A full batch goes now too: a $snapshot over the upload size limit is rejected whole.
         if (sendNow || pendingEvents.size >= EVENT_BATCH_MAX_RECORDS) {
             sendPendingEvents()
-            return
+            return false
         }
         pendingDueUptimeMs = min(now + EVENT_BATCH_IDLE_DELAY_MS, pendingFirstUptimeMs + EVENT_BATCH_MAX_DELAY_MS)
         scheduleBatchCheck()
+        return false
     }
 
     // Replaces any scheduled check, so at most one is pending.
@@ -1552,10 +1612,13 @@ public class PostHogReplayIntegration(
 
             // clear to help GC
             clearSnapshotStates()
-            synchronized(decorViews) {
-                rotationDeferredBatches.clear()
-                decorViews.clear()
-            }
+            val clearedDeferred =
+                synchronized(decorViews) {
+                    rotationEpochBridge = null
+                    decorViews.clear()
+                    clearRotationDeferredBatchesLocked()
+                }
+            releaseDeferredBatches(clearedDeferred)
         } catch (e: Throwable) {
             config.logger.log("Session Replay uninstall failed: $e.")
         } finally {
@@ -1576,6 +1639,7 @@ public class PostHogReplayIntegration(
                 config.logger.log("Session Replay screenshot buffer cleanup failed: $e.")
             }
             config.replayNetworkState.onReplayDeactivated()
+            releaseStragglerRotationDeferredBatches()
             clearLastRotatedSessionState()
         }
     }
@@ -3562,41 +3626,79 @@ public class PostHogReplayIntegration(
 
     private fun isTriggerGroupsEvaluationPermitted(): Boolean = !explicitlyStopped && (config.sessionReplay || replayRequested)
 
-    private fun failSessionRotation() {
-        synchronized(decorViews) {
-            rotationDeferredBatches.clear()
+    private fun clearRotationDeferredBatchesLocked(): List<RotationDeferredBatch> {
+        if (rotationDeferredBatches.isEmpty()) {
+            return emptyList()
         }
+        val copy = rotationDeferredBatches.toList()
+        rotationDeferredBatches.clear()
+        return copy
+    }
+
+    private fun releaseDeferredBatches(batches: List<RotationDeferredBatch>) {
+        batches.forEach { batch ->
+            runCatching { batch.onConsumed?.invoke() }
+        }
+    }
+
+    private fun releaseStragglerRotationDeferredBatches() {
+        val stragglers =
+            synchronized(decorViews) {
+                if (!isSessionReplayActive && !config.replayNetworkState.isSessionRotationInProgress()) {
+                    rotationEpochBridge = null
+                    clearRotationDeferredBatchesLocked()
+                } else {
+                    emptyList()
+                }
+            }
+        releaseDeferredBatches(stragglers)
+    }
+
+    private fun failSessionRotation() {
+        val cleared =
+            synchronized(decorViews) {
+                rotationEpochBridge = null
+                clearRotationDeferredBatchesLocked()
+            }
+        releaseDeferredBatches(cleared)
         config.replayNetworkState.completeSessionRotation(resumed = false)
+        releaseStragglerRotationDeferredBatches()
     }
 
     private fun drainRotationDeferredBatches() {
         val deferred =
             synchronized(decorViews) {
-                if (rotationDeferredBatches.isEmpty()) {
-                    return
-                }
-                val copy = rotationDeferredBatches.toList()
-                rotationDeferredBatches.clear()
-                copy
+                clearRotationDeferredBatchesLocked()
             }
+        if (deferred.isEmpty()) {
+            return
+        }
         deferred.forEach { batch ->
             try {
                 executor.submit {
+                    var reDeferred = false
                     try {
-                        bufferReplayEvents(
-                            batch.events,
-                            batch.epoch,
-                            batch.sendNow,
-                            expectedStopGeneration = batch.expectedStopGeneration,
-                            capturedSessionId = batch.capturedSessionId,
-                            refreshEpochForCurrentSession = true,
-                        )
+                        reDeferred =
+                            bufferReplayEvents(
+                                batch.events,
+                                batch.epoch,
+                                batch.sendNow,
+                                expectedStopGeneration = batch.expectedStopGeneration,
+                                dropOnNonExplicitStop = batch.dropOnNonExplicitStop,
+                                capturedSessionId = batch.capturedSessionId,
+                                onConsumed = batch.onConsumed,
+                            )
                     } catch (e: Throwable) {
                         config.logger.log("Buffering replay events failed: $e.")
+                    } finally {
+                        if (!reDeferred) {
+                            batch.onConsumed?.invoke()
+                        }
                     }
                 }
             } catch (e: Throwable) {
                 config.logger.log("Scheduling replay events failed: $e.")
+                batch.onConsumed?.invoke()
             }
         }
     }
@@ -3643,7 +3745,44 @@ public class PostHogReplayIntegration(
                         if (!isAutomaticStartPermitted() || postHog == null) {
                             false
                         } else {
-                            resetSessionStateIfNeeded(currentSessionId, force = !resumeCurrent)
+                            val existingBridge = rotationEpochBridge
+                            val preRestartEpoch = replayQueue?.bufferEpoch
+                            val epochTransition = resetSessionStateIfNeeded(currentSessionId, force = !resumeCurrent)
+                            val postRestartEpoch = replayQueue?.bufferEpoch
+                            rotationEpochBridge =
+                                if (completingSessionRotation && currentSessionId != null) {
+                                    val bridgePreEpoch = epochTransition?.first ?: preRestartEpoch
+                                    val bridgePostEpoch = epochTransition?.second ?: postRestartEpoch
+                                    if (bridgePreEpoch != null &&
+                                        bridgePostEpoch != null &&
+                                        postRestartEpoch == bridgePostEpoch
+                                    ) {
+                                        val preRestartEpochs =
+                                            if (existingBridge != null &&
+                                                existingBridge.sessionId == currentSessionId &&
+                                                existingBridge.postRestartEpoch == bridgePreEpoch
+                                            ) {
+                                                existingBridge.preRestartEpochs + bridgePreEpoch
+                                            } else {
+                                                setOf(bridgePreEpoch)
+                                            }
+                                        RotationEpochBridge(
+                                            sessionId = currentSessionId,
+                                            preRestartEpochs = preRestartEpochs,
+                                            postRestartEpoch = bridgePostEpoch,
+                                        )
+                                    } else {
+                                        null
+                                    }
+                                } else if (existingBridge != null &&
+                                    currentSessionId != null &&
+                                    existingBridge.sessionId == currentSessionId &&
+                                    existingBridge.postRestartEpoch == postRestartEpoch
+                                ) {
+                                    existingBridge
+                                } else {
+                                    null
+                                }
                             pixelCopyBitmapBuffer.open()
                             isSessionReplayActive = true
                             stoppedSessionId = null
@@ -3719,6 +3858,7 @@ public class PostHogReplayIntegration(
     ): Boolean {
         var finalizes = false
         var wasActive = false
+        var clearedDeferred: List<RotationDeferredBatch> = emptyList()
         synchronized(pixelCopyBitmapBuffer) {
             synchronized(decorViews) {
                 wasActive = isSessionReplayActive
@@ -3736,7 +3876,8 @@ public class PostHogReplayIntegration(
                 }
                 isSessionReplayActive = false
                 if (!forSessionRotation) {
-                    rotationDeferredBatches.clear()
+                    rotationEpochBridge = null
+                    clearedDeferred = clearRotationDeferredBatchesLocked()
                 }
                 snapshotGeneration++
                 pixelCopyBitmapBuffer.close()
@@ -3747,11 +3888,15 @@ public class PostHogReplayIntegration(
                 decorViews.values.forEach { it.drawState.invalidateMaskCapture() }
             }
         }
+        releaseDeferredBatches(clearedDeferred)
         if (explicit) {
             clearLastRotatedSessionState()
         }
         if (!forSessionRotation && !explicit && (wasActive || config.replayNetworkState.isSessionRotationInProgress())) {
             config.replayNetworkState.onReplayDeactivated()
+        }
+        if (!forSessionRotation) {
+            releaseStragglerRotationDeferredBatches()
         }
         return finalizes
     }
@@ -4081,17 +4226,39 @@ public class PostHogReplayIntegration(
     private fun resetSessionStateIfNeeded(
         currentSessionId: String?,
         force: Boolean = false,
-    ) {
+    ): Pair<Long, Long>? {
         val previousSessionId: String?
         synchronized(decorViews) {
             if (!force && replaySessionId == currentSessionId) {
-                return
+                return null
             }
             previousSessionId = replaySessionId
             replaySessionId = currentSessionId
+            rotationEpochBridge = null
             clearSnapshotStates()
         }
-        resetBufferingState(rotatedFromSessionId = previousSessionId?.takeIf { it != currentSessionId })
+        val rotatedFromSessionId = previousSessionId?.takeIf { it != currentSessionId }
+        val epochTransition = resetBufferingState(rotatedFromSessionId = rotatedFromSessionId)
+        if (rotatedFromSessionId != null &&
+            currentSessionId != null &&
+            epochTransition != null &&
+            epochTransition.first != epochTransition.second
+        ) {
+            synchronized(decorViews) {
+                if (replaySessionId == currentSessionId &&
+                    replayQueue?.bufferEpoch == epochTransition.second &&
+                    config.replayNetworkState.isSessionRotationInProgress()
+                ) {
+                    rotationEpochBridge =
+                        RotationEpochBridge(
+                            sessionId = currentSessionId,
+                            preRestartEpochs = setOf(epochTransition.first),
+                            postRestartEpoch = epochTransition.second,
+                        )
+                }
+            }
+        }
+        return epochTransition
     }
 
     // MARK: - PostHogReplayBufferDelegate
@@ -4476,10 +4643,11 @@ public class PostHogReplayIntegration(
     private fun armFirstRemoteConfigGate(
         resetMinimumDuration: Boolean = false,
         rotatedFromSessionId: String? = null,
-    ) {
+    ): Pair<Long, Long>? {
         val maskAllText = maskAllTextInputsInEffect
         val maskAllImages = maskAllImagesInEffect
-        synchronized(bufferingLock) {
+        return synchronized(bufferingLock) {
+            var epochTransition: Pair<Long, Long>? = null
             if (resetMinimumDuration) {
                 if (rotatedFromSessionId != null) {
                     lastRotatedSessionId = rotatedFromSessionId
@@ -4488,11 +4656,12 @@ public class PostHogReplayIntegration(
                 hasPassedMinimumDuration = false
                 // Under the same lock: a stop's batch that checks the epoch here can't pass the
                 // minimum duration for the new session after this reset.
-                replayQueue?.advanceBufferEpoch()
+                epochTransition = replayQueue?.advanceBufferEpoch()
             }
             awaitingFirstRemoteConfig = shouldAwaitFirstRemoteConfig()
             bufferingGeneration++
             rearmMaskingLocked(maskAllText, maskAllImages)
+            epochTransition
         }
     }
 
@@ -4574,14 +4743,15 @@ public class PostHogReplayIntegration(
      * Resets buffering state for a new session — clears the buffer and marks
      * as not yet passed minimum duration.
      */
-    private fun resetBufferingState(rotatedFromSessionId: String? = null) {
+    private fun resetBufferingState(rotatedFromSessionId: String? = null): Pair<Long, Long>? {
         // Re-arm after reset()/identity change (PostHogRemoteConfig.clear() cleared its fetched
         // flag); a plain session rotation keeps it disarmed since the config is still fetched.
         // Re-arming bumps the generation, which supersedes any in-flight resolveFirstRemoteConfig so
         // it can't migrate or clear this session's buffer after we've re-armed and cleared it below.
-        armFirstRemoteConfigGate(resetMinimumDuration = true, rotatedFromSessionId = rotatedFromSessionId)
+        val epochTransition = armFirstRemoteConfigGate(resetMinimumDuration = true, rotatedFromSessionId = rotatedFromSessionId)
         // Clear any buffered events from previous session. The gate already advanced the epoch.
         replayQueue?.clearBuffer(advanceEpoch = false)
+        return epochTransition
     }
 
     internal companion object {

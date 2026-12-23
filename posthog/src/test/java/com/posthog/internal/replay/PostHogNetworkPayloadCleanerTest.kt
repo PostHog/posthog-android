@@ -254,8 +254,33 @@ internal class PostHogNetworkPayloadCleanerTest {
         assertEquals("ok", cleaned["x-added-by-callback"])
     }
 
+    private fun newFullRequest(
+        url: String = "https://example.com/orders",
+        method: String = "POST",
+        statusCode: Int? = 201,
+        requestHeaders: MutableMap<String, String>? = mutableMapOf("content-type" to "application/json"),
+        responseHeaders: MutableMap<String, String>? = mutableMapOf("x-request-id" to "abc"),
+        requestBody: String? = """{"sku":"book"}""",
+        responseBody: String? = """{"ok":true}""",
+        timestamp: Long = 1_735_000_000_123L,
+        duration: Long = 245L,
+        transferSize: Long? = 512L,
+    ): PostHogCapturedNetworkRequest =
+        PostHogCapturedNetworkRequest(
+            url = url,
+            method = method,
+            statusCode = statusCode,
+            requestHeaders = requestHeaders,
+            responseHeaders = responseHeaders,
+            requestBody = requestBody,
+            responseBody = responseBody,
+            timestamp = timestamp,
+            duration = duration,
+            transferSize = transferSize,
+        )
+
     @Test
-    fun `PostHogCapturedNetworkRequest supports defaults, copy, mutation, equals, and hashCode`() {
+    fun `PostHogCapturedNetworkRequest supports defaults, mutation, equals, and hashCode without data class ABI`() {
         val minimal = PostHogCapturedNetworkRequest(url = "https://example.com/items", method = "GET")
         assertEquals("https://example.com/items", minimal.url)
         assertEquals("GET", minimal.method)
@@ -267,21 +292,19 @@ internal class PostHogNetworkPayloadCleanerTest {
         assertEquals(0L, minimal.timestamp)
         assertEquals(0L, minimal.duration)
         assertNull(minimal.transferSize)
+        assertEquals(minimal, PostHogCapturedNetworkRequest(url = "https://example.com/items", method = "GET"))
+        assertEquals(
+            minimal.hashCode(),
+            PostHogCapturedNetworkRequest(url = "https://example.com/items", method = "GET").hashCode(),
+        )
 
-        val full =
-            PostHogCapturedNetworkRequest(
-                url = "https://example.com/orders",
-                method = "POST",
-                statusCode = 201,
-                requestHeaders = mutableMapOf("content-type" to "application/json"),
-                responseHeaders = mutableMapOf("x-request-id" to "abc"),
-                requestBody = """{"sku":"book"}""",
-                responseBody = """{"ok":true}""",
-                timestamp = 1_735_000_000_123L,
-                duration = 245L,
-                transferSize = 512L,
-            )
-        val identical = full.copy(requestHeaders = mutableMapOf("content-type" to "application/json"))
+        val declaredMethodNames = PostHogCapturedNetworkRequest::class.java.declaredMethods.map { it.name }.toSet()
+        assertFalse("copy" in declaredMethodNames)
+        assertFalse("copy\$default" in declaredMethodNames)
+        assertTrue(declaredMethodNames.none { it.startsWith("component") })
+
+        val full = newFullRequest()
+        val identical = newFullRequest()
 
         assertEquals(full, full)
         assertEquals(full, identical)
@@ -289,34 +312,47 @@ internal class PostHogNetworkPayloadCleanerTest {
         assertFalse(full.equals(null))
         assertFalse(full.equals("not-a-request"))
 
-        assertNotEquals(full, full.copy(url = "https://example.com/other"))
-        assertNotEquals(full, full.copy(method = "PUT"))
-        assertNotEquals(full, full.copy(statusCode = 200))
-        assertNotEquals(full, full.copy(statusCode = null))
-        assertNotEquals(full, full.copy(requestHeaders = mutableMapOf("accept" to "*/*")))
-        assertNotEquals(full, full.copy(responseHeaders = null))
-        assertNotEquals(full, full.copy(requestBody = null))
-        assertNotEquals(full, full.copy(responseBody = """{"ok":false}"""))
-        assertNotEquals(full, full.copy(timestamp = 1_735_000_000_124L))
-        assertNotEquals(full, full.copy(duration = 246L))
-        assertNotEquals(full, full.copy(transferSize = 1024L))
-        assertNotEquals(full, full.copy(transferSize = null))
+        val variants =
+            listOf(
+                newFullRequest(url = "https://example.com/other"),
+                newFullRequest(method = "PUT"),
+                newFullRequest(statusCode = 200),
+                newFullRequest(statusCode = null),
+                newFullRequest(requestHeaders = mutableMapOf("accept" to "*/*")),
+                newFullRequest(requestHeaders = mutableMapOf("content-type" to "text/plain")),
+                newFullRequest(requestHeaders = null),
+                newFullRequest(responseHeaders = mutableMapOf("x-other" to "abc")),
+                newFullRequest(responseHeaders = mutableMapOf("x-request-id" to "xyz")),
+                newFullRequest(responseHeaders = null),
+                newFullRequest(requestBody = """{"sku":"pen"}"""),
+                newFullRequest(requestBody = null),
+                newFullRequest(responseBody = """{"ok":false}"""),
+                newFullRequest(responseBody = null),
+                newFullRequest(timestamp = 1_735_000_000_124L),
+                newFullRequest(duration = 246L),
+                newFullRequest(transferSize = 1024L),
+                newFullRequest(transferSize = null),
+            )
+        for (variant in variants) {
+            assertNotEquals(full, variant)
+            assertNotEquals(full.hashCode(), variant.hashCode())
+        }
 
         // Upper 32 bits of 64-bit Long fields must participate in hashCode.
         assertNotEquals(
-            full.copy(timestamp = 1L shl 40).hashCode(),
-            full.copy(timestamp = 2L shl 40).hashCode(),
+            newFullRequest(timestamp = 1L shl 40).hashCode(),
+            newFullRequest(timestamp = 2L shl 40).hashCode(),
         )
         assertNotEquals(
-            full.copy(duration = 1L shl 40).hashCode(),
-            full.copy(duration = 2L shl 40).hashCode(),
+            newFullRequest(duration = 1L shl 40).hashCode(),
+            newFullRequest(duration = 2L shl 40).hashCode(),
         )
         assertNotEquals(
-            full.copy(transferSize = 1L shl 40).hashCode(),
-            full.copy(transferSize = 2L shl 40).hashCode(),
+            newFullRequest(transferSize = 1L shl 40).hashCode(),
+            newFullRequest(transferSize = 2L shl 40).hashCode(),
         )
 
-        val mutated = minimal.copy()
+        val mutated = PostHogCapturedNetworkRequest(url = minimal.url, method = minimal.method)
         mutated.url = "https://example.com/mutated"
         mutated.method = "DELETE"
         mutated.statusCode = 204
@@ -337,6 +373,94 @@ internal class PostHogNetworkPayloadCleanerTest {
         assertEquals(100L, mutated.timestamp)
         assertEquals(25L, mutated.duration)
         assertEquals(0L, mutated.transferSize)
+    }
+
+    @Test
+    fun `PostHogCapturedNetworkRequest toString summarizes metadata without leaking headers or bodies`() {
+        val sensitiveRequestBody = """{"password":"req-secret-body-value","token":"bearer-xyz"}"""
+        val sensitiveResponseBody = """{"apiKey":"resp-secret-body-value","session":"cookie-abc"}"""
+        val captured =
+            PostHogCapturedNetworkRequest(
+                url = "https://api.example.com/v1/checkout",
+                method = "POST",
+                statusCode = 201,
+                requestHeaders =
+                    mutableMapOf(
+                        "authorization" to "Bearer secret-req-header-token",
+                        "x-custom-req-key" to "secret-req-header-val",
+                    ),
+                responseHeaders =
+                    mutableMapOf(
+                        "set-cookie" to "sid=secret-resp-cookie-val",
+                    ),
+                requestBody = sensitiveRequestBody,
+                responseBody = sensitiveResponseBody,
+                timestamp = 1_735_000_000_123L,
+                duration = 245L,
+                transferSize = 512L,
+            )
+
+        val rendered = captured.toString()
+
+        assertTrue(rendered.startsWith("PostHogCapturedNetworkRequest("))
+        assertTrue("url=https://api.example.com/v1/checkout" in rendered)
+        assertTrue("method=POST" in rendered)
+        assertTrue("statusCode=201" in rendered)
+        assertTrue("requestHeadersCount=2" in rendered)
+        assertTrue("responseHeadersCount=1" in rendered)
+        assertTrue("requestBodyLength=${sensitiveRequestBody.length}" in rendered)
+        assertTrue("responseBodyLength=${sensitiveResponseBody.length}" in rendered)
+        assertTrue("timestamp=1735000000123" in rendered)
+        assertTrue("duration=245" in rendered)
+        assertTrue("transferSize=512" in rendered)
+
+        val forbiddenSubstrings =
+            listOf(
+                "authorization",
+                "Bearer",
+                "secret-req-header-token",
+                "x-custom-req-key",
+                "secret-req-header-val",
+                "set-cookie",
+                "sid=",
+                "secret-resp-cookie-val",
+                "password",
+                "req-secret-body-value",
+                "bearer-xyz",
+                "apiKey",
+                "resp-secret-body-value",
+                "cookie-abc",
+            )
+        for (forbidden in forbiddenSubstrings) {
+            assertFalse(
+                rendered.contains(forbidden, ignoreCase = true),
+                "toString() must not contain '$forbidden': $rendered",
+            )
+        }
+
+        val minimalRendered = PostHogCapturedNetworkRequest(url = "https://api.example.com/ping", method = "GET").toString()
+        assertTrue("url=https://api.example.com/ping" in minimalRendered)
+        assertTrue("method=GET" in minimalRendered)
+        assertTrue("statusCode=null" in minimalRendered)
+        assertTrue("requestHeadersCount=null" in minimalRendered)
+        assertTrue("responseHeadersCount=null" in minimalRendered)
+        assertTrue("requestBodyLength=null" in minimalRendered)
+        assertTrue("responseBodyLength=null" in minimalRendered)
+        assertTrue("transferSize=null" in minimalRendered)
+
+        val emptyPayloadRendered =
+            PostHogCapturedNetworkRequest(
+                url = "https://api.example.com/empty",
+                method = "HEAD",
+                requestHeaders = mutableMapOf(),
+                responseHeaders = mutableMapOf(),
+                requestBody = "",
+                responseBody = "",
+            ).toString()
+        assertTrue("requestHeadersCount=0" in emptyPayloadRendered)
+        assertTrue("responseHeadersCount=0" in emptyPayloadRendered)
+        assertTrue("requestBodyLength=0" in emptyPayloadRendered)
+        assertTrue("responseBodyLength=0" in emptyPayloadRendered)
     }
 
     @Test
@@ -389,7 +513,18 @@ internal class PostHogNetworkPayloadCleanerTest {
 
         val copyingCallback =
             PostHogMaskCapturedNetworkRequest { captured ->
-                captured.copy(responseBody = "[custom-response]")
+                PostHogCapturedNetworkRequest(
+                    url = captured.url,
+                    method = captured.method,
+                    statusCode = captured.statusCode,
+                    requestHeaders = captured.requestHeaders,
+                    responseHeaders = captured.responseHeaders,
+                    requestBody = captured.requestBody,
+                    responseBody = "[custom-response]",
+                    timestamp = captured.timestamp,
+                    duration = captured.duration,
+                    transferSize = captured.transferSize,
+                )
             }
         val copiedResult =
             applyMaskCallback(
@@ -1203,9 +1338,17 @@ internal class PostHogNetworkPayloadCleanerTest {
                     PostHogMaskCapturedNetworkRequest { captured ->
                         observedRequestBody = captured.requestBody
                         observedResponseBody = captured.responseBody
-                        captured.copy(
+                        PostHogCapturedNetworkRequest(
+                            url = captured.url,
+                            method = captured.method,
+                            statusCode = captured.statusCode,
+                            requestHeaders = captured.requestHeaders,
+                            responseHeaders = captured.responseHeaders,
                             requestBody = """{"author":"Ada"}""",
                             responseBody = """{"author":"Grace"}""",
+                            timestamp = captured.timestamp,
+                            duration = captured.duration,
+                            transferSize = captured.transferSize,
                         )
                     },
                 failureLogged = failureLogged,

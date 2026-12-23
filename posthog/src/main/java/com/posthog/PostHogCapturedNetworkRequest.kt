@@ -4,8 +4,11 @@ package com.posthog
  * A network request captured for session replay, passed to [PostHogMaskCapturedNetworkRequest]
  * after mandatory privacy cleaning has been applied.
  *
- * Callers may mutate properties in place or return a modified copy from
- * [PostHogMaskCapturedNetworkRequest.mask].
+ * Callers may mutate properties in place or return a new [PostHogCapturedNetworkRequest] instance
+ * from [PostHogMaskCapturedNetworkRequest.mask].
+ *
+ * [toString] summarizes request metadata, header counts, and body lengths without printing header
+ * or body contents.
  *
  * @property url Recorded request URL with any embedded user credentials and `#fragment` already
  *   removed.
@@ -24,7 +27,7 @@ package com.posthog
  * @property transferSize Combined request and response byte length (`0` for cache hits), or `null`
  *   when unknown or incomplete.
  */
-public data class PostHogCapturedNetworkRequest
+public class PostHogCapturedNetworkRequest
     @JvmOverloads
     public constructor(
         public var url: String,
@@ -53,7 +56,7 @@ public data class PostHogCapturedNetworkRequest
                 transferSize == other.transferSize
         }
 
-        // Kotlin's generated hashCode uses Long.hashCode(long), unavailable on Android API 23.
+        // Avoid Long.hashCode(long), which is unavailable on Android API 23.
         override fun hashCode(): Int {
             var result = url.hashCode()
             result = 31 * result + method.hashCode()
@@ -67,4 +70,17 @@ public data class PostHogCapturedNetworkRequest
             result = 31 * result + (transferSize?.let { (it xor (it ushr 32)).toInt() } ?: 0)
             return result
         }
+
+        override fun toString(): String =
+            "PostHogCapturedNetworkRequest(" +
+                "url=$url, " +
+                "method=$method, " +
+                "statusCode=$statusCode, " +
+                "requestHeadersCount=${requestHeaders?.size}, " +
+                "responseHeadersCount=${responseHeaders?.size}, " +
+                "requestBodyLength=${requestBody?.length}, " +
+                "responseBodyLength=${responseBody?.length}, " +
+                "timestamp=$timestamp, " +
+                "duration=$duration, " +
+                "transferSize=$transferSize)"
     }

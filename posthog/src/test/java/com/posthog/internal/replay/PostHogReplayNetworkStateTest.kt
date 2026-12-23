@@ -1351,4 +1351,154 @@ internal class PostHogReplayNetworkStateTest {
         assertFalse(stopped, "hasReplayStoppedSince reported true after continuous rotation completed")
         assertTrue(allowed, "canRecordContinuous dropped continuous request on stale false across rotation completion")
     }
+
+    @Test
+    fun `timing-only start snapshot survives non-explicit stop-and-restart but drops on explicit stop-and-restart`() {
+        val state = PostHogReplayNetworkState()
+        state.onReplayActivated()
+        val timingSnapshot = state.captureTimingOnlyStartSnapshot()
+        val payloadSnapshot = state.captureStartSnapshot(currentlyActiveFromInstance = true)
+
+        state.onReplayDeactivated()
+        assertFalse(state.canRecordContinuous(timingSnapshot, currentlyActiveFromInstance = false))
+        assertFalse(state.canRecordContinuous(payloadSnapshot, currentlyActiveFromInstance = false))
+
+        state.onReplayActivated()
+        assertTrue(state.canRecordContinuous(timingSnapshot, currentlyActiveFromInstance = true))
+        assertFalse(state.canRecordContinuous(payloadSnapshot, currentlyActiveFromInstance = true))
+
+        state.onExplicitStop()
+        state.onStartRequested()
+        state.onReplayActivated()
+        assertFalse(state.canRecordContinuous(timingSnapshot, currentlyActiveFromInstance = true))
+    }
+
+    @Test
+    fun `clearPending with onlyNonExplicitStopScoped keeps timing-only tasks while dropping payload-scoped tasks`() {
+        val processor = newProcessor()
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val delivered = CopyOnWriteArrayList<String>()
+
+        assertTrue(
+            processor.enqueue(100_000L, dropOnNonExplicitStop = true) {
+                firstStarted.countDown()
+                assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                delivered.add("in-flight")
+            },
+        )
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
+
+        assertTrue(processor.enqueue(200_000L, dropOnNonExplicitStop = true) { delivered.add("payload") })
+        assertTrue(processor.enqueue(0L, dropOnNonExplicitStop = false) { delivered.add("timing-only") })
+        assertEquals(3, processor.pendingRecordCount)
+        assertEquals(300_000L, processor.pendingBodyBytes)
+
+        processor.clearPending(onlyNonExplicitStopScoped = true)
+        assertEquals(2, processor.pendingRecordCount)
+        assertEquals(100_000L, processor.pendingBodyBytes)
+
+        releaseFirst.countDown()
+        assertTrue(processor.awaitIdle())
+        assertEquals(listOf("in-flight", "timing-only"), delivered.toList())
+        assertEquals(0, processor.pendingRecordCount)
+        assertEquals(0L, processor.pendingBodyBytes)
+    }
+
+    @Test
+    fun `processor holds retained record and byte budget across deferred lease while awaitIdle returns once worker finishes`() {
+        val processor = newProcessor()
+        val releaseRef = AtomicReference<(() -> Unit)?>(null)
+        val oneMegabyte = 1_000_000L
+
+        assertTrue(
+            processor.enqueueWithLease(oneMegabyte) { lease ->
+                releaseRef.set(lease.deferRelease())
+            },
+        )
+        assertTrue(processor.awaitIdle(5_000L))
+        assertEquals(1, processor.pendingRecordCount)
+        assertEquals(oneMegabyte, processor.pendingBodyBytes)
+
+        val release = assertNotNull(releaseRef.get())
+        release()
+        // Idempotent second call must not underflow.
+        release()
+        assertEquals(0, processor.pendingRecordCount)
+        assertEquals(0L, processor.pendingBodyBytes)
+    }
+
+    @Test
+    fun `non-batching replay handler rejects wrapper record while replay is paused for session rotation`() {
+        val server = httpServers.create().apply { start() }
+        val storage = tmpDir.newFolder()
+        val replayFake = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = false }
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                setValue(
+                    SESSION_REPLAY,
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogConfig(PROJECT_TOKEN, server.url("/").toString()).apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                context = TestPostHogContext()
+                sessionReplay = true
+                addIntegration(replayFake)
+            }
+        val sut =
+            PostHog.withInternal(
+                config,
+                queueExecutor,
+                replayQueueExecutor,
+                remoteConfigExecutor,
+                cachedEventsExecutor,
+                reloadFeatureFlags = false,
+                logsExecutor = logsExecutor,
+                aiExecutor = aiExecutor,
+            ) as PostHog
+        clients.add(sut)
+
+        sut.startSession()
+        val startMirror = sut.getReplayNetworkMirrorState()
+        assertTrue(startMirror.replayActive)
+
+        config.replayNetworkState.beginSessionRotation()
+        replayFake.stop()
+
+        assertFalse(sut.isSessionReplayActive())
+        assertTrue(sut.getReplayNetworkMirrorState().replayActive)
+
+        val accepted =
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/non-batching",
+                        "method" to "GET",
+                        "timestamp" to 1_000L,
+                        "duration" to 10L,
+                    ),
+                eventTimestamp = 1_010L,
+                startState = PostHogWrapperNetworkStartState.ACTIVE,
+                replayActivationGenerationAtStart = startMirror.replayActivationGeneration,
+                stopGenerationAtStart = startMirror.stopGeneration,
+                networkLifecycleGenerationAtStart = startMirror.networkLifecycleGeneration,
+            )
+        replayQueueExecutor.awaitExecution()
+
+        assertFalse(accepted, "Non-batching replay handler must reject wrapper record while replay is paused")
+        assertEquals(0, server.requestCount)
+    }
 }
