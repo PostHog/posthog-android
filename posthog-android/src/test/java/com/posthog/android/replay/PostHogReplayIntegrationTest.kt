@@ -10432,6 +10432,7 @@ internal class PostHogReplayIntegrationTest {
         appServer.start()
         val callbackEntered = CountDownLatch(1)
         val releaseCallback = CountDownLatch(1)
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
         val loopbackDns =
             object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
@@ -10488,6 +10489,12 @@ internal class PostHogReplayIntegrationTest {
                 captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
                 captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
                 maskCapturedNetworkRequestProvider = { sessionReplayConfig.maskCapturedNetworkRequest }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
             }
         val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
         config.addIntegration(integration)
@@ -10528,6 +10535,8 @@ internal class PostHogReplayIntegrationTest {
             integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
             Thread.sleep(200)
 
+            assertEquals(0, capturedSnapshots.size)
+            assertEquals(0, replayQueue.depth)
             assertEquals(0, replayQueue.bufferDepth)
         } finally {
             releaseCallback.countDown()
