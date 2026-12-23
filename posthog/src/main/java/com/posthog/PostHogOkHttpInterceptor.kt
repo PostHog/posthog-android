@@ -18,6 +18,7 @@ import com.posthog.internal.replay.isBinaryContentType
 import com.posthog.internal.replay.isEventStreamContentType
 import com.posthog.internal.replay.isSensitiveHeader
 import com.posthog.internal.replay.stripUrlCredentialsAndFragment
+import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -46,7 +47,11 @@ import java.util.concurrent.atomic.AtomicReference
  * OkHttp requests.
  *
  * Install this interceptor on each [okhttp3.OkHttpClient] whose requests should be captured or
- * annotated with tracing headers.
+ * annotated with tracing headers. When `captureNetworkBodies` is enabled, eligible streaming and
+ * multipart [RequestBody] instances are wrapped passively during `writeTo` (immutable [FormBody]
+ * instances are read without wrapping), so register this interceptor as the last application
+ * interceptor — after any interceptor that inspects concrete [RequestBody] subclasses such as
+ * [MultipartBody].
  *
  * Recorded requests exclude the SDK's own ingestion requests and WebSocket upgrades. The recorded
  * URL strips any user name, password, and `#fragment`. Recorded duration ends when the response
@@ -742,6 +747,22 @@ private fun planRequestBodyCapture(
             return RequestBodyCapturePlan(presetBody = CapturedRawBody.Marker(BODY_TOO_LARGE_MARKER))
         }
         val charset = resolveCharset(bodyContentType, headerContentType)
+        if (body is FormBody) {
+            if (!shouldContinueCopying()) {
+                return RequestBodyCapturePlan()
+            }
+            val sink = BoundedCaptureSink()
+            val buffer = Buffer()
+            try {
+                body.writeTo(buffer)
+                if (buffer.size > 0L) {
+                    sink.copyFrom(buffer, buffer.size)
+                }
+            } finally {
+                buffer.clear()
+            }
+            return RequestBodyCapturePlan(presetBody = sink.finishRawBytes().toCapturedRawBody(charset))
+        }
         RequestBodyCapturePlan(
             wrappedBody =
                 PostHogNetworkCaptureRequestBody(

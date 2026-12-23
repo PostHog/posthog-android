@@ -6146,6 +6146,26 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `downstream interceptor still sees FormBody type when body capture is enabled`() {
+        val seenBodyClass = AtomicReference<String>()
+        withBodyRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            r.withClient(
+                inner =
+                    Interceptor { chain ->
+                        seenBodyClass.set(chain.request().body?.javaClass?.name)
+                        chain.proceed(chain.request())
+                    },
+            ) { client ->
+                val form = okhttp3.FormBody.Builder().add("a", "1").build()
+                assertEquals(200, client.fetch(post(r.server.url("/form"), form)))
+            }
+            assertEquals(okhttp3.FormBody::class.java.name, seenBodyClass.get())
+            assertEquals("a=1", r.items().single()["requestBody"])
+        }
+    }
+
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,
         block: (Recording) -> Unit,
