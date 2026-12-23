@@ -1972,7 +1972,8 @@ public class PostHogReplayIntegration(
     private fun View.hasSensitiveAutofillHint(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         return autofillHints?.any { hint ->
-            val normalized = hint.lowercase(Locale.ROOT)
+            // the array can hold null elements, which Kotlin doesn't flag on this platform type
+            val normalized = hint?.trim()?.lowercase(Locale.ROOT) ?: return@any false
             normalized in sensitiveAutofillHints || sensitiveAutofillHintPrefixes.any { normalized.startsWith(it) }
         } == true
     }

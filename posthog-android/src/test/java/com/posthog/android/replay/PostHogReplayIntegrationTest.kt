@@ -416,6 +416,34 @@ internal class PostHogReplayIntegrationTest {
         )
     }
 
+    // setAutofillHints(nullableHint) compiles without a warning and stores an array holding null.
+    @Test
+    fun `null autofill hints are skipped without hiding later sensitive hints`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+
+        fun ruleFor(
+            maskText: Boolean,
+            vararg hints: String?,
+        ): PostHogReplayIntegration.MaskRule {
+            val config = PostHogAndroidConfig(PROJECT_TOKEN).apply { sessionReplayConfig.maskAllTextInputs = maskText }
+            val sut = PostHogReplayIntegration(activity, config, MainHandler())
+            return with(sut) {
+                EditText(activity).apply {
+                    inputType = InputType.TYPE_CLASS_NUMBER
+                    setAutofillHints(*hints)
+                    setText("1234")
+                }.maskRule()
+            }
+        }
+
+        assertEquals(PostHogReplayIntegration.MaskRule.MASK_TEXT, ruleFor(true, null))
+        assertEquals(PostHogReplayIntegration.MaskRule.NONE, ruleFor(false, null))
+        assertEquals(
+            PostHogReplayIntegration.MaskRule.MASK_TEXT,
+            ruleFor(false, null, View.AUTOFILL_HINT_CREDIT_CARD_NUMBER),
+        )
+    }
+
     // While the soft keyboard is open in adjustPan mode, the window content is drawn shifted
     // up by ViewRootImpl.mCurScrollY. Masks must follow the shifted pixels.
     @Test
