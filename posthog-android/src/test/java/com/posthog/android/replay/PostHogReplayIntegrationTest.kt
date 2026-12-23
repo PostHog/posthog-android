@@ -1686,6 +1686,135 @@ internal class PostHogReplayIntegrationTest {
     }
 
     @Test
+    fun `captureReplayEvents drops queued records after explicit stop or non-explicit deactivation and restart`() {
+        val gate = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val executor = createReplayExecutor()
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue("sessionReplay", mapOf("endpoint" to "/s/"))
+            }
+        val capturedSnapshots = Collections.synchronizedList(mutableListOf<PostHogEvent>())
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                cachePreferences = prefs
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                sessionReplay = true
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (event.event == "\$snapshot") {
+                            capturedSnapshots.add(event)
+                        }
+                        event
+                    },
+                )
+            }
+        val sut = PostHogReplayIntegration(context, config, MainHandler(), executor)
+        config.addIntegration(sut)
+        val core = PostHog.with(config) as PostHog
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive())
+            executor.submit {
+                entered.countDown()
+                gate.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+
+            val queuedBeforeExplicitStop =
+                RRPluginEvent("rrweb/network@1", mapOf("requests" to listOf(mapOf("name" to "before-stop"))), 100L)
+            assertTrue(sut.captureReplayEvents(listOf(queuedBeforeExplicitStop)))
+
+            core.stopSessionReplay()
+            assertTrue(config.replayNetworkState.isExplicitlyStopped())
+            core.startSessionReplay(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive())
+            gate.countDown()
+            awaitReplayExecutors()
+
+            assertTrue(capturedSnapshots.isEmpty())
+        } finally {
+            gate.countDown()
+            core.close()
+            PostHogSessionManager.endSession()
+        }
+
+        val gate2 = CountDownLatch(1)
+        val entered2 = CountDownLatch(1)
+        val executor2 = createReplayExecutor()
+        withTouchBatching(executor = executor2) { h ->
+            executor2.submit {
+                entered2.countDown()
+                gate2.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(entered2.await(5, TimeUnit.SECONDS))
+
+            val queuedBeforeDeactivate =
+                RRPluginEvent("rrweb/network@1", mapOf("requests" to listOf(mapOf("name" to "before-deactivate"))), 200L)
+            assertTrue(h.sut.captureReplayEvents(listOf(queuedBeforeDeactivate)))
+
+            // Non-explicit deactivation followed by restart bumps stopGeneration even though replay is active again.
+            h.config.replayNetworkState.onReplayDeactivated()
+            h.config.replayNetworkState.onReplayActivated()
+            gate2.countDown()
+            awaitReplayExecutors()
+
+            assertEquals(0, h.fake.captures)
+        }
+    }
+
+    @Test
+    fun `active to active session rotation keeps replayNetworkState continuous`() {
+        val remoteConfig =
+            mock<PostHogRemoteConfig> {
+                on { isSessionReplayFlagActive() } doReturn true
+                on { makeSamplingDecision(any()) } doReturn true
+                on { getEventTriggers() } doReturn emptySet()
+                on { hasRemoteConfigFetched() } doReturn true
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN).apply {
+                remoteConfigHolder = remoteConfig
+                sessionReplay = true
+            }
+        val sut = PostHogReplayIntegration(context, config, MainHandler())
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+
+        sut.install(postHog)
+        try {
+            PostHogSessionManager.startSession()
+            sut.start(resumeCurrent = true)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive())
+            assertEquals(1L, config.replayNetworkState.getReplayActivationGeneration())
+            assertEquals(0L, config.replayNetworkState.getStopGeneration())
+
+            PostHogSessionManager.setSessionId(UUID.randomUUID())
+            sut.onSessionIdChanged()
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+            assertEquals(0L, config.replayNetworkState.getStopGeneration())
+
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive())
+            assertFalse(config.replayNetworkState.isSessionRotationInProgress())
+            assertEquals(1L, config.replayNetworkState.getReplayActivationGeneration())
+            assertEquals(0L, config.replayNetworkState.getStopGeneration())
+        } finally {
+            sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
     fun `a batch of several records schedules one send check`() {
         val submits = AtomicInteger(0)
         withTouchBatching(executor = countingReplayExecutor(submits)) { h ->

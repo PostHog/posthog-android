@@ -26,6 +26,7 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -5712,6 +5713,122 @@ internal class PostHogOkHttpInterceptorTest {
             val item = r.items().single()
             assertEquals("[SessionReplay] Body too large to record (> 1000000 bytes)", item["requestBody"])
             assertEquals(listOf(totalSize), bytesPerPass.toList())
+        }
+    }
+
+    @Test
+    fun `maskCapturedNetworkRequest is not called when replay stops while queued`() {
+        val enteredFirst = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondCallbackCalls = AtomicInteger(0)
+        try {
+            withBodyRecording(
+                maskCallback =
+                    PostHogMaskCapturedNetworkRequest { captured ->
+                        if (captured.url.endsWith("/first")) {
+                            enteredFirst.countDown()
+                            assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                        } else if (captured.url.endsWith("/second")) {
+                            secondCallbackCalls.incrementAndGet()
+                        }
+                        captured
+                    },
+            ) { r ->
+                r.server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("one"))
+                r.server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("two"))
+
+                r.withClient { client ->
+                    assertEquals(200, client.fetch(r.get("/first")))
+                    assertTrue(enteredFirst.await(5, TimeUnit.SECONDS))
+                    assertEquals(200, client.fetch(r.get("/second")))
+                }
+
+                // Stop replay while /second is still waiting in the serial capture queue.
+                r.postHog.stopSessionReplay()
+                releaseFirst.countDown()
+                r.awaitIdle()
+
+                assertEquals(0, secondCallbackCalls.get())
+                assertTrue(r.itemsWithoutAwait().isEmpty())
+            }
+        } finally {
+            releaseFirst.countDown()
+        }
+    }
+
+    @Test
+    fun `transparently decompressed response does not complete early when first chunk equals compressed Content-Length`() {
+        val chunk1 = "hello-".toByteArray(Charsets.UTF_8)
+        val chunk2 = "world-decompressed".toByteArray(Charsets.UTF_8)
+        val fullBody = String(chunk1 + chunk2, Charsets.UTF_8)
+        withBodyRecording { r ->
+            val networkResponseInterceptor =
+                Interceptor {
+                    var step = 0
+                    val twoChunkSource =
+                        object : Source {
+                            override fun read(
+                                sink: Buffer,
+                                byteCount: Long,
+                            ): Long {
+                                return when (step++) {
+                                    0 -> {
+                                        sink.write(chunk1)
+                                        chunk1.size.toLong()
+                                    }
+                                    1 -> {
+                                        sink.write(chunk2)
+                                        chunk2.size.toLong()
+                                    }
+                                    else -> -1L
+                                }
+                            }
+
+                            override fun timeout(): Timeout = Timeout.NONE
+
+                            override fun close() {}
+                        }
+                    val compressedNetworkResp =
+                        Response.Builder()
+                            .request(it.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .header("Content-Encoding", "gzip")
+                            .header("Content-Length", chunk1.size.toString())
+                            .build()
+                    Response.Builder()
+                        .request(it.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .networkResponse(compressedNetworkResp)
+                        .header("Content-Type", "text/plain")
+                        .header("Content-Length", chunk1.size.toString())
+                        .body(twoChunkSource.buffer().asResponseBody("text/plain".toMediaType(), chunk1.size.toLong()))
+                        .build()
+                }
+            val client =
+                OkHttpClient.Builder()
+                    .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = r.postHog))
+                    .addInterceptor(networkResponseInterceptor)
+                    .build()
+            try {
+                client.newCall(r.get("/gzip-chunked")).execute().use { response ->
+                    val source = response.body!!.source()
+                    val firstRead = Buffer()
+                    assertEquals(chunk1.size.toLong(), source.read(firstRead, 64))
+                    // Not yet complete after reading chunk1 even though bytesRead == Content-Length!
+                    assertTrue(r.itemsWithoutAwait().isEmpty())
+                    val rest = source.readUtf8()
+                    assertEquals(fullBody, firstRead.readUtf8() + rest)
+                }
+            } finally {
+                client.shutdown()
+            }
+
+            val item = r.items().single()
+            assertEquals(fullBody, item["responseBody"])
         }
     }
 
