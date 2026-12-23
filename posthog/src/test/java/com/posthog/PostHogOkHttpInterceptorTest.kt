@@ -15,12 +15,15 @@ import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.Dispatcher
@@ -39,6 +42,7 @@ import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.IOException
 import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.util.Date
 import java.util.concurrent.CountDownLatch
@@ -50,9 +54,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -242,6 +248,7 @@ internal class PostHogOkHttpInterceptorTest {
                     }
                 }
 
+                postHog.awaitNetworkProcessorIdle()
                 val event = replay.replayEvents.single()
                 assertEquals("rrweb/network@1", (event.data as Map<*, *>)["plugin"])
                 // Batched records are not also captured directly.
@@ -274,6 +281,7 @@ internal class PostHogOkHttpInterceptorTest {
                     }
                 }
 
+                postHog.awaitNetworkProcessorIdle()
                 assertEquals(1, replay.replayEvents.size)
                 assertTrue("\$snapshot" !in captured)
             } finally {
@@ -304,6 +312,7 @@ internal class PostHogOkHttpInterceptorTest {
                     }
                 }
 
+                postHog.awaitNetworkProcessorIdle()
                 assertTrue(replay.replayEvents.isEmpty())
                 assertTrue("\$snapshot" !in captured)
             } finally {
@@ -342,6 +351,7 @@ internal class PostHogOkHttpInterceptorTest {
                     }
                 }
 
+                postHog.awaitNetworkProcessorIdle()
                 assertTrue(replay.replayEvents.isEmpty())
                 assertTrue("\$snapshot" !in captured)
             } finally {
@@ -372,7 +382,7 @@ internal class PostHogOkHttpInterceptorTest {
                 r.server.enqueue(MockResponse().setHeader("Cache-Control", "max-age=3600").setBody("cached"))
                 r.withClient(httpCache = cache) { client ->
                     client.fetch(r.get("/cached"))
-                    r.replay.replayEvents.clear()
+                    r.clearRecorded()
                     r.clock.millis += ONE_DAY_MS
                     val secondStart = r.clock.millis
 
@@ -499,7 +509,7 @@ internal class PostHogOkHttpInterceptorTest {
 
             r.withClient { client ->
                 cases.forEach { case ->
-                    r.replay.replayEvents.clear()
+                    r.clearRecorded()
                     r.server.enqueue(case.response())
 
                     client.fetch(case.request(r.server.url("/size")))
@@ -536,7 +546,7 @@ internal class PostHogOkHttpInterceptorTest {
                 r.server.enqueue(MockResponse().setResponseCode(304).setHeader("ETag", "\"v1\""))
                 r.withClient(httpCache = cache) { client ->
                     client.fetch(r.get("/validated"))
-                    r.replay.replayEvents.clear()
+                    r.clearRecorded()
 
                     client.fetch(r.get("/validated"))
 
@@ -556,7 +566,7 @@ internal class PostHogOkHttpInterceptorTest {
                 )
                 r.withClient(httpCache = cache) { client ->
                     client.fetch(r.get("/validated"))
-                    r.replay.replayEvents.clear()
+                    r.clearRecorded()
 
                     client.fetch(r.get("/validated"))
 
@@ -612,15 +622,18 @@ internal class PostHogOkHttpInterceptorTest {
         }
 
     @Test
-    fun `the query string and fragment are kept in the recorded url`() =
+    fun `the query string is kept and the fragment is removed from the recorded url`() =
         withRecording { r ->
             r.server.enqueue(MockResponse().setBody("ok"))
-            val url = r.server.url("/items").newBuilder().addQueryParameter("page", "2").fragment("top").build()
+            val expectedUrl = r.server.url("/items").newBuilder().addQueryParameter("page", "2").build()
+            val urlWithFragment = expectedUrl.newBuilder().fragment("access_token=secret").build()
 
-            r.withClient { client -> client.fetch(Request.Builder().url(url).build()) }
+            r.withClient { client -> client.fetch(Request.Builder().url(urlWithFragment).build()) }
 
-            assertEquals(url.toString(), r.items().single()["name"])
-            assertTrue(url.toString().endsWith("/items?page=2#top"))
+            assertEquals(expectedUrl.toString(), r.items().single()["name"])
+            assertTrue(expectedUrl.toString().endsWith("/items?page=2"))
+            assertFalse("access_token" in r.recorded())
+            assertFalse("secret" in r.recorded())
         }
 
     @Test
@@ -691,7 +704,7 @@ internal class PostHogOkHttpInterceptorTest {
 
             r.withClient { client ->
                 (notRecorded + recorded).forEach { path ->
-                    r.replay.replayEvents.clear()
+                    r.clearRecorded()
 
                     client.fetch(Request.Builder().url(r.server.url("/").resolve(path)!!).post("x".toRequestBody()).build())
 
@@ -722,7 +735,7 @@ internal class PostHogOkHttpInterceptorTest {
                     client.fetch(Request.Builder().url(r.server.url("/batch").newBuilder().host(OTHER_HOST).build()).build())
                     assertEquals(1, r.items().size)
 
-                    r.replay.replayEvents.clear()
+                    r.clearRecorded()
                     client.fetch(Request.Builder().url(other.url("/batch").newBuilder().host(r.server.hostName).build()).build())
                     assertEquals(1, r.items().size)
                 }
@@ -747,7 +760,7 @@ internal class PostHogOkHttpInterceptorTest {
 
             r.withClient { client ->
                 (notRecorded + recorded).forEach { path ->
-                    r.replay.replayEvents.clear()
+                    r.clearRecorded()
 
                     client.fetch(Request.Builder().url(r.server.url(path)).post("x".toRequestBody()).build())
 
@@ -864,8 +877,8 @@ internal class PostHogOkHttpInterceptorTest {
                 client.fetch(r.get("/backward-clock"))
             }
 
-            val replayEvent = r.replay.replayEvents.single()
             val item = r.items().single()
+            val replayEvent = r.replay.replayEvents.single()
             assertEquals(start, item.long("timestamp"))
             assertEquals(0L, item.long("duration"))
             assertEquals(start, replayEvent.timestamp)
@@ -907,8 +920,8 @@ internal class PostHogOkHttpInterceptorTest {
                 client.fetch(r.get("/mixed-clock"))
             }
 
-            val replayEvent = r.replay.replayEvents.single()
             val item = r.items().single()
+            val replayEvent = r.replay.replayEvents.single()
             val start = item.long("timestamp")
             assertEquals(r.server.url("/mixed-clock").toString(), item["name"])
             assertTrue(start in beforeStart..afterStart)
@@ -946,8 +959,8 @@ internal class PostHogOkHttpInterceptorTest {
                 client.fetch(r.get("/mixed-clock-end-throws"))
             }
 
-            val replayEvent = r.replay.replayEvents.single()
             val item = r.items().single()
+            val replayEvent = r.replay.replayEvents.single()
             assertEquals(r.server.url("/mixed-clock-end-throws").toString(), item["name"])
             assertEquals(start, item.long("timestamp"))
             assertEquals(0L, item.long("duration"))
@@ -1148,7 +1161,7 @@ internal class PostHogOkHttpInterceptorTest {
             r.withClient(inner = advancingClock(r.clock, before = 0, after = 50)) { client ->
                 cases.forEach { (name, pair) ->
                     val (mockResponse, request) = pair
-                    r.replay.replayEvents.clear()
+                    r.clearRecorded()
                     r.server.enqueue(mockResponse)
 
                     client.newCall(request).execute().use { response ->
@@ -1439,10 +1452,13 @@ internal class PostHogOkHttpInterceptorTest {
                 assertSame(failure, thrown)
 
                 assertEquals(1, clockACalls.get())
+                configA.replayNetworkCaptureProcessor.awaitIdle()
+                configB.replayNetworkCaptureProcessor.awaitIdle()
                 assertTrue(replayA.replayEvents.isEmpty())
                 assertTrue(replayB.replayEvents.isEmpty())
 
                 client.fetch(Request.Builder().url(server.url("/project-b")).build())
+                configB.replayNetworkCaptureProcessor.awaitIdle()
                 assertEquals(1, replayB.replayEvents.size)
             } finally {
                 client.shutdown()
@@ -1604,10 +1620,13 @@ internal class PostHogOkHttpInterceptorTest {
                 assertEquals(200, client.fetch(Request.Builder().url(server.url("/project-a")).build()))
 
                 assertEquals(1, clockACalls.get())
+                configA.replayNetworkCaptureProcessor.awaitIdle()
+                configB.replayNetworkCaptureProcessor.awaitIdle()
                 assertTrue(replayA.replayEvents.isEmpty())
                 assertTrue(replayB.replayEvents.isEmpty())
 
                 assertEquals(200, client.fetch(Request.Builder().url(server.url("/project-b")).build()))
+                configB.replayNetworkCaptureProcessor.awaitIdle()
                 assertEquals(1, replayB.replayEvents.size)
             } finally {
                 client.shutdown()
@@ -1650,18 +1669,25 @@ internal class PostHogOkHttpInterceptorTest {
                 PostHog.overrideSharedInstance(instanceA)
 
                 assertEquals(200, client.fetch(Request.Builder().url(server.url("/from-a")).build()))
+                instanceA.awaitNetworkProcessorIdle()
+                instanceB.awaitNetworkProcessorIdle()
+                configDefault.replayNetworkCaptureProcessor.awaitIdle()
                 assertTrue(replayA.replayEvents.isEmpty())
                 assertTrue(replayB.replayEvents.isEmpty())
                 assertTrue(replayDefault.replayEvents.isEmpty())
 
                 assertEquals(200, client.fetch(Request.Builder().url(server.url("/from-b")).build()))
+                instanceB.awaitNetworkProcessorIdle()
                 assertEquals(1, replayB.replayEvents.size)
 
                 assertEquals(200, client.fetch(Request.Builder().url(server.url("/from-b-before-reset")).build()))
+                instanceB.awaitNetworkProcessorIdle()
+                configDefault.replayNetworkCaptureProcessor.awaitIdle()
                 assertEquals(1, replayB.replayEvents.size)
                 assertTrue(replayDefault.replayEvents.isEmpty())
 
                 assertEquals(200, client.fetch(Request.Builder().url(server.url("/from-default")).build()))
+                configDefault.replayNetworkCaptureProcessor.awaitIdle()
                 assertEquals(1, replayDefault.replayEvents.size)
             } finally {
                 PostHog.resetSharedInstance()
@@ -1823,6 +1849,7 @@ internal class PostHogOkHttpInterceptorTest {
                         assertTrue(captured.none { it.event == PostHogEventName.SNAPSHOT.event })
 
                         assertEquals(200, client.fetch(r.get("/user-b")))
+                        r.awaitIdle()
                         val snapshot = captured.single { it.event == PostHogEventName.SNAPSHOT.event }
                         assertEquals(r.server.url("/user-b").toString(), snapshot.snapshotItems().single()["name"])
                     } finally {
@@ -1880,6 +1907,7 @@ internal class PostHogOkHttpInterceptorTest {
                     assertTrue(captured.none { it.event == PostHogEventName.SNAPSHOT.event })
 
                     assertEquals(200, client.fetch(r.get("/after-opt-in")))
+                    r.awaitIdle()
                     val snapshot = captured.single { it.event == PostHogEventName.SNAPSHOT.event }
                     assertEquals(r.server.url("/after-opt-in").toString(), snapshot.snapshotItems().single()["name"])
                 } finally {
@@ -1936,10 +1964,12 @@ internal class PostHogOkHttpInterceptorTest {
                         assertEquals(200, client.fetch(request))
                     }
                     assertEquals(1, clockCalls.get())
+                    sameConfig.replayNetworkCaptureProcessor.awaitIdle()
                     assertTrue(replay.replayEvents.isEmpty())
                     assertTrue(captured.none { it.event == PostHogEventName.SNAPSHOT.event })
 
                     assertEquals(200, client.fetch(Request.Builder().url(server.url("/wrapper-after-reinit")).build()))
+                    sameConfig.replayNetworkCaptureProcessor.awaitIdle()
                     val snapshot = captured.single { it.event == PostHogEventName.SNAPSHOT.event }
                     assertEquals(server.url("/wrapper-after-reinit").toString(), snapshot.snapshotItems().single()["name"])
                 } finally {
@@ -2256,10 +2286,13 @@ internal class PostHogOkHttpInterceptorTest {
                     assertEquals("from-a", responseA.body?.string())
                 }
 
+                configA.replayNetworkCaptureProcessor.awaitIdle()
+                configB.replayNetworkCaptureProcessor.awaitIdle()
                 assertTrue(replayA.replayEvents.isEmpty())
                 assertTrue(replayB.replayEvents.isEmpty())
 
                 client.fetch(Request.Builder().url(server.url("/project-b")).build())
+                configB.replayNetworkCaptureProcessor.awaitIdle()
                 assertEquals(1, replayB.replayEvents.size)
             } finally {
                 client.shutdown()
@@ -2490,8 +2523,8 @@ internal class PostHogOkHttpInterceptorTest {
                 }
             }
 
-            val replayEvent = r.replay.replayEvents.single()
             val item = r.items().single()
+            val replayEvent = r.replay.replayEvents.single()
             assertEquals(start, item.long("timestamp"))
             assertEquals(0L, item.long("duration"))
             assertEquals(start, replayEvent.timestamp)
@@ -2608,20 +2641,3035 @@ internal class PostHogOkHttpInterceptorTest {
             assertFalse(item.containsKey("transferSize"))
         }
 
+    @Test
+    fun `header capture requires both local and remote opt-in`() {
+        data class GateCase(
+            val name: String,
+            val localProvider: (() -> Boolean)?,
+            val cachedSessionReplay: Map<String, Any?>?,
+            val cachedCapturePerformance: Map<String, Any>? = NETWORK_TIMING_ON,
+            val expectRecorded: Boolean = true,
+            val expectHeaders: Boolean = false,
+        )
+
+        val remoteHeadersOn = mapOf<String, Any?>("networkPayloadCapture" to mapOf("recordHeaders" to true))
+        val remoteHeadersOff = mapOf<String, Any?>("networkPayloadCapture" to mapOf("recordHeaders" to false))
+        val cases =
+            listOf(
+                GateCase(
+                    name = "default unset omits headers even when remote recordHeaders is true",
+                    localProvider = null,
+                    cachedSessionReplay = remoteHeadersOn,
+                ),
+                GateCase(
+                    name = "local true and remote payload capture missing omits headers",
+                    localProvider = { true },
+                    cachedSessionReplay = emptyMap(),
+                ),
+                GateCase(
+                    name = "local true and remote recordHeaders false omits headers",
+                    localProvider = { true },
+                    cachedSessionReplay = remoteHeadersOff,
+                ),
+                GateCase(
+                    name = "local false and remote recordHeaders true omits headers",
+                    localProvider = { false },
+                    cachedSessionReplay = remoteHeadersOn,
+                ),
+                GateCase(
+                    name = "local true and no cached session replay config omits headers",
+                    localProvider = { true },
+                    cachedSessionReplay = null,
+                ),
+                GateCase(
+                    name = "no remote config cached or loaded records nothing and omits headers",
+                    localProvider = { true },
+                    cachedSessionReplay = null,
+                    cachedCapturePerformance = null,
+                    expectRecorded = false,
+                ),
+                GateCase(
+                    name = "capturePerformance network_timing false records nothing and never invokes callback",
+                    localProvider = { true },
+                    cachedSessionReplay = remoteHeadersOn,
+                    cachedCapturePerformance = mapOf("network_timing" to false),
+                    expectRecorded = false,
+                ),
+                GateCase(
+                    name = "throwing local header provider falls back to omitting headers",
+                    localProvider = { throw IllegalStateException("provider failed") },
+                    cachedSessionReplay = remoteHeadersOn,
+                ),
+                GateCase(
+                    name = "both local true and remote recordHeaders true records lowercased headers without bodies",
+                    localProvider = { true },
+                    cachedSessionReplay = remoteHeadersOn,
+                    expectHeaders = true,
+                ),
+            )
+
+        cases.forEach { testCase ->
+            val callbackCalls = AtomicInteger(0)
+            withRecording(
+                configure = {
+                    if (testCase.cachedCapturePerformance == null) {
+                        cachePreferences?.remove(CAPTURE_PERFORMANCE)
+                    } else {
+                        cachePreferences?.setValue(CAPTURE_PERFORMANCE, testCase.cachedCapturePerformance)
+                    }
+                    testCase.cachedSessionReplay?.let { cachePreferences?.setValue(SESSION_REPLAY, it) }
+                    captureNetworkHeadersProvider = testCase.localProvider
+                    maskCapturedNetworkRequestProvider = {
+                        PostHogMaskCapturedNetworkRequest { request ->
+                            callbackCalls.incrementAndGet()
+                            request
+                        }
+                    }
+                },
+            ) { r ->
+                r.server.enqueue(
+                    MockResponse()
+                        .setHeader("Content-Type", "application/json")
+                        .setHeader("X-Server-Region", "eu")
+                        .setBody("""{"ok":true}"""),
+                )
+
+                r.withClient { client ->
+                    val request =
+                        Request.Builder()
+                            .url(r.server.url("/items"))
+                            .header("Content-Type", "application/json")
+                            .header("X-Client-Version", "1.2.3")
+                            .post("""{"hello":"world"}""".toRequestBody())
+                            .build()
+                    assertEquals(200, client.fetch(request), testCase.name)
+                }
+
+                val items = r.items()
+                if (!testCase.expectRecorded) {
+                    assertTrue(items.isEmpty(), testCase.name)
+                    assertEquals(0, callbackCalls.get(), testCase.name)
+                } else {
+                    assertEquals(1, callbackCalls.get(), testCase.name)
+                    val item = items.single()
+                    assertFalse(item.containsKey("requestBody"), testCase.name)
+                    assertFalse(item.containsKey("responseBody"), testCase.name)
+                    if (testCase.expectHeaders) {
+                        @Suppress("UNCHECKED_CAST")
+                        val reqHeaders = item["requestHeaders"] as? Map<String, String>
+
+                        @Suppress("UNCHECKED_CAST")
+                        val respHeaders = item["responseHeaders"] as? Map<String, String>
+                        assertNotNull(reqHeaders, testCase.name)
+                        assertNotNull(respHeaders, testCase.name)
+                        assertEquals("application/json", reqHeaders["content-type"], testCase.name)
+                        assertEquals("1.2.3", reqHeaders["x-client-version"], testCase.name)
+                        assertEquals("application/json", respHeaders["content-type"], testCase.name)
+                        assertEquals("eu", respHeaders["x-server-region"], testCase.name)
+                        assertTrue(reqHeaders.keys.all { it == it.lowercase() }, testCase.name)
+                        assertTrue(respHeaders.keys.all { it == it.lowercase() }, testCase.name)
+                    } else {
+                        assertFalse(item.containsKey("requestHeaders"), testCase.name)
+                        assertFalse(item.containsKey("responseHeaders"), testCase.name)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `header capture redacts sensitive request and response headers end-to-end`() =
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+            },
+        ) { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .addHeader("Set-Cookie", "sid=raw-cookie-one; HttpOnly")
+                    .addHeader("set-cookie", "theme=raw-cookie-two")
+                    .addHeader("X-Session-Id", "raw-session-999")
+                    .addHeader("Content-Type", "application/json; charset=utf-8")
+                    .addHeader("X-Multi", "alpha")
+                    .addHeader("x-multi", "beta")
+                    .setBody("ok"),
+            )
+
+            r.withClient { client ->
+                val request =
+                    Request.Builder()
+                        .url(r.server.url("/profile"))
+                        .addHeader("Authorization", "Bearer raw-jwt-token")
+                        .addHeader("X-Gist-Encoded-User-Token", "raw-gist-token")
+                        .addHeader("Content-Type", "application/json")
+                        .addHeader("Accept", "application/json")
+                        .addHeader("accept", "text/plain")
+                        .build()
+                assertEquals(200, client.fetch(request))
+            }
+
+            val item = r.items().single()
+
+            @Suppress("UNCHECKED_CAST")
+            val reqHeaders = item["requestHeaders"] as Map<String, String>
+
+            @Suppress("UNCHECKED_CAST")
+            val respHeaders = item["responseHeaders"] as Map<String, String>
+
+            assertEquals("redacted", reqHeaders["authorization"])
+            assertEquals("redacted", reqHeaders["x-gist-encoded-user-token"])
+            assertEquals("application/json", reqHeaders["content-type"])
+            assertEquals("application/json, text/plain", reqHeaders["accept"])
+
+            assertEquals("redacted", respHeaders["set-cookie"])
+            assertEquals("redacted", respHeaders["x-session-id"])
+            assertEquals("application/json; charset=utf-8", respHeaders["content-type"])
+            assertEquals("alpha, beta", respHeaders["x-multi"])
+
+            val serialized = r.recorded()
+            assertFalse("raw-jwt-token" in serialized)
+            assertFalse("raw-gist-token" in serialized)
+            assertFalse("raw-cookie-one" in serialized)
+            assertFalse("raw-cookie-two" in serialized)
+            assertFalse("raw-session-999" in serialized)
+        }
+
+    @Test
+    fun `a failed request with header capture enabled records requestHeaders and omits responseHeaders and responseStatus`() =
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+            },
+        ) { r ->
+            val url = r.server.url("/down").newBuilder().port(closedPort()).build()
+
+            r.withClient { client ->
+                val request =
+                    Request.Builder()
+                        .url(url)
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", "Bearer secret-on-failed-call")
+                        .build()
+                assertFailsWith<IOException> { client.fetch(request) }
+            }
+
+            val item = r.items().single()
+
+            @Suppress("UNCHECKED_CAST")
+            val reqHeaders = item["requestHeaders"] as Map<String, String>
+            assertEquals("application/json", reqHeaders["content-type"])
+            assertEquals("redacted", reqHeaders["authorization"])
+            assertFalse(item.containsKey("responseHeaders"))
+            assertFalse(item.containsKey("responseStatus"))
+            assertFalse(item.containsKey("transferSize"))
+            assertFalse(item.containsKey("requestBody"))
+            assertFalse(item.containsKey("responseBody"))
+            assertFalse("secret-on-failed-call" in r.recorded())
+        }
+
+    @Test
+    fun `maskCapturedNetworkRequest never sees url credentials or raw sensitive header values`() {
+        val seen = AtomicReference<PostHogCapturedNetworkRequest?>()
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+                maskCapturedNetworkRequestProvider = {
+                    PostHogMaskCapturedNetworkRequest { captured ->
+                        seen.set(
+                            captured.copy(
+                                requestHeaders = captured.requestHeaders?.toMutableMap(),
+                                responseHeaders = captured.responseHeaders?.toMutableMap(),
+                            ),
+                        )
+                        captured
+                    }
+                }
+            },
+        ) { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Set-Cookie", "sid=raw-cookie-secret")
+                    .setHeader("X-Trace", "trace-1")
+                    .setBody("ok"),
+            )
+            val plainUrl = r.server.url("/books?page=2").newBuilder().host(PRIMARY_HOST).build()
+            val credentialedUrl =
+                plainUrl
+                    .newBuilder()
+                    .username("ada")
+                    .password("pw123")
+                    .fragment("frag-secret")
+                    .build()
+
+            r.withClient { client ->
+                val request =
+                    Request.Builder()
+                        .url(credentialedUrl)
+                        .header("Authorization", "Bearer raw-auth-secret")
+                        .header("X-Gist-Encoded-User-Token", "raw-token-secret")
+                        .header("Content-Type", "application/json")
+                        .build()
+                assertEquals(200, client.fetch(request))
+            }
+
+            val item = r.items().single()
+            val observed = assertNotNull(seen.get())
+            assertEquals(plainUrl.toString(), observed.url)
+            assertEquals(plainUrl.toString(), item["name"])
+            assertFalse("ada" in observed.url)
+            assertFalse("pw123" in observed.url)
+            assertFalse("frag-secret" in observed.url)
+            assertFalse("pw123" in r.recorded())
+            assertFalse("frag-secret" in r.recorded())
+            assertEquals("redacted", observed.requestHeaders?.get("authorization"))
+            assertEquals("redacted", observed.requestHeaders?.get("x-gist-encoded-user-token"))
+            assertEquals("application/json", observed.requestHeaders?.get("content-type"))
+            assertEquals("redacted", observed.responseHeaders?.get("set-cookie"))
+            assertEquals("trace-1", observed.responseHeaders?.get("x-trace"))
+        }
+    }
+
+    @Test
+    fun `maskCapturedNetworkRequest is not invoked for own-ingestion requests websocket upgrades or disabled gates`() {
+        val seenUrls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        withRecording(
+            ownHost = { it.rootUrl() },
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+                maskCapturedNetworkRequestProvider = {
+                    PostHogMaskCapturedNetworkRequest { captured ->
+                        seenUrls.add(captured.url)
+                        captured
+                    }
+                }
+            },
+        ) { r ->
+            r.postHog.startSessionReplay()
+            val otherServer = MockWebServer().apply { start() }
+            try {
+                val wsFinished = CountDownLatch(1)
+                val wsListener =
+                    object : WebSocketListener() {
+                        override fun onOpen(
+                            webSocket: WebSocket,
+                            response: Response,
+                        ) = wsFinished.countDown()
+
+                        override fun onFailure(
+                            webSocket: WebSocket,
+                            t: Throwable,
+                            response: Response?,
+                        ) = wsFinished.countDown()
+                    }
+                otherServer.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {}))
+                otherServer.enqueue(MockResponse().setBody("ok"))
+                otherServer.enqueue(MockResponse().setBody("ok"))
+                otherServer.enqueue(MockResponse().setBody("ok"))
+                otherServer.enqueue(MockResponse().setBody("ok"))
+                otherServer.enqueue(MockResponse().setBody("ok"))
+                otherServer.enqueue(MockResponse().setBody("ok"))
+
+                r.withClient(
+                    inner =
+                        Interceptor { chain ->
+                            if (chain.request().url.encodedPath == "/reset-mid-flight") {
+                                r.postHog.reset()
+                                r.postHog.startSession()
+                            }
+                            chain.proceed(chain.request())
+                        },
+                ) { client ->
+                    listOf("/s/", "/batch", "/e/", "/i/v1/analytics/events").forEach { path ->
+                        client.fetch(Request.Builder().url(r.server.url(path)).post("x".toRequestBody()).build())
+                    }
+                    assertTrue(seenUrls.isEmpty())
+
+                    val socket =
+                        client.newWebSocket(
+                            Request.Builder().url(otherServer.url("/socket?token=ws123")).build(),
+                            wsListener,
+                        )
+                    assertTrue(wsFinished.await(5, TimeUnit.SECONDS))
+                    socket.cancel()
+                    client.fetch(
+                        Request.Builder()
+                            .url(otherServer.url("/manual-upgrade"))
+                            .header("Upgrade", "websocket")
+                            .build(),
+                    )
+                    assertTrue(seenUrls.isEmpty())
+
+                    r.postHog.optOut()
+                    client.fetch(Request.Builder().url(otherServer.url("/opted-out")).build())
+                    assertTrue(seenUrls.isEmpty())
+                    r.postHog.optIn()
+                    r.postHog.startSessionReplay()
+
+                    r.postHog.stopSessionReplay()
+                    client.fetch(Request.Builder().url(otherServer.url("/replay-stopped")).build())
+                    assertTrue(seenUrls.isEmpty())
+                    r.postHog.startSessionReplay()
+
+                    client.fetch(Request.Builder().url(otherServer.url("/reset-mid-flight")).build())
+                    assertTrue(seenUrls.isEmpty())
+
+                    client.fetch(Request.Builder().url(otherServer.url("/recorded")).build())
+                }
+
+                r.withClient(captureNetworkTelemetry = false) { disabledClient ->
+                    disabledClient.fetch(Request.Builder().url(otherServer.url("/local-telemetry-off")).build())
+                }
+
+                val recordedNames = r.items().map { it["name"] }
+                assertEquals(listOf(otherServer.url("/recorded").toString()), seenUrls.toList())
+                assertEquals(listOf(otherServer.url("/recorded").toString()), recordedNames)
+            } finally {
+                otherServer.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun `maskCapturedNetworkRequest works on timing-only records to rewrite url or drop record`() {
+        val seenHeaders = java.util.Collections.synchronizedList(mutableListOf<Pair<Any?, Any?>>())
+        withRecording(
+            configure = {
+                maskCapturedNetworkRequestProvider = {
+                    PostHogMaskCapturedNetworkRequest { captured ->
+                        seenHeaders.add(captured.requestHeaders to captured.responseHeaders)
+                        if (captured.url.contains("/login")) {
+                            null
+                        } else {
+                            captured.copy(url = captured.url.substringBefore("?"))
+                        }
+                    }
+                }
+            },
+        ) { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            r.server.enqueue(MockResponse().setBody("ok"))
+
+            r.withClient { client ->
+                assertEquals(200, client.fetch(r.get("/login?user=secret-user")))
+                assertEquals(200, client.fetch(r.get("/feed?token=secret-query-token")))
+            }
+
+            val item = r.items().single()
+            assertEquals(listOf(null to null, null to null), seenHeaders.toList())
+            assertEquals(r.server.url("/feed").toString(), item["name"])
+            assertFalse(item.containsKey("requestHeaders"))
+            assertFalse(item.containsKey("responseHeaders"))
+            assertFalse("secret-user" in r.recorded())
+            assertFalse("secret-query-token" in r.recorded())
+        }
+    }
+
+    @Test
+    fun `mandatory cleaning is not reapplied after maskCapturedNetworkRequest`() {
+        var retainedHeaders: MutableMap<String, String>? = null
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+                captureNetworkBodiesProvider = { true }
+                maskCapturedNetworkRequestProvider = {
+                    PostHogMaskCapturedNetworkRequest { captured ->
+                        val customReqHeaders =
+                            (captured.requestHeaders ?: mutableMapOf()).apply {
+                                put("authorization", "[masked-by-app]")
+                                put("Authorization", "[MixedCasePreserved]")
+                            }
+                        retainedHeaders = customReqHeaders
+                        captured.copy(
+                            url = "https://placeholder@api.example.com/rewritten#kept-fragment",
+                            method = "PATCH",
+                            statusCode = 202,
+                            transferSize = 512L,
+                            requestHeaders = customReqHeaders,
+                            responseHeaders = mutableMapOf("Set-Cookie" to "[cookie-placeholder]"),
+                            requestBody = "[app-scrubbed-request-password]",
+                            responseBody = "[app-scrubbed-response-token]",
+                            timestamp = 4_000L,
+                            duration = 75L,
+                        )
+                    }
+                }
+            },
+        ) { r ->
+            r.server.enqueue(MockResponse().setHeader("Set-Cookie", "sid=raw").setBody("ok"))
+
+            r.withClient { client ->
+                val request =
+                    Request.Builder()
+                        .url(r.server.url("/original"))
+                        .header("Authorization", "Bearer raw-secret")
+                        .build()
+                assertEquals(200, client.fetch(request))
+            }
+
+            r.awaitIdle()
+            // Mutating the map after the callback returns must not mutate the recorded snapshot.
+            retainedHeaders?.put("post-return-mutation", "leaked")
+
+            val item = r.items().single()
+            assertEquals("https://placeholder@api.example.com/rewritten#kept-fragment", item["name"])
+            assertEquals("PATCH", item["method"])
+            assertEquals(202, item["responseStatus"])
+            assertEquals(512L, item.long("transferSize"))
+            assertEquals(4_000L, item.long("timestamp"))
+            assertEquals(75L, item.long("duration"))
+            assertEquals("[app-scrubbed-request-password]", item["requestBody"])
+            assertEquals("[app-scrubbed-response-token]", item["responseBody"])
+
+            @Suppress("UNCHECKED_CAST")
+            val reqHeaders = item["requestHeaders"] as Map<String, String>
+
+            @Suppress("UNCHECKED_CAST")
+            val respHeaders = item["responseHeaders"] as Map<String, String>
+            assertEquals("[masked-by-app]", reqHeaders["authorization"])
+            assertEquals("[MixedCasePreserved]", reqHeaders["Authorization"])
+            assertFalse(reqHeaders.containsKey("post-return-mutation"))
+            assertEquals(mapOf("Set-Cookie" to "[cookie-placeholder]"), respHeaders)
+        }
+    }
+
+    @Test
+    fun `a throwing maskCapturedNetworkRequest drops only the failing record keeps http calls working and logs once safely`() {
+        val testLogger = TestLogger()
+        withRecording(
+            configure = {
+                logger = testLogger
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+                maskCapturedNetworkRequestProvider = {
+                    PostHogMaskCapturedNetworkRequest { captured ->
+                        if (captured.url.contains("/broken")) {
+                            throw IllegalStateException("callback crashed on secret-exception-text")
+                        }
+                        captured
+                    }
+                }
+            },
+        ) { r ->
+            r.server.enqueue(MockResponse().setBody("body-before"))
+            r.server.enqueue(MockResponse().setBody("body-broken"))
+            r.server.enqueue(MockResponse().setBody("body-after"))
+            r.server.enqueue(MockResponse().setBody("body-broken-again"))
+
+            r.withClient { client ->
+                client.newCall(r.get("/before")).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("body-before", response.body?.string())
+                }
+                client.newCall(
+                    Request.Builder()
+                        .url(r.server.url("/broken?secret=secret-query-val"))
+                        .header("X-Custom-Plain", "secret-header-val")
+                        .build(),
+                ).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("body-broken", response.body?.string())
+                }
+                client.newCall(r.get("/after")).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("body-after", response.body?.string())
+                }
+                client.newCall(
+                    Request.Builder()
+                        .url(r.server.url("/broken-again?secret=secret-query-val-2"))
+                        .build(),
+                ).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("body-broken-again", response.body?.string())
+                }
+            }
+
+            assertEquals(
+                listOf(r.server.url("/before").toString(), r.server.url("/after").toString()),
+                r.items().map { it["name"] },
+            )
+            assertEquals(1, testLogger.messages.size)
+            val warning = testLogger.messages.single()
+            assertFalse("broken" in warning)
+            assertFalse("secret-query-val" in warning)
+            assertFalse("secret-header-val" in warning)
+            assertFalse("secret-exception-text" in warning)
+        }
+    }
+
+    @Test
+    fun `reloading remote config with recordHeaders false mid-flight omits headers when wrapped body finishes`() {
+        val configServer = MockWebServer().apply { start() }
+        val callbackObserved = java.util.Collections.synchronizedList(mutableListOf<PostHogCapturedNetworkRequest>())
+        try {
+            configServer.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "capturePerformance":{"network_timing":true},
+                        "sessionRecording":{"networkPayloadCapture":{"recordHeaders":false}}
+                    }""",
+                ),
+            )
+            withRecording(
+                ownHost = { configServer.rootUrl() },
+                configure = {
+                    cachePreferences?.setValue(
+                        SESSION_REPLAY,
+                        mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true)),
+                    )
+                    captureNetworkHeadersProvider = { true }
+                    maskCapturedNetworkRequestProvider = {
+                        PostHogMaskCapturedNetworkRequest { captured ->
+                            callbackObserved.add(captured)
+                            captured
+                        }
+                    }
+                },
+            ) { r ->
+                val config = r.postHog.getConfig<PostHogConfig>()!!
+                assertTrue(config.remoteConfigHolder!!.isSessionRecordingNetworkHeadersEnabled())
+
+                val appServer = MockWebServer().apply { start() }
+                try {
+                    appServer.enqueue(
+                        MockResponse()
+                            .setHeader("Content-Type", "text/plain")
+                            .setHeader("X-Backend", "v1")
+                            .setBody("streamed body"),
+                    )
+
+                    r.withClient { client ->
+                        val request =
+                            Request.Builder()
+                                .url(appServer.url("/mid-flight"))
+                                .header("Content-Type", "text/plain")
+                                .build()
+                        client.newCall(request).execute().use { response ->
+                            assertTrue(response.body is PostHogNetworkTimingResponseBody)
+                            assertTrue(r.items().isEmpty())
+
+                            val loaded = CountDownLatch(1)
+                            config.remoteConfigHolder!!.loadRemoteConfig(
+                                distinctId = r.postHog.distinctId(),
+                                anonymousId = null,
+                                groups = null,
+                                internalOnFeatureFlags = { loaded.countDown() },
+                            )
+                            assertTrue(loaded.await(5, TimeUnit.SECONDS))
+                            assertFalse(config.remoteConfigHolder!!.isSessionRecordingNetworkHeadersEnabled())
+                            assertTrue(config.remoteConfigHolder!!.isCaptureNetworkTimingEnabled())
+
+                            assertEquals("streamed body", response.body?.string())
+                        }
+                    }
+
+                    val item = r.items().single()
+                    assertEquals(appServer.url("/mid-flight").toString(), item["name"])
+                    assertEquals(200, item["responseStatus"])
+                    assertFalse(item.containsKey("requestHeaders"))
+                    assertFalse(item.containsKey("responseHeaders"))
+
+                    val observed = callbackObserved.single()
+                    assertNull(observed.requestHeaders)
+                    assertNull(observed.responseHeaders)
+                } finally {
+                    appServer.shutdown()
+                }
+            }
+        } finally {
+            configServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `body capture requires both local and remote opt-in and never pre-reads request bodies when disabled`() {
+        class BodyGateCase(
+            val name: String,
+            val localHeadersProvider: (() -> Boolean)? = null,
+            val localBodiesProvider: (() -> Boolean)? = null,
+            val cachedSessionReplay: Map<String, Any?>? = null,
+            val cachedCapturePerformance: Map<String, Any>? = NETWORK_TIMING_ON,
+            val captureNetworkTelemetry: Boolean = true,
+            val stopReplay: Boolean = false,
+            val optOut: Boolean = false,
+            val expectedWriteToCount: Int = 1,
+            val expectRecorded: Boolean = true,
+            val expectHeaders: Boolean = false,
+            val expectBodies: Boolean = false,
+        )
+
+        val remoteBodiesOn = mapOf<String, Any?>("networkPayloadCapture" to mapOf("recordBody" to true))
+        val remoteBodiesOff = mapOf<String, Any?>("networkPayloadCapture" to mapOf("recordBody" to false))
+        val remoteHeadersOnly =
+            mapOf<String, Any?>("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to false))
+        val remoteBodiesOnly =
+            mapOf<String, Any?>("networkPayloadCapture" to mapOf("recordHeaders" to false, "recordBody" to true))
+        val remoteBothOn =
+            mapOf<String, Any?>("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true))
+
+        val cases =
+            listOf(
+                BodyGateCase(
+                    name = "default local unset omits bodies and does not pre-read even when remote recordBody is true",
+                    localBodiesProvider = null,
+                    cachedSessionReplay = remoteBodiesOn,
+                ),
+                BodyGateCase(
+                    name = "local false and remote recordBody true omits bodies and does not pre-read",
+                    localBodiesProvider = { false },
+                    cachedSessionReplay = remoteBodiesOn,
+                ),
+                BodyGateCase(
+                    name = "local true and remote recordBody false omits bodies and does not pre-read",
+                    localBodiesProvider = { true },
+                    cachedSessionReplay = remoteBodiesOff,
+                ),
+                BodyGateCase(
+                    name = "local true and remote networkPayloadCapture missing omits bodies and does not pre-read",
+                    localBodiesProvider = { true },
+                    cachedSessionReplay = emptyMap(),
+                ),
+                BodyGateCase(
+                    name = "local true and uncached session replay config omits bodies and does not pre-read",
+                    localBodiesProvider = { true },
+                    cachedSessionReplay = null,
+                ),
+                BodyGateCase(
+                    name = "local true and remote recordBody true with network_timing false does not pre-read or record",
+                    localBodiesProvider = { true },
+                    cachedSessionReplay = remoteBodiesOn,
+                    cachedCapturePerformance = mapOf("network_timing" to false),
+                    expectRecorded = false,
+                ),
+                BodyGateCase(
+                    name = "local true and remote recordBody true with interceptor telemetry false does not pre-read or record",
+                    localBodiesProvider = { true },
+                    cachedSessionReplay = remoteBodiesOn,
+                    captureNetworkTelemetry = false,
+                    expectRecorded = false,
+                ),
+                BodyGateCase(
+                    name = "local true and remote recordBody true while replay inactive does not pre-read or record",
+                    localBodiesProvider = { true },
+                    cachedSessionReplay = remoteBodiesOn,
+                    stopReplay = true,
+                    expectRecorded = false,
+                ),
+                BodyGateCase(
+                    name = "local true and remote recordBody true while opted out does not pre-read or record",
+                    localBodiesProvider = { true },
+                    cachedSessionReplay = remoteBodiesOn,
+                    optOut = true,
+                    expectRecorded = false,
+                ),
+                BodyGateCase(
+                    name = "throwing local bodies provider omits bodies and does not pre-read",
+                    localBodiesProvider = { throw IllegalStateException("bodies provider failed") },
+                    cachedSessionReplay = remoteBodiesOn,
+                ),
+                BodyGateCase(
+                    name = "headers-only records headers only without pre-reading request body",
+                    localHeadersProvider = { true },
+                    localBodiesProvider = { true },
+                    cachedSessionReplay = remoteHeadersOnly,
+                    expectHeaders = true,
+                    expectBodies = false,
+                ),
+                BodyGateCase(
+                    name = "bodies-only records bodies only without headers",
+                    localHeadersProvider = { true },
+                    localBodiesProvider = { true },
+                    cachedSessionReplay = remoteBodiesOnly,
+                    expectedWriteToCount = 2,
+                    expectHeaders = false,
+                    expectBodies = true,
+                ),
+                BodyGateCase(
+                    name = "both headers and bodies enabled records all four keys",
+                    localHeadersProvider = { true },
+                    localBodiesProvider = { true },
+                    cachedSessionReplay = remoteBothOn,
+                    expectedWriteToCount = 2,
+                    expectHeaders = true,
+                    expectBodies = true,
+                ),
+            )
+
+        cases.forEach { testCase ->
+            withRecording(
+                configure = {
+                    if (testCase.cachedCapturePerformance == null) {
+                        cachePreferences?.remove(CAPTURE_PERFORMANCE)
+                    } else {
+                        cachePreferences?.setValue(CAPTURE_PERFORMANCE, testCase.cachedCapturePerformance)
+                    }
+                    testCase.cachedSessionReplay?.let { cachePreferences?.setValue(SESSION_REPLAY, it) }
+                    captureNetworkHeadersProvider = testCase.localHeadersProvider
+                    captureNetworkBodiesProvider = testCase.localBodiesProvider
+                },
+            ) { r ->
+                if (testCase.stopReplay) {
+                    r.postHog.stopSessionReplay()
+                }
+                if (testCase.optOut) {
+                    r.postHog.optOut()
+                }
+
+                r.server.enqueue(
+                    MockResponse()
+                        .setHeader("Content-Type", "application/json")
+                        .setHeader("X-Server", "s1")
+                        .setBody("""{"result":"ok"}"""),
+                )
+
+                val body = CountingRequestBody("""{"item":"book"}""", "application/json".toMediaType())
+                val copierCalls = AtomicInteger(0)
+                r.withClient(
+                    captureNetworkTelemetry = testCase.captureNetworkTelemetry,
+                    interceptorConfigure = { interceptor ->
+                        interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                            copierCalls.incrementAndGet()
+                            source.copyTo(target, offset, byteCount)
+                        }
+                    },
+                ) { client ->
+                    val request =
+                        Request.Builder()
+                            .url(r.server.url("/orders"))
+                            .header("Content-Type", "application/json")
+                            .header("X-Client", "c1")
+                            .post(body)
+                            .build()
+                    assertEquals(200, client.fetch(request), testCase.name)
+                }
+
+                assertEquals(testCase.expectedWriteToCount, body.writeToCount.get(), testCase.name)
+                assertEquals("""{"item":"book"}""", takeRecordedRequest(r.server).body.readUtf8(), testCase.name)
+                if (!testCase.expectBodies) {
+                    assertEquals(0, copierCalls.get(), "${testCase.name}: response body must not be copied")
+                } else {
+                    assertTrue(copierCalls.get() > 0, "${testCase.name}: expected response body copy")
+                }
+
+                if (!testCase.expectRecorded) {
+                    assertTrue(r.items().isEmpty(), testCase.name)
+                } else {
+                    val item = r.items().single()
+                    assertEquals(testCase.expectHeaders, item.containsKey("requestHeaders"), testCase.name)
+                    assertEquals(testCase.expectHeaders, item.containsKey("responseHeaders"), testCase.name)
+                    if (testCase.expectBodies) {
+                        assertEquals("""{"item":"book"}""", item["requestBody"], testCase.name)
+                        assertEquals("""{"result":"ok"}""", item["responseBody"], testCase.name)
+                    } else {
+                        assertFalse(item.containsKey("requestBody"), testCase.name)
+                        assertFalse(item.containsKey("responseBody"), testCase.name)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `binary request and response content types skip body reading and take precedence over host deny list`() =
+        withBodyRecording { r ->
+            val binaryTypes =
+                listOf(
+                    "image/png",
+                    "application/pdf",
+                    "application/octet-stream",
+                    "Image/WebP; quality=80",
+                )
+            val copierCalls = AtomicInteger(0)
+
+            r.withClient(
+                interceptorConfigure = { interceptor ->
+                    interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                },
+            ) { client ->
+                binaryTypes.forEachIndexed { index, binaryType ->
+                    r.clearRecorded()
+                    val payloadBytes = ByteArray(128) { (it + index).toByte() }
+                    r.server.enqueue(
+                        MockResponse()
+                            .setHeader("Content-Type", binaryType)
+                            .setBody(Buffer().write(payloadBytes)),
+                    )
+
+                    val reqBody =
+                        CountingRequestBody(
+                            bytes = payloadBytes,
+                            mediaType = if (index % 2 == 0) binaryType.toMediaType() else null,
+                        )
+                    val requestBuilder = Request.Builder().url(r.server.url("/binary-$index")).post(reqBody)
+                    if (index % 2 == 1) {
+                        requestBuilder.header("Content-Type", binaryType)
+                    }
+
+                    client.newCall(requestBuilder.build()).execute().use { response ->
+                        assertEquals(200, response.code, binaryType)
+                        assertContentEquals(payloadBytes, response.body!!.bytes(), binaryType)
+                    }
+
+                    assertEquals(1, reqBody.writeToCount.get(), "Binary request '$binaryType' must not be pre-read")
+                    assertContentEquals(payloadBytes, takeRecordedRequest(r.server).body.readByteArray())
+                    val item = r.items().single()
+                    assertEquals(200, item["responseStatus"], binaryType)
+                    assertEquals(256L, item.long("transferSize"), binaryType)
+                    assertFalse(item.containsKey("requestBody"), binaryType)
+                    assertFalse(item.containsKey("responseBody"), binaryType)
+                }
+
+                // Binary exclusion takes precedence over the host deny list.
+                r.clearRecorded()
+                val gifBytes = byteArrayOf(0x47, 0x49, 0x46, 0x38, 0x39, 0x61)
+                r.server.enqueue(
+                    MockResponse()
+                        .setHeader("Content-Type", "image/gif")
+                        .setBody(Buffer().write(gifBytes)),
+                )
+                val gaUrl = r.server.url("/g/collect").newBuilder().host(DENIED_GA_HOST).build()
+                client.newCall(Request.Builder().url(gaUrl).build()).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertContentEquals(gifBytes, response.body!!.bytes())
+                }
+                takeRecordedRequest(r.server)
+                val gaItem = r.items().single()
+                assertEquals(gaUrl.toString(), gaItem["name"])
+                assertEquals(200, gaItem["responseStatus"])
+                assertFalse(gaItem.containsKey("requestBody"))
+                assertFalse(gaItem.containsKey("responseBody"))
+            }
+
+            assertEquals(0, copierCalls.get())
+        }
+
+    @Test
+    fun `server-sent events response omits responseBody and delivers events as they arrive without buffering ahead`() =
+        withBodyRecording { r ->
+            val allowSecondEvent = CountDownLatch(1)
+            val copierCalls = AtomicInteger(0)
+
+            withChunkedStreamingServer(
+                contentType = "text/event-stream; charset=utf-8",
+                firstChunk = "data: first\n\n",
+                secondChunk = "data: second\n\n",
+                allowSecondChunk = allowSecondEvent,
+                onSecondChunkReleased = { r.clock.millis += 150 },
+            ) { streamUrl ->
+                r.withClient(
+                    interceptorConfigure = { interceptor ->
+                        interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                            copierCalls.incrementAndGet()
+                            source.copyTo(target, offset, byteCount)
+                        }
+                    },
+                ) { client ->
+                    client.newCall(Request.Builder().url(streamUrl).build()).execute().use { response ->
+                        assertEquals(200, response.code)
+                        val source = response.body!!.source()
+
+                        // Read first SSE event while second event is still blocked on the server.
+                        assertEquals("data: first", source.readUtf8Line())
+                        assertEquals("", source.readUtf8Line())
+                        assertTrue(r.items().isEmpty())
+
+                        allowSecondEvent.countDown()
+                        assertEquals("data: second", source.readUtf8Line())
+                        assertEquals("", source.readUtf8Line())
+                        assertTrue(source.exhausted())
+                    }
+                }
+
+                assertEquals(0, copierCalls.get())
+                val item = r.items().single()
+                assertEquals(streamUrl.toString(), item["name"])
+                assertEquals(200, item["responseStatus"])
+                assertEquals(150L, item.long("duration"))
+                assertFalse(item.containsKey("responseBody"))
+            }
+        }
+
+    @Test
+    fun `one-shot and duplex request bodies skip pre-reading preserve upload intact and still record response body`() =
+        withBodyRecording { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"uploaded":true}"""),
+            )
+
+            val oneShotPayload = """{"stream":"one-shot-data"}"""
+            val oneShotWrites = AtomicInteger(0)
+            val oneShotBody =
+                object : RequestBody() {
+                    override fun contentType(): MediaType = "application/json".toMediaType()
+
+                    override fun isOneShot(): Boolean = true
+
+                    override fun writeTo(sink: BufferedSink) {
+                        check(oneShotWrites.incrementAndGet() == 1) { "One-shot RequestBody must only be read once" }
+                        sink.writeUtf8(oneShotPayload)
+                    }
+                }
+
+            r.withClient { client ->
+                val code = client.fetch(Request.Builder().url(r.server.url("/upload")).post(oneShotBody).build())
+                assertEquals(200, code)
+            }
+
+            assertEquals(1, oneShotWrites.get())
+            assertEquals(oneShotPayload, takeRecordedRequest(r.server).body.readUtf8())
+            val oneShotItem = r.items().single()
+            assertEquals(200, oneShotItem["responseStatus"])
+            assertFalse(oneShotItem.containsKey("requestBody"))
+            assertEquals("""{"uploaded":true}""", oneShotItem["responseBody"])
+
+            // Duplex RequestBody: simulated HTTP/2 transport inner interceptor consumes request body once.
+            r.clearRecorded()
+            val duplexPayload = """{"stream":"duplex-frames"}"""
+            val duplexWrites = AtomicInteger(0)
+            val duplexReceived = AtomicReference<String>()
+            val duplexBody =
+                object : RequestBody() {
+                    override fun contentType(): MediaType = "application/json".toMediaType()
+
+                    override fun isDuplex(): Boolean = true
+
+                    override fun writeTo(sink: BufferedSink) {
+                        duplexWrites.incrementAndGet()
+                        sink.writeUtf8(duplexPayload)
+                    }
+                }
+            val fakeHttp2Transport =
+                Interceptor { chain ->
+                    val sink = Buffer()
+                    chain.request().body?.writeTo(sink)
+                    duplexReceived.set(sink.readUtf8())
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_2)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", "application/json")
+                        .body("""{"duplexAck":true}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+
+            r.withClient(inner = fakeHttp2Transport) { client ->
+                val code = client.fetch(Request.Builder().url(r.server.url("/duplex")).post(duplexBody).build())
+                assertEquals(200, code)
+            }
+
+            assertEquals(1, duplexWrites.get())
+            assertEquals(duplexPayload, duplexReceived.get())
+            val duplexItem = r.items().single()
+            assertEquals(200, duplexItem["responseStatus"])
+            assertFalse(duplexItem.containsKey("requestBody"))
+            assertEquals("""{"duplexAck":true}""", duplexItem["responseBody"])
+        }
+
+    @Test
+    fun `throwing request body pre-read is isolated and undecoded compressed or invalid utf-8 bodies are omitted`() =
+        withBodyRecording { r ->
+            // Throws on first writeTo (pre-read) and succeeds on second writeTo (OkHttp transport).
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"ok":true}"""),
+            )
+            val transientWrites = AtomicInteger(0)
+            val transientThrowingBody =
+                object : RequestBody() {
+                    override fun contentType(): MediaType = "application/json".toMediaType()
+
+                    override fun writeTo(sink: BufferedSink) {
+                        if (transientWrites.incrementAndGet() == 1) {
+                            throw IllegalStateException("pre-read failed")
+                        }
+                        sink.writeUtf8("""{"recovered":true}""")
+                    }
+                }
+
+            r.withClient { client ->
+                val code =
+                    client.fetch(
+                        Request.Builder().url(r.server.url("/transient")).post(transientThrowingBody).build(),
+                    )
+                assertEquals(200, code)
+            }
+
+            assertEquals(2, transientWrites.get())
+            assertEquals("""{"recovered":true}""", takeRecordedRequest(r.server).body.readUtf8())
+            val transientItem = r.items().single()
+            assertFalse(transientItem.containsKey("requestBody"))
+            assertEquals("""{"ok":true}""", transientItem["responseBody"])
+
+            // Always-throwing RequestBody: pre-read does not crash interceptor; chain.proceed throws IOException.
+            r.clearRecorded()
+            r.server.enqueue(MockResponse().setBody("unused"))
+            val ioFailure = IOException("persistent read failure")
+            val alwaysThrowingBody =
+                object : RequestBody() {
+                    override fun contentType(): MediaType = "application/json".toMediaType()
+
+                    override fun writeTo(sink: BufferedSink) {
+                        throw ioFailure
+                    }
+                }
+            r.withClient { client ->
+                assertFailsWith<IOException> {
+                    client.fetch(Request.Builder().url(r.server.url("/always-throws")).post(alwaysThrowingBody).build())
+                }
+            }
+            val failedItem = r.items().single()
+            assertFalse(failedItem.containsKey("requestBody"))
+            assertFalse(failedItem.containsKey("responseBody"))
+            assertFalse(failedItem.containsKey("responseStatus"))
+
+            // Undecoded Content-Encoding: gzip on request + raw invalid UTF-8 binary response with no Content-Type.
+            r.clearRecorded()
+            val serverAfterFail = MockWebServer().apply { start() }
+            try {
+                val invalidUtf8Response = byteArrayOf(0x80.toByte(), 0xFF.toByte(), 0xFE.toByte(), 0xC3.toByte())
+                serverAfterFail.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(invalidUtf8Response)))
+                val gzippedReqBytes =
+                    Buffer().also { buf ->
+                        GzipSink(buf).buffer().use { it.writeUtf8("""{"compressed":true}""") }
+                    }.readByteArray()
+                val compressedReqBody = CountingRequestBody(gzippedReqBytes, "application/json".toMediaType())
+
+                r.withClient { client ->
+                    val request =
+                        Request.Builder()
+                            .url(serverAfterFail.url("/compressed-and-invalid"))
+                            .header("Content-Type", "application/json")
+                            .header("Content-Encoding", "gzip")
+                            .post(compressedReqBody)
+                            .build()
+                    client.newCall(request).execute().use { response ->
+                        assertEquals(200, response.code)
+                        assertContentEquals(invalidUtf8Response, response.body!!.bytes())
+                    }
+                }
+
+                assertEquals(1, compressedReqBody.writeToCount.get())
+                val binaryItem = r.items().single()
+                assertEquals(200, binaryItem["responseStatus"])
+                assertFalse(binaryItem.containsKey("requestBody"))
+                assertFalse(binaryItem.containsKey("responseBody"))
+
+                // Raw invalid UTF-8 request body without Content-Encoding is also omitted without U+FFFD.
+                r.clearRecorded()
+                serverAfterFail.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("ack"))
+                val invalidUtf8Req = invalidUtf8Response.toRequestBody(null)
+                r.withClient { client ->
+                    assertEquals(
+                        200,
+                        client.fetch(Request.Builder().url(serverAfterFail.url("/raw-proto")).post(invalidUtf8Req).build()),
+                    )
+                }
+                val protoItem = r.items().single()
+                assertFalse(protoItem.containsKey("requestBody"))
+                assertEquals("ack", protoItem["responseBody"])
+
+                // Explicit ISO-8859-1 charset decodes cleanly in both directions.
+                r.clearRecorded()
+                val latin1Bytes = "caf\u00e9".toByteArray(Charsets.ISO_8859_1)
+                serverAfterFail.enqueue(
+                    MockResponse()
+                        .setHeader("Content-Type", "text/plain; charset=iso-8859-1")
+                        .setBody(Buffer().write(latin1Bytes)),
+                )
+                r.withClient { client ->
+                    val request =
+                        Request.Builder()
+                            .url(serverAfterFail.url("/latin1"))
+                            .header("Content-Type", "text/plain; charset=iso-8859-1")
+                            .post(latin1Bytes.toRequestBody("text/plain".toMediaType()))
+                            .build()
+                    client.newCall(request).execute().use { response ->
+                        assertEquals(200, response.code)
+                        assertContentEquals(latin1Bytes, response.body!!.bytes())
+                    }
+                }
+                val latin1Item = r.items().single()
+                assertEquals("caf\u00e9", latin1Item["requestBody"])
+                assertEquals("caf\u00e9", latin1Item["responseBody"])
+
+                // Transparently gunzipped response (decompressed by OkHttp BridgeInterceptor) IS captured as text.
+                r.clearRecorded()
+                val transparentJson = """{"decompressed":"by-okhttp"}"""
+                val gzippedResp =
+                    Buffer().also { buf ->
+                        GzipSink(buf).buffer().use { it.writeUtf8(transparentJson) }
+                    }
+                serverAfterFail.enqueue(
+                    MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "application/json")
+                        .addHeader("Content-Encoding", "gzip")
+                        .setBody(gzippedResp),
+                )
+                r.withClient { client ->
+                    client.newCall(Request.Builder().url(serverAfterFail.url("/transparent-gzip")).build()).execute().use { resp ->
+                        assertEquals(transparentJson, resp.body!!.string())
+                    }
+                }
+                assertEquals(transparentJson, r.items().single()["responseBody"])
+            } finally {
+                serverAfterFail.shutdown()
+            }
+        }
+
+    @Test
+    fun `denied hosts record deny-list markers without reading bodies take precedence over size cap and survive scrubber`() =
+        withBodyRecording { r ->
+            val copierCalls = AtomicInteger(0)
+
+            r.withClient(
+                interceptorConfigure = { interceptor ->
+                    interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                },
+            ) { client ->
+                // POST JSON to api.segment.io (uppercase in URL) -> deny marker without reading request or response.
+                r.server.enqueue(
+                    MockResponse()
+                        .setHeader("Content-Type", "application/json")
+                        .setBody("""{"accepted":true}"""),
+                )
+                val postBody = CountingRequestBody("""{"userId":"123"}""", "application/json".toMediaType())
+                val segmentUrl = r.server.url("/v1/batch").newBuilder().host("API.SEGMENT.IO").build()
+                assertEquals(200, client.fetch(Request.Builder().url(segmentUrl).post(postBody).build()))
+                assertEquals(1, postBody.writeToCount.get())
+                takeRecordedRequest(r.server)
+
+                val segmentItem = r.items().single()
+                assertEquals("api.segment.io is in deny list", segmentItem["requestBody"])
+                assertEquals("api.segment.io is in deny list", segmentItem["responseBody"])
+
+                // auth.segment.io with oversized body (> 1 MB) and default scrubber active:
+                // deny list takes precedence over size cap, and "auth" in marker is NOT scrubbed!
+                r.clearRecorded()
+                val oversizedPayload = ByteArray(1_000_050) { 'x'.code.toByte() }
+                r.server.enqueue(
+                    MockResponse()
+                        .setHeader("Content-Type", "application/json")
+                        .setBody(Buffer().write(oversizedPayload)),
+                )
+                val oversizedPostBody = CountingRequestBody(oversizedPayload, "application/json".toMediaType())
+                val authSegmentUrl = r.server.url("/v1/track").newBuilder().host(DENIED_AUTH_SUBDOMAIN_HOST).build()
+                assertEquals(200, client.fetch(Request.Builder().url(authSegmentUrl).post(oversizedPostBody).build()))
+                assertEquals(1, oversizedPostBody.writeToCount.get())
+                takeRecordedRequest(r.server)
+
+                val authSegmentItem = r.items().single()
+                assertEquals("auth.segment.io is in deny list", authSegmentItem["requestBody"])
+                assertEquals("auth.segment.io is in deny list", authSegmentItem["responseBody"])
+
+                // GET (no request body) to api.segment.io omits requestBody and sets responseBody deny marker.
+                r.clearRecorded()
+                r.server.enqueue(
+                    MockResponse()
+                        .setHeader("Content-Type", "application/json")
+                        .setBody("""{"settings":{}}"""),
+                )
+                val getUrl = r.server.url("/v1/settings").newBuilder().host(DENIED_HOST).build()
+                assertEquals(200, client.fetch(Request.Builder().url(getUrl).get().build()))
+                takeRecordedRequest(r.server)
+
+                val getItem = r.items().single()
+                assertFalse(getItem.containsKey("requestBody"))
+                assertEquals("api.segment.io is in deny list", getItem["responseBody"])
+            }
+
+            assertEquals(0, copierCalls.get())
+        }
+
+    @Test
+    fun `enforces 1000000-byte cap across exact boundary unknown-length streams and declared Content-Length`() {
+        val sizeMarker = "[SessionReplay] Body too large to record (> 1000000 bytes)"
+        val callbackObserved = java.util.Collections.synchronizedList(mutableListOf<PostHogCapturedNetworkRequest>())
+
+        withBodyRecording(
+            maskCallback =
+                PostHogMaskCapturedNetworkRequest { captured ->
+                    callbackObserved.add(captured.copy())
+                    captured
+                },
+        ) { r ->
+            // 1. Exact 1,000,000-byte request body and 1,000,000-byte response body are recorded in full.
+            val exactReqPayload = "q".repeat(1_000_000)
+            val exactRespPayload = "p".repeat(1_000_000)
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "text/plain; charset=utf-8")
+                    .setBody(exactRespPayload),
+            )
+            r.withClient { client ->
+                val request =
+                    Request.Builder()
+                        .url(r.server.url("/exact-1mb"))
+                        .post(exactReqPayload.toRequestBody("text/plain; charset=utf-8".toMediaType()))
+                        .build()
+                client.newCall(request).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals(exactRespPayload, response.body!!.string())
+                }
+            }
+            assertEquals(1_000_000L, takeRecordedRequest(r.server).bodySize)
+            val exactItem = r.items().single()
+            assertEquals(exactReqPayload, exactItem["requestBody"])
+            assertEquals(exactRespPayload, exactItem["responseBody"])
+
+            // 2. 1,000,001-byte unknown-length RequestBody (contentLength = -1) + 1,000,001-byte chunked response body.
+            r.clearRecorded()
+            callbackObserved.clear()
+            val overReqPayload = "u".repeat(1_000_001)
+            val overRespPayload = "v".repeat(1_000_001)
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "text/plain; charset=utf-8")
+                    .setChunkedBody(overRespPayload, 65_536),
+            )
+            val unknownLengthReqBody =
+                object : RequestBody() {
+                    override fun contentType(): MediaType = "text/plain; charset=utf-8".toMediaType()
+
+                    override fun contentLength(): Long = -1L
+
+                    override fun writeTo(sink: BufferedSink) {
+                        var offset = 0
+                        while (offset < overReqPayload.length) {
+                            val end = minOf(offset + 65_536, overReqPayload.length)
+                            sink.writeUtf8(overReqPayload, offset, end)
+                            offset = end
+                        }
+                    }
+                }
+            r.withClient { client ->
+                val request = Request.Builder().url(r.server.url("/stream-over-1mb")).post(unknownLengthReqBody).build()
+                client.newCall(request).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals(overRespPayload, response.body!!.string())
+                }
+            }
+            assertEquals(overReqPayload, takeRecordedRequest(r.server).body.readUtf8())
+            val streamOverItem = r.items().single()
+            assertEquals(sizeMarker, streamOverItem["requestBody"])
+            assertEquals(sizeMarker, streamOverItem["responseBody"])
+            assertEquals(sizeMarker, callbackObserved.single().requestBody)
+            assertEquals(sizeMarker, callbackObserved.single().responseBody)
+
+            // 3. Declared Content-Length > 1,000,000 skips request pre-read and skips response byte copying.
+            r.clearRecorded()
+            callbackObserved.clear()
+            val declaredReqBytes = ByteArray(1_000_001) { 'a'.code.toByte() }
+            val declaredRespBytes = ByteArray(5_000_000) { 'b'.code.toByte() }
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody(Buffer().write(declaredRespBytes)),
+            )
+            val declaredReqBody = CountingRequestBody(declaredReqBytes, "application/json".toMediaType())
+            val copierCalls = AtomicInteger(0)
+
+            r.withClient(
+                interceptorConfigure = { interceptor ->
+                    interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                },
+            ) { client ->
+                val request = Request.Builder().url(r.server.url("/declared-5mb")).post(declaredReqBody).build()
+                client.newCall(request).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals(5_000_000L, response.body!!.contentLength())
+                    assertEquals(5_000_000, response.body!!.bytes().size)
+                }
+            }
+
+            assertEquals(1, declaredReqBody.writeToCount.get(), "Declared >1MB request body must not be pre-read")
+            assertEquals(0, copierCalls.get(), "Declared >1MB response body must not copy bytes")
+            assertEquals(1_000_001L, takeRecordedRequest(r.server).bodySize)
+            val declaredOverItem = r.items().single()
+            assertEquals(sizeMarker, declaredOverItem["requestBody"])
+            assertEquals(sizeMarker, declaredOverItem["responseBody"])
+            assertEquals(sizeMarker, callbackObserved.single().requestBody)
+            assertEquals(sizeMarker, callbackObserved.single().responseBody)
+        }
+    }
+
+    @Test
+    fun `streams chunked response without read-ahead omits partial responseBody on early close and handles redirects`() =
+        withBodyRecording(maskCallback = PostHogMaskCapturedNetworkRequest { it }) { r ->
+            // 1. Multi-part chunked JSON response read to EOF: first chunk readable before second chunk arrives.
+            val allowSecondChunk = CountDownLatch(1)
+            val start = r.clock.millis
+            withChunkedStreamingServer(
+                contentType = "application/json",
+                firstChunk = """{"ok":""",
+                secondChunk = "true}",
+                allowSecondChunk = allowSecondChunk,
+                onFirstChunkFlushed = { r.clock.millis = start + 100 },
+                onSecondChunkReleased = { r.clock.millis = start + 350 },
+            ) { streamUrl ->
+                r.withClient { client ->
+                    client.newCall(Request.Builder().url(streamUrl).build()).execute().use { response ->
+                        assertEquals(200, response.code)
+                        val source = response.body!!.source()
+                        val firstPart = source.readUtf8(6L)
+                        assertEquals("""{"ok":""", firstPart)
+                        assertTrue(r.items().isEmpty())
+
+                        allowSecondChunk.countDown()
+                        val rest = source.readUtf8()
+                        assertEquals("true}", rest)
+                    }
+                }
+
+                val item = r.items().single()
+                assertEquals(streamUrl.toString(), item["name"])
+                assertEquals(200, item["responseStatus"])
+                assertEquals(350L, item.long("duration"))
+                assertEquals("""{"ok":true}""", item["responseBody"])
+                assertFalse(item.containsKey("transferSize"))
+            }
+
+            // 2. Multi-part chunked JSON response closed early after first chunk omits responseBody and transferSize,
+            //    while preserving requestBody, URL, method, status, and duration.
+            r.clearRecorded()
+            val blockedSecondChunk = CountDownLatch(1)
+            val earlyStart = r.clock.millis
+            try {
+                withChunkedStreamingServer(
+                    contentType = "application/json",
+                    firstChunk = """{"items":[1,""",
+                    secondChunk = "2,3]}",
+                    allowSecondChunk = blockedSecondChunk,
+                    onFirstChunkFlushed = { r.clock.millis = earlyStart + 80 },
+                ) { streamUrl ->
+                    r.withClient { client ->
+                        val postReq =
+                            Request.Builder()
+                                .url(streamUrl)
+                                .post("""{"query":"items"}""".toRequestBody("application/json".toMediaType()))
+                                .build()
+                        val call = client.newCall(postReq)
+                        val response = call.execute()
+                        assertEquals("""{"items":[1,""", response.body!!.source().readUtf8(12L))
+                        assertTrue(r.items().isEmpty())
+
+                        r.clock.millis = earlyStart + 200
+                        call.cancel()
+                        response.close()
+                    }
+
+                    val earlyItem = r.items().single()
+                    assertEquals(streamUrl.toString(), earlyItem["name"])
+                    assertEquals("POST", earlyItem["method"])
+                    assertEquals(200, earlyItem["responseStatus"])
+                    assertEquals(200L, earlyItem.long("duration"))
+                    assertEquals("""{"query":"items"}""", earlyItem["requestBody"])
+                    assertFalse(earlyItem.containsKey("responseBody"))
+                    assertFalse(earlyItem.containsKey("transferSize"))
+                }
+            } finally {
+                blockedSecondChunk.countDown()
+            }
+
+            // 3. Bodyless 204 and zero-length 200 emit immediately at headers with no responseBody even if unread.
+            r.clearRecorded()
+            r.server.enqueue(MockResponse().setResponseCode(204))
+            r.server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "0"))
+            r.withClient { client ->
+                val resp204 = client.newCall(r.get("/no-content")).execute()
+                val respZero = client.newCall(r.get("/zero-length")).execute()
+                try {
+                    assertEquals(2, r.items().size)
+                    r.items().forEach { item ->
+                        assertFalse(item.containsKey("requestBody"))
+                        assertFalse(item.containsKey("responseBody"))
+                    }
+                } finally {
+                    resp204.close()
+                    respZero.close()
+                }
+            }
+
+            // 4. Error status (500 JSON) and followed redirect (302 -> 200 JSON) record final response body.
+            r.clearRecorded()
+            r.server.enqueue(
+                MockResponse()
+                    .setResponseCode(500)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"error":"boom"}"""),
+            )
+            r.server.enqueue(
+                MockResponse()
+                    .setResponseCode(302)
+                    .setHeader("Location", r.server.url("/final").toString())
+                    .setBody("redirecting"),
+            )
+            r.server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"final":true}"""),
+            )
+            r.withClient { client ->
+                assertEquals(500, client.fetch(r.get("/err-json")))
+                assertEquals(200, client.fetch(r.get("/start-redirect")))
+            }
+            val items = r.items()
+            assertEquals(2, items.size)
+            assertEquals(500, items[0]["responseStatus"])
+            assertEquals("""{"error":"boom"}""", items[0]["responseBody"])
+            assertEquals(r.server.url("/start-redirect").toString(), items[1]["name"])
+            assertEquals(200, items[1]["responseStatus"])
+            assertEquals("""{"final":true}""", items[1]["responseBody"])
+        }
+
+    @Test
+    fun `default scrubber redacts secrets cards and ssns including on failed requests while maskCapturedNetworkRequest replaces it`() {
+        // 1. Default scrubber active (maskCapturedNetworkRequest == null).
+        withBodyRecording { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"AccessToken":"raw-server-token"}"""),
+            )
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"ssn":"123-45-6789"}"""),
+            )
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"optionId":"a2086e30-2564-40d2-b260-074641cd3b89"}"""),
+            )
+
+            r.withClient { client ->
+                assertEquals(
+                    200,
+                    client.fetch(
+                        Request.Builder()
+                            .url(r.server.url("/login"))
+                            .post("""{"PassWord":"raw-user-pw"}""".toRequestBody("application/json".toMediaType()))
+                            .build(),
+                    ),
+                )
+                assertEquals(
+                    200,
+                    client.fetch(
+                        Request.Builder()
+                            .url(r.server.url("/checkout"))
+                            .post("""{"card":"4242 4242 4242 4242"}""".toRequestBody("application/json".toMediaType()))
+                            .build(),
+                    ),
+                )
+                assertEquals(
+                    200,
+                    client.fetch(
+                        Request.Builder()
+                            .url(r.server.url("/safe"))
+                            .post("""{"createdAt":1760000000008}""".toRequestBody("application/json".toMediaType()))
+                            .build(),
+                    ),
+                )
+
+                val deadUrl = r.server.url("/down").newBuilder().port(closedPort()).build()
+                assertFailsWith<IOException> {
+                    client.fetch(
+                        Request.Builder()
+                            .url(deadUrl)
+                            .post("""{"password":"failed-call-secret"}""".toRequestBody("application/json".toMediaType()))
+                            .build(),
+                    )
+                }
+            }
+
+            val items = r.items()
+            assertEquals(4, items.size)
+
+            assertEquals("[SessionRecording] Request body redacted as might contain: password", items[0]["requestBody"])
+            assertEquals("[SessionRecording] Response body redacted as might contain: token", items[0]["responseBody"])
+
+            assertEquals("[SessionRecording] Request body redacted", items[1]["requestBody"])
+            assertEquals("[SessionRecording] Response body redacted", items[1]["responseBody"])
+
+            assertEquals("""{"createdAt":1760000000008}""", items[2]["requestBody"])
+            assertEquals("""{"optionId":"a2086e30-2564-40d2-b260-074641cd3b89"}""", items[2]["responseBody"])
+
+            assertEquals("[SessionRecording] Request body redacted as might contain: password", items[3]["requestBody"])
+            assertFalse(items[3].containsKey("responseBody"))
+            assertFalse(items[3].containsKey("responseStatus"))
+
+            val serialized = r.recorded()
+            assertFalse("raw-user-pw" in serialized)
+            assertFalse("raw-server-token" in serialized)
+            assertFalse("4242 4242 4242 4242" in serialized)
+            assertFalse("123-45-6789" in serialized)
+            assertFalse("failed-call-secret" in serialized)
+        }
+
+        // 2. With maskCapturedNetworkRequest: callback receives unscrubbed bodies and replaces default scrubber.
+        val observedInputs = java.util.Collections.synchronizedList(mutableListOf<Pair<String?, String?>>())
+        withBodyRecording(
+            maskCallback =
+                PostHogMaskCapturedNetworkRequest { captured ->
+                    observedInputs.add(captured.requestBody to captured.responseBody)
+                    captured.copy(
+                        requestBody = captured.requestBody?.replace(""","password":"secret"""", ""),
+                        responseBody = captured.responseBody?.replace(""","password":"secret"""", ""),
+                    )
+                },
+        ) { r ->
+            val rawPayload = """{"author":"Ada","password":"secret"}"""
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody(rawPayload),
+            )
+
+            r.withClient { client ->
+                assertEquals(
+                    200,
+                    client.fetch(
+                        Request.Builder()
+                            .url(r.server.url("/authors"))
+                            .post(rawPayload.toRequestBody("application/json".toMediaType()))
+                            .build(),
+                    ),
+                )
+            }
+
+            val item = r.items().single()
+            assertEquals(listOf(rawPayload to rawPayload), observedInputs.toList())
+            assertEquals("""{"author":"Ada"}""", item["requestBody"])
+            assertEquals("""{"author":"Ada"}""", item["responseBody"])
+            assertFalse("secret" in r.recorded())
+        }
+    }
+
+    @Test
+    fun `isolates throwing responseBodyChunkCopier without breaking caller reads and records subsequent requests normally`() =
+        withBodyRecording(maskCallback = PostHogMaskCapturedNetworkRequest { it }) { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"first":"complete-for-app"}"""),
+            )
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"second":"recorded-for-replay"}"""),
+            )
+
+            var interceptorRef: PostHogOkHttpInterceptor? = null
+            r.withClient(
+                interceptorConfigure = { interceptor ->
+                    interceptorRef = interceptor
+                    interceptor.responseBodyChunkCopier = { _, _, _, _ ->
+                        throw IllegalStateException("simulated chunk copy failure")
+                    }
+                },
+            ) { client ->
+                val req1 =
+                    Request.Builder()
+                        .url(r.server.url("/first"))
+                        .post("""{"step":1}""".toRequestBody("application/json".toMediaType()))
+                        .build()
+                client.newCall(req1).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("""{"first":"complete-for-app"}""", response.body!!.string())
+                }
+
+                interceptorRef!!.responseBodyChunkCopier = null
+
+                val req2 =
+                    Request.Builder()
+                        .url(r.server.url("/second"))
+                        .post("""{"step":2}""".toRequestBody("application/json".toMediaType()))
+                        .build()
+                client.newCall(req2).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("""{"second":"recorded-for-replay"}""", response.body!!.string())
+                }
+            }
+
+            val items = r.items()
+            assertEquals(2, items.size)
+            assertEquals(r.server.url("/first").toString(), items[0]["name"])
+            assertEquals(200, items[0]["responseStatus"])
+            assertEquals("""{"step":1}""", items[0]["requestBody"])
+            assertFalse(items[0].containsKey("responseBody"))
+
+            assertEquals(r.server.url("/second").toString(), items[1]["name"])
+            assertEquals(200, items[1]["responseStatus"])
+            assertEquals("""{"step":2}""", items[1]["requestBody"])
+            assertEquals("""{"second":"recorded-for-replay"}""", items[1]["responseBody"])
+        }
+
+    @Test
+    fun `reloading remote config with recordBody false mid-flight drops both pre-captured requestBody and responseBody`() {
+        val configServer = MockWebServer().apply { start() }
+        val callbackObserved = java.util.Collections.synchronizedList(mutableListOf<PostHogCapturedNetworkRequest>())
+        try {
+            configServer.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "capturePerformance":{"network_timing":true},
+                        "sessionRecording":{"networkPayloadCapture":{"recordHeaders":true,"recordBody":false}}
+                    }""",
+                ),
+            )
+            withRecording(
+                ownHost = { configServer.rootUrl() },
+                configure = {
+                    cachePreferences?.setValue(
+                        SESSION_REPLAY,
+                        mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                    )
+                    captureNetworkHeadersProvider = { true }
+                    captureNetworkBodiesProvider = { true }
+                    maskCapturedNetworkRequestProvider = {
+                        PostHogMaskCapturedNetworkRequest { captured ->
+                            callbackObserved.add(captured.copy())
+                            captured
+                        }
+                    }
+                },
+            ) { r ->
+                val config = r.postHog.getConfig<PostHogConfig>()!!
+                assertTrue(config.remoteConfigHolder!!.isSessionRecordingNetworkBodyEnabled())
+
+                val appServer = MockWebServer().apply { start() }
+                try {
+                    appServer.enqueue(
+                        MockResponse()
+                            .setHeader("Content-Type", "application/json")
+                            .setBody("""{"streamed":"response"}"""),
+                    )
+
+                    val reqBody = CountingRequestBody("""{"preCaptured":"request"}""", "application/json".toMediaType())
+                    r.withClient { client ->
+                        val request =
+                            Request.Builder()
+                                .url(appServer.url("/mid-flight-body"))
+                                .header("Content-Type", "application/json")
+                                .post(reqBody)
+                                .build()
+                        client.newCall(request).execute().use { response ->
+                            assertEquals(2, reqBody.writeToCount.get(), "Request body was pre-captured before proceed")
+                            assertTrue(response.body is PostHogNetworkTimingResponseBody)
+                            assertTrue(r.items().isEmpty())
+
+                            val loaded = CountDownLatch(1)
+                            config.remoteConfigHolder!!.loadRemoteConfig(
+                                distinctId = r.postHog.distinctId(),
+                                anonymousId = null,
+                                groups = null,
+                                internalOnFeatureFlags = { loaded.countDown() },
+                            )
+                            assertTrue(loaded.await(5, TimeUnit.SECONDS))
+                            assertFalse(config.remoteConfigHolder!!.isSessionRecordingNetworkBodyEnabled())
+                            assertTrue(config.remoteConfigHolder!!.isSessionRecordingNetworkHeadersEnabled())
+                            assertTrue(config.remoteConfigHolder!!.isCaptureNetworkTimingEnabled())
+
+                            assertEquals("""{"streamed":"response"}""", response.body?.string())
+                        }
+                    }
+
+                    val item = r.items().single()
+                    assertEquals(appServer.url("/mid-flight-body").toString(), item["name"])
+                    assertEquals(200, item["responseStatus"])
+                    assertTrue(item.containsKey("requestHeaders"))
+                    assertTrue(item.containsKey("responseHeaders"))
+                    assertFalse(item.containsKey("requestBody"))
+                    assertFalse(item.containsKey("responseBody"))
+
+                    val observed = callbackObserved.single()
+                    assertNull(observed.requestBody)
+                    assertNull(observed.responseBody)
+                } finally {
+                    appServer.shutdown()
+                }
+            }
+        } finally {
+            configServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `mobile sensitive headers redact location appcheck and jwt without over-redacting location variants`() =
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+            },
+        ) { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .setResponseCode(302)
+                    .setHeader("Location", "myapp://callback?code=abc#access_token=xyz")
+                    .setHeader("Content-Location", "/v1/item")
+                    .setHeader("X-Geo-Location", "EU")
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"redirect":true}"""),
+            )
+
+            r.withClient(followRedirects = false) { client ->
+                val request =
+                    Request.Builder()
+                        .url(r.server.url("/oauth/start"))
+                        .header("X-Firebase-AppCheck", "appcheck-tok")
+                        .header("X-JWT", "jwt-val")
+                        .header("X-JWT-Assertion", "assertion-val")
+                        .header("X-User-Location", "home")
+                        .header("Content-Type", "application/json")
+                        .build()
+                assertEquals(302, client.fetch(request))
+            }
+
+            val item = r.items().single()
+            assertEquals(302, item["responseStatus"])
+
+            @Suppress("UNCHECKED_CAST")
+            val reqHeaders = item["requestHeaders"] as Map<String, String>
+
+            @Suppress("UNCHECKED_CAST")
+            val respHeaders = item["responseHeaders"] as Map<String, String>
+
+            assertEquals("redacted", reqHeaders["x-firebase-appcheck"])
+            assertEquals("redacted", reqHeaders["x-jwt"])
+            assertEquals("redacted", reqHeaders["x-jwt-assertion"])
+            assertEquals("home", reqHeaders["x-user-location"])
+            assertEquals("application/json", reqHeaders["content-type"])
+
+            assertEquals("redacted", respHeaders["location"])
+            assertEquals("/v1/item", respHeaders["content-location"])
+            assertEquals("EU", respHeaders["x-geo-location"])
+
+            val serialized = r.recorded()
+            assertFalse("appcheck-tok" in serialized)
+            assertFalse("jwt-val" in serialized)
+            assertFalse("assertion-val" in serialized)
+            assertFalse("myapp://callback" in serialized)
+            assertFalse("access_token=xyz" in serialized)
+        }
+
+    @Test
+    fun `default scrubber redacts mastercard 2-series and boundary cards and preserves deny-list and size markers`() =
+        withBodyRecording { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"pan":"2223 0031 2200 3222"}"""),
+            )
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"ssn":"123456789"}"""),
+            )
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"accepted":true}"""),
+            )
+            val fiveMbBytes = ByteArray(5_000_000) { 'b'.code.toByte() }
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody(Buffer().write(fiveMbBytes)),
+            )
+
+            r.withClient { client ->
+                assertEquals(
+                    200,
+                    client.fetch(
+                        Request.Builder()
+                            .url(r.server.url("/mc2"))
+                            .post("""{"pan":"2223003122003222"}""".toRequestBody("application/json".toMediaType()))
+                            .build(),
+                    ),
+                )
+                assertEquals(
+                    200,
+                    client.fetch(
+                        Request.Builder()
+                            .url(r.server.url("/card-boundary"))
+                            .post("""{"note":"card1 4242 4242 4242 4242 3rd floor"}""".toRequestBody("application/json".toMediaType()))
+                            .build(),
+                    ),
+                )
+                val authSegmentUrl = r.server.url("/v1/batch").newBuilder().host(DENIED_AUTH_SUBDOMAIN_HOST).build()
+                assertEquals(
+                    200,
+                    client.fetch(
+                        Request.Builder()
+                            .url(authSegmentUrl)
+                            .post("""{"event":"Identify"}""".toRequestBody("application/json".toMediaType()))
+                            .build(),
+                    ),
+                )
+                val largeUrl = r.server.url("/large").newBuilder().host(PRIMARY_HOST).build()
+                client.newCall(Request.Builder().url(largeUrl).get().build()).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals(5_000_000, response.body!!.bytes().size)
+                }
+            }
+
+            val items = r.items()
+            assertEquals(4, items.size)
+            assertEquals("[SessionRecording] Request body redacted", items[0]["requestBody"])
+            assertEquals("[SessionRecording] Response body redacted", items[0]["responseBody"])
+            assertEquals("[SessionRecording] Request body redacted", items[1]["requestBody"])
+            assertEquals("[SessionRecording] Response body redacted", items[1]["responseBody"])
+            assertEquals("auth.segment.io is in deny list", items[2]["requestBody"])
+            assertEquals("auth.segment.io is in deny list", items[2]["responseBody"])
+            assertFalse(items[3].containsKey("requestBody"))
+            assertEquals("[SessionReplay] Body too large to record (> 1000000 bytes)", items[3]["responseBody"])
+
+            val serialized = r.recorded()
+            assertFalse("2223003122003222" in serialized)
+            assertFalse("2223 0031 2200 3222" in serialized)
+            assertFalse("4242 4242 4242 4242" in serialized)
+            assertFalse("123456789" in serialized)
+        }
+
+    @Test
+    fun `protobuf connectrpc grpc content types and control-character bodies are omitted while valid json whitespace is preserved`() =
+        withBodyRecording { r ->
+            val protoTypesWithHello =
+                listOf(
+                    "application/x-protobuf",
+                    "application/protobuf",
+                    "application/x-google-protobuf",
+                    "application/vnd.google.protobuf",
+                    "application/grpc+proto",
+                    "application/grpc-web",
+                    "application/grpc",
+                )
+            val protoTypesWithSingleFieldToken =
+                listOf(
+                    "application/proto",
+                    "application/connect+proto",
+                )
+            val singleFieldTokenPayload = "\n+dGhpc2lzYXJlZnJlc2h0b2tlbnZhbHVlZm9yYWRh-_Q"
+            val copierCalls = AtomicInteger(0)
+
+            r.withClient(
+                interceptorConfigure = { interceptor ->
+                    interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                },
+            ) { client ->
+                val allProtoCases =
+                    protoTypesWithHello.map { it to "hello-proto" } +
+                        protoTypesWithSingleFieldToken.map { it to singleFieldTokenPayload }
+
+                allProtoCases.forEachIndexed { index, (contentType, payload) ->
+                    r.clearRecorded()
+                    r.server.enqueue(
+                        MockResponse()
+                            .setHeader("Content-Type", contentType)
+                            .setBody(payload),
+                    )
+                    val reqBody =
+                        CountingRequestBody(
+                            text = payload,
+                            mediaType = if (index % 2 == 0) contentType.toMediaType() else null,
+                        )
+                    val reqBuilder = Request.Builder().url(r.server.url("/proto-$index")).post(reqBody)
+                    if (index % 2 == 1) {
+                        reqBuilder.header("Content-Type", contentType)
+                    }
+                    client.newCall(reqBuilder.build()).execute().use { response ->
+                        assertEquals(200, response.code, contentType)
+                        assertEquals(payload, response.body!!.string(), contentType)
+                    }
+                    assertEquals(1, reqBody.writeToCount.get(), "Protobuf/gRPC '$contentType' must not be pre-read")
+                    val item = r.items().single()
+                    assertFalse(item.containsKey("requestBody"), contentType)
+                    assertFalse(item.containsKey("responseBody"), contentType)
+                }
+                assertEquals(0, copierCalls.get(), "Protobuf/gRPC responses must not copy bytes")
+
+                // Valid-UTF-8 2-field protobuf login message with no Content-Type contains U+000F, U+0012, U+0015.
+                r.clearRecorded()
+                val twoFieldProtoLogin =
+                    byteArrayOf(0x0a, 0x0f) +
+                        "ada@example.com".toByteArray(Charsets.UTF_8) +
+                        byteArrayOf(0x12, 0x15) +
+                        "hunter2-correct-horse".toByteArray(Charsets.UTF_8)
+                r.server.enqueue(
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setBody(Buffer().write(twoFieldProtoLogin)),
+                )
+                client.newCall(
+                    Request.Builder()
+                        .url(r.server.url("/untyped-proto-login"))
+                        .post(twoFieldProtoLogin.toRequestBody(null))
+                        .build(),
+                ).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertContentEquals(twoFieldProtoLogin, response.body!!.bytes())
+                }
+                val untypedProtoItem = r.items().single()
+                assertFalse(untypedProtoItem.containsKey("requestBody"))
+                assertFalse(untypedProtoItem.containsKey("responseBody"))
+                assertFalse("ada@example.com" in r.recorded())
+                assertFalse("hunter2-correct-horse" in r.recorded())
+
+                // RFC 8259 JSON with \r, \n, \t and non-ASCII UTF-8 is preserved.
+                r.clearRecorded()
+                val prettyJson = "{\r\n\t\"note\": \"caf\u00e9\"\n}"
+                r.server.enqueue(
+                    MockResponse()
+                        .setHeader("Content-Type", "application/json")
+                        .setBody(prettyJson),
+                )
+                assertEquals(
+                    200,
+                    client.fetch(
+                        Request.Builder()
+                            .url(r.server.url("/pretty-json"))
+                            .post(prettyJson.toRequestBody("application/json".toMediaType()))
+                            .build(),
+                    ),
+                )
+                val jsonItem = r.items().single()
+                assertEquals(prettyJson, jsonItem["requestBody"])
+                assertEquals(prettyJson, jsonItem["responseBody"])
+            }
+        }
+
+    @Test
+    fun `zero-length bodies are omitted before host deny list and step 2 and 3 markers survive early response close`() =
+        withBodyRecording { r ->
+            val copierCalls = AtomicInteger(0)
+
+            r.withClient(
+                interceptorConfigure = { interceptor ->
+                    interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                },
+            ) { client ->
+                // 1. 0-byte POST and Content-Length: 0 response to denied host api.segment.io omit bodies in Step 1.
+                r.server.enqueue(
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "application/json")
+                        .setHeader("Content-Length", "0"),
+                )
+                val emptyDeniedBody = CountingRequestBody(ByteArray(0), "application/json".toMediaType())
+                val deniedEmptyUrl = r.server.url("/v1/empty").newBuilder().host(DENIED_HOST).build()
+                val emptyResp =
+                    client.newCall(
+                        Request.Builder()
+                            .url(deniedEmptyUrl)
+                            .header("Content-Length", "0")
+                            .post(emptyDeniedBody)
+                            .build(),
+                    ).execute()
+                try {
+                    assertFalse(emptyResp.body is PostHogNetworkTimingResponseBody)
+                    val emptyItem = r.items().single()
+                    assertEquals(200, emptyItem["responseStatus"])
+                    assertFalse(emptyItem.containsKey("requestBody"))
+                    assertFalse(emptyItem.containsKey("responseBody"))
+                } finally {
+                    emptyResp.close()
+                }
+                assertEquals(1, emptyDeniedBody.writeToCount.get())
+
+                // 2. Step 2 denied-host response closed early omits transferSize while keeping deny marker.
+                r.clearRecorded()
+                r.server.enqueue(
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "application/json")
+                        .setBody("x".repeat(20_000)),
+                )
+                val deniedStreamUrl = r.server.url("/v1/stream").newBuilder().host(DENIED_HOST).build()
+                val deniedCall = client.newCall(Request.Builder().url(deniedStreamUrl).get().build())
+                val deniedResp = deniedCall.execute()
+                assertEquals(10L, deniedResp.body!!.source().read(Buffer(), 10L))
+                deniedCall.cancel()
+                deniedResp.close()
+
+                val deniedEarlyItem = r.items().single()
+                assertEquals(200, deniedEarlyItem["responseStatus"])
+                assertFalse(deniedEarlyItem.containsKey("transferSize"))
+                assertEquals("api.segment.io is in deny list", deniedEarlyItem["responseBody"])
+
+                // 3. Step 3 declared Content-Length > 1,000,000 response closed early omits transferSize while keeping size marker.
+                r.clearRecorded()
+                r.server.enqueue(
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "application/json")
+                        .setBody("y".repeat(1_200_000)),
+                )
+                val largeEarlyUrl = r.server.url("/v1/large-early").newBuilder().host(PRIMARY_HOST).build()
+                val largeCall = client.newCall(Request.Builder().url(largeEarlyUrl).get().build())
+                val largeResp = largeCall.execute()
+                assertEquals(10L, largeResp.body!!.source().read(Buffer(), 10L))
+                largeCall.cancel()
+                largeResp.close()
+
+                val largeEarlyItem = r.items().single()
+                assertEquals(200, largeEarlyItem["responseStatus"])
+                assertFalse(largeEarlyItem.containsKey("transferSize"))
+                assertEquals("[SessionReplay] Body too large to record (> 1000000 bytes)", largeEarlyItem["responseBody"])
+            }
+
+            assertEquals(0, copierCalls.get())
+        }
+
+    @Test
+    fun `transparently decompressed response with compressed Content-Length waits for EOF and stream error omits partial body`() =
+        withBodyRecording { r ->
+            // 1. Transparently decompressed response declaring compressed Content-Length: 67 delivering 86 + 20 decompressed bytes.
+            val chunk1 = """{"items":["${"a".repeat(72)}"],"""
+            val chunk2 = """"password":"secret"}"""
+            assertEquals(86, chunk1.toByteArray(Charsets.UTF_8).size)
+            assertEquals(20, chunk2.toByteArray(Charsets.UTF_8).size)
+            val allowChunk2 = CountDownLatch(1)
+
+            val fakeTransparentDecompressor =
+                Interceptor { chain ->
+                    val req = chain.request()
+                    val networkResp =
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .header("Content-Type", "application/json")
+                            .header("Content-Encoding", "gzip")
+                            .header("Content-Length", "67")
+                            .build()
+                    val streamSource =
+                        object : Source {
+                            private var stage = 0
+
+                            override fun read(
+                                sink: Buffer,
+                                byteCount: Long,
+                            ): Long {
+                                return when (stage) {
+                                    0 -> {
+                                        stage = 1
+                                        val bytes = chunk1.toByteArray(Charsets.UTF_8)
+                                        sink.write(bytes)
+                                        bytes.size.toLong()
+                                    }
+                                    1 -> {
+                                        assertTrue(allowChunk2.await(5, TimeUnit.SECONDS))
+                                        stage = 2
+                                        val bytes = chunk2.toByteArray(Charsets.UTF_8)
+                                        sink.write(bytes)
+                                        bytes.size.toLong()
+                                    }
+                                    else -> -1L
+                                }
+                            }
+
+                            override fun timeout(): Timeout = Timeout.NONE
+
+                            override fun close() = Unit
+                        }.buffer()
+                    val decompressedBody =
+                        object : ResponseBody() {
+                            override fun contentType(): MediaType = "application/json".toMediaType()
+
+                            override fun contentLength(): Long = 67L
+
+                            override fun source(): BufferedSource = streamSource
+                        }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .networkResponse(networkResp)
+                        .header("Content-Type", "application/json")
+                        .header("Content-Length", "67")
+                        .body(decompressedBody)
+                        .build()
+                }
+
+            try {
+                r.withClient(inner = fakeTransparentDecompressor) { client ->
+                    client.newCall(r.get("/decompressed")).execute().use { response ->
+                        val source = response.body!!.source()
+                        assertEquals(chunk1, source.readUtf8(86L))
+                        assertTrue(r.items().isEmpty())
+
+                        allowChunk2.countDown()
+                        assertEquals(chunk2, source.readUtf8())
+                    }
+                }
+            } finally {
+                allowChunk2.countDown()
+            }
+
+            val decompressedItem = r.items().single()
+            assertEquals(200, decompressedItem["responseStatus"])
+            assertEquals(
+                "[SessionRecording] Response body redacted as might contain: password",
+                decompressedItem["responseBody"],
+            )
+            assertFalse("secret" in r.recorded())
+
+            // 2. Underlying response-stream IOException after first chunk reaches app unchanged and omits partial body.
+            r.clearRecorded()
+            val streamError = IOException("connection reset mid-json")
+            val failingMidJsonTransport =
+                Interceptor { chain ->
+                    val source =
+                        object : Source {
+                            private var firstDelivered = false
+
+                            override fun read(
+                                sink: Buffer,
+                                byteCount: Long,
+                            ): Long {
+                                if (!firstDelivered) {
+                                    firstDelivered = true
+                                    val firstBytes = """{"partial":""".toByteArray(Charsets.UTF_8)
+                                    sink.write(firstBytes)
+                                    return firstBytes.size.toLong()
+                                }
+                                throw streamError
+                            }
+
+                            override fun timeout(): Timeout = Timeout.NONE
+
+                            override fun close() = Unit
+                        }.buffer()
+                    val body =
+                        object : ResponseBody() {
+                            override fun contentType(): MediaType = "application/json".toMediaType()
+
+                            override fun contentLength(): Long = 128L
+
+                            override fun source(): BufferedSource = source
+                        }
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", "application/json")
+                        .body(body)
+                        .build()
+                }
+
+            r.withClient(inner = failingMidJsonTransport) { client ->
+                client.newCall(r.get("/stream-drop")).execute().use { response ->
+                    val thrown = assertFailsWith<IOException> { response.body!!.string() }
+                    assertSame(streamError, thrown)
+                }
+            }
+
+            val dropItem = r.items().single()
+            assertEquals(200, dropItem["responseStatus"])
+            assertFalse(dropItem.containsKey("transferSize"))
+            assertFalse(dropItem.containsKey("responseBody"))
+            assertFalse("partial" in r.recorded())
+        }
+
+    @Test
+    fun `request started while replay is explicitly stopped is dropped without reading bodies even if replay restarts`() =
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+                captureNetworkBodiesProvider = { true }
+            },
+        ) { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"ok":true}"""),
+            )
+            r.postHog.stopSessionReplay()
+            assertFalse(r.postHog.isSessionReplayActive())
+
+            val reqBody = CountingRequestBody("""{"secret":"stopped-req"}""", "application/json".toMediaType())
+            val copierCalls = AtomicInteger(0)
+            val restartDuringProceed =
+                Interceptor { chain ->
+                    r.postHog.startSessionReplay()
+                    assertTrue(r.postHog.isSessionReplayActive())
+                    chain.proceed(chain.request())
+                }
+
+            r.withClient(
+                inner = restartDuringProceed,
+                interceptorConfigure = { interceptor ->
+                    interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                },
+            ) { client ->
+                val request =
+                    Request.Builder()
+                        .url(r.server.url("/explicitly-stopped"))
+                        .header("Content-Type", "application/json")
+                        .post(reqBody)
+                        .build()
+                client.newCall(request).execute().use { response ->
+                    assertFalse(response.body is PostHogNetworkTimingResponseBody)
+                    assertEquals("""{"ok":true}""", response.body!!.string())
+                }
+            }
+
+            assertEquals(1, reqBody.writeToCount.get())
+            assertEquals(0, copierCalls.get())
+            assertTrue(r.items().isEmpty())
+        }
+
+    @Test
+    fun `request started before initial replay activation omits headers and bodies without reading bodies when replay activates`() {
+        withServer { server ->
+            val executors = TestExecutors()
+            val clock = SettableDateProvider()
+            val replay = PostHogSessionReplayHandlerFake(false).apply { batchesReplayEvents = true }
+            val callbackObserved = java.util.Collections.synchronizedList(mutableListOf<PostHogCapturedNetworkRequest>())
+            val preferences =
+                PostHogMemoryPreferences().apply {
+                    setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                    setValue(
+                        SESSION_REPLAY,
+                        mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                    )
+                }
+            val config =
+                PostHogConfig(PROJECT_TOKEN, "http://localhost").apply {
+                    storagePrefix = tmpDir.newFolder().absolutePath
+                    replayStoragePrefix = tmpDir.newFolder().absolutePath
+                    cachePreferences = preferences
+                    preloadFeatureFlags = false
+                    dateProvider = clock
+                    captureNetworkHeadersProvider = { true }
+                    captureNetworkBodiesProvider = { true }
+                    maskCapturedNetworkRequestProvider = {
+                        PostHogMaskCapturedNetworkRequest { captured ->
+                            callbackObserved.add(captured.copy())
+                            captured
+                        }
+                    }
+                    addIntegration(replay)
+                }
+
+            @Suppress("DEPRECATION")
+            val postHog =
+                PostHog.withInternal(
+                    config,
+                    executors.queue,
+                    executors.replay,
+                    executors.featureFlags,
+                    executors.cachedEvents,
+                    reloadFeatureFlags = false,
+                )
+            try {
+                postHog.startSession()
+                assertFalse(postHog.isSessionReplayActive())
+
+                server.enqueue(
+                    MockResponse()
+                        .setHeader("Content-Type", "application/json")
+                        .setHeader("X-Server", "s1")
+                        .setBody("""{"activated":"mid-flight"}"""),
+                )
+
+                val r = Recording(postHog, replay, clock, server)
+                val reqBody = CountingRequestBody("""{"before":"activation"}""", "application/json".toMediaType())
+                val copierCalls = AtomicInteger(0)
+                val activateDuringProceed =
+                    Interceptor { chain ->
+                        postHog.startSessionReplay()
+                        assertTrue(postHog.isSessionReplayActive())
+                        chain.proceed(chain.request())
+                    }
+
+                r.withClient(
+                    inner = activateDuringProceed,
+                    interceptorConfigure = { interceptor ->
+                        interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                            copierCalls.incrementAndGet()
+                            source.copyTo(target, offset, byteCount)
+                        }
+                    },
+                ) { client ->
+                    val request =
+                        Request.Builder()
+                            .url(server.url("/pre-activation"))
+                            .header("Content-Type", "application/json")
+                            .header("X-Client", "c1")
+                            .post(reqBody)
+                            .build()
+                    assertEquals(200, client.fetch(request))
+                }
+
+                assertEquals(1, reqBody.writeToCount.get(), "Request body must not be pre-read before replay activates")
+                assertEquals(0, copierCalls.get(), "Response body must not be copied when replay was inactive at start")
+
+                val item = r.items().single()
+                assertEquals(server.url("/pre-activation").toString(), item["name"])
+                assertEquals("POST", item["method"])
+                assertEquals(200, item["responseStatus"])
+                assertFalse(item.containsKey("requestHeaders"))
+                assertFalse(item.containsKey("responseHeaders"))
+                assertFalse(item.containsKey("requestBody"))
+                assertFalse(item.containsKey("responseBody"))
+
+                val observed = callbackObserved.single()
+                assertNull(observed.requestHeaders)
+                assertNull(observed.responseHeaders)
+                assertNull(observed.requestBody)
+                assertNull(observed.responseBody)
+            } finally {
+                postHog.close()
+                executors.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun `stopping replay mid-stream discards partial body copy stops copying and drops record even if replay restarts`() =
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+                captureNetworkBodiesProvider = { true }
+            },
+        ) { r ->
+            val allowSecondChunk = CountDownLatch(1)
+            val copierCalls = AtomicInteger(0)
+
+            withChunkedStreamingServer(
+                contentType = "application/json",
+                firstChunk = """{"part":1,""",
+                secondChunk = """"part":2}""",
+                allowSecondChunk = allowSecondChunk,
+            ) { streamUrl ->
+                r.withClient(
+                    interceptorConfigure = { interceptor ->
+                        interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                            copierCalls.incrementAndGet()
+                            source.copyTo(target, offset, byteCount)
+                        }
+                    },
+                ) { client ->
+                    client.newCall(Request.Builder().url(streamUrl).build()).execute().use { response ->
+                        val source = response.body!!.source()
+                        assertEquals("""{"part":1,""", source.readUtf8(10L))
+                        assertEquals(1, copierCalls.get())
+
+                        r.postHog.stopSessionReplay()
+                        assertFalse(r.postHog.isSessionReplayActive())
+                        r.postHog.startSessionReplay()
+                        assertTrue(r.postHog.isSessionReplayActive())
+
+                        allowSecondChunk.countDown()
+                        assertEquals(""""part":2}""", source.readUtf8())
+                    }
+                }
+            }
+
+            assertEquals(1, copierCalls.get(), "Must stop copying chunks after replay stopped mid-stream")
+            assertTrue(r.items().isEmpty())
+        }
+
+    @Test
+    fun `disabling active replay via remote config mid-stream discards partial body copy and drops record even if re-enabled`() {
+        val configServer = MockWebServer().apply { start() }
+        try {
+            configServer.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "capturePerformance":{"network_timing":true},
+                        "sessionRecording":false
+                    }""",
+                ),
+            )
+            configServer.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "capturePerformance":{"network_timing":true},
+                        "sessionRecording":{"networkPayloadCapture":{"recordHeaders":true,"recordBody":true}}
+                    }""",
+                ),
+            )
+            withRecording(
+                ownHost = { configServer.rootUrl() },
+                configure = {
+                    cachePreferences?.setValue(
+                        SESSION_REPLAY,
+                        mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                    )
+                    captureNetworkHeadersProvider = { true }
+                    captureNetworkBodiesProvider = { true }
+                },
+            ) { r ->
+                val config = r.postHog.getConfig<PostHogConfig>()!!
+                val deliveredLatch = AtomicReference<CountDownLatch>()
+                r.replay.onRemoteConfigDelivered = {
+                    if (config.remoteConfigHolder!!.isSessionReplayFlagActive()) {
+                        r.replay.start(true)
+                    } else {
+                        r.replay.stop()
+                    }
+                    deliveredLatch.get()?.countDown()
+                }
+
+                val allowSecondChunk = CountDownLatch(1)
+                val copierCalls = AtomicInteger(0)
+                val appServer = MockWebServer().apply { start() }
+                try {
+                    appServer.enqueue(
+                        MockResponse()
+                            .setHeader("Content-Type", "application/json")
+                            .setBody("""{"after":"re-enable"}"""),
+                    )
+
+                    r.withClient(
+                        interceptorConfigure = { interceptor ->
+                            interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                                copierCalls.incrementAndGet()
+                                source.copyTo(target, offset, byteCount)
+                            }
+                        },
+                    ) { client ->
+                        withChunkedStreamingServer(
+                            contentType = "application/json",
+                            firstChunk = """{"part":1,""",
+                            secondChunk = """"part":2}""",
+                            allowSecondChunk = allowSecondChunk,
+                        ) { streamUrl ->
+                            client.newCall(
+                                Request.Builder()
+                                    .url(streamUrl)
+                                    .header("X-Req", "a")
+                                    .build(),
+                            ).execute().use { response ->
+                                val source = response.body!!.source()
+                                assertEquals("""{"part":1,""", source.readUtf8(10L))
+                                assertEquals(1, copierCalls.get())
+
+                                val disabledLatch = CountDownLatch(1)
+                                deliveredLatch.set(disabledLatch)
+                                config.remoteConfigHolder!!.loadRemoteConfig(
+                                    distinctId = r.postHog.distinctId(),
+                                    anonymousId = null,
+                                    groups = null,
+                                    internalOnFeatureFlags = {},
+                                )
+                                assertTrue(disabledLatch.await(5, TimeUnit.SECONDS))
+                                assertFalse(r.postHog.isSessionReplayActive())
+
+                                val reEnabledLatch = CountDownLatch(1)
+                                deliveredLatch.set(reEnabledLatch)
+                                config.remoteConfigHolder!!.loadRemoteConfig(
+                                    distinctId = r.postHog.distinctId(),
+                                    anonymousId = null,
+                                    groups = null,
+                                    internalOnFeatureFlags = {},
+                                )
+                                assertTrue(reEnabledLatch.await(5, TimeUnit.SECONDS))
+                                assertTrue(r.postHog.isSessionReplayActive())
+
+                                allowSecondChunk.countDown()
+                                assertEquals(""""part":2}""", source.readUtf8())
+                            }
+                        }
+
+                        assertEquals(1, copierCalls.get(), "Chunk 2 must not be copied after mid-stream remote disable")
+                        assertTrue(r.items().isEmpty())
+
+                        val reqB =
+                            Request.Builder()
+                                .url(appServer.url("/after-remote-enable"))
+                                .header("Content-Type", "application/json")
+                                .header("X-Req", "b")
+                                .post("""{"req":"b"}""".toRequestBody("application/json".toMediaType()))
+                                .build()
+                        assertEquals(200, client.fetch(reqB))
+                    }
+
+                    val itemB = r.items().single()
+                    assertEquals(appServer.url("/after-remote-enable").toString(), itemB["name"])
+
+                    @Suppress("UNCHECKED_CAST")
+                    val reqHeadersB = itemB["requestHeaders"] as Map<String, String>
+                    assertEquals("b", reqHeadersB["x-req"])
+                    assertEquals("""{"req":"b"}""", itemB["requestBody"])
+                    assertEquals("""{"after":"re-enable"}""", itemB["responseBody"])
+                } finally {
+                    appServer.shutdown()
+                }
+            }
+        } finally {
+            configServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `slow maskCapturedNetworkRequest runs off HTTP path and re-checks payload and replay gates on return`() {
+        val configServer = MockWebServer().apply { start() }
+        val enteredGate1 = CountDownLatch(1)
+        val releaseGate1 = CountDownLatch(1)
+        val enteredGate2 = CountDownLatch(1)
+        val releaseGate2 = CountDownLatch(1)
+        val enteredGate3 = CountDownLatch(1)
+        val releaseGate3 = CountDownLatch(1)
+        val enteredGate4 = CountDownLatch(1)
+        val releaseGate4 = CountDownLatch(1)
+        try {
+            configServer.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "capturePerformance":{"network_timing":true},
+                        "sessionRecording":{"networkPayloadCapture":{"recordHeaders":true,"recordBody":false}}
+                    }""",
+                ),
+            )
+            configServer.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "capturePerformance":{"network_timing":true},
+                        "sessionRecording":{"networkPayloadCapture":{"recordHeaders":true,"recordBody":true}}
+                    }""",
+                ),
+            )
+            withRecording(
+                ownHost = { configServer.rootUrl() },
+                configure = {
+                    cachePreferences?.setValue(
+                        SESSION_REPLAY,
+                        mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                    )
+                    captureNetworkHeadersProvider = { true }
+                    captureNetworkBodiesProvider = { true }
+                    maskCapturedNetworkRequestProvider = {
+                        PostHogMaskCapturedNetworkRequest { captured ->
+                            when {
+                                captured.url.endsWith("/slow-ok") -> {
+                                    enteredGate1.countDown()
+                                    assertTrue(releaseGate1.await(5, TimeUnit.SECONDS))
+                                }
+                                captured.url.endsWith("/slow-payload-off") -> {
+                                    enteredGate2.countDown()
+                                    assertTrue(releaseGate2.await(5, TimeUnit.SECONDS))
+                                }
+                                captured.url.endsWith("/slow-stopped") -> {
+                                    enteredGate3.countDown()
+                                    assertTrue(releaseGate3.await(5, TimeUnit.SECONDS))
+                                }
+                                captured.url.endsWith("/slow-restarted") -> {
+                                    enteredGate4.countDown()
+                                    assertTrue(releaseGate4.await(5, TimeUnit.SECONDS))
+                                }
+                            }
+                            captured
+                        }
+                    }
+                },
+            ) { r ->
+                val config = r.postHog.getConfig<PostHogConfig>()!!
+                val oneMbJson = "{\"d\":\"" + "a".repeat(1_000_000 - 8) + "\"}"
+                assertEquals(1_000_000, oneMbJson.toByteArray(Charsets.UTF_8).size)
+
+                val appServer = MockWebServer().apply { start() }
+                try {
+                    appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody(oneMbJson))
+                    appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"step":2}"""))
+                    appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"step":3}"""))
+                    appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"step":4}"""))
+
+                    r.withClient { client ->
+                        // Gate 1: read(), close(), and flush() all return while gate 1 is held; nothing delivered yet.
+                        client.newCall(Request.Builder().url(appServer.url("/slow-ok")).build()).execute().use { response ->
+                            assertEquals(200, response.code)
+                            assertEquals(oneMbJson, response.body!!.string())
+                        }
+                        assertTrue(enteredGate1.await(5, TimeUnit.SECONDS))
+                        r.postHog.flush()
+                        assertTrue(r.itemsWithoutAwait().isEmpty())
+
+                        releaseGate1.countDown()
+                        r.postHog.flush()
+                        val item1 = r.items().single()
+                        assertEquals(appServer.url("/slow-ok").toString(), item1["name"])
+                        assertEquals(oneMbJson, item1["responseBody"])
+
+                        // Gate 2: remote recordBody turns false while callback is blocked on gate 2 -> responseBody stripped on return.
+                        r.clearRecorded()
+                        assertEquals(
+                            200,
+                            client.fetch(
+                                Request.Builder()
+                                    .url(appServer.url("/slow-payload-off"))
+                                    .post("""{"req":2}""".toRequestBody("application/json".toMediaType()))
+                                    .build(),
+                            ),
+                        )
+                        assertTrue(enteredGate2.await(5, TimeUnit.SECONDS))
+                        val offLoaded = CountDownLatch(1)
+                        config.remoteConfigHolder!!.loadRemoteConfig(
+                            distinctId = r.postHog.distinctId(),
+                            anonymousId = null,
+                            groups = null,
+                            internalOnFeatureFlags = { offLoaded.countDown() },
+                        )
+                        assertTrue(offLoaded.await(5, TimeUnit.SECONDS))
+                        assertFalse(config.remoteConfigHolder!!.isSessionRecordingNetworkBodyEnabled())
+
+                        releaseGate2.countDown()
+                        r.postHog.flush()
+                        val item2 = r.items().single()
+                        assertEquals(appServer.url("/slow-payload-off").toString(), item2["name"])
+                        assertEquals(200, item2["responseStatus"])
+                        assertFalse(item2.containsKey("requestBody"))
+                        assertFalse(item2.containsKey("responseBody"))
+
+                        // Re-enable remote recordBody -> Gate 3: stopSessionReplay() while gate 3 is held drops record.
+                        r.clearRecorded()
+                        val onLoaded = CountDownLatch(1)
+                        config.remoteConfigHolder!!.loadRemoteConfig(
+                            distinctId = r.postHog.distinctId(),
+                            anonymousId = null,
+                            groups = null,
+                            internalOnFeatureFlags = { onLoaded.countDown() },
+                        )
+                        assertTrue(onLoaded.await(5, TimeUnit.SECONDS))
+                        assertTrue(config.remoteConfigHolder!!.isSessionRecordingNetworkBodyEnabled())
+
+                        assertEquals(200, client.fetch(Request.Builder().url(appServer.url("/slow-stopped")).build()))
+                        assertTrue(enteredGate3.await(5, TimeUnit.SECONDS))
+                        r.postHog.stopSessionReplay()
+                        releaseGate3.countDown()
+                        r.postHog.flush()
+                        assertTrue(r.items().isEmpty())
+
+                        // Restart replay -> Gate 4: stopSessionReplay() then startSessionReplay() while gate 4 is held drops record.
+                        r.postHog.startSessionReplay()
+                        assertTrue(r.postHog.isSessionReplayActive())
+                        assertEquals(200, client.fetch(Request.Builder().url(appServer.url("/slow-restarted")).build()))
+                        assertTrue(enteredGate4.await(5, TimeUnit.SECONDS))
+                        r.postHog.stopSessionReplay()
+                        r.postHog.startSessionReplay()
+                        assertTrue(r.postHog.isSessionReplayActive())
+                        releaseGate4.countDown()
+                        r.postHog.flush()
+                        assertTrue(r.items().isEmpty())
+                    }
+                } finally {
+                    appServer.shutdown()
+                }
+            }
+        } finally {
+            releaseGate1.countDown()
+            releaseGate2.countDown()
+            releaseGate3.countDown()
+            releaseGate4.countDown()
+            configServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `pending post-copy queue drops 33rd record past 32-record cap without blocking HTTP requests`() {
+        val enteredFirst = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        try {
+            withBodyRecording(
+                maskCallback =
+                    PostHogMaskCapturedNetworkRequest { captured ->
+                        if (captured.url.endsWith("/item-1")) {
+                            enteredFirst.countDown()
+                            assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                        }
+                        captured
+                    },
+            ) { r ->
+                repeat(33) { index ->
+                    r.server.enqueue(
+                        MockResponse()
+                            .setHeader("Content-Type", "application/json")
+                            .setBody("""{"index":${index + 1}}"""),
+                    )
+                }
+
+                r.withClient { client ->
+                    assertEquals(200, client.fetch(r.get("/item-1")))
+                    assertTrue(enteredFirst.await(5, TimeUnit.SECONDS))
+
+                    for (i in 2..33) {
+                        assertEquals(200, client.fetch(r.get("/item-$i")))
+                    }
+                    assertTrue(r.itemsWithoutAwait().isEmpty())
+                }
+
+                releaseFirst.countDown()
+                val items = r.items()
+                assertEquals(32, items.size)
+                assertEquals((1..32).map { r.server.url("/item-$it").toString() }, items.map { it["name"] })
+                assertFalse(r.server.url("/item-33").toString() in items.map { it["name"] })
+            }
+        } finally {
+            releaseFirst.countDown()
+        }
+    }
+
+    @Test
+    fun `pending post-copy queue drops 17th 1MB record past 16000000-byte cap without blocking HTTP requests`() {
+        val enteredFirst = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val oneMbJson = "{\"d\":\"" + "a".repeat(1_000_000 - 8) + "\"}"
+        assertEquals(1_000_000, oneMbJson.toByteArray(Charsets.UTF_8).size)
+        try {
+            withBodyRecording(
+                maskCallback =
+                    PostHogMaskCapturedNetworkRequest { captured ->
+                        if (captured.url.endsWith("/large-1")) {
+                            enteredFirst.countDown()
+                            assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                        }
+                        captured
+                    },
+            ) { r ->
+                repeat(17) {
+                    r.server.enqueue(
+                        MockResponse()
+                            .setHeader("Content-Type", "application/json")
+                            .setBody(oneMbJson),
+                    )
+                }
+
+                r.withClient { client ->
+                    assertEquals(200, client.fetch(r.get("/large-1")))
+                    assertTrue(enteredFirst.await(5, TimeUnit.SECONDS))
+
+                    for (i in 2..17) {
+                        assertEquals(200, client.fetch(r.get("/large-$i")))
+                    }
+                    assertTrue(r.itemsWithoutAwait().isEmpty())
+                }
+
+                releaseFirst.countDown()
+                val items = r.items()
+                assertEquals(16, items.size)
+                assertEquals((1..16).map { r.server.url("/large-$it").toString() }, items.map { it["name"] })
+                assertTrue(items.all { (it["responseBody"] as? String)?.length == 1_000_000 })
+                assertFalse(r.server.url("/large-17").toString() in items.map { it["name"] })
+            }
+        } finally {
+            releaseFirst.countDown()
+        }
+    }
+
+    private fun withBodyRecording(
+        maskCallback: PostHogMaskCapturedNetworkRequest? = null,
+        block: (Recording) -> Unit,
+    ) {
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordBody" to true)),
+                )
+                captureNetworkBodiesProvider = { true }
+                if (maskCallback != null) {
+                    maskCapturedNetworkRequestProvider = { maskCallback }
+                }
+            },
+            block = block,
+        )
+    }
+
+    private class CountingRequestBody(
+        private val bytes: ByteArray,
+        private val mediaType: MediaType?,
+    ) : RequestBody() {
+        constructor(
+            text: String,
+            mediaType: MediaType?,
+        ) : this(text.toByteArray(Charsets.UTF_8), mediaType)
+
+        val writeToCount: AtomicInteger = AtomicInteger(0)
+
+        override fun contentType(): MediaType? = mediaType
+
+        override fun contentLength(): Long = bytes.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+            writeToCount.incrementAndGet()
+            sink.write(bytes)
+        }
+    }
+
+    private fun withChunkedStreamingServer(
+        contentType: String,
+        firstChunk: String,
+        secondChunk: String,
+        allowSecondChunk: CountDownLatch,
+        onFirstChunkFlushed: () -> Unit = {},
+        onSecondChunkReleased: () -> Unit = {},
+        block: (HttpUrl) -> Unit,
+    ) {
+        val serverSocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val executor = scheduledExecutor("ChunkedStreamingTestServer")
+        val firstBytes = firstChunk.toByteArray(Charsets.UTF_8)
+        val secondBytes = secondChunk.toByteArray(Charsets.UTF_8)
+        val worker: Future<*> =
+            executor.submit {
+                serverSocket.accept().use { socket ->
+                    val input = socket.getInputStream()
+                    val headerBytes = Buffer()
+                    var matched = 0
+                    val terminator = byteArrayOf('\r'.code.toByte(), '\n'.code.toByte(), '\r'.code.toByte(), '\n'.code.toByte())
+                    while (matched < terminator.size) {
+                        val next = input.read()
+                        if (next == -1) {
+                            break
+                        }
+                        headerBytes.writeByte(next)
+                        matched =
+                            if (next.toByte() == terminator[matched]) {
+                                matched + 1
+                            } else if (next.toByte() == terminator[0]) {
+                                1
+                            } else {
+                                0
+                            }
+                    }
+                    val reqContentLength =
+                        headerBytes
+                            .readUtf8()
+                            .lineSequence()
+                            .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+                            ?.substringAfter(':')
+                            ?.trim()
+                            ?.toIntOrNull() ?: 0
+                    var remainingReqBody = reqContentLength
+                    val discard = ByteArray(1_024)
+                    while (remainingReqBody > 0) {
+                        val read = input.read(discard, 0, minOf(discard.size, remainingReqBody))
+                        if (read <= 0) {
+                            break
+                        }
+                        remainingReqBody -= read
+                    }
+
+                    val output = socket.getOutputStream()
+                    val headers =
+                        "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: $contentType\r\n" +
+                            "Transfer-Encoding: chunked\r\n" +
+                            "Connection: close\r\n\r\n"
+                    output.write(headers.toByteArray(Charsets.US_ASCII))
+                    output.write("${firstBytes.size.toString(16)}\r\n".toByteArray(Charsets.US_ASCII))
+                    output.write(firstBytes)
+                    output.write("\r\n".toByteArray(Charsets.US_ASCII))
+                    onFirstChunkFlushed()
+                    output.flush()
+
+                    if (allowSecondChunk.await(5, TimeUnit.SECONDS)) {
+                        onSecondChunkReleased()
+                        output.write("${secondBytes.size.toString(16)}\r\n".toByteArray(Charsets.US_ASCII))
+                        output.write(secondBytes)
+                        output.write("\r\n0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        output.flush()
+                    }
+                }
+            }
+        try {
+            val url =
+                HttpUrl.Builder()
+                    .scheme("http")
+                    .host("127.0.0.1")
+                    .port(serverSocket.localPort)
+                    .addPathSegment("stream")
+                    .build()
+            block(url)
+        } finally {
+            allowSecondChunk.countDown()
+            runCatching { serverSocket.close() }
+            runCatching { worker.get(5, TimeUnit.SECONDS) }
+            executor.shutdownAndAwaitTermination()
+        }
+    }
+
     private fun Recording.get(path: String): Request = Request.Builder().url(server.url(path)).build()
 
     private fun Recording.withClient(
         captureNetworkTelemetry: Boolean = true,
+        followRedirects: Boolean = true,
         httpCache: Cache? = null,
         inner: Interceptor? = null,
         network: Interceptor? = null,
+        interceptorConfigure: (PostHogOkHttpInterceptor) -> Unit = {},
         block: (OkHttpClient) -> Unit,
     ) {
+        val interceptor =
+            PostHogOkHttpInterceptor(captureNetworkTelemetry = captureNetworkTelemetry, postHog = postHog).also(
+                interceptorConfigure,
+            )
         val client =
             OkHttpClient.Builder()
                 .dns(LOOPBACK_DNS)
+                .followRedirects(followRedirects)
                 .apply { httpCache?.let { cache(it) } }
-                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = captureNetworkTelemetry, postHog = postHog))
+                .addInterceptor(interceptor)
                 .apply {
                     inner?.let { addInterceptor(it) }
                     network?.let { addNetworkInterceptor(it) }
@@ -2802,6 +5850,9 @@ internal class PostHogOkHttpInterceptorTest {
         private const val PRIMARY_HOST = "api.example.com"
         private const val OTHER_HOST = "other.example.com"
         private const val SUBDOMAIN_HOST = "sub.api.example.com"
+        private const val DENIED_HOST = "api.segment.io"
+        private const val DENIED_AUTH_SUBDOMAIN_HOST = "auth.segment.io"
+        private const val DENIED_GA_HOST = "www.google-analytics.com"
 
         private val NETWORK_TIMING_ON = mapOf<String, Any>("network_timing" to true)
 
@@ -2944,10 +5995,13 @@ internal class PostHogOkHttpInterceptorTest {
         private val LOOPBACK_DNS =
             object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> {
-                    return when (hostname) {
+                    return when (hostname.lowercase()) {
                         PRIMARY_HOST,
                         OTHER_HOST,
                         SUBDOMAIN_HOST,
+                        DENIED_HOST,
+                        DENIED_AUTH_SUBDOMAIN_HOST,
+                        DENIED_GA_HOST,
                         -> {
                             listOf(InetAddress.getByAddress(hostname, byteArrayOf(127.toByte(), 0, 0, 1)))
                         }
@@ -2988,13 +6042,31 @@ private class SettableDateProvider(
     override fun nanoTime(): Long = millis * 1_000_000L
 }
 
+private fun PostHogInterface.awaitNetworkProcessorIdle() {
+    getConfig<PostHogConfig>()?.replayNetworkCaptureProcessor?.awaitIdle()
+}
+
 private class Recording(
     val postHog: PostHogInterface,
     val replay: PostHogSessionReplayHandlerFake,
     val clock: SettableDateProvider,
     val server: MockWebServer,
 ) {
+    fun awaitIdle() {
+        postHog.awaitNetworkProcessorIdle()
+    }
+
+    fun clearRecorded() {
+        awaitIdle()
+        replay.replayEvents.clear()
+    }
+
     fun items(): List<Map<String, Any?>> {
+        awaitIdle()
+        return itemsWithoutAwait()
+    }
+
+    fun itemsWithoutAwait(): List<Map<String, Any?>> {
         return replay.replayEvents.toList().flatMap { event ->
             val data = event.data as Map<*, *>
             if (data["plugin"] != "rrweb/network@1") {
@@ -3006,7 +6078,10 @@ private class Recording(
         }
     }
 
-    fun recorded(): String = replay.replayEvents.toList().map { it.data }.toString()
+    fun recorded(): String {
+        awaitIdle()
+        return replay.replayEvents.toList().map { it.data }.toString()
+    }
 }
 
 private class DelegatingPostHog(

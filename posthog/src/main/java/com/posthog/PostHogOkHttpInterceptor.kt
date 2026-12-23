@@ -1,16 +1,36 @@
 package com.posthog
 
+import com.posthog.internal.BoundedResponseBodyCapture
 import com.posthog.internal.PostHogNetworkTimingResponseBody
+import com.posthog.internal.replay.BODY_TOO_LARGE_MARKER
+import com.posthog.internal.replay.BoundedCaptureSink
 import com.posthog.internal.replay.RRPluginEvent
+import com.posthog.internal.replay.RawBodyCaptureResult
+import com.posthog.internal.replay.RequestReplayStartSnapshot
+import com.posthog.internal.replay.applyMaskCallback
+import com.posthog.internal.replay.cleanHeaders
+import com.posthog.internal.replay.decodeBodyBytesStrictly
+import com.posthog.internal.replay.exceedsPayloadSizeLimit
+import com.posthog.internal.replay.hostDenyListMarker
+import com.posthog.internal.replay.isBinaryContentType
+import com.posthog.internal.replay.isEventStreamContentType
+import com.posthog.internal.replay.stripUrlCredentialsAndFragment
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
+import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody
+import okio.Buffer
+import okio.buffer
 import java.io.IOException
 import java.net.HttpURLConnection.HTTP_NOT_MODIFIED
 import java.net.HttpURLConnection.HTTP_NO_CONTENT
+import java.nio.charset.Charset
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Interceptor that captures network telemetry for session replay and, when
@@ -21,9 +41,12 @@ import java.net.HttpURLConnection.HTTP_NO_CONTENT
  * annotated with tracing headers.
  *
  * Recorded requests exclude the SDK's own ingestion requests and WebSocket upgrades. The recorded
- * URL has no user name or password. Recorded duration ends when the response body is fully read or
- * closed (or at the response headers when there is no body to read), so a body that is never read
- * or closed is not recorded.
+ * URL strips any user name, password, and `#fragment`. Recorded duration ends when the response
+ * body is fully read or closed (or at the response headers when there is no body to read), so a
+ * body that is never read or closed is not recorded. Request and response headers and bodies can
+ * be opted into on `PostHogSessionReplayConfig` (when also enabled in remote session replay
+ * settings); post-copy cleaning and [PostHogMaskCapturedNetworkRequest] run off the HTTP path on a
+ * bounded serial background queue.
  *
  * @param captureNetworkTelemetry Whether to capture network timing telemetry for session replay.
  * @param postHog Optional SDK instance to use; when omitted, the global [PostHog] singleton is used.
@@ -35,12 +58,62 @@ public class PostHogOkHttpInterceptor(
     @JvmOverloads
     public constructor(captureNetworkTelemetry: Boolean = true) : this(captureNetworkTelemetry, null)
 
+    @PostHogVisibleForTesting
+    @Volatile
+    internal var responseBodyChunkCopier: ((Buffer, Buffer, Long, Long) -> Unit)? = null
+
+    private val maskingFailureLogged = AtomicBoolean(false)
+
     private val currentPostHog: PostHogInterface
         get() = postHog ?: PostHog
 
     private fun isNetworkCaptureEnabled(config: PostHogConfig?): Boolean {
         val remoteConfig = config?.remoteConfigHolder ?: return false
         return remoteConfig.isCaptureNetworkTimingEnabled()
+    }
+
+    private fun isLocalPayloadCaptureConfigured(config: PostHogConfig?): Boolean {
+        val headersConfigured =
+            try {
+                config?.captureNetworkHeadersProvider?.invoke() == true
+            } catch (_: Throwable) {
+                false
+            }
+        val bodiesConfigured =
+            try {
+                config?.captureNetworkBodiesProvider?.invoke() == true
+            } catch (_: Throwable) {
+                false
+            }
+        return headersConfigured || bodiesConfigured
+    }
+
+    private fun isHeaderCaptureEnabled(config: PostHogConfig?): Boolean {
+        val localEnabled =
+            try {
+                config?.captureNetworkHeadersProvider?.invoke() == true
+            } catch (_: Throwable) {
+                false
+            }
+        return localEnabled && config?.remoteConfigHolder?.isSessionRecordingNetworkHeadersEnabled() == true
+    }
+
+    private fun isBodyCaptureEnabled(config: PostHogConfig?): Boolean {
+        val localEnabled =
+            try {
+                config?.captureNetworkBodiesProvider?.invoke() == true
+            } catch (_: Throwable) {
+                false
+            }
+        return localEnabled && config?.remoteConfigHolder?.isSessionRecordingNetworkBodyEnabled() == true
+    }
+
+    private fun resolveMaskCallback(config: PostHogConfig?): PostHogMaskCapturedNetworkRequest? {
+        return try {
+            config?.maskCapturedNetworkRequestProvider?.invoke()
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -51,15 +124,38 @@ public class PostHogOkHttpInterceptor(
             return chain.proceed(request)
         }
 
+        val preCapturedRequestBody =
+            if (request.body != null &&
+                lifecycleToken.startSnapshot?.replayActiveAtStart == true &&
+                isBodyCaptureEnabled(lifecycleToken.config) &&
+                canRecordSafely(lifecycleToken)
+            ) {
+                captureRequestBodyRawSafely(request)
+            } else {
+                null
+            }
+
         val start = currentTimeMillis(lifecycleToken.config)
         val response =
             try {
                 chain.proceed(request)
             } catch (e: IOException) {
-                recordNetworkEvent(request, null, start, lifecycleToken)
+                recordNetworkEvent(
+                    request,
+                    null,
+                    start,
+                    lifecycleToken,
+                    NetworkCaptureOutcome(requestBody = preCapturedRequestBody),
+                )
                 throw e
             } catch (e: RuntimeException) {
-                recordNetworkEvent(request, null, start, lifecycleToken)
+                recordNetworkEvent(
+                    request,
+                    null,
+                    start,
+                    lifecycleToken,
+                    NetworkCaptureOutcome(requestBody = preCapturedRequestBody),
+                )
                 throw e
             }
 
@@ -69,14 +165,58 @@ public class PostHogOkHttpInterceptor(
 
         val body = response.body
         if (body == null || !hasBodyToRead(request, response, body)) {
-            recordNetworkEvent(request, response, start, lifecycleToken)
+            recordNetworkEvent(
+                request,
+                response,
+                start,
+                lifecycleToken,
+                NetworkCaptureOutcome(requestBody = preCapturedRequestBody),
+            )
             return response
         }
 
         return try {
+            val bodyCaptureEnabled =
+                lifecycleToken.startSnapshot?.replayActiveAtStart == true &&
+                    isBodyCaptureEnabled(lifecycleToken.config)
+            val plan =
+                planResponseBodyCapture(
+                    request = request,
+                    response = response,
+                    body = body,
+                    bodyCaptureEnabled = bodyCaptureEnabled,
+                    shouldContinueCopying = { canContinueBodyCopyMidStream(lifecycleToken) },
+                    chunkCopier = responseBodyChunkCopier,
+                )
+            val trustContentLength = !wasTransparentlyDecompressed(response)
             val wrappedBody =
-                PostHogNetworkTimingResponseBody(body) { incomplete ->
-                    recordNetworkEvent(request, response, start, lifecycleToken, incomplete = incomplete)
+                PostHogNetworkTimingResponseBody(
+                    delegate = body,
+                    bodyCapture = plan.streamCapture,
+                    trustContentLengthForCompletion = trustContentLength,
+                ) { incomplete, rawResult ->
+                    val capturedResponseBody =
+                        plan.presetBody
+                            ?: if (incomplete) {
+                                null
+                            } else {
+                                when (rawResult) {
+                                    is RawBodyCaptureResult.Overflowed -> CapturedRawBody.Marker(BODY_TOO_LARGE_MARKER)
+                                    is RawBodyCaptureResult.Bytes -> CapturedRawBody.Bytes(rawResult.bytes, plan.charset)
+                                    is RawBodyCaptureResult.EmptyOrAborted -> null
+                                }
+                            }
+                    recordNetworkEvent(
+                        request,
+                        response,
+                        start,
+                        lifecycleToken,
+                        NetworkCaptureOutcome(
+                            incomplete = incomplete,
+                            requestBody = preCapturedRequestBody,
+                            responseBody = capturedResponseBody,
+                        ),
+                    )
                 }
             response.newBuilder().body(wrappedBody).build()
         } catch (e: Throwable) {
@@ -96,9 +236,26 @@ public class PostHogOkHttpInterceptor(
 
     private fun captureLifecycleToken(): NetworkLifecycleToken {
         val instance = resolvePostHogInstance()
-        val config = instance.getConfig<PostHogConfig>()
+        val config =
+            try {
+                instance.getConfig<PostHogConfig>()
+            } catch (_: Throwable) {
+                null
+            }
         val generation = config?.networkLifecycleGeneration?.get()
-        return NetworkLifecycleToken(instance, generation, config)
+        val startSnapshot =
+            if (isLocalPayloadCaptureConfigured(config)) {
+                val activeAtStart =
+                    try {
+                        instance.isSessionReplayActive()
+                    } catch (_: Throwable) {
+                        false
+                    }
+                config?.replayNetworkState?.captureStartSnapshot(activeAtStart)
+            } else {
+                config?.replayNetworkState?.captureTimingOnlyStartSnapshot()
+            }
+        return NetworkLifecycleToken(instance, generation, config, startSnapshot)
     }
 
     private fun isLifecycleCurrent(token: NetworkLifecycleToken): Boolean {
@@ -116,17 +273,26 @@ public class PostHogOkHttpInterceptor(
     private fun currentTimeMillis(config: PostHogConfig?): Long {
         return try {
             config?.dateProvider?.currentTimeMillis()
-        } catch (e: Throwable) {
+        } catch (_: Throwable) {
             null
         } ?: System.currentTimeMillis()
     }
 
     private fun canRecord(lifecycleToken: NetworkLifecycleToken): Boolean {
-        return isLifecycleCurrent(lifecycleToken) &&
-            captureNetworkTelemetry &&
-            !lifecycleToken.instance.isOptOut() &&
-            isNetworkCaptureEnabled(lifecycleToken.config) &&
-            lifecycleToken.instance.isSessionReplayActive()
+        if (!isLifecycleCurrent(lifecycleToken) ||
+            !captureNetworkTelemetry ||
+            lifecycleToken.instance.isOptOut() ||
+            !isNetworkCaptureEnabled(lifecycleToken.config)
+        ) {
+            return false
+        }
+        val replayState = lifecycleToken.config?.replayNetworkState
+        val activeNow = lifecycleToken.instance.isSessionReplayActive()
+        val snapshot = lifecycleToken.startSnapshot
+        if (snapshot != null && replayState != null && replayState.hasReplayStoppedSince(snapshot, activeNow)) {
+            return false
+        }
+        return replayState?.isContinuousReplayActiveNow(activeNow) ?: activeNow
     }
 
     private fun canRecordSafely(lifecycleToken: NetworkLifecycleToken): Boolean {
@@ -142,6 +308,10 @@ public class PostHogOkHttpInterceptor(
         }
     }
 
+    private fun canContinueBodyCopyMidStream(lifecycleToken: NetworkLifecycleToken): Boolean {
+        return isBodyCaptureEnabled(lifecycleToken.config) && canRecordSafely(lifecycleToken)
+    }
+
     private fun shouldRecord(
         request: Request,
         lifecycleToken: NetworkLifecycleToken,
@@ -149,6 +319,7 @@ public class PostHogOkHttpInterceptor(
         return try {
             isLifecycleCurrent(lifecycleToken) &&
                 captureNetworkTelemetry &&
+                lifecycleToken.startSnapshot?.explicitlyStoppedAtStart != true &&
                 !lifecycleToken.instance.isOptOut() &&
                 !request.header("Upgrade").equals("websocket", ignoreCase = true) &&
                 !isOwnIngestionRequest(request.url, lifecycleToken.config)
@@ -178,13 +349,14 @@ public class PostHogOkHttpInterceptor(
         response: Response?,
         start: Long,
         lifecycleToken: NetworkLifecycleToken,
-        incomplete: Boolean = false,
+        outcome: NetworkCaptureOutcome = NetworkCaptureOutcome(),
     ) {
         try {
             if (!canRecord(lifecycleToken)) {
                 return
             }
-            captureNetworkEvent(request, response, start, currentTimeMillis(lifecycleToken.config), lifecycleToken, incomplete)
+            val end = currentTimeMillis(lifecycleToken.config)
+            enqueueNetworkEvent(request, response, start, end, lifecycleToken, outcome)
         } catch (e: Throwable) {
             runCatching {
                 if (isLifecycleCurrent(lifecycleToken)) {
@@ -194,65 +366,333 @@ public class PostHogOkHttpInterceptor(
         }
     }
 
-    private fun captureNetworkEvent(
+    private fun enqueueNetworkEvent(
         request: Request,
         response: Response?,
         start: Long,
         end: Long,
         lifecycleToken: NetworkLifecycleToken,
-        incomplete: Boolean = false,
+        outcome: NetworkCaptureOutcome,
     ) {
-        // do not capture network events if lifecycle changed, opted out, locally or remotely disabled, or replay is disabled
-        if (!canRecord(lifecycleToken)) {
-            return
+        val processor = lifecycleToken.config?.replayNetworkCaptureProcessor ?: return
+        val allowPayloads = lifecycleToken.startSnapshot?.replayActiveAtStart == true
+        val rawRequestHeaders = if (allowPayloads) request.headers else null
+        val rawResponseHeaders = if (allowPayloads) response?.headers else null
+        val bodyEnabledNow = allowPayloads && isBodyCaptureEnabled(lifecycleToken.config)
+        val queuedReqBody = if (bodyEnabledNow) outcome.requestBody else null
+        val queuedRespBody = if (bodyEnabledNow) outcome.responseBody else null
+        val copiedBodyBytes = (queuedReqBody?.copiedByteCount ?: 0L) + (queuedRespBody?.copiedByteCount ?: 0L)
+        val queued =
+            QueuedNetworkCapture(
+                requestUrl = request.url,
+                method = request.method,
+                start = start,
+                end = end,
+                statusCode = response?.code,
+                transferSize = if (response != null && !outcome.incomplete) transferSizeOf(request, response) else null,
+                allowPayloads = allowPayloads,
+                rawRequestHeaders = rawRequestHeaders,
+                rawResponseHeaders = rawResponseHeaders,
+                requestBody = queuedReqBody,
+                responseBody = queuedRespBody,
+                lifecycleToken = lifecycleToken,
+            )
+        processor.enqueue(copiedBodyBytes) {
+            processQueuedNetworkEvent(queued)
         }
-        val url = request.url.newBuilder().username("").password("").build().toString()
-        val method = request.method
-        val eventTimestamp = maxOf(start, end)
-        val duration = eventTimestamp - start
+    }
 
-        val requestMap = mutableMapOf<String, Any>()
+    private fun processQueuedNetworkEvent(queued: QueuedNetworkCapture) {
+        val lifecycleToken = queued.lifecycleToken
+        try {
+            if (!canRecord(lifecycleToken)) {
+                return
+            }
+            val url = stripUrlCredentialsAndFragment(queued.requestUrl)
+            val eventTimestamp = maxOf(queued.start, queued.end)
+            val duration = eventTimestamp - queued.start
 
-        if (response != null) {
-            requestMap["responseStatus"] = response.code
-            if (!incomplete) {
-                transferSizeOf(request, response)?.let {
-                    requestMap["transferSize"] = it
+            val captureHeaders = queued.allowPayloads && isHeaderCaptureEnabled(lifecycleToken.config)
+            val requestHeaders =
+                if (captureHeaders && queued.rawRequestHeaders != null) {
+                    cleanHeaders(queued.rawRequestHeaders)
+                } else {
+                    null
+                }
+            val responseHeaders =
+                if (captureHeaders && queued.rawResponseHeaders != null) {
+                    cleanHeaders(queued.rawResponseHeaders)
+                } else {
+                    null
+                }
+
+            val captureBodies = queued.allowPayloads && isBodyCaptureEnabled(lifecycleToken.config)
+            val decodedRequestBody = if (captureBodies) decodeCapturedRawBody(queued.requestBody) else null
+            val decodedResponseBody = if (captureBodies) decodeCapturedRawBody(queued.responseBody) else null
+
+            val captured =
+                PostHogCapturedNetworkRequest(
+                    url = url,
+                    method = queued.method,
+                    statusCode = queued.statusCode,
+                    requestHeaders = requestHeaders,
+                    responseHeaders = responseHeaders,
+                    requestBody = decodedRequestBody?.value,
+                    responseBody = decodedResponseBody?.value,
+                    timestamp = queued.start,
+                    duration = duration,
+                    transferSize = queued.transferSize,
+                )
+            val masked =
+                applyMaskCallback(
+                    request = captured,
+                    callback = resolveMaskCallback(lifecycleToken.config),
+                    failureLogged = maskingFailureLogged,
+                    logger = lifecycleToken.config?.logger,
+                    scrubRequestBody = decodedRequestBody?.isPlaceholderMarker != true,
+                    scrubResponseBody = decodedResponseBody?.isPlaceholderMarker != true,
+                ) ?: return
+
+            if (!canRecord(lifecycleToken)) {
+                return
+            }
+            if (!queued.allowPayloads || !isHeaderCaptureEnabled(lifecycleToken.config)) {
+                masked.requestHeaders = null
+                masked.responseHeaders = null
+            }
+            if (!queued.allowPayloads || !isBodyCaptureEnabled(lifecycleToken.config)) {
+                masked.requestBody = null
+                masked.responseBody = null
+            }
+
+            val requestMap =
+                mutableMapOf<String, Any>(
+                    "name" to masked.url,
+                    "method" to masked.method,
+                    "timestamp" to masked.timestamp,
+                    "duration" to masked.duration,
+                    "initiatorType" to "fetch",
+                    "entryType" to "resource",
+                )
+            masked.statusCode?.let { requestMap["responseStatus"] = it }
+            masked.transferSize?.let { requestMap["transferSize"] = it }
+            masked.requestHeaders?.let { requestMap["requestHeaders"] = it.toMap() }
+            masked.responseHeaders?.let { requestMap["responseHeaders"] = it.toMap() }
+            masked.requestBody?.let { requestMap["requestBody"] = it }
+            masked.responseBody?.let { requestMap["responseBody"] = it }
+
+            val requests = listOf(requestMap)
+            val payload = mapOf<String, Any>("requests" to requests)
+            val events = listOf(RRPluginEvent("rrweb/network@1", payload, eventTimestamp))
+
+            if (!canRecord(lifecycleToken)) {
+                return
+            }
+
+            // Sent with the replay's pending touches, in order, when the client's replay handler takes them.
+            val batched = (lifecycleToken.instance as? PostHog)?.captureReplayEvents(events) == true
+            if (!batched) {
+                lifecycleToken.instance.capture(
+                    PostHogEventName.SNAPSHOT.event,
+                    properties =
+                        mapOf(
+                            "\$snapshot_data" to events,
+                            "\$snapshot_source" to "mobile",
+                        ),
+                )
+            }
+        } catch (e: Throwable) {
+            runCatching {
+                if (isLifecycleCurrent(lifecycleToken)) {
+                    lifecycleToken.config?.logger?.log("Failed to record a network request: $e")
                 }
             }
         }
+    }
+}
 
-        requestMap.putAll(
-            mapOf(
-                "name" to url,
-                "method" to method,
-                "timestamp" to start,
-                "duration" to duration,
-                "initiatorType" to "fetch",
-                "entryType" to "resource",
-            ),
-        )
-        val requests = listOf(requestMap)
-        val payload = mapOf<String, Any>("requests" to requests)
+private sealed class CapturedRawBody {
+    abstract val copiedByteCount: Long
 
-        val events = listOf(RRPluginEvent("rrweb/network@1", payload, eventTimestamp))
+    class Marker(
+        val value: String,
+    ) : CapturedRawBody() {
+        override val copiedByteCount: Long
+            get() = 0L
+    }
 
-        if (!canRecord(lifecycleToken)) {
-            return
+    class Bytes(
+        val bytes: ByteArray,
+        val charset: Charset,
+    ) : CapturedRawBody() {
+        override val copiedByteCount: Long
+            get() = bytes.size.toLong()
+    }
+}
+
+private class DecodedBody(
+    val value: String,
+    val isPlaceholderMarker: Boolean,
+)
+
+private class NetworkCaptureOutcome(
+    val incomplete: Boolean = false,
+    val requestBody: CapturedRawBody? = null,
+    val responseBody: CapturedRawBody? = null,
+)
+
+private class ResponseBodyCapturePlan(
+    val streamCapture: BoundedResponseBodyCapture? = null,
+    val presetBody: CapturedRawBody? = null,
+    val charset: Charset = Charsets.UTF_8,
+)
+
+private class QueuedNetworkCapture(
+    val requestUrl: HttpUrl,
+    val method: String,
+    val start: Long,
+    val end: Long,
+    val statusCode: Int?,
+    val transferSize: Long?,
+    val allowPayloads: Boolean,
+    val rawRequestHeaders: Headers?,
+    val rawResponseHeaders: Headers?,
+    val requestBody: CapturedRawBody?,
+    val responseBody: CapturedRawBody?,
+    val lifecycleToken: NetworkLifecycleToken,
+)
+
+private fun decodeCapturedRawBody(rawBody: CapturedRawBody?): DecodedBody? {
+    return when (rawBody) {
+        is CapturedRawBody.Marker -> DecodedBody(rawBody.value, isPlaceholderMarker = true)
+        is CapturedRawBody.Bytes ->
+            decodeBodyBytesStrictly(rawBody.bytes, rawBody.charset)?.let {
+                DecodedBody(it, isPlaceholderMarker = false)
+            }
+        null -> null
+    }
+}
+
+private fun captureRequestBodyRawSafely(request: Request): CapturedRawBody? {
+    val body = request.body ?: return null
+    return try {
+        if (body.isOneShot() || body.isDuplex()) {
+            return null
         }
+        val declaredLength = body.contentLength()
+        val contentLengthHeader = request.header("Content-Length")
+        if (declaredLength == 0L || (declaredLength < 0L && contentLengthHeader?.trim()?.toLongOrNull() == 0L)) {
+            return null
+        }
+        if (hasNonIdentityContentEncoding(request.header("Content-Encoding"))) {
+            return null
+        }
+        val bodyContentType = body.contentType()
+        val headerContentType = request.header("Content-Type")
+        if (isBinaryContentType(bodyContentType?.toString()) || isBinaryContentType(headerContentType)) {
+            return null
+        }
+        hostDenyListMarker(request.url.host)?.let {
+            return CapturedRawBody.Marker(it)
+        }
+        if (exceedsPayloadSizeLimit(declaredLength, contentLengthHeader)) {
+            return CapturedRawBody.Marker(BODY_TOO_LARGE_MARKER)
+        }
+        val charset = resolveCharset(bodyContentType, headerContentType)
+        val sink = BoundedCaptureSink()
+        val bufferedSink = sink.buffer()
+        body.writeTo(bufferedSink)
+        bufferedSink.close()
+        when (val raw = sink.finishRawBytes()) {
+            is RawBodyCaptureResult.Overflowed -> CapturedRawBody.Marker(BODY_TOO_LARGE_MARKER)
+            is RawBodyCaptureResult.Bytes -> CapturedRawBody.Bytes(raw.bytes, charset)
+            is RawBodyCaptureResult.EmptyOrAborted -> null
+        }
+    } catch (_: Throwable) {
+        null
+    }
+}
 
-        // Sent with the replay's pending touches, in order, when the client's replay handler takes them.
-        val batched = (lifecycleToken.instance as? PostHog)?.captureReplayEvents(events) == true
-        if (!batched) {
-            lifecycleToken.instance.capture(
-                PostHogEventName.SNAPSHOT.event,
-                properties =
-                    mapOf(
-                        "\$snapshot_data" to events,
-                        "\$snapshot_source" to "mobile",
-                    ),
+private fun planResponseBodyCapture(
+    request: Request,
+    response: Response,
+    body: ResponseBody,
+    bodyCaptureEnabled: Boolean,
+    shouldContinueCopying: () -> Boolean,
+    chunkCopier: ((Buffer, Buffer, Long, Long) -> Unit)?,
+): ResponseBodyCapturePlan {
+    if (!bodyCaptureEnabled) {
+        return ResponseBodyCapturePlan()
+    }
+    if (hasNonIdentityContentEncoding(response.header("Content-Encoding"))) {
+        return ResponseBodyCapturePlan()
+    }
+    val bodyContentType =
+        try {
+            body.contentType()
+        } catch (_: Throwable) {
+            null
+        }
+    val headerContentType = response.header("Content-Type")
+    val bodyTypeString = bodyContentType?.toString()
+    if (isBinaryContentType(bodyTypeString) ||
+        isBinaryContentType(headerContentType) ||
+        isEventStreamContentType(bodyTypeString) ||
+        isEventStreamContentType(headerContentType)
+    ) {
+        return ResponseBodyCapturePlan()
+    }
+    hostDenyListMarker(request.url.host)?.let {
+        return ResponseBodyCapturePlan(presetBody = CapturedRawBody.Marker(it))
+    }
+    val declaredLength =
+        try {
+            body.contentLength()
+        } catch (_: Throwable) {
+            -1L
+        }
+    if (exceedsPayloadSizeLimit(declaredLength, response.header("Content-Length"))) {
+        return ResponseBodyCapturePlan(
+            presetBody = CapturedRawBody.Marker(BODY_TOO_LARGE_MARKER),
+        )
+    }
+    val charset = resolveCharset(bodyContentType, headerContentType)
+    val streamCapture =
+        if (chunkCopier != null) {
+            BoundedResponseBodyCapture(
+                charset = charset,
+                shouldContinueCopying = shouldContinueCopying,
+                copyChunk = chunkCopier,
+            )
+        } else {
+            BoundedResponseBodyCapture(
+                charset = charset,
+                shouldContinueCopying = shouldContinueCopying,
             )
         }
+    return ResponseBodyCapturePlan(streamCapture = streamCapture, charset = charset)
+}
+
+private fun wasTransparentlyDecompressed(response: Response): Boolean {
+    return hasNonIdentityContentEncoding(response.networkResponse?.header("Content-Encoding")) &&
+        !hasNonIdentityContentEncoding(response.header("Content-Encoding"))
+}
+
+private fun hasNonIdentityContentEncoding(contentEncoding: String?): Boolean {
+    val trimmed = contentEncoding?.trim() ?: return false
+    return trimmed.isNotEmpty() && !trimmed.equals("identity", ignoreCase = true)
+}
+
+private fun resolveCharset(
+    bodyContentType: MediaType?,
+    headerContentType: String?,
+): Charset {
+    return try {
+        bodyContentType?.charset(null)
+            ?: headerContentType?.toMediaTypeOrNull()?.charset(null)
+            ?: Charsets.UTF_8
+    } catch (_: Throwable) {
+        Charsets.UTF_8
     }
 }
 
@@ -260,6 +700,7 @@ private class NetworkLifecycleToken(
     val instance: PostHogInterface,
     val generation: Long?,
     val config: PostHogConfig?,
+    val startSnapshot: RequestReplayStartSnapshot?,
 )
 
 private fun isOwnIngestionRequest(
@@ -319,11 +760,19 @@ private fun hasBodyToRead(
     if (response.code in 100..199 || response.code == HTTP_NO_CONTENT || response.code == HTTP_NOT_MODIFIED) {
         return false
     }
-    return try {
-        body.contentLength() != 0L
-    } catch (_: Throwable) {
-        true
+    val bodyLength =
+        try {
+            body.contentLength()
+        } catch (_: Throwable) {
+            return true
+        }
+    if (bodyLength == 0L) {
+        return false
     }
+    if (bodyLength > 0L) {
+        return true
+    }
+    return response.header("Content-Length")?.trim()?.toLongOrNull() != 0L
 }
 
 private const val POSTHOG_DISTINCT_ID_HEADER = "X-POSTHOG-DISTINCT-ID"
