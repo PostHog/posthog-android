@@ -361,6 +361,12 @@ internal class PostHogReplayIntegrationTest {
             "personGivenName",
             "birthDateFull",
             "CREDITCARDNUMBER",
+            // added in androidx.autofill 1.2.0 and 1.3.0
+            "emailOTPCode",
+            "2faAppOTPCode",
+            "wifiPassword",
+            "aptNumber",
+            "dependentLocality",
         ).forEach {
             assertEquals(PostHogReplayIntegration.MaskRule.MASK_TEXT, ruleFor(number, it), "autofill hint $it")
         }
