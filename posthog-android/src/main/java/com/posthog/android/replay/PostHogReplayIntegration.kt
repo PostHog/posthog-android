@@ -296,6 +296,11 @@ public class PostHogReplayIntegration(
     private var hasPassedMinimumDuration: Boolean = false
     private var cachedMinimumDurationMs: Long? = null
 
+    // Guarded by [bufferingLock].
+    private var lastRotatedSessionId: String? = null
+    private var lastRotatedSessionPassedMinimumDuration: Boolean = false
+    private val bypassMinimumDurationForRotatedSession = ThreadLocal<Boolean>()
+
     // Set by a wrapper SDK that evaluates trigger groups itself; wins over the remote config minimum.
     @Volatile
     private var minimumDurationOverrideMs: Long? = null
@@ -1206,6 +1211,22 @@ public class PostHogReplayIntegration(
         }
         if (emitForRotatedSession) {
             val rotatedSessionId = capturedSessionId ?: return
+            val (lastRotatedId, lastRotatedQualified) =
+                synchronized(bufferingLock) {
+                    lastRotatedSessionId to lastRotatedSessionPassedMinimumDuration
+                }
+            val shouldBypassBuffer =
+                if (rotatedSessionId == lastRotatedId) {
+                    if (!lastRotatedQualified) {
+                        return
+                    }
+                    true
+                } else {
+                    if (recordEpoch != (queue?.bufferEpoch ?: 0)) {
+                        return
+                    }
+                    false
+                }
             val properties =
                 mutableMapOf<String, Any>(
                     "\$snapshot_data" to events,
@@ -1213,11 +1234,29 @@ public class PostHogReplayIntegration(
                     "\$session_id" to rotatedSessionId,
                     "\$window_id" to rotatedSessionId,
                 )
-            client.capture(
-                PostHogEventName.SNAPSHOT.event,
-                properties = properties,
-                timestamp = Date(events.first().timestamp),
-            )
+            if (shouldBypassBuffer) {
+                val previous = bypassMinimumDurationForRotatedSession.get()
+                bypassMinimumDurationForRotatedSession.set(true)
+                try {
+                    client.capture(
+                        PostHogEventName.SNAPSHOT.event,
+                        properties = properties,
+                        timestamp = Date(events.first().timestamp),
+                    )
+                } finally {
+                    if (previous == null) {
+                        bypassMinimumDurationForRotatedSession.remove()
+                    } else {
+                        bypassMinimumDurationForRotatedSession.set(previous)
+                    }
+                }
+            } else {
+                client.capture(
+                    PostHogEventName.SNAPSHOT.event,
+                    properties = properties,
+                    timestamp = Date(events.first().timestamp),
+                )
+            }
             return
         }
         val sessionId = activeSessionId ?: return
@@ -1538,6 +1577,7 @@ public class PostHogReplayIntegration(
                 config.logger.log("Session Replay screenshot buffer cleanup failed: $e.")
             }
             config.replayNetworkState.onReplayDeactivated()
+            clearLastRotatedSessionState()
         }
     }
 
@@ -3669,6 +3709,9 @@ public class PostHogReplayIntegration(
                 decorViews.values.forEach { it.drawState.invalidateMaskCapture() }
             }
         }
+        if (explicit) {
+            clearLastRotatedSessionState()
+        }
         if (!forSessionRotation && !explicit && (wasActive || config.replayNetworkState.isSessionRotationInProgress())) {
             config.replayNetworkState.onReplayDeactivated()
         }
@@ -4001,15 +4044,16 @@ public class PostHogReplayIntegration(
         currentSessionId: String?,
         force: Boolean = false,
     ) {
-        if (!force && replaySessionId == currentSessionId) {
-            return
-        }
-
+        val previousSessionId: String?
         synchronized(decorViews) {
+            if (!force && replaySessionId == currentSessionId) {
+                return
+            }
+            previousSessionId = replaySessionId
             replaySessionId = currentSessionId
             clearSnapshotStates()
         }
-        resetBufferingState()
+        resetBufferingState(rotatedFromSessionId = previousSessionId?.takeIf { it != currentSessionId })
     }
 
     // MARK: - PostHogReplayBufferDelegate
@@ -4032,14 +4076,18 @@ public class PostHogReplayIntegration(
 
     // Once a snapshot of the session persisted directly, the session is already sent, so a later
     // positive minimum must not hold snapshots again: a rotation would drop that held window.
-    private fun shouldBufferSnapshot(): Boolean =
-        synchronized(bufferingLock) {
+    private fun shouldBufferSnapshot(): Boolean {
+        if (bypassMinimumDurationForRotatedSession.get() == true) {
+            return false
+        }
+        return synchronized(bufferingLock) {
             val snapshot = bufferingSnapshot()
             if (!snapshot.buffering && snapshot.active) {
                 hasPassedMinimumDuration = true
             }
             snapshot.buffering
         }
+    }
 
     private data class BufferingSnapshot(val active: Boolean, val buffering: Boolean, val awaitingRemoteConfig: Boolean)
 
@@ -4380,11 +4428,25 @@ public class PostHogReplayIntegration(
         replayQueue?.recheckBuffer()
     }
 
-    private fun armFirstRemoteConfigGate(resetMinimumDuration: Boolean = false) {
+    private fun clearLastRotatedSessionState() {
+        synchronized(bufferingLock) {
+            lastRotatedSessionId = null
+            lastRotatedSessionPassedMinimumDuration = false
+        }
+    }
+
+    private fun armFirstRemoteConfigGate(
+        resetMinimumDuration: Boolean = false,
+        rotatedFromSessionId: String? = null,
+    ) {
         val maskAllText = maskAllTextInputsInEffect
         val maskAllImages = maskAllImagesInEffect
         synchronized(bufferingLock) {
             if (resetMinimumDuration) {
+                if (rotatedFromSessionId != null) {
+                    lastRotatedSessionId = rotatedFromSessionId
+                    lastRotatedSessionPassedMinimumDuration = !bufferingSnapshot().buffering
+                }
                 hasPassedMinimumDuration = false
                 // Under the same lock: a stop's batch that checks the epoch here can't pass the
                 // minimum duration for the new session after this reset.
@@ -4474,12 +4536,12 @@ public class PostHogReplayIntegration(
      * Resets buffering state for a new session — clears the buffer and marks
      * as not yet passed minimum duration.
      */
-    private fun resetBufferingState() {
+    private fun resetBufferingState(rotatedFromSessionId: String? = null) {
         // Re-arm after reset()/identity change (PostHogRemoteConfig.clear() cleared its fetched
         // flag); a plain session rotation keeps it disarmed since the config is still fetched.
         // Re-arming bumps the generation, which supersedes any in-flight resolveFirstRemoteConfig so
         // it can't migrate or clear this session's buffer after we've re-armed and cleared it below.
-        armFirstRemoteConfigGate(resetMinimumDuration = true)
+        armFirstRemoteConfigGate(resetMinimumDuration = true, rotatedFromSessionId = rotatedFromSessionId)
         // Clear any buffered events from previous session. The gate already advanced the epoch.
         replayQueue?.clearBuffer(advanceEpoch = false)
     }
