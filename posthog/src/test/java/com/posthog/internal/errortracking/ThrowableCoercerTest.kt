@@ -4,6 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 internal class ThrowableCoercerTest {
@@ -312,5 +313,15 @@ internal class ThrowableCoercerTest {
         assertEquals("middleware", exception.mechanism()["type"])
         assertEquals(true, exception.mechanism()["handled"])
         assertEquals("error", properties["\$exception_level"])
+    }
+
+    @Test
+    fun `a PostHogThrowable records no stack trace of its own`() {
+        val cause = RuntimeException("boom")
+        val throwable = PostHogThrowable(cause)
+
+        assertEquals(0, throwable.stackTrace.size)
+        assertSame(cause, throwable.cause)
+        assertTrue(coercer.fromThrowableToPostHogProperties(throwable).exceptionList().single().frames().isNotEmpty())
     }
 }

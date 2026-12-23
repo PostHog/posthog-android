@@ -22,4 +22,7 @@ public class PostHogThrowable
         // Canonical capture-boundary category from the sdk-specs exception-event-metadata spec; the
         // concrete hook goes into the event-level $exception_source, not in here.
         public val mechanism: String = "onuncaughtexception",
-    ) : Throwable(throwable)
+    ) : Throwable(throwable) {
+        // Nobody reads the wrapper's own stack trace. The constructor that turns it off needs Android API 24.
+        override fun fillInStackTrace(): Throwable = this
+    }

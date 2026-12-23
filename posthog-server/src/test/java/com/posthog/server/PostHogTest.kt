@@ -1642,7 +1642,7 @@ internal class PostHogTest {
     }
 
     @Test
-    fun `consumeReportedByApp answers once for the exception the app captured on this thread`() {
+    fun `consumeReportedByApp answers once for an exception the app captured on any thread`() {
         val postHog = PostHog()
         postHog.setup(PostHogConfig.builder(TEST_PROJECT_TOKEN).host("http://localhost:1").build())
         val reported = RuntimeException("reported")
@@ -1650,16 +1650,19 @@ internal class PostHogTest {
         assertFalse(postHog.consumeReportedByApp(reported))
         postHog.captureException(reported)
         assertFalse(postHog.consumeReportedByApp(RuntimeException("another")))
-        var onOtherThread = true
+        var onOtherThread = false
         Thread { onOtherThread = postHog.consumeReportedByApp(reported) }.apply { start() }.join()
-        assertFalse(onOtherThread)
-        assertTrue(postHog.consumeReportedByApp(reported))
+        assertTrue(onOtherThread)
         assertFalse(postHog.consumeReportedByApp(reported))
 
         postHog.captureException(reported, "user", PostHogCaptureOptions.builder().build())
+        postHog.captureException(reported)
         assertTrue(postHog.consumeReportedByApp(reported))
+        assertFalse(postHog.consumeReportedByApp(reported))
 
+        postHog.captureException(reported)
         postHog.close()
+        assertFalse(postHog.consumeReportedByApp(reported))
     }
 
     @Test

@@ -13,11 +13,11 @@ import com.posthog.server.internal.POSTHOG_META_PROPERTIES_FILE
 import com.posthog.server.internal.PostHogFeatureFlags
 import com.posthog.server.internal.PostHogMemoryQueue
 import com.posthog.server.internal.PostHogUncaughtExceptionCapture
+import com.posthog.server.internal.ReportedExceptions
 import com.posthog.server.internal.addExitFlushHook
 import com.posthog.server.internal.loadBuildMetaFromClasspath
 import com.posthog.server.internal.removeExitFlushHook
 import com.posthog.server.internal.withActiveTraceContext
-import java.lang.ref.WeakReference
 
 @Suppress("DEPRECATION")
 public class PostHog : PostHogStateless(), PostHogInterface {
@@ -56,8 +56,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
     @Volatile
     private var buildReleaseId: String? = null
 
-    /** The last exception the app itself captured on each thread, see [consumeReportedByApp]. */
-    private val reportedByApp = ThreadLocal<WeakReference<Throwable>?>()
+    private val reportedByApp = ReportedExceptions()
 
     /**
      * The project token of the running client, or null before setup and after [close].
@@ -69,24 +68,20 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         get() = if (isEnabled()) getConfig<com.posthog.PostHogConfig>()?.projectToken else null
 
     /**
-     * Whether [exception] is the last one the app passed to [captureException] on this thread. A
-     * framework integration asks before it captures an exception that reached it, so an app that
-     * captures and rethrows sends one event. The answer is given once: an exception instance the
-     * app reuses is reported again the next time it is thrown.
+     * Whether the app passed [exception] to [captureException] itself, on any thread. A framework
+     * integration asks before it captures an exception that reached it, so an app that captures and
+     * rethrows sends one event. The answer is given once: an exception instance the app reuses is
+     * reported again the next time it is thrown.
      *
      * Not part of the public API; visible only because of the multi-module architecture.
      */
     @PostHogInternal
-    public fun consumeReportedByApp(exception: Throwable): Boolean {
-        if (reportedByApp.get()?.get() !== exception) return false
-        reportedByApp.remove()
-        return true
-    }
+    public fun consumeReportedByApp(exception: Throwable): Boolean = reportedByApp.remove(exception)
 
     private fun rememberReportedByApp(exception: Throwable) {
         // A PostHogThrowable comes from an SDK integration, not from the app.
         if (exception !is PostHogThrowable) {
-            reportedByApp.set(WeakReference(exception))
+            reportedByApp.add(exception)
         }
     }
 
@@ -151,6 +146,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         synchronized(setupLock) {
             uncaughtExceptionIntegration?.uninstall()
             uncaughtExceptionIntegration = null
+            reportedByApp.clear()
             // The hook stays registered until close's own flush ends, so an exit during close() still flushes.
             super.close()
             // An interrupt can cut close's flush short, so the hook then stays to send the rest at exit.
