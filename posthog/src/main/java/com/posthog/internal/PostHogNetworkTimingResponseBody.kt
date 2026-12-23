@@ -1,6 +1,7 @@
 package com.posthog.internal
 
 import com.posthog.internal.replay.BODY_TOO_LARGE_MARKER
+import com.posthog.internal.replay.BufferWriteOutputStream
 import com.posthog.internal.replay.MAX_NETWORK_BODY_SIZE_BYTES
 import com.posthog.internal.replay.RawBodyCaptureResult
 import com.posthog.internal.replay.decodeBodyBytesStrictly
@@ -22,6 +23,7 @@ internal class BoundedResponseBodyCapture(
 ) {
     private val lock = Any()
     private var buffer: Buffer? = Buffer()
+    private var targetStream: BufferWriteOutputStream? = buffer?.let { BufferWriteOutputStream(it) }
     private var capturedBytes: Long = 0L
     private var overflowed = false
     private var aborted = false
@@ -38,6 +40,7 @@ internal class BoundedResponseBodyCapture(
         get() = synchronized(lock) { aborted }
 
     private fun releaseBuffer() {
+        targetStream = null
         val current = buffer
         buffer = null
         runCatching { current?.clear() }
@@ -71,13 +74,14 @@ internal class BoundedResponseBodyCapture(
                     releaseBuffer()
                     return
                 }
-                val target = buffer ?: return
                 val offset = sink.size - bytesRead
                 val copier = copyChunk
                 if (copier != null) {
+                    val target = buffer ?: return
                     copier(sink, target, offset, bytesRead)
                 } else {
-                    sink.copyTo(target, offset, bytesRead)
+                    val out = targetStream ?: return
+                    sink.copyTo(out, offset, bytesRead)
                 }
                 capturedBytes += bytesRead
             } catch (_: Throwable) {
@@ -102,6 +106,7 @@ internal class BoundedResponseBodyCapture(
                 releaseBuffer()
                 return RawBodyCaptureResult.Overflowed
             }
+            targetStream = null
             val current = buffer
             buffer = null
             val bytes =

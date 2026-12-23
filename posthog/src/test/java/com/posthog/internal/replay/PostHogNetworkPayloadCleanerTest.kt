@@ -872,6 +872,32 @@ internal class PostHogNetworkPayloadCleanerTest {
     }
 
     @Test
+    fun `BoundedCaptureSink does not pin oversized Okio segments for small chunks`() {
+        val sink = BoundedCaptureSink()
+        val chunk = "a".repeat(64)
+        val count = 7800 // 499,200 bytes (< 1 MB)
+        for (i in 0 until count) {
+            val src = Buffer().writeUtf8(chunk)
+            sink.copyFrom(src, src.size)
+            src.clear()
+        }
+        val buffer = sink.javaClass.getDeclaredField("buffer").apply { isAccessible = true }.get(sink) as Buffer
+        val headField = Buffer::class.java.getDeclaredField("head").apply { isAccessible = true }
+        val head = headField.get(buffer)!!
+        val dataField = head.javaClass.getDeclaredField("data").apply { isAccessible = true }
+        val nextField = head.javaClass.getDeclaredField("next").apply { isAccessible = true }
+        val arrays = java.util.IdentityHashMap<Any, Boolean>()
+        var node: Any? = head
+        do {
+            arrays[dataField.get(node)] = true
+            node = nextField.get(node)
+        } while (node != null && node !== head)
+        val pinnedBytes = arrays.size * 8192L
+        assertTrue(pinnedBytes <= 1_048_576L, "Expected <= 1 MB pinned segment bytes for ${buffer.size} bytes, got $pinnedBytes")
+        assertEquals(chunk.repeat(count), sink.finish())
+    }
+
+    @Test
     fun `scrubBody redacts all 11 keywords case-insensitively in priority order`() {
         val orderedKeywords =
             listOf(

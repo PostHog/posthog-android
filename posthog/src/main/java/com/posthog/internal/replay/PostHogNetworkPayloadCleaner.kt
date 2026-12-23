@@ -8,6 +8,7 @@ import okhttp3.HttpUrl
 import okio.Buffer
 import okio.Sink
 import okio.Timeout
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -215,10 +216,31 @@ internal fun hostDenyListMarker(hostname: String?): String? {
     }
 }
 
+/**
+ * Writes raw byte slices into [target] so Okio compacts small chunks into contiguous
+ * target-owned segments instead of sharing each source segment's 8 KB backing array.
+ */
+internal class BufferWriteOutputStream(
+    private val target: Buffer,
+) : OutputStream() {
+    override fun write(b: Int) {
+        target.writeByte(b)
+    }
+
+    override fun write(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ) {
+        target.write(b, off, len)
+    }
+}
+
 internal class BoundedCaptureSink(
     private val maxBytes: Int = MAX_NETWORK_BODY_SIZE_BYTES,
 ) : Sink {
     private var buffer: Buffer? = if (maxBytes < 0) null else Buffer()
+    private var targetStream: BufferWriteOutputStream? = buffer?.let { BufferWriteOutputStream(it) }
     private var totalWritten: Long = 0L
 
     internal val isBufferReleased: Boolean
@@ -243,12 +265,11 @@ internal class BoundedCaptureSink(
             source.skip(byteCount)
         } else {
             totalWritten += byteCount
-            val target = buffer
-            if (target != null) {
-                target.write(source, byteCount)
-            } else {
-                source.skip(byteCount)
+            val out = targetStream
+            if (out != null) {
+                source.copyTo(out, 0L, byteCount)
             }
+            source.skip(byteCount)
         }
     }
 
@@ -265,8 +286,8 @@ internal class BoundedCaptureSink(
             return
         }
         totalWritten += byteCount
-        val target = buffer ?: return
-        source.copyTo(target, 0L, byteCount)
+        val out = targetStream ?: return
+        source.copyTo(out, 0L, byteCount)
     }
 
     internal fun abort() {
@@ -314,6 +335,7 @@ internal class BoundedCaptureSink(
     }
 
     private fun releaseBuffer() {
+        targetStream = null
         buffer?.clear()
         buffer = null
     }

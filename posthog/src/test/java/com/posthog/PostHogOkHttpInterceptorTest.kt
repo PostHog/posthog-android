@@ -6306,6 +6306,49 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `small-chunked response body does not pin oversized Okio segments`() {
+        withBodyRecording { r ->
+            val total = 500_000
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setChunkedBody("a".repeat(total), 64),
+            )
+            r.withClient { client ->
+                client.newCall(r.get("/stream-small-chunks")).execute().use { response ->
+                    val body = response.body!!
+                    val stream = body.byteStream()
+                    val buf = ByteArray(8192)
+                    var read = 0L
+                    while (read < total - 1000) {
+                        val n = stream.read(buf)
+                        if (n < 0) break
+                        read += n
+                    }
+                    val capture = body.javaClass.getDeclaredField("bodyCapture").apply { isAccessible = true }.get(body)
+                    assertNotNull(capture)
+                    val buffer = capture.javaClass.getDeclaredField("buffer").apply { isAccessible = true }.get(capture) as Buffer
+                    val headField = Buffer::class.java.getDeclaredField("head").apply { isAccessible = true }
+                    val head = headField.get(buffer)!!
+                    val dataField = head.javaClass.getDeclaredField("data").apply { isAccessible = true }
+                    val nextField = head.javaClass.getDeclaredField("next").apply { isAccessible = true }
+                    val arrays = java.util.IdentityHashMap<Any, Boolean>()
+                    var node: Any? = head
+                    do {
+                        arrays[dataField.get(node)] = true
+                        node = nextField.get(node)
+                    } while (node != null && node !== head)
+                    val pinnedBytes = arrays.size * 8192L
+                    assertTrue(
+                        pinnedBytes <= 1_048_576L,
+                        "Response capture of ${buffer.size} bytes pinned $pinnedBytes bytes of segment arrays",
+                    )
+                }
+            }
+        }
+    }
+
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,
         block: (Recording) -> Unit,
