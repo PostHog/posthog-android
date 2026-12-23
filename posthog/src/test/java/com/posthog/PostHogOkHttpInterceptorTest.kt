@@ -6005,21 +6005,28 @@ internal class PostHogOkHttpInterceptorTest {
         withBodyRecording { r ->
             r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
             val rawSecret = """{"password":"super-secret-value"}"""
-            var capturedResponse: Response? = null
-            r.withClient { client ->
+            val originalBody = rawSecret.toRequestBody("application/json".toMediaType())
+            var capturedWireBody: RequestBody? = null
+            r.withClient(
+                inner =
+                    Interceptor { chain ->
+                        capturedWireBody = chain.request().body
+                        chain.proceed(chain.request())
+                    },
+            ) { client ->
                 val req =
                     Request.Builder()
                         .url(r.server.url("/login"))
-                        .post(rawSecret.toRequestBody("application/json".toMediaType()))
+                        .post(originalBody)
                         .build()
                 val resp = client.newCall(req).execute()
                 assertEquals("""{"ok":true}""", resp.body?.string())
+                assertSame(originalBody, resp.request.body)
                 resp.close()
-                capturedResponse = resp
             }
             val item = r.items().single()
             assertEquals("[SessionRecording] Request body redacted as might contain: password", item["requestBody"])
-            assertRequestBodyWrapperCleared(capturedResponse!!.request.body!!)
+            assertRequestBodyWrapperCleared(capturedWireBody!!)
         }
     }
 
@@ -6028,10 +6035,12 @@ internal class PostHogOkHttpInterceptorTest {
         withBodyRecording { r ->
             r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
             val rawSecret = """{"password":"secret-stopped-mid-flight"}"""
-            var capturedResponse: Response? = null
+            val originalBody = rawSecret.toRequestBody("application/json".toMediaType())
+            var capturedWireBody: RequestBody? = null
             r.withClient(
                 inner =
                     Interceptor { chain ->
+                        capturedWireBody = chain.request().body
                         val resp = chain.proceed(chain.request())
                         r.postHog.stopSessionReplay()
                         resp
@@ -6040,15 +6049,15 @@ internal class PostHogOkHttpInterceptorTest {
                 val req =
                     Request.Builder()
                         .url(r.server.url("/login-stopped"))
-                        .post(rawSecret.toRequestBody("application/json".toMediaType()))
+                        .post(originalBody)
                         .build()
                 val resp = client.newCall(req).execute()
                 assertEquals("""{"ok":true}""", resp.body?.string())
+                assertSame(originalBody, resp.request.body)
                 resp.close()
-                capturedResponse = resp
             }
             assertEquals(0, r.items().size)
-            assertRequestBodyWrapperCleared(capturedResponse!!.request.body!!)
+            assertRequestBodyWrapperCleared(capturedWireBody!!)
         }
     }
 
@@ -6190,18 +6199,24 @@ internal class PostHogOkHttpInterceptorTest {
                         sink.flush()
                     }
                 }
-            var capturedResponse: Response? = null
-            r.withClient { client ->
+            var capturedWireBody: RequestBody? = null
+            r.withClient(
+                inner =
+                    Interceptor { chain ->
+                        capturedWireBody = chain.request().body
+                        chain.proceed(chain.request())
+                    },
+            ) { client ->
                 val resp = client.newCall(post(r.server.url("/mid-write-stop"), body)).execute()
                 assertEquals(200, resp.code)
                 resp.body?.string()
+                assertSame(body, resp.request.body)
                 resp.close()
-                capturedResponse = resp
             }
             val serverBody = r.server.takeRequest(5, TimeUnit.SECONDS)?.body?.readUtf8()
             assertEquals(chunk1 + chunk2 + chunk3, serverBody)
             assertTrue(r.items().isEmpty())
-            assertRequestBodyWrapperCleared(capturedResponse!!.request.body!!)
+            assertRequestBodyWrapperCleared(capturedWireBody!!)
         }
     }
 
@@ -6284,19 +6299,25 @@ internal class PostHogOkHttpInterceptorTest {
                 val appServer = MockWebServer().apply { start() }
                 try {
                     appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
-                    var capturedResponse: Response? = null
-                    r.withClient { client ->
+                    var capturedWireBody: RequestBody? = null
+                    r.withClient(
+                        inner =
+                            Interceptor { chain ->
+                                capturedWireBody = chain.request().body
+                                chain.proceed(chain.request())
+                            },
+                    ) { client ->
                         val resp = client.newCall(post(appServer.url("/mid-write-remote-disable"), body)).execute()
                         assertEquals(200, resp.code)
                         assertEquals("""{"ok":true}""", resp.body?.string())
+                        assertSame(body, resp.request.body)
                         resp.close()
-                        capturedResponse = resp
                     }
                     val serverBody = appServer.takeRequest(5, TimeUnit.SECONDS)?.body?.readUtf8()
                     assertEquals(chunk1 + chunk2 + chunk3, serverBody)
                     val item = r.items().single()
                     assertNull(item["requestBody"], "Partial request body must be discarded when recordBody turns off mid-writeTo")
-                    assertRequestBodyWrapperCleared(capturedResponse!!.request.body!!)
+                    assertRequestBodyWrapperCleared(capturedWireBody!!)
                 } finally {
                     appServer.shutdown()
                 }
@@ -6474,6 +6495,122 @@ internal class PostHogOkHttpInterceptorTest {
             assertNull(items[0]["responseBody"])
             assertNull(items[1]["requestBody"])
             assertNull(items[1]["responseBody"])
+        }
+    }
+
+    @Test
+    fun `body capture restores MultipartBody on response request for streamed bodyless and stopped responses`() {
+        withBodyRecording { r ->
+            val upstreamBodies = Collections.synchronizedList(mutableListOf<RequestBody?>())
+            val client =
+                OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
+                    .addInterceptor { chain ->
+                        val response = chain.proceed(chain.request())
+                        upstreamBodies.add(response.request.body)
+                        response
+                    }
+                    .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = r.postHog))
+                    .build()
+            try {
+                // 1. Streamed 200 response
+                val streamedMultipart =
+                    MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("field", "streamed")
+                        .build()
+                r.server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+                client.newCall(Request.Builder().url(r.server.url("/streamed")).post(streamedMultipart).build()).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    assertEquals("ok", resp.body?.string())
+                    assertSame(streamedMultipart, resp.request.body)
+                }
+
+                // 2. Bodyless 204 response
+                val bodylessMultipart =
+                    MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("field", "bodyless")
+                        .build()
+                r.server.enqueue(MockResponse().setResponseCode(204))
+                client.newCall(Request.Builder().url(r.server.url("/bodyless")).post(bodylessMultipart).build()).execute().use { resp ->
+                    assertEquals(204, resp.code)
+                    assertSame(bodylessMultipart, resp.request.body)
+                }
+
+                // 3. !canRecordSafely response (replay stops before response is processed)
+                val stoppedMultipart =
+                    MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("field", "stopped")
+                        .build()
+                r.server.enqueue(MockResponse().setResponseCode(200).setBody("stopped"))
+                val stoppingClient =
+                    OkHttpClient.Builder()
+                        .dns(LOOPBACK_DNS)
+                        .addInterceptor { chain ->
+                            val response = chain.proceed(chain.request())
+                            upstreamBodies.add(response.request.body)
+                            response
+                        }
+                        .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = r.postHog))
+                        .addNetworkInterceptor { chain ->
+                            r.replay.stop()
+                            chain.proceed(chain.request())
+                        }
+                        .build()
+                try {
+                    val stoppedReq = Request.Builder().url(r.server.url("/stopped")).post(stoppedMultipart).build()
+                    stoppingClient.newCall(stoppedReq).execute().use { resp ->
+                        assertEquals(200, resp.code)
+                        assertEquals("stopped", resp.body?.string())
+                        assertSame(stoppedMultipart, resp.request.body)
+                    }
+                } finally {
+                    stoppingClient.shutdown()
+                }
+
+                assertEquals(listOf<RequestBody?>(streamedMultipart, bodylessMultipart, stoppedMultipart), upstreamBodies)
+            } finally {
+                client.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun `body capture restores custom RequestBody and preserves redirected response request`() {
+        withBodyRecording { r ->
+            val client =
+                OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
+                    .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = r.postHog))
+                    .build()
+            try {
+                val customBody = CountingRequestBody("hello-custom", "text/plain".toMediaType())
+                r.server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+                client.newCall(Request.Builder().url(r.server.url("/custom")).post(customBody).build()).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    assertEquals("ok", resp.body?.string())
+                    assertSame(customBody, resp.request.body)
+                }
+
+                val redirectedMultipart =
+                    MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("field", "redirect")
+                        .build()
+                val redirectedUrl = r.server.url("/redirected")
+                r.server.enqueue(MockResponse().setResponseCode(303).addHeader("Location", redirectedUrl.toString()))
+                r.server.enqueue(MockResponse().setResponseCode(200).setBody("arrived"))
+                client.newCall(Request.Builder().url(r.server.url("/start")).post(redirectedMultipart).build()).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                    assertEquals("arrived", resp.body?.string())
+                    assertEquals("/redirected", resp.request.url.encodedPath)
+                    assertEquals("GET", resp.request.method)
+                }
+            } finally {
+                client.shutdown()
+            }
         }
     }
 

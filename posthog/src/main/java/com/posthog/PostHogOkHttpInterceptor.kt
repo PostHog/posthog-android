@@ -51,7 +51,10 @@ import java.util.concurrent.atomic.AtomicReference
  * multipart [RequestBody] instances are wrapped passively during `writeTo` (immutable [FormBody]
  * instances are read without wrapping), so register this interceptor as the last application
  * interceptor — after any interceptor that inspects concrete [RequestBody] subclasses such as
- * [MultipartBody].
+ * [MultipartBody]. When no redirect occurs, `response.request` is restored to the original
+ * request for callers and upstream application interceptors, but OkHttp network interceptors
+ * (`addNetworkInterceptor`) and [okhttp3.Authenticator]s still observe the wrapped [RequestBody]
+ * on non-[FormBody] requests while `captureNetworkBodies` is enabled.
  *
  * Recorded requests exclude the SDK's own ingestion requests and WebSocket upgrades. The recorded
  * URL strips any user name, password, and `#fragment`. Recorded duration ends when the response
@@ -147,7 +150,7 @@ public class PostHogOkHttpInterceptor(
 
         val start = currentTimeMillis(lifecycleToken.config)
         var preCapturedRequestBody: CapturedRawBody? = null
-        val response =
+        val rawResponse =
             try {
                 chain.proceed(wireRequest).also {
                     preCapturedRequestBody = requestBodyPlan.consumeCapturedBody()
@@ -173,6 +176,7 @@ public class PostHogOkHttpInterceptor(
             } finally {
                 requestBodyPlan.release()
             }
+        val response = restoreOriginalRequestIfUnredirected(rawResponse, request, wireRequest)
 
         if (!canRecordSafely(lifecycleToken)) {
             return response
@@ -235,6 +239,17 @@ public class PostHogOkHttpInterceptor(
             response
         }
     }
+
+    private fun restoreOriginalRequestIfUnredirected(
+        response: Response,
+        originalRequest: Request,
+        wireRequest: Request,
+    ): Response =
+        if (wireRequest !== originalRequest && response.request === wireRequest) {
+            response.newBuilder().request(originalRequest).build()
+        } else {
+            response
+        }
 
     private fun resolvePostHogInstance(): PostHogInterface {
         val client = currentPostHog
