@@ -1103,7 +1103,13 @@ public class PostHogReplayIntegration(
      * pending before them. Any thread.
      */
     @PostHogInternal
-    override fun captureReplayEvents(events: List<RREvent>): Boolean {
+    override fun captureReplayEvents(events: List<RREvent>): Boolean = captureReplayEvents(events, sessionId = null)
+
+    @PostHogInternal
+    override fun captureReplayEvents(
+        events: List<RREvent>,
+        sessionId: String?,
+    ): Boolean {
         if (events.isEmpty()) return true
         val replayState = config.replayNetworkState
         if (replayState.isExplicitlyStopped()) return true
@@ -1113,7 +1119,13 @@ public class PostHogReplayIntegration(
         try {
             executor.submit {
                 try {
-                    bufferReplayEvents(events, epoch, sendNow = true, expectedStopGeneration = stopGeneration)
+                    bufferReplayEvents(
+                        events,
+                        epoch,
+                        sendNow = true,
+                        expectedStopGeneration = stopGeneration,
+                        capturedSessionId = sessionId,
+                    )
                 } catch (e: Throwable) {
                     config.logger.log("Buffering replay events failed: $e.")
                 }
@@ -1131,23 +1143,48 @@ public class PostHogReplayIntegration(
         epoch: Long?,
         sendNow: Boolean,
         expectedStopGeneration: Long? = null,
+        capturedSessionId: String? = null,
     ) {
         batchThread = Thread.currentThread()
         // The same lookup PostHog.capture made per event, so the batch keeps the records' session.
-        val sessionId = PostHogSessionManager.getActiveSessionId()?.toString() ?: return
+        val activeSessionId = PostHogSessionManager.getActiveSessionId()?.toString()
+        if (capturedSessionId == null && activeSessionId == null) return
         // Null once uninstalled (close, opt-out): nothing could send a batch started now.
         val client = postHog ?: return
         val queue = replayQueue
         val recordEpoch = epoch ?: queue?.bufferEpoch ?: 0
+        var emitForRotatedSession = false
         synchronized(decorViews) {
-            if (!isActive() || replaySessionId != sessionId) return
+            if (!isActive()) return
             if (expectedStopGeneration != null) {
                 val replayState = config.replayNetworkState
                 if (replayState.isExplicitlyStopped() || replayState.getStopGeneration() != expectedStopGeneration) {
                     return
                 }
             }
+            if (capturedSessionId != null && (replaySessionId != capturedSessionId || activeSessionId != capturedSessionId)) {
+                emitForRotatedSession = true
+            } else if (activeSessionId == null || replaySessionId != activeSessionId) {
+                return
+            }
         }
+        if (emitForRotatedSession) {
+            val rotatedSessionId = capturedSessionId ?: return
+            val properties =
+                mutableMapOf<String, Any>(
+                    "\$snapshot_data" to events,
+                    "\$snapshot_source" to "mobile",
+                    "\$session_id" to rotatedSessionId,
+                    "\$window_id" to rotatedSessionId,
+                )
+            client.capture(
+                PostHogEventName.SNAPSHOT.event,
+                properties = properties,
+                timestamp = Date(events.first().timestamp),
+            )
+            return
+        }
+        val sessionId = activeSessionId ?: return
         if (pendingEvents.isNotEmpty() && (sessionId != pendingSessionId || recordEpoch != pendingEpoch)) {
             sendPendingEvents()
         }

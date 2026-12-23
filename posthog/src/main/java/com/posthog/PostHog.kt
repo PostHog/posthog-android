@@ -3525,6 +3525,12 @@ public class PostHog private constructor(
     @PostHogInternal
     public fun captureReplayEvents(events: List<RREvent>): Boolean = sessionReplayHandler?.captureReplayEvents(events) == true
 
+    @PostHogInternal
+    public fun captureReplayEvents(
+        events: List<RREvent>,
+        sessionId: String?,
+    ): Boolean = sessionReplayHandler?.captureReplayEvents(events, sessionId) == true
+
     // For the uncaught exception handler, before its flush: the replay's pending batch would
     // otherwise die with the process.
     internal fun sendPendingReplayEventsBeforeCrash() {
@@ -4164,6 +4170,12 @@ public class PostHog private constructor(
 
         @PostHogInternal
         public fun captureReplayEvents(events: List<RREvent>): Boolean = (shared as? PostHog)?.captureReplayEvents(events) == true
+
+        @PostHogInternal
+        public fun captureReplayEvents(
+            events: List<RREvent>,
+            sessionId: String?,
+        ): Boolean = (shared as? PostHog)?.captureReplayEvents(events, sessionId) == true
 
         @PostHogInternal
         public fun getReplayNetworkMirrorState(): PostHogReplayNetworkMirrorState =

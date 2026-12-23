@@ -18,16 +18,28 @@ public fun List<RREvent>.capture() {
 
 @PostHogInternal
 public fun List<RREvent>.capture(postHog: PostHogInterface? = null) {
+    this.capture(postHog = postHog, sessionId = null)
+}
+
+@PostHogInternal
+public fun List<RREvent>.capture(
+    postHog: PostHogInterface?,
+    sessionId: String?,
+) {
     val properties =
-        mutableMapOf(
+        mutableMapOf<String, Any>(
             "\$snapshot_data" to this,
             "\$snapshot_source" to "mobile",
         )
+    if (sessionId != null) {
+        properties["\$session_id"] = sessionId
+        properties["\$window_id"] = sessionId
+    }
 
     // its not guaranteed that the posthog instance is set
     if (postHog != null) {
         postHog.capture(PostHogEventName.SNAPSHOT.event, properties = properties)
     } else {
-        this.capture()
+        PostHog.capture(PostHogEventName.SNAPSHOT.event, properties = properties)
     }
 }

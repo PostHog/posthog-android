@@ -363,6 +363,7 @@ public class PostHogOkHttpInterceptor(
         val queuedReqBody = if (bodyEnabledNow) outcome.requestBody else null
         val queuedRespBody = if (bodyEnabledNow) outcome.responseBody else null
         val copiedBodyBytes = (queuedReqBody?.copiedByteCount ?: 0L) + (queuedRespBody?.copiedByteCount ?: 0L)
+        val capturedSessionId = lifecycleToken.instance.getSessionId()?.toString()
         val queued =
             QueuedNetworkCapture(
                 requestUrl = request.url,
@@ -375,6 +376,7 @@ public class PostHogOkHttpInterceptor(
                 rawResponseHeaders = rawResponseHeaders,
                 requestBody = queuedReqBody,
                 responseBody = queuedRespBody,
+                capturedSessionId = capturedSessionId,
                 lifecycleToken = lifecycleToken,
             )
         processor.enqueue(copiedBodyBytes) {
@@ -467,9 +469,9 @@ public class PostHogOkHttpInterceptor(
             val events = listOf(RRPluginEvent("rrweb/network@1", payload, eventTimestamp))
 
             // Sent with the replay's pending touches, in order, when the client's replay handler takes them.
-            val batched = (lifecycleToken.instance as? PostHog)?.captureReplayEvents(events) == true
+            val batched = (lifecycleToken.instance as? PostHog)?.captureReplayEvents(events, queued.capturedSessionId) == true
             if (!batched) {
-                events.capture(lifecycleToken.instance)
+                events.capture(lifecycleToken.instance, queued.capturedSessionId)
             }
         } catch (e: Throwable) {
             runCatching {
@@ -528,6 +530,7 @@ private class QueuedNetworkCapture(
     val rawResponseHeaders: Headers?,
     val requestBody: CapturedRawBody?,
     val responseBody: CapturedRawBody?,
+    val capturedSessionId: String?,
     val lifecycleToken: NetworkLifecycleToken,
 )
 

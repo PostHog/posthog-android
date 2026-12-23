@@ -8,6 +8,7 @@ import com.posthog.internal.PostHogNetworkTimingResponseBody
 import com.posthog.internal.PostHogPreferences
 import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
 import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
+import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.internal.gzip
 import com.posthog.internal.replay.RREvent
@@ -45,7 +46,9 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.SocketTimeoutException
+import java.util.Collections
 import java.util.Date
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -5506,6 +5509,99 @@ internal class PostHogOkHttpInterceptorTest {
             }
         } finally {
             releaseFirst.countDown()
+        }
+    }
+
+    @Test
+    fun `request completed in sessionA stays attributed to sessionA after rotation during slow callback`() {
+        val capturedSnapshots = Collections.synchronizedList(mutableListOf<PostHogEvent>())
+        val callbackEntered = CountDownLatch(1)
+        val releaseCallback = CountDownLatch(1)
+        val sessionA = UUID.randomUUID()
+        val sessionB = UUID.randomUUID()
+        val executors = TestExecutors()
+        val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = false }
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                setValue(
+                    SESSION_REPLAY,
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = tmpDir.newFolder().absolutePath
+                replayStoragePrefix = tmpDir.newFolder().absolutePath
+                cachePreferences = prefs
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                sessionReplay = true
+                addIntegration(replay)
+                captureNetworkHeadersProvider = { true }
+                captureNetworkBodiesProvider = { true }
+                maskCapturedNetworkRequestProvider = {
+                    PostHogMaskCapturedNetworkRequest { req ->
+                        callbackEntered.countDown()
+                        assertTrue(releaseCallback.await(5, TimeUnit.SECONDS))
+                        req
+                    }
+                }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (event.event == "\$snapshot") {
+                            capturedSnapshots.add(event)
+                        }
+                        event
+                    },
+                )
+            }
+        val sut =
+            PostHog.withInternal(
+                config,
+                executors.queue,
+                executors.replay,
+                executors.featureFlags,
+                executors.cachedEvents,
+                reloadFeatureFlags = false,
+            )
+        PostHogSessionManager.setSessionId(sessionA)
+        val server = MockWebServer().apply { start() }
+        val client =
+            OkHttpClient.Builder()
+                .dns(LOOPBACK_DNS)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = sut))
+                .build()
+        try {
+            server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val req = Request.Builder().url(server.url("/items").newBuilder().host(PRIMARY_HOST).build()).build()
+            client.newCall(req).execute().use { resp ->
+                assertEquals("""{"ok":true}""", resp.body?.string())
+            }
+
+            assertTrue(callbackEntered.await(5, TimeUnit.SECONDS))
+
+            config.replayNetworkState.beginSessionRotation()
+            PostHogSessionManager.setSessionId(sessionB)
+            config.replayNetworkState.completeSessionRotation(resumed = true)
+
+            releaseCallback.countDown()
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            executors.queue.awaitExecution()
+            executors.replay.awaitExecution()
+
+            assertEquals(1, capturedSnapshots.size)
+            assertEquals(sessionA.toString(), capturedSnapshots.single().properties?.get("\$session_id"))
+        } finally {
+            releaseCallback.countDown()
+            client.shutdown()
+            server.shutdown()
+            sut.close()
+            executors.shutdown()
+            PostHogSessionManager.endSession()
         }
     }
 

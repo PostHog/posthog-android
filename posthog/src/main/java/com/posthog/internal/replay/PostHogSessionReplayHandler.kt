@@ -56,6 +56,16 @@ public interface PostHogSessionReplayHandler {
     public fun captureReplayEvents(events: List<RREvent>): Boolean = false
 
     /**
+     * Variant of [captureReplayEvents] that preserves the session ID captured when the event
+     * occurred so records queued across an automatic session rotation stay attributed to that
+     * session. Handlers that do not override this fall back to [captureReplayEvents].
+     */
+    public fun captureReplayEvents(
+        events: List<RREvent>,
+        sessionId: String?,
+    ): Boolean = captureReplayEvents(events)
+
+    /**
      * Called on the crashing thread when an uncaught exception is captured, before the flush: sends
      * the records still waiting in a batch to the replay queue. Waits at most [timeoutMs] and never
      * throws.
