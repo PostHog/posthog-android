@@ -6166,6 +6166,146 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `stopping replay mid-RequestBody writeTo discards partial copy and drops record even if replay restarts`() {
+        withBodyRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val chunk1 = "a".repeat(16_384)
+            val chunk2 = "b".repeat(16_384)
+            val chunk3 = "c".repeat(16_384)
+            val body =
+                object : RequestBody() {
+                    override fun contentType(): MediaType? = "text/plain; charset=utf-8".toMediaType()
+
+                    override fun writeTo(sink: BufferedSink) {
+                        sink.writeUtf8(chunk1)
+                        sink.flush()
+                        r.postHog.stopSessionReplay()
+                        assertFalse(r.postHog.isSessionReplayActive())
+                        sink.writeUtf8(chunk2)
+                        sink.flush()
+                        r.postHog.startSessionReplay()
+                        assertTrue(r.postHog.isSessionReplayActive())
+                        sink.writeUtf8(chunk3)
+                        sink.flush()
+                    }
+                }
+            var capturedResponse: Response? = null
+            r.withClient { client ->
+                val resp = client.newCall(post(r.server.url("/mid-write-stop"), body)).execute()
+                assertEquals(200, resp.code)
+                resp.body?.string()
+                resp.close()
+                capturedResponse = resp
+            }
+            val serverBody = r.server.takeRequest(5, TimeUnit.SECONDS)?.body?.readUtf8()
+            assertEquals(chunk1 + chunk2 + chunk3, serverBody)
+            assertTrue(r.items().isEmpty())
+            assertRequestBodyWrapperCleared(capturedResponse!!.request.body!!)
+        }
+    }
+
+    @Test
+    fun `disabling remote recordBody mid-RequestBody writeTo discards partial copy even if re-enabled`() {
+        val configServer = MockWebServer().apply { start() }
+        try {
+            configServer.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "capturePerformance":{"network_timing":true},
+                        "sessionRecording":{"networkPayloadCapture":{"recordHeaders":true,"recordBody":false}}
+                    }""",
+                ),
+            )
+            configServer.enqueue(
+                MockResponse().setBody(
+                    """{
+                        "capturePerformance":{"network_timing":true},
+                        "sessionRecording":{"networkPayloadCapture":{"recordHeaders":true,"recordBody":true}}
+                    }""",
+                ),
+            )
+            withRecording(
+                ownHost = { configServer.rootUrl() },
+                configure = {
+                    cachePreferences?.setValue(
+                        SESSION_REPLAY,
+                        mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                    )
+                    captureNetworkHeadersProvider = { true }
+                    captureNetworkBodiesProvider = { true }
+                },
+            ) { r ->
+                val config = r.postHog.getConfig<PostHogConfig>()!!
+                val deliveredLatch = AtomicReference<CountDownLatch>()
+                r.replay.onRemoteConfigDelivered = { deliveredLatch.get()?.countDown() }
+
+                val chunk1 = "a".repeat(16_384)
+                val chunk2 = "b".repeat(16_384)
+                val chunk3 = "c".repeat(16_384)
+                val body =
+                    object : RequestBody() {
+                        override fun contentType(): MediaType? = "text/plain; charset=utf-8".toMediaType()
+
+                        override fun writeTo(sink: BufferedSink) {
+                            sink.writeUtf8(chunk1)
+                            sink.flush()
+
+                            val disabledLatch = CountDownLatch(1)
+                            deliveredLatch.set(disabledLatch)
+                            config.remoteConfigHolder!!.loadRemoteConfig(
+                                distinctId = r.postHog.distinctId(),
+                                anonymousId = null,
+                                groups = null,
+                                internalOnFeatureFlags = {},
+                            )
+                            assertTrue(disabledLatch.await(5, TimeUnit.SECONDS))
+                            assertFalse(config.remoteConfigHolder!!.isSessionRecordingNetworkBodyEnabled())
+
+                            sink.writeUtf8(chunk2)
+                            sink.flush()
+
+                            val reEnabledLatch = CountDownLatch(1)
+                            deliveredLatch.set(reEnabledLatch)
+                            config.remoteConfigHolder!!.loadRemoteConfig(
+                                distinctId = r.postHog.distinctId(),
+                                anonymousId = null,
+                                groups = null,
+                                internalOnFeatureFlags = {},
+                            )
+                            assertTrue(reEnabledLatch.await(5, TimeUnit.SECONDS))
+                            assertTrue(config.remoteConfigHolder!!.isSessionRecordingNetworkBodyEnabled())
+
+                            sink.writeUtf8(chunk3)
+                            sink.flush()
+                        }
+                    }
+
+                val appServer = MockWebServer().apply { start() }
+                try {
+                    appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+                    var capturedResponse: Response? = null
+                    r.withClient { client ->
+                        val resp = client.newCall(post(appServer.url("/mid-write-remote-disable"), body)).execute()
+                        assertEquals(200, resp.code)
+                        assertEquals("""{"ok":true}""", resp.body?.string())
+                        resp.close()
+                        capturedResponse = resp
+                    }
+                    val serverBody = appServer.takeRequest(5, TimeUnit.SECONDS)?.body?.readUtf8()
+                    assertEquals(chunk1 + chunk2 + chunk3, serverBody)
+                    val item = r.items().single()
+                    assertNull(item["requestBody"], "Partial request body must be discarded when recordBody turns off mid-writeTo")
+                    assertRequestBodyWrapperCleared(capturedResponse!!.request.body!!)
+                } finally {
+                    appServer.shutdown()
+                }
+            }
+        } finally {
+            configServer.shutdown()
+        }
+    }
+
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,
         block: (Recording) -> Unit,
