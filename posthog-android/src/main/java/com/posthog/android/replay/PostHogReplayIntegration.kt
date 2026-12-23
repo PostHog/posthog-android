@@ -1160,6 +1160,7 @@ public class PostHogReplayIntegration(
         sendNow: Boolean,
         expectedStopGeneration: Long? = null,
         capturedSessionId: String? = null,
+        refreshEpochForCurrentSession: Boolean = false,
     ) {
         batchThread = Thread.currentThread()
         // The same lookup PostHog.capture made per event, so the batch keeps the records' session.
@@ -1167,8 +1168,8 @@ public class PostHogReplayIntegration(
         if (capturedSessionId == null && activeSessionId == null) return
         // Null once uninstalled (close, opt-out): nothing could send a batch started now.
         val client = postHog ?: return
-        val queue = replayQueue
-        val recordEpoch = epoch ?: queue?.bufferEpoch ?: 0
+        var queue = replayQueue
+        var recordEpoch = epoch ?: queue?.bufferEpoch ?: 0
         var emitForRotatedSession = false
         synchronized(decorViews) {
             val replayState = config.replayNetworkState
@@ -1199,6 +1200,9 @@ public class PostHogReplayIntegration(
                 emitForRotatedSession = true
             } else if (activeSessionId == null || replaySessionId != activeSessionId) {
                 return
+            } else if (refreshEpochForCurrentSession && capturedSessionId == replaySessionId) {
+                queue = replayQueue
+                recordEpoch = queue?.bufferEpoch ?: 0
             }
         }
         if (emitForRotatedSession) {
@@ -3585,6 +3589,7 @@ public class PostHogReplayIntegration(
                             batch.sendNow,
                             expectedStopGeneration = batch.expectedStopGeneration,
                             capturedSessionId = batch.capturedSessionId,
+                            refreshEpochForCurrentSession = true,
                         )
                     } catch (e: Throwable) {
                         config.logger.log("Buffering replay events failed: $e.")
