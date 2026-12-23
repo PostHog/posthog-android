@@ -469,7 +469,6 @@ internal class PostHogNetworkPayloadCleanerTest {
         assertFalse(logged.contains("secret-exception-detail"))
         assertFalse(logged.contains("secret-assertion-detail"))
 
-        // A second interceptor's AtomicBoolean logs its own first failure once.
         val secondInterceptorFlag = AtomicBoolean(false)
         val third =
             applyMaskCallback(
@@ -745,11 +744,10 @@ internal class PostHogNetworkPayloadCleanerTest {
     @Test
     fun `strict decoding rejects disallowed ASCII control chars and valid-UTF8 protobuf while preserving JSON`() {
         assertNull(decodeBodyBytesStrictly(ByteArray(0)))
-        assertNull(decodeBodyBufferStrictly(Buffer()))
 
         assertNull(decodeBodyBytesStrictly(byteArrayOf(0xC3.toByte(), 0x28.toByte())))
         assertNull(decodeBodyBytesStrictly(byteArrayOf(0x80.toByte())))
-        assertNull(decodeBodyBufferStrictly(Buffer().write(byteArrayOf(0xE2.toByte(), 0x82.toByte()))))
+        assertNull(decodeBodyBytesStrictly(byteArrayOf(0xE2.toByte(), 0x82.toByte())))
 
         val disallowedCodes = (0x00..0x08).toList() + listOf(0x0B, 0x0C) + (0x0E..0x1F).toList() + listOf(0x7F)
         for (code in disallowedCodes) {
@@ -773,7 +771,6 @@ internal class PostHogNetworkPayloadCleanerTest {
         assertTrue(rawUtf8.contains("hunter2-correct-horse"))
         assertTrue(containsDisallowedControlChars(rawUtf8))
         assertNull(decodeBodyBytesStrictly(protobufBytes))
-        assertNull(decodeBodyBufferStrictly(Buffer().write(protobufBytes)))
 
         val protobufSink = BoundedCaptureSink()
         val protobufBuffer = Buffer().write(protobufBytes)
@@ -790,7 +787,6 @@ internal class PostHogNetworkPayloadCleanerTest {
         val rfc8259Json = "{\r\n\t\"note\": \"caf\u00e9\"\n}"
         assertFalse(containsDisallowedControlChars(rfc8259Json))
         assertEquals(rfc8259Json, decodeBodyBytesStrictly(rfc8259Json.toByteArray(Charsets.UTF_8)))
-        assertEquals(rfc8259Json, decodeBodyBufferStrictly(Buffer().writeUtf8(rfc8259Json)))
     }
 
     @Test

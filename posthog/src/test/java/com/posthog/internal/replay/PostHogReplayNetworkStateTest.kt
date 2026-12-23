@@ -164,7 +164,6 @@ internal class PostHogReplayNetworkStateTest {
         assertEquals(1L, state.getStopGeneration())
         assertTrue(state.isContinuousReplayActiveNow(currentlyActiveFromInstance = true))
 
-        // Idempotent while already active.
         state.onReplayActivated()
         assertEquals(1L, state.getReplayActivationGeneration())
         assertEquals(1L, state.getStopGeneration())
@@ -252,7 +251,6 @@ internal class PostHogReplayNetworkStateTest {
         assertEquals(5, updates.size)
         assertEquals(2L, updates.last().stopGeneration)
 
-        // Throwing listener must never throw into SDK transitions.
         state.setMirrorListener { throw IllegalStateException("listener boom") }
         state.resetForSetup()
         assertEquals(0L, state.getReplayActivationGeneration())
@@ -365,7 +363,6 @@ internal class PostHogReplayNetworkStateTest {
         }
         assertEquals(MAX_PENDING_NETWORK_CAPTURE_RECORDS, processor.pendingRecordCount)
 
-        // 33rd record must be dropped immediately without blocking.
         assertFalse(
             processor.enqueue(0L) {
                 delivered.add(33)
@@ -408,7 +405,6 @@ internal class PostHogReplayNetworkStateTest {
         assertEquals(16, processor.pendingRecordCount)
         assertEquals(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES, processor.pendingBodyBytes)
 
-        // 17th 1MB record exceeds 16_000_000 bytes and must be dropped.
         assertFalse(
             processor.enqueue(oneMegabyte) {
                 delivered.add(17)
@@ -446,7 +442,6 @@ internal class PostHogReplayNetworkStateTest {
         assertEquals(4, processor.pendingRecordCount)
         assertEquals(1_400_000L, processor.pendingBodyBytes)
 
-        // Clear waiting tasks while task 1 is still executing on the worker thread.
         processor.clearPending()
         assertEquals(1, processor.pendingRecordCount)
         assertEquals(500_000L, processor.pendingBodyBytes)
@@ -538,7 +533,6 @@ internal class PostHogReplayNetworkStateTest {
         assertFalse(recorded.containsKey("requestBody"))
         assertFalse(recorded.containsKey("responseBody"))
 
-        // Opt-out immediately blocks wrapper capture and marks mirror replayActive false.
         sut.optOut()
         assertFalse(sut.getReplayNetworkMirrorState().replayActive)
         assertFalse(
@@ -602,7 +596,6 @@ internal class PostHogReplayNetworkStateTest {
         assertFalse(unknownRecorded.containsKey("requestBody"))
         assertFalse(unknownRecorded.containsKey("responseBody"))
 
-        // KNOWN_INACTIVE with matching stopGeneration: also strips headers & bodies while keeping timing.
         val knownInactiveAccepted =
             PostHog.captureWrapperNetworkReplayRecord(
                 requestItem =
@@ -627,7 +620,6 @@ internal class PostHogReplayNetworkStateTest {
         assertFalse(knownInactiveRecorded.containsKey("requestHeaders"))
         assertFalse(knownInactiveRecorded.containsKey("responseBody"))
 
-        // ACTIVE with matching generations: keeps headers & bodies permitted by remote config.
         val activeAccepted =
             PostHog.captureWrapperNetworkReplayRecord(
                 requestItem =
@@ -682,9 +674,6 @@ internal class PostHogReplayNetworkStateTest {
         assertEquals(1L, stoppedBeforeStart.stopGeneration)
         assertEquals(0L, stoppedBeforeStart.replayActivationGeneration)
 
-        // Enable sessionReplay flag in remote config via cached replay config reload path by starting replay:
-        // first mark sessionReplayFlagActive via cached sessionRecording + startSessionReplay.
-        // Note: preloadSessionRecordingConfig already set sessionReplayFlagActive = true because SESSION_REPLAY was cached!
         PostHog.startSessionReplay()
         val afterRestart = PostHog.getReplayNetworkMirrorState()
         assertTrue(afterRestart.replayActive)
@@ -707,7 +696,6 @@ internal class PostHogReplayNetworkStateTest {
             )
         assertFalse(unknownAfterPriorStop)
 
-        // KNOWN_INACTIVE request started before the stop (stopGenerationAtStart = 0) must also be dropped.
         val staleKnownInactive =
             PostHog.captureWrapperNetworkReplayRecord(
                 requestItem =
@@ -724,7 +712,6 @@ internal class PostHogReplayNetworkStateTest {
             )
         assertFalse(staleKnownInactive)
 
-        // Stop and restart again: an ACTIVE request from generation 1 must be dropped under generation 2.
         PostHog.stopSessionReplay()
         PostHog.startSessionReplay()
         val secondEpisode = PostHog.getReplayNetworkMirrorState()
@@ -748,7 +735,6 @@ internal class PostHogReplayNetworkStateTest {
             )
         assertFalse(staleActive)
 
-        // Lifecycle reset invalidates matching replay generations from before reset().
         val preResetLifecycle = secondEpisode.networkLifecycleGeneration
         PostHog.reset()
         val afterReset = PostHog.getReplayNetworkMirrorState()

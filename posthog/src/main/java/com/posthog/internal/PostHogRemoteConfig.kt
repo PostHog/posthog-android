@@ -731,9 +731,6 @@ public class PostHogRemoteConfig(
                 parseNetworkPayloadCapture(null)
             }
         }
-        if (persist) {
-            config.replayNetworkState.notifyMirrorListener()
-        }
     }
 
     private fun processErrorTrackingConfig(
@@ -805,7 +802,6 @@ public class PostHogRemoteConfig(
             is Boolean, is Map<*, *> -> config.cachePreferences?.setValue(CAPTURE_PERFORMANCE, capturePerformance)
             else -> config.cachePreferences?.remove(CAPTURE_PERFORMANCE)
         }
-        config.replayNetworkState.notifyMirrorListener()
     }
 
     private fun preloadCapturePerformanceConfig() {

@@ -43,12 +43,14 @@ import com.posthog.internal.fillLibraryIdentity
 import com.posthog.internal.fitAiEvent
 import com.posthog.internal.logIntegrationFailure
 import com.posthog.internal.personPropertiesContext
+import com.posthog.internal.replay.INACTIVE_REPLAY_NETWORK_MIRROR_STATE
 import com.posthog.internal.replay.PostHogReplayCrashIntegration
 import com.posthog.internal.replay.PostHogReplayNetworkMirrorState
 import com.posthog.internal.replay.PostHogSessionReplayHandler
 import com.posthog.internal.replay.PostHogWrapperNetworkStartState
 import com.posthog.internal.replay.RREvent
 import com.posthog.internal.replay.RRPluginEvent
+import com.posthog.internal.replay.capture
 import com.posthog.internal.sortMapRecursively
 import com.posthog.internal.surveys.PostHogSurveysHandler
 import com.posthog.logs.PostHogLogRecord
@@ -307,7 +309,6 @@ public class PostHog private constructor(
             val nowReplayActive = isSessionReplayActive()
             if (wasReplayActive && !nowReplayActive) {
                 config?.replayNetworkState?.onReplayDeactivated()
-                config?.replayNetworkCaptureProcessor?.clearPending()
             } else if (!wasReplayActive && nowReplayActive) {
                 config?.replayNetworkState?.onReplayActivated()
             }
@@ -567,9 +568,7 @@ public class PostHog private constructor(
                 // first isOptedOut() call, which retryPending() here would race ahead of.
                 isOptedOut()
                 config.replayNetworkCaptureProcessor.prepareForSetup()
-                if (replayNetworkMirrorListener != null) {
-                    config.replayNetworkState.setMirrorListenerWithoutPush(replayNetworkMirrorListener)
-                }
+                config.replayNetworkState.setMirrorListenerWithoutPush(replayNetworkMirrorListener)
                 config.replayNetworkState.bindStateSupplier { getReplayNetworkMirrorState(reconcile = false) }
                 config.replayNetworkState.resetForSetup()
                 pushSubscriptionManager?.retryPending()
@@ -644,7 +643,6 @@ public class PostHog private constructor(
             val nowReplayActive = isSessionReplayActive()
             if (wasReplayActive && !nowReplayActive) {
                 config.replayNetworkState.onReplayDeactivated()
-                config.replayNetworkCaptureProcessor.clearPending()
             } else if (!wasReplayActive && nowReplayActive) {
                 config.replayNetworkState.onReplayActivated()
             } else {
@@ -863,6 +861,7 @@ public class PostHog private constructor(
                 config?.replayNetworkState?.onReplayDeactivated()
                 config?.replayNetworkState?.notifyMirrorListener()
                 config?.replayNetworkState?.bindStateSupplier(null)
+                config?.replayNetworkState?.setMirrorListenerWithoutPush(null)
                 config?.replayNetworkCaptureProcessor?.shutdown()
 
                 queue?.stop()
@@ -2163,7 +2162,6 @@ public class PostHog private constructor(
                 exceptionStepsBuffer?.clear()
             }
             config?.networkLifecycleGeneration?.incrementAndGet()
-            config?.replayNetworkCaptureProcessor?.clearPending()
             config?.replayNetworkState?.onReplayDeactivated()
 
             if (!wasOptedOut) {
@@ -3608,13 +3606,9 @@ public class PostHog private constructor(
                 sessionReplayWanted = false
                 sessionReplayHandler?.onStopRequested()
                 config?.replayNetworkState?.onExplicitStop()
-                config?.replayNetworkCaptureProcessor?.clearPending()
             }
             sessionReplayHandler?.stop() ?: run {
                 config?.logger?.log("Session replay isn't installed.")
-            }
-            if (!optedOut) {
-                config?.replayNetworkCaptureProcessor?.clearPending()
             }
         }
     }
@@ -3628,19 +3622,7 @@ public class PostHog private constructor(
     }
 
     private fun getReplayNetworkMirrorState(reconcile: Boolean): PostHogReplayNetworkMirrorState {
-        val cfg = config
-        if (cfg == null) {
-            return PostHogReplayNetworkMirrorState(
-                replayActive = false,
-                explicitlyStopped = false,
-                replayActivationGeneration = 0L,
-                stopGeneration = 0L,
-                networkLifecycleGeneration = 0L,
-                captureNetworkTimingRemotely = false,
-                captureNetworkHeadersRemotely = false,
-                captureNetworkBodyRemotely = false,
-            )
-        }
+        val cfg = config ?: return INACTIVE_REPLAY_NETWORK_MIRROR_STATE
         val remote = cfg.remoteConfigHolder
         val enabledAndOptedIn = isEnabled() && !isOptedOut()
         val currentlyActive = enabledAndOptedIn && isSessionReplayActive()
@@ -3695,50 +3677,32 @@ public class PostHog private constructor(
             if (!mirror.replayActive || !mirror.captureNetworkTimingRemotely) {
                 return false
             }
-            val sanitizedItem: MutableMap<String, Any>
-            when (startState) {
-                PostHogWrapperNetworkStartState.ACTIVE -> {
-                    if (mirror.explicitlyStopped ||
-                        replayActivationGenerationAtStart == null ||
-                        mirror.replayActivationGeneration != replayActivationGenerationAtStart ||
-                        stopGenerationAtStart == null ||
-                        mirror.stopGeneration != stopGenerationAtStart
-                    ) {
-                        return false
-                    }
-                    sanitizedItem = requestItem.toMutableMap()
-                    if (!mirror.captureNetworkHeadersRemotely) {
-                        sanitizedItem.remove("requestHeaders")
-                        sanitizedItem.remove("responseHeaders")
-                    }
-                    if (!mirror.captureNetworkBodyRemotely) {
-                        sanitizedItem.remove("requestBody")
-                        sanitizedItem.remove("responseBody")
-                    }
+            val generationValid =
+                when (startState) {
+                    PostHogWrapperNetworkStartState.ACTIVE ->
+                        !mirror.explicitlyStopped &&
+                            replayActivationGenerationAtStart != null &&
+                            mirror.replayActivationGeneration == replayActivationGenerationAtStart &&
+                            stopGenerationAtStart != null &&
+                            mirror.stopGeneration == stopGenerationAtStart
+                    PostHogWrapperNetworkStartState.KNOWN_INACTIVE ->
+                        !mirror.explicitlyStopped &&
+                            stopGenerationAtStart != null &&
+                            mirror.stopGeneration == stopGenerationAtStart
+                    PostHogWrapperNetworkStartState.UNKNOWN ->
+                        !mirror.explicitlyStopped && mirror.stopGeneration == 0L
                 }
-                PostHogWrapperNetworkStartState.KNOWN_INACTIVE -> {
-                    if (mirror.explicitlyStopped ||
-                        stopGenerationAtStart == null ||
-                        mirror.stopGeneration != stopGenerationAtStart
-                    ) {
-                        return false
-                    }
-                    sanitizedItem = requestItem.toMutableMap()
-                    sanitizedItem.remove("requestHeaders")
-                    sanitizedItem.remove("responseHeaders")
-                    sanitizedItem.remove("requestBody")
-                    sanitizedItem.remove("responseBody")
-                }
-                PostHogWrapperNetworkStartState.UNKNOWN -> {
-                    if (mirror.explicitlyStopped || mirror.stopGeneration > 0L) {
-                        return false
-                    }
-                    sanitizedItem = requestItem.toMutableMap()
-                    sanitizedItem.remove("requestHeaders")
-                    sanitizedItem.remove("responseHeaders")
-                    sanitizedItem.remove("requestBody")
-                    sanitizedItem.remove("responseBody")
-                }
+            if (!generationValid) {
+                return false
+            }
+            val sanitizedItem = requestItem.toMutableMap()
+            if (startState != PostHogWrapperNetworkStartState.ACTIVE || !mirror.captureNetworkHeadersRemotely) {
+                sanitizedItem.remove("requestHeaders")
+                sanitizedItem.remove("responseHeaders")
+            }
+            if (startState != PostHogWrapperNetworkStartState.ACTIVE || !mirror.captureNetworkBodyRemotely) {
+                sanitizedItem.remove("requestBody")
+                sanitizedItem.remove("responseBody")
             }
             if (isOptOut() ||
                 (
@@ -3757,14 +3721,7 @@ public class PostHog private constructor(
                     ),
                 )
             if (!captureReplayEvents(events)) {
-                capture(
-                    PostHogEventName.SNAPSHOT.event,
-                    properties =
-                        mapOf(
-                            "\$snapshot_data" to events,
-                            "\$snapshot_source" to "mobile",
-                        ),
-                )
+                events.capture(this)
             }
             true
         } catch (e: Throwable) {
@@ -4173,17 +4130,7 @@ public class PostHog private constructor(
 
         @PostHogInternal
         public fun getReplayNetworkMirrorState(): PostHogReplayNetworkMirrorState =
-            (shared as? PostHog)?.getReplayNetworkMirrorState()
-                ?: PostHogReplayNetworkMirrorState(
-                    replayActive = false,
-                    explicitlyStopped = false,
-                    replayActivationGeneration = 0L,
-                    stopGeneration = 0L,
-                    networkLifecycleGeneration = 0L,
-                    captureNetworkTimingRemotely = false,
-                    captureNetworkHeadersRemotely = false,
-                    captureNetworkBodyRemotely = false,
-                )
+            (shared as? PostHog)?.getReplayNetworkMirrorState() ?: INACTIVE_REPLAY_NETWORK_MIRROR_STATE
 
         @PostHogInternal
         public fun setReplayNetworkMirrorStateListener(listener: ((PostHogReplayNetworkMirrorState) -> Unit)?) {

@@ -590,6 +590,10 @@ public open class PostHogConfig(
     public val replayNetworkCaptureProcessor: PostHogReplayNetworkCaptureProcessor =
         PostHogReplayNetworkCaptureProcessor()
 
+    init {
+        replayNetworkState.bindStopCleanup { replayNetworkCaptureProcessor.clearPending() }
+    }
+
     /**
      * Runs the [PostHog.onFeatureFlags] listeners. Set by platform-specific modules (e.g., Android)
      * to deliver them on the main thread. When null, they run on the SDK's remote config thread.

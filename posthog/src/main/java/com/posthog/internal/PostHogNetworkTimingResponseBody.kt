@@ -14,21 +14,11 @@ import java.nio.charset.Charset
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-private fun copyBufferChunk(
-    source: Buffer,
-    target: Buffer,
-    offset: Long,
-    byteCount: Long,
-) {
-    source.copyTo(target, offset, byteCount)
-}
-
 internal class BoundedResponseBodyCapture(
     private val maxBytes: Int = MAX_NETWORK_BODY_SIZE_BYTES,
     private val charset: Charset = Charsets.UTF_8,
-    private val overflowMarker: String = BODY_TOO_LARGE_MARKER,
     private val shouldContinueCopying: () -> Boolean = { true },
-    private val copyChunk: (source: Buffer, target: Buffer, offset: Long, byteCount: Long) -> Unit = ::copyBufferChunk,
+    private val copyChunk: ((source: Buffer, target: Buffer, offset: Long, byteCount: Long) -> Unit)? = null,
 ) {
     private val lock = Any()
     private var buffer: Buffer? = Buffer()
@@ -46,6 +36,12 @@ internal class BoundedResponseBodyCapture(
 
     internal val isAborted: Boolean
         get() = synchronized(lock) { aborted }
+
+    private fun releaseBuffer() {
+        val current = buffer
+        buffer = null
+        runCatching { current?.clear() }
+    }
 
     internal fun onBytesRead(
         sink: Buffer,
@@ -66,48 +62,48 @@ internal class BoundedResponseBodyCapture(
                 }
             if (!keepCopying) {
                 aborted = true
-                val current = buffer
-                buffer = null
-                runCatching { current?.clear() }
+                releaseBuffer()
                 return
             }
             try {
                 if (bytesRead > maxBytes.toLong() - capturedBytes) {
                     overflowed = true
-                    val current = buffer
-                    buffer = null
-                    runCatching { current?.clear() }
+                    releaseBuffer()
                     return
                 }
                 val target = buffer ?: return
-                copyChunk(sink, target, sink.size - bytesRead, bytesRead)
+                val offset = sink.size - bytesRead
+                val copier = copyChunk
+                if (copier != null) {
+                    copier(sink, target, offset, bytesRead)
+                } else {
+                    sink.copyTo(target, offset, bytesRead)
+                }
                 capturedBytes += bytesRead
             } catch (_: Throwable) {
                 failed = true
-                val current = buffer
-                buffer = null
-                runCatching { current?.clear() }
+                releaseBuffer()
             }
         }
     }
 
     internal fun consumeRawBytes(incomplete: Boolean): RawBodyCaptureResult {
         synchronized(lock) {
-            val current = buffer
-            buffer = null
             if (consumed) {
-                runCatching { current?.clear() }
+                releaseBuffer()
                 return RawBodyCaptureResult.EmptyOrAborted
             }
             consumed = true
             if (incomplete || failed || aborted) {
-                runCatching { current?.clear() }
+                releaseBuffer()
                 return RawBodyCaptureResult.EmptyOrAborted
             }
             if (overflowed) {
-                runCatching { current?.clear() }
+                releaseBuffer()
                 return RawBodyCaptureResult.Overflowed
             }
+            val current = buffer
+            buffer = null
             val bytes =
                 try {
                     current?.readByteArray()
@@ -125,7 +121,7 @@ internal class BoundedResponseBodyCapture(
 
     internal fun decodeRawResult(raw: RawBodyCaptureResult): String? {
         return when (raw) {
-            is RawBodyCaptureResult.Overflowed -> overflowMarker
+            is RawBodyCaptureResult.Overflowed -> BODY_TOO_LARGE_MARKER
             is RawBodyCaptureResult.Bytes -> decodeBodyBytesStrictly(raw.bytes, charset)
             is RawBodyCaptureResult.EmptyOrAborted -> null
         }
@@ -151,17 +147,7 @@ internal class PostHogNetworkTimingResponseBody(
         bodyCapture = bodyCapture,
         trustContentLengthForCompletion = true,
         onFinishRaw = { incomplete, raw ->
-            val decoded =
-                if (bodyCapture != null) {
-                    bodyCapture.decodeRawResult(raw)
-                } else {
-                    when (raw) {
-                        is RawBodyCaptureResult.Overflowed -> BODY_TOO_LARGE_MARKER
-                        is RawBodyCaptureResult.Bytes -> decodeBodyBytesStrictly(raw.bytes)
-                        is RawBodyCaptureResult.EmptyOrAborted -> null
-                    }
-                }
-            onFinish(incomplete, decoded)
+            onFinish(incomplete, bodyCapture?.decodeRawResult(raw))
         },
     )
 

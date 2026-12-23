@@ -59,6 +59,18 @@ public class PostHogReplayNetworkMirrorState(
 
 private fun longHash(value: Long): Int = (value xor (value ushr 32)).toInt()
 
+internal val INACTIVE_REPLAY_NETWORK_MIRROR_STATE: PostHogReplayNetworkMirrorState =
+    PostHogReplayNetworkMirrorState(
+        replayActive = false,
+        explicitlyStopped = false,
+        replayActivationGeneration = 0L,
+        stopGeneration = 0L,
+        networkLifecycleGeneration = 0L,
+        captureNetworkTimingRemotely = false,
+        captureNetworkHeadersRemotely = false,
+        captureNetworkBodyRemotely = false,
+    )
+
 internal class RequestReplayStartSnapshot(
     val explicitlyStoppedAtStart: Boolean,
     val replayActiveAtStart: Boolean,
@@ -81,18 +93,31 @@ public class PostHogReplayNetworkState {
     @Volatile
     private var mirrorListener: ((PostHogReplayNetworkMirrorState) -> Unit)? = null
 
+    @Volatile
+    private var lastDeliveredMirrorState: PostHogReplayNetworkMirrorState? = null
+
+    @Volatile
+    private var stopCleanupHook: (() -> Unit)? = null
+
     internal fun bindStateSupplier(supplier: (() -> PostHogReplayNetworkMirrorState)?) {
         stateSupplier = supplier
     }
 
+    internal fun bindStopCleanup(hook: (() -> Unit)?) {
+        stopCleanupHook = hook
+    }
+
     internal fun setMirrorListenerWithoutPush(listener: ((PostHogReplayNetworkMirrorState) -> Unit)?) {
+        lastDeliveredMirrorState = null
         mirrorListener = listener
     }
 
     public fun setMirrorListener(listener: ((PostHogReplayNetworkMirrorState) -> Unit)?) {
+        lastDeliveredMirrorState = null
         mirrorListener = listener
         if (listener != null) {
             stateSupplier?.invoke()?.let { state ->
+                lastDeliveredMirrorState = state
                 runCatching { listener(state) }
             }
         }
@@ -101,7 +126,60 @@ public class PostHogReplayNetworkState {
     public fun notifyMirrorListener() {
         val listener = mirrorListener ?: return
         val state = stateSupplier?.invoke() ?: return
+        if (state == lastDeliveredMirrorState) {
+            return
+        }
+        lastDeliveredMirrorState = state
         runCatching { listener(state) }
+    }
+
+    private fun invokeStopCleanup() {
+        runCatching { stopCleanupHook?.invoke() }
+    }
+
+    private fun isEffectiveActiveLocked(currentlyActiveFromInstance: Boolean): Boolean =
+        (currentlyActiveFromInstance || sessionRotationInProgress) && !explicitlyStopped
+
+    private fun reconcileActiveLocked(
+        currentlyActiveFromInstance: Boolean,
+        allowActivation: Boolean = true,
+    ): Boolean {
+        if (!currentlyActiveFromInstance && !sessionRotationInProgress && active) {
+            active = false
+            stopGeneration++
+            return true
+        }
+        if (allowActivation && currentlyActiveFromInstance && !active && !explicitlyStopped) {
+            active = true
+            replayActivationGeneration++
+            return true
+        }
+        return false
+    }
+
+    private fun hasStoppedSinceLocked(
+        snapshot: RequestReplayStartSnapshot,
+        currentlyActiveFromInstance: Boolean,
+    ): Boolean =
+        when {
+            snapshot.explicitlyStoppedAtStart || explicitlyStopped -> true
+            stopGeneration != snapshot.stopGenerationAtStart -> true
+            snapshot.replayActiveAtStart ->
+                replayActivationGeneration != snapshot.activationGenerationAtStart ||
+                    !isEffectiveActiveLocked(currentlyActiveFromInstance)
+            else -> false
+        }
+
+    private fun postReconcile(
+        reconciled: Boolean,
+        stopped: Boolean,
+    ) {
+        if (stopped) {
+            invokeStopCleanup()
+        }
+        if (reconciled) {
+            notifyMirrorListener()
+        }
     }
 
     public fun isExplicitlyStopped(): Boolean = synchronized(lock) { explicitlyStopped }
@@ -120,6 +198,7 @@ public class PostHogReplayNetworkState {
             stopGeneration = 0L
             sessionRotationInProgress = false
         }
+        lastDeliveredMirrorState = null
         notifyMirrorListener()
     }
 
@@ -145,6 +224,7 @@ public class PostHogReplayNetworkState {
             sessionRotationInProgress = false
             stopGeneration++
         }
+        invokeStopCleanup()
         notifyMirrorListener()
     }
 
@@ -181,6 +261,7 @@ public class PostHogReplayNetworkState {
                 }
             }
         if (deactivated) {
+            invokeStopCleanup()
             notifyMirrorListener()
         }
     }
@@ -210,6 +291,7 @@ public class PostHogReplayNetworkState {
                 }
             }
         if (stopped) {
+            invokeStopCleanup()
             notifyMirrorListener()
         }
     }
@@ -224,25 +306,16 @@ public class PostHogReplayNetworkState {
         reconcile: Boolean = true,
     ): PostHogReplayNetworkMirrorState {
         var reconciled = false
+        var stopped = false
         val state =
             synchronized(lock) {
                 if (enabledAndOptedIn && reconcile) {
-                    if (!currentlyActiveFromInstance && !sessionRotationInProgress && active) {
-                        active = false
-                        stopGeneration++
-                        reconciled = true
-                    } else if (currentlyActiveFromInstance && !active && !explicitlyStopped) {
-                        active = true
-                        replayActivationGeneration++
-                        reconciled = true
-                    }
+                    val previousStopGeneration = stopGeneration
+                    reconciled = reconcileActiveLocked(currentlyActiveFromInstance)
+                    stopped = stopGeneration != previousStopGeneration
                 }
-                val effectiveActive =
-                    enabledAndOptedIn &&
-                        (currentlyActiveFromInstance || sessionRotationInProgress) &&
-                        !explicitlyStopped
                 PostHogReplayNetworkMirrorState(
-                    replayActive = effectiveActive,
+                    replayActive = enabledAndOptedIn && isEffectiveActiveLocked(currentlyActiveFromInstance),
                     explicitlyStopped = explicitlyStopped,
                     replayActivationGeneration = replayActivationGeneration,
                     stopGeneration = stopGeneration,
@@ -252,36 +325,26 @@ public class PostHogReplayNetworkState {
                     captureNetworkBodyRemotely = captureNetworkBodyRemotely,
                 )
             }
-        if (reconciled) {
-            notifyMirrorListener()
-        }
+        postReconcile(reconciled, stopped)
         return state
     }
 
     internal fun captureStartSnapshot(currentlyActiveFromInstance: Boolean): RequestReplayStartSnapshot {
         var reconciled = false
+        var stopped = false
         val snapshot =
             synchronized(lock) {
-                if (!currentlyActiveFromInstance && !sessionRotationInProgress && active) {
-                    active = false
-                    stopGeneration++
-                    reconciled = true
-                } else if (currentlyActiveFromInstance && !active && !explicitlyStopped) {
-                    active = true
-                    replayActivationGeneration++
-                    reconciled = true
-                }
-                val effectiveActive = (currentlyActiveFromInstance || sessionRotationInProgress) && !explicitlyStopped
+                val previousStopGeneration = stopGeneration
+                reconciled = reconcileActiveLocked(currentlyActiveFromInstance)
+                stopped = stopGeneration != previousStopGeneration
                 RequestReplayStartSnapshot(
                     explicitlyStoppedAtStart = explicitlyStopped,
-                    replayActiveAtStart = effectiveActive,
+                    replayActiveAtStart = isEffectiveActiveLocked(currentlyActiveFromInstance),
                     activationGenerationAtStart = replayActivationGeneration,
                     stopGenerationAtStart = stopGeneration,
                 )
             }
-        if (reconciled) {
-            notifyMirrorListener()
-        }
+        postReconcile(reconciled, stopped)
         return snapshot
     }
 
@@ -297,33 +360,39 @@ public class PostHogReplayNetworkState {
 
     internal fun isContinuousReplayActiveNow(currentlyActiveFromInstance: Boolean): Boolean =
         synchronized(lock) {
-            (currentlyActiveFromInstance || sessionRotationInProgress) && !explicitlyStopped
+            isEffectiveActiveLocked(currentlyActiveFromInstance)
         }
 
     internal fun hasReplayStoppedSince(
         snapshot: RequestReplayStartSnapshot,
         currentlyActiveFromInstance: Boolean,
     ): Boolean {
-        var reconciled = false
-        val stopped =
+        var stopped = false
+        val hasStopped =
             synchronized(lock) {
-                if (!currentlyActiveFromInstance && !sessionRotationInProgress && active) {
-                    active = false
-                    stopGeneration++
-                    reconciled = true
-                }
-                when {
-                    snapshot.explicitlyStoppedAtStart || explicitlyStopped -> true
-                    stopGeneration != snapshot.stopGenerationAtStart -> true
-                    snapshot.replayActiveAtStart ->
-                        replayActivationGeneration != snapshot.activationGenerationAtStart ||
-                            !(currentlyActiveFromInstance || sessionRotationInProgress)
-                    else -> false
-                }
+                stopped = reconcileActiveLocked(currentlyActiveFromInstance, allowActivation = false)
+                hasStoppedSinceLocked(snapshot, currentlyActiveFromInstance)
             }
-        if (reconciled) {
-            notifyMirrorListener()
-        }
-        return stopped
+        postReconcile(reconciled = stopped, stopped = stopped)
+        return hasStopped
+    }
+
+    internal fun canRecordContinuous(
+        snapshot: RequestReplayStartSnapshot?,
+        currentlyActiveFromInstance: Boolean,
+    ): Boolean {
+        var stopped = false
+        val allowed =
+            synchronized(lock) {
+                if (snapshot != null) {
+                    stopped = reconcileActiveLocked(currentlyActiveFromInstance, allowActivation = false)
+                    if (hasStoppedSinceLocked(snapshot, currentlyActiveFromInstance)) {
+                        return@synchronized false
+                    }
+                }
+                isEffectiveActiveLocked(currentlyActiveFromInstance)
+            }
+        postReconcile(reconciled = stopped, stopped = stopped)
+        return allowed
     }
 }

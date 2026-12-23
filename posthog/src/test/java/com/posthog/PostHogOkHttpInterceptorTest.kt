@@ -9,6 +9,7 @@ import com.posthog.internal.PostHogPreferences
 import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
 import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogThreadFactory
+import com.posthog.internal.gzip
 import com.posthog.internal.replay.RREvent
 import okhttp3.Cache
 import okhttp3.Dns
@@ -3757,10 +3758,7 @@ internal class PostHogOkHttpInterceptorTest {
             try {
                 val invalidUtf8Response = byteArrayOf(0x80.toByte(), 0xFF.toByte(), 0xFE.toByte(), 0xC3.toByte())
                 serverAfterFail.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(invalidUtf8Response)))
-                val gzippedReqBytes =
-                    Buffer().also { buf ->
-                        GzipSink(buf).buffer().use { it.writeUtf8("""{"compressed":true}""") }
-                    }.readByteArray()
+                val gzippedReqBytes = gzip("""{"compressed":true}""".toByteArray(Charsets.UTF_8))
                 val compressedReqBody = CountingRequestBody(gzippedReqBytes, "application/json".toMediaType())
 
                 r.withClient { client ->
@@ -3824,10 +3822,7 @@ internal class PostHogOkHttpInterceptorTest {
                 // Transparently gunzipped response (decompressed by OkHttp BridgeInterceptor) IS captured as text.
                 r.clearRecorded()
                 val transparentJson = """{"decompressed":"by-okhttp"}"""
-                val gzippedResp =
-                    Buffer().also { buf ->
-                        GzipSink(buf).buffer().use { it.writeUtf8(transparentJson) }
-                    }
+                val gzippedResp = Buffer().write(gzip(transparentJson.toByteArray(Charsets.UTF_8)))
                 serverAfterFail.enqueue(
                     MockResponse()
                         .setResponseCode(200)
@@ -4693,7 +4688,6 @@ internal class PostHogOkHttpInterceptorTest {
                     }
                 },
             ) { client ->
-                // 1. 0-byte POST and Content-Length: 0 response to denied host api.segment.io omit bodies in Step 1.
                 r.server.enqueue(
                     MockResponse()
                         .setResponseCode(200)
@@ -4721,7 +4715,6 @@ internal class PostHogOkHttpInterceptorTest {
                 }
                 assertEquals(1, emptyDeniedBody.writeToCount.get())
 
-                // 2. Step 2 denied-host response closed early omits transferSize while keeping deny marker.
                 r.clearRecorded()
                 r.server.enqueue(
                     MockResponse()
@@ -4741,7 +4734,6 @@ internal class PostHogOkHttpInterceptorTest {
                 assertFalse(deniedEarlyItem.containsKey("transferSize"))
                 assertEquals("api.segment.io is in deny list", deniedEarlyItem["responseBody"])
 
-                // 3. Step 3 declared Content-Length > 1,000,000 response closed early omits transferSize while keeping size marker.
                 r.clearRecorded()
                 r.server.enqueue(
                     MockResponse()

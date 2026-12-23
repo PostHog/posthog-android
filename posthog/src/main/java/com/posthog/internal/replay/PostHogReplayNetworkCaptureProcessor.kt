@@ -111,13 +111,17 @@ public class PostHogReplayNetworkCaptureProcessor {
         }
     }
 
+    private fun clearQueueLocked() {
+        while (queue.isNotEmpty()) {
+            val removed = queue.removeFirst()
+            activePlusQueuedRecords = maxOf(0, activePlusQueuedRecords - 1)
+            activePlusQueuedBodyBytes = maxOf(0L, activePlusQueuedBodyBytes - removed.bytes)
+        }
+    }
+
     public fun clearPending() {
         queueLock.withLock {
-            while (queue.isNotEmpty()) {
-                val removed = queue.removeFirst()
-                activePlusQueuedRecords = maxOf(0, activePlusQueuedRecords - 1)
-                activePlusQueuedBodyBytes = maxOf(0L, activePlusQueuedBodyBytes - removed.bytes)
-            }
+            clearQueueLocked()
             if (activePlusQueuedRecords == 0) {
                 idleCondition.signalAll()
             }
@@ -133,11 +137,7 @@ public class PostHogReplayNetworkCaptureProcessor {
     internal fun shutdown() {
         val exec =
             queueLock.withLock {
-                while (queue.isNotEmpty()) {
-                    val removed = queue.removeFirst()
-                    activePlusQueuedRecords = maxOf(0, activePlusQueuedRecords - 1)
-                    activePlusQueuedBodyBytes = maxOf(0L, activePlusQueuedBodyBytes - removed.bytes)
-                }
+                clearQueueLocked()
                 shutdown = true
                 val current = executor
                 executor = null

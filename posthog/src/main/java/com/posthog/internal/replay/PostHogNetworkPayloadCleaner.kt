@@ -138,7 +138,7 @@ private val SENSITIVE_BODY_KEYWORDS =
 private val CREDIT_CARD_LENGTHS = intArrayOf(16, 15, 14, 13)
 
 private val CREDIT_CARD_CANDIDATE_REGEX =
-    Regex("(?<![0-9A-Za-z_])([0-9][0-9 -]*[0-9])(?![0-9A-Za-z_])")
+    Regex("(?<![0-9A-Za-z_])([0-9][0-9 -]{11,}[0-9])(?![0-9A-Za-z_])")
 
 private val CREDIT_CARD_NETWORK_REGEX = Regex(CREDIT_CARD_NETWORK_PATTERN)
 
@@ -156,24 +156,30 @@ internal sealed class RawBodyCaptureResult {
 }
 
 internal fun stripUrlCredentialsAndFragment(url: HttpUrl): String {
+    if (url.encodedUsername.isEmpty() && url.encodedPassword.isEmpty() && url.encodedFragment == null) {
+        return url.toString()
+    }
     return url.newBuilder().username("").password("").fragment(null).build().toString()
 }
 
-internal fun isSensitiveHeader(name: String): Boolean {
-    val lower = name.lowercase(Locale.ROOT)
+private fun isLowercaseSensitiveHeader(lower: String): Boolean {
     return lower in SENSITIVE_HEADER_NAMES || SENSITIVE_HEADER_SUBSTRINGS.any { lower.contains(it) }
 }
 
+internal fun isSensitiveHeader(name: String): Boolean {
+    return isLowercaseSensitiveHeader(name.lowercase(Locale.ROOT))
+}
+
 internal fun cleanHeaders(headers: Headers): MutableMap<String, String> {
-    val cleaned = LinkedHashMap<String, String>()
-    for ((rawName, values) in headers.toMultimap()) {
-        val name = rawName.lowercase(Locale.ROOT)
-        if (isSensitiveHeader(name)) {
+    val cleaned = LinkedHashMap<String, String>(headers.size)
+    for (i in 0 until headers.size) {
+        val name = headers.name(i).lowercase(Locale.ROOT)
+        if (isLowercaseSensitiveHeader(name)) {
             cleaned[name] = REDACTED_HEADER_VALUE
         } else {
-            val joined = values.joinToString(", ")
+            val value = headers.value(i)
             val existing = cleaned[name]
-            cleaned[name] = if (existing != null) "$existing, $joined" else joined
+            cleaned[name] = if (existing != null) "$existing, $value" else value
         }
     }
     return cleaned
@@ -333,21 +339,10 @@ internal fun decodeBodyBytesStrictly(
     }
 }
 
-internal fun decodeBodyBufferStrictly(
-    buffer: Buffer,
-    charset: Charset = Charsets.UTF_8,
-): String? {
-    val bytes =
-        try {
-            buffer.readByteArray()
-        } catch (_: Throwable) {
-            runCatching { buffer.clear() }
-            return null
-        }
-    return decodeBodyBytesStrictly(bytes, charset)
-}
-
 private fun stripSpacesAndHyphens(value: String): String {
+    if (' ' !in value && '-' !in value) {
+        return value
+    }
     val sb = StringBuilder(value.length)
     for (ch in value) {
         if (ch != ' ' && ch != '-') {
@@ -375,7 +370,7 @@ private fun passesLuhnCheck(cardNumber: String): Boolean {
 }
 
 private fun isValidCreditCardNumber(value: String): Boolean {
-    return CREDIT_CARD_NETWORK_REGEX.matches(value) && passesLuhnCheck(value)
+    return passesLuhnCheck(value) && CREDIT_CARD_NETWORK_REGEX.matches(value)
 }
 
 private fun containsValidCardInCandidate(candidate: String): Boolean {
@@ -393,9 +388,8 @@ private fun containsValidCardInCandidate(candidate: String): Boolean {
 
 private fun containsCreditCardNumber(payload: String): Boolean {
     for (match in CREDIT_CARD_CANDIDATE_REGEX.findAll(payload)) {
-        if (match.value.length >= MIN_CREDIT_CARD_LENGTH &&
-            containsValidCardInCandidate(stripSpacesAndHyphens(match.value))
-        ) {
+        val digits = stripSpacesAndHyphens(match.value)
+        if (digits.length >= MIN_CREDIT_CARD_LENGTH && containsValidCardInCandidate(digits)) {
             return true
         }
     }
@@ -421,9 +415,35 @@ private fun containsSsn(payload: String): Boolean {
     }
 }
 
+private fun asciiLower(ch: Char): Char = if (ch in 'A'..'Z') (ch.code + ('a'.code - 'A'.code)).toChar() else ch
+
+private fun containsAsciiIgnoreCase(
+    haystack: String,
+    lowercaseNeedle: String,
+): Boolean {
+    val needleLength = lowercaseNeedle.length
+    if (needleLength == 0) return true
+    val maxStart = haystack.length - needleLength
+    if (maxStart < 0) return false
+    val first = lowercaseNeedle[0]
+    var i = 0
+    while (i <= maxStart) {
+        if (asciiLower(haystack[i]) == first) {
+            var j = 1
+            while (j < needleLength && asciiLower(haystack[i + j]) == lowercaseNeedle[j]) {
+                j++
+            }
+            if (j == needleLength) {
+                return true
+            }
+        }
+        i++
+    }
+    return false
+}
+
 private fun findSensitiveBodyKeyword(payload: String): String? {
-    val lower = payload.lowercase(Locale.ROOT)
-    return SENSITIVE_BODY_KEYWORDS.firstOrNull { lower.contains(it) }
+    return SENSITIVE_BODY_KEYWORDS.firstOrNull { containsAsciiIgnoreCase(payload, it) }
 }
 
 internal fun scrubBody(
