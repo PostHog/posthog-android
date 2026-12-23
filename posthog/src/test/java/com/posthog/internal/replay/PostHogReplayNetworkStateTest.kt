@@ -1221,4 +1221,25 @@ internal class PostHogReplayNetworkStateTest {
             http.shutdown()
         }
     }
+
+    @Test
+    fun `stale inactive read from an earlier transition epoch does not record a spurious stop`() {
+        val state = PostHogReplayNetworkState()
+        var cleanups = 0
+        state.bindStopCleanup { cleanups++ }
+
+        val observedEpochBeforeActivation = state.currentTransitionEpoch()
+        val staleActiveNow = false
+        val timingSnapshotA = state.captureTimingOnlyStartSnapshot()
+
+        state.onReplayActivated()
+        val snapshotB = state.captureStartSnapshot(currentlyActiveFromInstance = true)
+        val stopGenerationBefore = state.getStopGeneration()
+
+        assertFalse(state.canRecordContinuous(timingSnapshotA, staleActiveNow, observedEpochBeforeActivation))
+
+        assertEquals(stopGenerationBefore, state.getStopGeneration())
+        assertEquals(0, cleanups)
+        assertFalse(state.hasReplayStoppedSince(snapshotB, currentlyActiveFromInstance = true))
+    }
 }

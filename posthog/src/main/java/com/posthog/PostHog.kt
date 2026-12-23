@@ -3663,6 +3663,7 @@ public class PostHog private constructor(
         val remote = cfg.remoteConfigHolder
         val optedOut = !isEnabled() || isOptedOut()
         val enabledAndOptedIn = !optedOut
+        val observedEpoch = cfg.replayNetworkState.currentTransitionEpoch()
         val currentlyActive = enabledAndOptedIn && isSessionReplayActive()
         return cfg.replayNetworkState.buildMirrorState(
             currentlyActiveFromInstance = currentlyActive,
@@ -3673,6 +3674,7 @@ public class PostHog private constructor(
             captureNetworkHeadersRemotely = enabledAndOptedIn && remote?.isSessionRecordingNetworkHeadersEnabled() == true,
             captureNetworkBodyRemotely = enabledAndOptedIn && remote?.isSessionRecordingNetworkBodyEnabled() == true,
             reconcile = reconcile,
+            observedTransitionEpoch = observedEpoch,
         )
     }
 

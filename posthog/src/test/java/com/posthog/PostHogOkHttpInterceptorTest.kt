@@ -6349,6 +6349,91 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `stale inactive replay read from another thread does not trigger spurious stop`() {
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+                captureNetworkBodiesProvider = { true }
+            },
+        ) { r ->
+            val cfg = r.postHog.getConfig<PostHogConfig>()!!
+            r.replay.stop()
+            cfg.replayNetworkState.onReplayDeactivated()
+            val stopGenBefore = cfg.replayNetworkState.getStopGeneration()
+
+            val readFalse = CountDownLatch(1)
+            val activatedAndStartedB = CountDownLatch(1)
+            val armed = AtomicBoolean(true)
+
+            val racingPostHog =
+                object : PostHogInterface by r.postHog {
+                    override fun isSessionReplayActive(): Boolean {
+                        val activeNow = r.postHog.isSessionReplayActive()
+                        if (!activeNow && armed.compareAndSet(true, false)) {
+                            readFalse.countDown()
+                            assertTrue(activatedAndStartedB.await(5, TimeUnit.SECONDS))
+                        }
+                        return activeNow
+                    }
+                }
+
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"req":"A"}"""))
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"req":"B"}"""))
+
+            val clientA =
+                OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
+                    .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = racingPostHog))
+                    .build()
+            val clientB =
+                OkHttpClient.Builder()
+                    .dns(LOOPBACK_DNS)
+                    .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = r.postHog))
+                    .build()
+
+            try {
+                val threadA = Thread { clientA.fetch(r.get("/a")) }
+                threadA.start()
+                assertTrue(readFalse.await(5, TimeUnit.SECONDS))
+
+                r.replay.start(true)
+                cfg.replayNetworkState.onReplayActivated()
+                val reqBStarted = CountDownLatch(1)
+                val releaseB = CountDownLatch(1)
+                val threadB =
+                    Thread {
+                        clientB.newCall(r.get("/b")).execute().use { resp ->
+                            reqBStarted.countDown()
+                            assertTrue(releaseB.await(5, TimeUnit.SECONDS))
+                            resp.body?.string()
+                        }
+                    }
+                threadB.start()
+                assertTrue(reqBStarted.await(5, TimeUnit.SECONDS))
+
+                activatedAndStartedB.countDown()
+                threadA.join(5_000L)
+
+                val stopGenAfter = cfg.replayNetworkState.getStopGeneration()
+                releaseB.countDown()
+                threadB.join(5_000L)
+                r.awaitIdle()
+
+                assertEquals(stopGenBefore, stopGenAfter, "Stale false read from Thread A caused spurious replay stop")
+                assertEquals(1, r.items().size, "Request B started while replay was active should not be dropped")
+            } finally {
+                activatedAndStartedB.countDown()
+                clientA.shutdown()
+                clientB.shutdown()
+            }
+        }
+    }
+
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,
         block: (Recording) -> Unit,

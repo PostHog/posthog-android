@@ -257,13 +257,14 @@ public class PostHogOkHttpInterceptor(
         val localPayloadsConfigured = isLocalPayloadCaptureConfigured(config)
         val startSnapshot =
             if (localPayloadsConfigured || resolveMaskCallback(config) != null) {
+                val observedEpoch = config?.replayNetworkState?.currentTransitionEpoch()
                 val activeAtStart =
                     try {
                         baseToken.instance.isSessionReplayActive()
                     } catch (_: Throwable) {
                         false
                     }
-                config?.replayNetworkState?.captureStartSnapshot(activeAtStart)
+                config?.replayNetworkState?.captureStartSnapshot(activeAtStart, observedEpoch)
             } else {
                 config?.replayNetworkState?.captureTimingOnlyStartSnapshot()
             }
@@ -305,8 +306,9 @@ public class PostHogOkHttpInterceptor(
             return false
         }
         val replayState = lifecycleToken.config?.replayNetworkState
+        val observedEpoch = replayState?.currentTransitionEpoch()
         val activeNow = lifecycleToken.instance.isSessionReplayActive()
-        return replayState?.canRecordContinuous(lifecycleToken.startSnapshot, activeNow) ?: activeNow
+        return replayState?.canRecordContinuous(lifecycleToken.startSnapshot, activeNow, observedEpoch) ?: activeNow
     }
 
     private fun canRecordSafely(lifecycleToken: NetworkLifecycleToken): Boolean {

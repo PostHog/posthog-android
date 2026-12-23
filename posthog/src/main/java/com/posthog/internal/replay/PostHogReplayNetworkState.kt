@@ -93,6 +93,7 @@ public class PostHogReplayNetworkState {
     private var explicitlyStopped: Boolean = false
     private var replayActivationGeneration: Long = 0L
     private var stopGeneration: Long = 0L
+    private var transitionEpoch: Long = 0L
     private var sessionRotationInProgress: Boolean = false
     private var mirrorNotifyInProgress: Boolean = false
     private var mirrorNotifyPending: Boolean = false
@@ -189,15 +190,22 @@ public class PostHogReplayNetworkState {
     private fun reconcileActiveLocked(
         currentlyActiveFromInstance: Boolean,
         allowActivation: Boolean = true,
+        observedTransitionEpoch: Long? = null,
     ): Boolean {
+        val epochCurrent = observedTransitionEpoch == null || observedTransitionEpoch == transitionEpoch
+        if (!epochCurrent) {
+            return false
+        }
         if (!currentlyActiveFromInstance && !sessionRotationInProgress && active) {
             active = false
             stopGeneration++
+            transitionEpoch++
             return true
         }
         if (allowActivation && currentlyActiveFromInstance && !active && !explicitlyStopped) {
             active = true
             replayActivationGeneration++
+            transitionEpoch++
             return true
         }
         return false
@@ -234,6 +242,8 @@ public class PostHogReplayNetworkState {
 
     public fun getStopGeneration(): Long = synchronized(lock) { stopGeneration }
 
+    internal fun currentTransitionEpoch(): Long = synchronized(lock) { transitionEpoch }
+
     public fun isSessionRotationInProgress(): Boolean = synchronized(lock) { sessionRotationInProgress }
 
     internal fun resetForSetup(
@@ -245,6 +255,7 @@ public class PostHogReplayNetworkState {
             explicitlyStopped = false
             replayActivationGeneration = maxOf(replayActivationGeneration, minReplayActivationGeneration)
             stopGeneration = maxOf(stopGeneration, minStopGeneration)
+            transitionEpoch++
             sessionRotationInProgress = false
         }
         synchronized(notifyLock) {
@@ -258,6 +269,7 @@ public class PostHogReplayNetworkState {
             synchronized(lock) {
                 if (explicitlyStopped) {
                     explicitlyStopped = false
+                    transitionEpoch++
                     true
                 } else {
                     false
@@ -274,6 +286,7 @@ public class PostHogReplayNetworkState {
             active = false
             sessionRotationInProgress = false
             stopGeneration++
+            transitionEpoch++
         }
         invokeStopCleanup()
         notifyMirrorListener()
@@ -285,10 +298,12 @@ public class PostHogReplayNetworkState {
                 if (sessionRotationInProgress) {
                     sessionRotationInProgress = false
                     active = true
+                    transitionEpoch++
                     false
                 } else if (!active) {
                     active = true
                     replayActivationGeneration++
+                    transitionEpoch++
                     true
                 } else {
                     false
@@ -306,6 +321,7 @@ public class PostHogReplayNetworkState {
                     active = false
                     sessionRotationInProgress = false
                     stopGeneration++
+                    transitionEpoch++
                     true
                 } else {
                     false
@@ -321,6 +337,7 @@ public class PostHogReplayNetworkState {
         synchronized(lock) {
             if (active) {
                 sessionRotationInProgress = true
+                transitionEpoch++
             }
         }
     }
@@ -336,10 +353,12 @@ public class PostHogReplayNetworkState {
                 if (!active) {
                     active = true
                     replayActivationGeneration++
+                    transitionEpoch++
                     shouldNotify = true
                 }
             } else {
                 sessionRotationInProgress = false
+                transitionEpoch++
                 if (resumed) {
                     active = true
                 } else {
@@ -367,18 +386,21 @@ public class PostHogReplayNetworkState {
         captureNetworkBodyRemotely: Boolean,
         reconcile: Boolean = true,
         optedOut: Boolean = !enabledAndOptedIn,
+        observedTransitionEpoch: Long? = null,
     ): PostHogReplayNetworkMirrorState {
         var reconciled = false
         var stopped = false
         val state =
             synchronized(lock) {
+                val epochCurrent = observedTransitionEpoch == null || observedTransitionEpoch == transitionEpoch
                 if (enabledAndOptedIn && reconcile) {
                     val previousStopGeneration = stopGeneration
-                    reconciled = reconcileActiveLocked(currentlyActiveFromInstance)
+                    reconciled = reconcileActiveLocked(currentlyActiveFromInstance, observedTransitionEpoch = observedTransitionEpoch)
                     stopped = stopGeneration != previousStopGeneration
                 }
+                val effectiveActiveInput = if (epochCurrent) currentlyActiveFromInstance else active
                 PostHogReplayNetworkMirrorState(
-                    replayActive = enabledAndOptedIn && isEffectiveActiveLocked(currentlyActiveFromInstance),
+                    replayActive = enabledAndOptedIn && isEffectiveActiveLocked(effectiveActiveInput),
                     explicitlyStopped = explicitlyStopped,
                     replayActivationGeneration = replayActivationGeneration,
                     stopGeneration = stopGeneration,
@@ -393,13 +415,16 @@ public class PostHogReplayNetworkState {
         return state
     }
 
-    internal fun captureStartSnapshot(currentlyActiveFromInstance: Boolean): RequestReplayStartSnapshot {
+    internal fun captureStartSnapshot(
+        currentlyActiveFromInstance: Boolean,
+        observedTransitionEpoch: Long? = null,
+    ): RequestReplayStartSnapshot {
         var reconciled = false
         var stopped = false
         val snapshot =
             synchronized(lock) {
                 val previousStopGeneration = stopGeneration
-                reconciled = reconcileActiveLocked(currentlyActiveFromInstance)
+                reconciled = reconcileActiveLocked(currentlyActiveFromInstance, observedTransitionEpoch = observedTransitionEpoch)
                 stopped = stopGeneration != previousStopGeneration
                 RequestReplayStartSnapshot(
                     explicitlyStoppedAtStart = explicitlyStopped,
@@ -430,11 +455,17 @@ public class PostHogReplayNetworkState {
     internal fun hasReplayStoppedSince(
         snapshot: RequestReplayStartSnapshot,
         currentlyActiveFromInstance: Boolean,
+        observedTransitionEpoch: Long? = null,
     ): Boolean {
         var stopped = false
         val hasStopped =
             synchronized(lock) {
-                stopped = reconcileActiveLocked(currentlyActiveFromInstance, allowActivation = false)
+                stopped =
+                    reconcileActiveLocked(
+                        currentlyActiveFromInstance,
+                        allowActivation = false,
+                        observedTransitionEpoch = observedTransitionEpoch,
+                    )
                 hasStoppedSinceLocked(snapshot, currentlyActiveFromInstance)
             }
         postReconcile(reconciled = stopped, stopped = stopped)
@@ -444,12 +475,18 @@ public class PostHogReplayNetworkState {
     internal fun canRecordContinuous(
         snapshot: RequestReplayStartSnapshot?,
         currentlyActiveFromInstance: Boolean,
+        observedTransitionEpoch: Long? = null,
     ): Boolean {
         var stopped = false
         val allowed =
             synchronized(lock) {
                 if (snapshot != null) {
-                    stopped = reconcileActiveLocked(currentlyActiveFromInstance, allowActivation = false)
+                    stopped =
+                        reconcileActiveLocked(
+                            currentlyActiveFromInstance,
+                            allowActivation = false,
+                            observedTransitionEpoch = observedTransitionEpoch,
+                        )
                     if (hasStoppedSinceLocked(snapshot, currentlyActiveFromInstance)) {
                         return@synchronized false
                     }
