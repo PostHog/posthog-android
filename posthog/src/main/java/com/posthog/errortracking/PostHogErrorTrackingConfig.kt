@@ -114,13 +114,35 @@ public class PostHogErrorTrackingConfig
          * user, does not carry the current run's registered properties, groups, feature flags,
          * screen name or exception steps, because those describe a different run.
          *
-         * Read once at setup. Like [captureNativeCrashes], it only runs while exception autocapture is
-         * enabled in the project's error tracking settings, so turning that off also stops this. It
-         * does not need [autoCapture].
+         * Read once at setup. Like [captureNativeCrashes], kills are only sent while exception
+         * autocapture is enabled in the project's error tracking settings. It does not need
+         * [autoCapture]. Until a config says whether that setting is on, for example on a first
+         * launch, the run is still saved, and its kill is sent once a config says it's on. When the
+         * setting is off, or this option is off, the saved runs are deleted, so kills from before
+         * are never sent, even if it's turned on again later.
          *
-         * A kill is only reported when the run that was killed saved its user, so the first
-         * launch after enabling this reports nothing. The event does not carry
+         * A kill is only reported when the run that was killed saved its user, so kills of runs
+         * from before this was enabled aren't reported. The event does not carry
          * `$exception_steps`, because the killed run's steps are not saved yet.
+         *
+         * The event has the app's memory at the last memory warning of the killed run, if there was
+         * one. These use the same names as the iOS SDK but Android's own measures, so don't compare
+         * values across platforms:
+         * - `$memory_footprint_bytes`: the app's total PSS (proportional set size), which is what
+         *   Android weighs when it picks a process to kill. On iOS it's the app's footprint
+         *   against its own memory limit.
+         * - `$memory_available_bytes`: memory still available on the whole device
+         *   (`ActivityManager.MemoryInfo.availMem`), because Android kills on device-wide pressure.
+         *   On iOS it's what the app itself can still allocate.
+         * - `$memory_pressure`: `critical` for `onLowMemory` and the critical trim levels,
+         *   `warning` for the low and moderate ones. Android 14 and later send mostly
+         *   `onLowMemory`.
+         * - `$memory_pressure_events` and `$memory_pressure_at`: how many warnings the run got,
+         *   and when the last one arrived.
+         *
+         * It also has `$app_exit_rss_bytes`, `$app_exit_pss_bytes` (when the OS sampled it),
+         * `$app_exit_importance` and `$app_exit_description` from the exit record, taken when the
+         * app was killed.
          *
          * Disabled by default
          */

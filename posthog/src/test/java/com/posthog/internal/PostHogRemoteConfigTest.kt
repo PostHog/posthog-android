@@ -913,6 +913,20 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
+    fun `the project's exception autocapture setting is unknown until a config is applied and survives clear`() {
+        val first = getSut(host = "http://localhost")
+        assertNull(first.autocaptureExceptionsSetting())
+
+        preferences.setValue(ERROR_TRACKING, mapOf("autocaptureExceptions" to true))
+        val sut = getSut(host = "http://localhost")
+        assertEquals(true, sut.autocaptureExceptionsSetting())
+
+        // reset(): project config, so it stays while the in-memory autocapture flag waits for a reload
+        sut.clear()
+        assertEquals(true, sut.autocaptureExceptionsSetting())
+    }
+
+    @Test
     fun `a returning launch sees the cached disabled stance before its own config lands`() {
         val disabled = File("src/test/resources/json/basic-remote-config-features-disabled.json").readText()
         val http = mockHttp(response = MockResponse().setBody(disabled))

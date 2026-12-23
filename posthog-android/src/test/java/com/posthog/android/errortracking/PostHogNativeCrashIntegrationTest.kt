@@ -657,7 +657,8 @@ internal class PostHogNativeCrashIntegrationTest {
 
         integration.recordOptedOutStart()
 
-        assertEquals(1, consentExecutor.submitted)
+        // the opt-out, and forgetting the saved runs (captureLowMemoryKills is off), which shares this executor here
+        assertEquals(2, consentExecutor.submitted)
         assertEquals(emptyList(), NativeCrashOptOutIntervalStore(context, PROJECT_TOKEN).intervals(wallClockMs))
     }
 

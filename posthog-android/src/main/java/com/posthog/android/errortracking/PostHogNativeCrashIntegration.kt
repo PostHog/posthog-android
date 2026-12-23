@@ -123,6 +123,10 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     @Volatile
     private var ownsLowMemoryScanner = false
 
+    // Whether a scan of this ownership has sent low memory kills, rather than held them for an unknown setting.
+    @Volatile
+    private var lowMemoryKillsReported = false
+
     private val installedByThisInstance: Boolean
         get() = ownsNativeScanner || ownsLowMemoryScanner
 
@@ -229,6 +233,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         // install only runs while opted in, so any open opt-out interval has ended. Close it before
         // the early returns so consent history stays intact.
         val optInRecorded = recordConsent("opt-in") { close(it) }
+        forgetRunIdentitiesIfUnused()
 
         if (!canRecordConsent()) {
             return
@@ -341,6 +346,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         }
         if (ownedLowMemory) {
             ownsLowMemoryScanner = false
+            lowMemoryKillsReported = false
             stopMemoryPressureMonitor()
             // Writes queued or running before this point must not publish an identity after it.
             summaryGeneration.incrementAndGet()
@@ -449,6 +455,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     // Integrations are not installed on an opted-out launch, so setup reports it here instead.
     internal fun recordOptedOutStart() {
         recordConsent("opt-out") { open(it) }
+        forgetRunIdentitiesIfUnused()
     }
 
     // The exit history spans every process, but the scanner guard and native crash preferences are
@@ -531,12 +538,30 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                 uninstall()
             }
         }
+        val heldLowMemoryKills = ownsLowMemoryScanner && !lowMemoryKillsReported && isLowMemoryKillReportingEnabled()
         if (isNativeCrashCaptureEnabled() || isLowMemoryKillCaptureEnabled()) {
             postHog?.let { install(it) }
         } else {
             // A live kill switch also aborts an in-flight scan; a later
             // re-enable schedules a fresh scanner.
             uninstall()
+        }
+        forgetRunIdentitiesIfUnused()
+        // The kills the first scan held while the project's setting was unknown.
+        if (heldLowMemoryKills) {
+            scheduleScan()
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun scheduleScan() {
+        val postHog = postHog ?: return
+        try {
+            val cancellation = scanCancellation
+            // a single-thread executor, so this runs after any scan already queued
+            executor?.submit { scanSafely(postHog, cancellation) }
+        } catch (e: Throwable) {
+            config.logger.log("Exit record scan could not be scheduled: $e.")
         }
     }
 
@@ -644,12 +669,43 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             config.errorTrackingConfig.captureNativeCrashes &&
             config.remoteConfigHolder?.isNativeCrashCaptureEnabled() == true
 
+    private fun lowMemoryKillProjectSetting(): Boolean? = config.remoteConfigHolder?.autocaptureExceptionsSetting()
+
+    // Whether this run is recorded (summary, identity, memory). Also while the project's setting is still
+    // unknown, like on a first launch before any config, so a kill of this run can be sent once it's on.
     @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.R)
     private fun isLowMemoryKillCaptureEnabled(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
             captureLowMemoryKills &&
-            config.remoteConfigHolder?.isAutocaptureExceptionsEnabledRemotely() == true &&
+            lowMemoryKillProjectSetting() != false &&
             lowMemoryKillReportSupported()
+
+    // Whether recorded kills are sent: only once the project's setting is known to be on.
+    @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.R)
+    private fun isLowMemoryKillReportingEnabled(): Boolean = isLowMemoryKillCaptureEnabled() && lowMemoryKillProjectSetting() == true
+
+    // Saved runs hold distinct ids. With the option off, or the project's setting known to be off, nothing will
+    // report their exits, so they go. Exits of runs forgotten here then resolve to no user and are dropped.
+    private fun forgetRunIdentitiesIfUnused() {
+        if (captureLowMemoryKills && lowMemoryKillProjectSetting() != false) {
+            return
+        }
+        try {
+            if (!canRecordConsent()) {
+                return
+            }
+            // after any summary write queued before it, so a write already in flight can't save a run again
+            summaryExecutor.value.submit {
+                try {
+                    processSummaryLock.withLock { runIdentityStore.clear() }
+                } catch (e: Throwable) {
+                    config.logger.log("Forgetting the saved runs failed: $e.")
+                }
+            }
+        } catch (e: Throwable) {
+            config.logger.log("Forgetting the saved runs failed: $e.")
+        }
+    }
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun scanExitRecords(
@@ -709,7 +765,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
             return
         }
 
-        if (scanLowMemory && ownsLowMemoryScanner && isLowMemoryKillCaptureEnabled()) {
+        if (scanLowMemory && ownsLowMemoryScanner && isLowMemoryKillReportingEnabled()) {
+            lowMemoryKillsReported = true
             val kills =
                 exitInfos
                     .filter { it.reason == ApplicationExitInfo.REASON_LOW_MEMORY && it.timestamp > (lowMemoryWatermark ?: Long.MAX_VALUE) }
@@ -844,7 +901,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
                             lowMemoryKillProperties(exitInfo),
                             clockOffsets,
                             currentClockOffsetMs,
-                        ) { true }
+                        ) { isLowMemoryKillReportingEnabled() }
                     ) {
                         return
                     }

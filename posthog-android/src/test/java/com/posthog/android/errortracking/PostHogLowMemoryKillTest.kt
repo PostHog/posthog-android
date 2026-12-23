@@ -78,7 +78,7 @@ internal class PostHogLowMemoryKillTest {
             PostHogAndroidConfig(PROJECT_TOKEN).apply {
                 errorTrackingConfig.captureLowMemoryKills = true
                 // native crash capture off, exception autocapture on in the project
-                remoteConfigHolder = mock<PostHogRemoteConfig> { on { isAutocaptureExceptionsEnabledRemotely() } doReturn true }
+                remoteConfigHolder = mock<PostHogRemoteConfig> { on { autocaptureExceptionsSetting() } doReturn true }
             }
         // as if a previous launch already scanned, so fixtures recorded before "now" are eligible
         lowMemoryWatermarkStore().advance(0)
@@ -1589,7 +1589,7 @@ internal class PostHogLowMemoryKillTest {
 
     @Test
     fun `does not capture low memory kills while exception autocapture is off in the project`() {
-        whenever(config.remoteConfigHolder!!.isAutocaptureExceptionsEnabledRemotely()).doReturn(false)
+        whenever(config.remoteConfigHolder!!.autocaptureExceptionsSetting()).doReturn(false)
         PostHogSessionManager.startSession()
         addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
 
@@ -1605,16 +1605,18 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `a remote config turning exception autocapture on starts low memory capture`() {
-        whenever(config.remoteConfigHolder!!.isAutocaptureExceptionsEnabledRemotely()).doReturn(false)
-        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+    fun `a remote config turning exception autocapture on starts recording the run`() {
+        whenever(config.remoteConfigHolder!!.autocaptureExceptionsSetting()).doReturn(false)
+        PostHogSessionManager.startSession()
         val integration = install()
+        assertEquals(true, summaries.isEmpty())
 
-        whenever(config.remoteConfigHolder!!.isAutocaptureExceptionsEnabledRemotely()).doReturn(true)
+        whenever(config.remoteConfigHolder!!.autocaptureExceptionsSetting()).doReturn(true)
         integration.onRemoteConfig(true)
+        integration.onChange()
 
-        verify(postHog).capture(eq("\$exception"), anyOrNull(), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
-        assertEquals(300, lowMemoryWatermark())
+        assertEquals(true, summaries.last().isNotEmpty())
+        assertEquals("current-user", identities().identityFor(currentRunId())?.distinctId)
     }
 
     @Test
@@ -1624,13 +1626,105 @@ internal class PostHogLowMemoryKillTest {
         integration.onChange()
         assertEquals(true, summaries.last().isNotEmpty())
 
-        whenever(config.remoteConfigHolder!!.isAutocaptureExceptionsEnabledRemotely()).doReturn(false)
+        whenever(config.remoteConfigHolder!!.autocaptureExceptionsSetting()).doReturn(false)
         integration.onRemoteConfig(true)
         (context.applicationContext as android.app.Application).onLowMemory()
 
         assertEquals(0, summaries.last().size)
         assertNull(identities().identityFor(currentRunId()))
         assertNull(identities().memoryFor(currentRunId()))
+    }
+
+    @Test
+    fun `records the run but sends no kill while the project setting is unknown`() {
+        whenever(config.remoteConfigHolder!!.autocaptureExceptionsSetting()).doReturn(null)
+        PostHogSessionManager.startSession()
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        val integration = install()
+        integration.onChange()
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(0, lowMemoryWatermark())
+        assertEquals(true, summaries.last().isNotEmpty())
+        assertEquals("current-user", identities().identityFor(currentRunId())?.distinctId)
+    }
+
+    @Test
+    fun `sends the kills it held once a config turns the project setting on`() {
+        whenever(config.remoteConfigHolder!!.autocaptureExceptionsSetting()).doReturn(null)
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+        val integration = install()
+
+        whenever(config.remoteConfigHolder!!.autocaptureExceptionsSetting()).doReturn(true)
+        integration.onRemoteConfig(true)
+
+        verify(postHog).capture(eq("\$exception"), anyOrNull(), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `a kill from before the project setting turned off is never sent`() {
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+        whenever(config.remoteConfigHolder!!.autocaptureExceptionsSetting()).doReturn(false)
+        install()
+
+        uninstallAll()
+        whenever(config.remoteConfigHolder!!.autocaptureExceptionsSetting()).doReturn(true)
+        install()
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertNull(identities().identityFor(DEFAULT_RUN))
+    }
+
+    @Test
+    fun `a config turning the project setting off forgets the saved runs`() {
+        whenever(config.remoteConfigHolder!!.autocaptureExceptionsSetting()).doReturn(null)
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+        val integration = install()
+
+        whenever(config.remoteConfigHolder!!.autocaptureExceptionsSetting()).doReturn(false)
+        integration.onRemoteConfig(true)
+
+        assertNull(identities().identityFor(DEFAULT_RUN))
+        assertNull(identities().identityFor(currentRunId()))
+    }
+
+    @Test
+    fun `forgets the saved runs when captureLowMemoryKills is off`() {
+        identities().record("old-run", RunIdentity("old-user", "old-session"))
+        identities().recordMemory("old-run", mapOf("\$memory_pressure" to "critical"))
+        config.errorTrackingConfig.captureLowMemoryKills = false
+
+        install()
+
+        assertNull(identities().identityFor("old-run"))
+        assertNull(identities().memoryFor("old-run"))
+    }
+
+    @Test
+    fun `forgets the saved runs on an opted-out launch when captureLowMemoryKills is off`() {
+        identities().record("old-run", RunIdentity("old-user", "old-session"))
+        config.errorTrackingConfig.captureLowMemoryKills = false
+        val integration =
+            PostHogNativeCrashIntegration(context, config, { DirectExecutorService() }, { wallClockMs }, { DirectExecutorService() })
+        installed.add(integration)
+
+        integration.recordOptedOutStart()
+
+        assertNull(identities().identityFor("old-run"))
+    }
+
+    @Test
+    fun `an opted-out launch keeps the saved runs while captureLowMemoryKills is on`() {
+        identities().record("old-run", RunIdentity("old-user", "old-session"))
+        val integration =
+            PostHogNativeCrashIntegration(context, config, { DirectExecutorService() }, { wallClockMs }, { DirectExecutorService() })
+        installed.add(integration)
+
+        integration.recordOptedOutStart()
+
+        assertEquals("old-user", identities().identityFor("old-run")?.distinctId)
     }
 
     @Test
@@ -2097,10 +2191,12 @@ internal class PostHogLowMemoryKillTest {
             )
         installed.add(integration)
         integration.install(postHog)
+        // forgetting the saved runs, once
+        assertEquals(1, summaryExecutor.held.size)
 
         repeat(3) { integration.onChange() }
 
-        assertEquals(0, summaryExecutor.held.size)
+        assertEquals(1, summaryExecutor.held.size)
     }
 
     @Test

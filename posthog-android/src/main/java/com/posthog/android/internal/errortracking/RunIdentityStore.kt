@@ -66,6 +66,14 @@ internal class RunIdentityStore(context: Context, projectToken: String) {
         }
     }
 
+    // Every run's identity and memory for this project, when nothing will report their exits.
+    @SuppressLint("ApplySharedPref")
+    fun clear() {
+        synchronized(lock) {
+            preferences.edit().remove(identityKey).remove(memoryKey).commit()
+        }
+    }
+
     fun identityFor(runId: String): RunIdentity? =
         synchronized(lock) {
             val json = readObjects(identityKey)[runId] ?: return null
