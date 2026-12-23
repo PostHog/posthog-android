@@ -26,7 +26,7 @@ Inject `PostHogInterface` to capture events or evaluate feature flags.
 | Startup | the exception that stopped the application |
 | Other threads | exceptions that end a thread |
 
-It doesn't change responses, logs or your own exception handlers. It leaves out responses below 500, such as 404s, validation errors and denied access, and visitors who disconnect. When your code already passes an exception to `captureException` and throws it on, it sends no second event.
+It doesn't change responses, logs or your own exception handlers. It leaves out responses below 500, such as 404s, validation errors and denied access, and visitors who disconnect. When your code already passes an exception to `captureException` and throws it on, it sends no second event, unless the exception ends the main thread and so the application.
 
 Each request exception carries the method, the route pattern, the status, and the person and session of the visitor. These come from the [tracing headers](https://posthog.com/docs/libraries/js/config#tracing-headers) posthog-js adds to requests. Nothing about a visitor is sent when the consent cookie says they opted out.
 

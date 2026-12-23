@@ -78,6 +78,37 @@ public class DroppedErrorsTest {
     }
 
     @Test
+    public void comesBackAfterTheApplicationReplacedTheHooks() throws Exception {
+        Hooks.onErrorDropped(error -> {});
+        try (TestApp first = TestApp.start(WebApplicationType.REACTIVE, Reactive.class)) {
+            drop("first application");
+            first.postHog.exception("first application");
+        }
+        Hooks.resetOnErrorDropped();
+        Hooks.onErrorDropped(error -> {});
+        try (TestApp second = TestApp.start(WebApplicationType.REACTIVE, Reactive.class)) {
+            drop("second application");
+            second.postHog.exception("second application");
+        }
+    }
+
+    @Test
+    public void capturesOnceWhenAnOlderHookIsStillThere() throws Exception {
+        List<String> handled = new CopyOnWriteArrayList<>();
+        try (TestApp first = TestApp.start(WebApplicationType.REACTIVE, Reactive.class)) {
+            // Can't be told from a reset, so the next application adds a hook although the first one is there.
+            Hooks.onErrorDropped(error -> handled.add(error.getMessage()));
+        }
+        try (TestApp second = TestApp.start(WebApplicationType.REACTIVE, Reactive.class)) {
+            drop("older hook");
+
+            second.postHog.exception("older hook");
+            assertEquals(List.of("older hook"), handled);
+            assertEquals(List.of(), log.list);
+        }
+    }
+
+    @Test
     public void anApplicationWithoutAProjectTokenDoesNotCount() throws Exception {
         try (TestApp app = TestApp.start(WebApplicationType.REACTIVE, Reactive.class);
                 TestApp off = TestApp.start(WebApplicationType.REACTIVE, Reactive.class, "posthog.project-token=")) {

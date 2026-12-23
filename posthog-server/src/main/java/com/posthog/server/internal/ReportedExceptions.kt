@@ -3,8 +3,8 @@ package com.posthog.server.internal
 import java.lang.ref.WeakReference
 
 /**
- * The exceptions the app captured itself lately, on any thread. They are compared by identity, held
- * weakly, and capped, because most of them never reach an integration that asks.
+ * The exceptions that were captured lately, on any thread, and can still reach an integration. They are
+ * compared by identity, held weakly, and capped, because most of them never do.
  */
 internal class ReportedExceptions(private val capacity: Int = 256) {
     private val exceptions = ArrayDeque<WeakReference<Throwable>>()

@@ -46,10 +46,23 @@ final class ExceptionReporter {
         report(exception, boundary, null, Map.of());
     }
 
+    /** Reports an exception that goes on to the caller or ends the thread, where nothing should report it again. */
+    void reportAndPassOn(Throwable exception, Boundary boundary) {
+        report(exception, boundary);
+        if (client instanceof PostHog postHog) {
+            postHog.markReported(exception);
+        }
+    }
+
+    /** Whether the exception was sent before it got here. The answer is given once. */
+    boolean consumeReported(Throwable exception) {
+        return client instanceof PostHog postHog && postHog.consumeReported(exception);
+    }
+
     /** Reports with the given visitor, or with the request context of this thread when it is null. */
     void report(Throwable exception, Boundary boundary, Visitor visitor, Map<String, Object> properties) {
         try {
-            if (client instanceof PostHog postHog && postHog.consumeReportedByApp(exception)) {
+            if (consumeReported(exception)) {
                 return;
             }
             Map<String, Object> all = new HashMap<>(properties);

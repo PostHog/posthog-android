@@ -2,7 +2,8 @@ package com.posthog.server.internal
 
 import com.posthog.PostHogConfig
 import com.posthog.errortracking.PostHogErrorTrackingAutoCaptureIntegration
-import com.posthog.server.PostHogInterface
+import com.posthog.internal.errortracking.PostHogThrowable
+import com.posthog.server.PostHog
 
 /**
  * Wires the shared uncaught-exception integration to the server client, so the client class itself
@@ -22,7 +23,7 @@ internal object PostHogUncaughtExceptionCapture {
      * handler (e.g. a SecurityManager) must not fail client setup.
      */
     fun install(
-        client: PostHogInterface,
+        client: PostHog,
         coreConfig: PostHogConfig,
     ): PostHogErrorTrackingAutoCaptureIntegration? {
         val integration =
@@ -35,6 +36,11 @@ internal object PostHogUncaughtExceptionCapture {
         val target =
             object : PostHogErrorTrackingAutoCaptureIntegration.CaptureTarget {
                 override fun capture(throwable: Throwable) {
+                    // A crash of the process is always sent: only this event is fatal, and it
+                    // delivers the queue. The death of another thread adds nothing to an event the
+                    // app or an integration already sent for the same exception.
+                    val exception = (throwable as? PostHogThrowable)?.takeUnless { it.isFatal }?.cause
+                    if (exception != null && client.consumeReported(exception)) return
                     // $exception_source names the concrete runtime hook per the sdk-specs
                     // convention (<technology>.<stable_hook>); the mechanism category
                     // (onuncaughtexception) rides on the PostHogThrowable.

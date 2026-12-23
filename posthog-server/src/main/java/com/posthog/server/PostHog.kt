@@ -56,7 +56,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
     @Volatile
     private var buildReleaseId: String? = null
 
-    private val reportedByApp = ReportedExceptions()
+    private val reported = ReportedExceptions()
 
     /**
      * The project token of the running client, or null before setup and after [close].
@@ -68,20 +68,30 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         get() = if (isEnabled()) getConfig<com.posthog.PostHogConfig>()?.projectToken else null
 
     /**
-     * Whether the app passed [exception] to [captureException] itself, on any thread. A framework
-     * integration asks before it captures an exception that reached it, so an app that captures and
-     * rethrows sends one event. The answer is given once: an exception instance the app reuses is
-     * reported again the next time it is thrown.
+     * Whether the app passed [exception] to [captureException] itself, or an integration called
+     * [markReported] with it, on any thread. An integration asks before it captures an exception that
+     * reached it, so an app that captures and rethrows sends one event. The answer is given once: an
+     * exception instance the app reuses is reported again the next time it is thrown.
      *
      * Not part of the public API; visible only because of the multi-module architecture.
      */
     @PostHogInternal
-    public fun consumeReportedByApp(exception: Throwable): Boolean = reportedByApp.remove(exception)
+    public fun consumeReported(exception: Throwable): Boolean = reported.remove(exception)
 
-    private fun rememberReportedByApp(exception: Throwable) {
-        // A PostHogThrowable comes from an SDK integration, not from the app.
+    /**
+     * For an integration that captured [exception] and passes it on, so that it can reach another one.
+     *
+     * Not part of the public API; visible only because of the multi-module architecture.
+     */
+    @PostHogInternal
+    public fun markReported(exception: Throwable) {
+        reported.add(exception)
+    }
+
+    private fun markReportedByApp(exception: Throwable) {
+        // A PostHogThrowable comes from an SDK integration, and most of those keep the exception.
         if (exception !is PostHogThrowable) {
-            reportedByApp.add(exception)
+            markReported(exception)
         }
     }
 
@@ -146,7 +156,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         synchronized(setupLock) {
             uncaughtExceptionIntegration?.uninstall()
             uncaughtExceptionIntegration = null
-            reportedByApp.clear()
+            reported.clear()
             // The hook stays registered until close's own flush ends, so an exit during close() still flushes.
             super.close()
             // An interrupt can cut close's flush short, so the hook then stays to send the rest at exit.
@@ -662,7 +672,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
             return
         }
 
-        rememberReportedByApp(exception)
+        markReportedByApp(exception)
         val captureContext = PostHogRequestContext.resolveCaptureContext(distinctId, properties)
         super.captureExceptionStateless(
             exception,
@@ -681,7 +691,7 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         }
 
         try {
-            rememberReportedByApp(exception)
+            markReportedByApp(exception)
             val captureContext = PostHogRequestContext.resolveCaptureContext(distinctId, options.properties)
 
             // captureExceptionStateless cannot carry groups/timestamp, so this overload takes the

@@ -23,6 +23,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import org.apache.catalina.connector.ClientAbortException;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -43,6 +44,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.DeferredResult;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.ModelAndView;
@@ -126,6 +128,16 @@ public class ServletApplicationTest {
         assertNull(exception.get("$exception_source"));
         assertEquals("user-1", exception.distinctId());
         assertEquals("session-1", exception.get("$session_id"));
+    }
+
+    @Test
+    public void otherAsynchronousResultsAreNotReportedTwiceEither() throws Exception {
+        for (String result : List.of("future", "deferred", "servlet-exception")) {
+            assertEquals(500, app.get("/captured/" + result, VISITOR).statusCode());
+
+            assertNull(result, app.postHog.exception(result + " captured it").get("$exception_source"));
+        }
+        assertEquals(List.of(), app.postHog.exceptions("its cause", 0));
     }
 
     @Test
@@ -353,6 +365,32 @@ public class ServletApplicationTest {
                 IllegalStateException exception = new IllegalStateException("callable captured it");
                 postHog.captureException(exception);
                 throw exception;
+            };
+        }
+
+        private <T extends Throwable> T captured(T exception) {
+            postHog.captureException(exception);
+            return exception;
+        }
+
+        @GetMapping("/captured/future")
+        CompletableFuture<String> future() {
+            return CompletableFuture.supplyAsync(() -> {
+                throw captured(new IllegalStateException("future captured it"));
+            });
+        }
+
+        @GetMapping("/captured/deferred")
+        DeferredResult<String> deferred() {
+            DeferredResult<String> result = new DeferredResult<>();
+            new Thread(() -> result.setErrorResult(captured(new IllegalStateException("deferred captured it")))).start();
+            return result;
+        }
+
+        @GetMapping("/captured/servlet-exception")
+        Callable<String> servletException() {
+            return () -> {
+                throw captured(new ServletException("servlet-exception captured it", new IllegalStateException("its cause")));
             };
         }
 

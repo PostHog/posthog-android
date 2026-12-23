@@ -1642,38 +1642,40 @@ internal class PostHogTest {
     }
 
     @Test
-    fun `consumeReportedByApp answers once for an exception the app captured on any thread`() {
+    fun `consumeReported answers once for an exception the app captured on any thread`() {
         val postHog = PostHog()
         postHog.setup(PostHogConfig.builder(TEST_PROJECT_TOKEN).host("http://localhost:1").build())
         val reported = RuntimeException("reported")
 
-        assertFalse(postHog.consumeReportedByApp(reported))
+        assertFalse(postHog.consumeReported(reported))
         postHog.captureException(reported)
-        assertFalse(postHog.consumeReportedByApp(RuntimeException("another")))
+        assertFalse(postHog.consumeReported(RuntimeException("another")))
         var onOtherThread = false
-        Thread { onOtherThread = postHog.consumeReportedByApp(reported) }.apply { start() }.join()
+        Thread { onOtherThread = postHog.consumeReported(reported) }.apply { start() }.join()
         assertTrue(onOtherThread)
-        assertFalse(postHog.consumeReportedByApp(reported))
+        assertFalse(postHog.consumeReported(reported))
 
         postHog.captureException(reported, "user", PostHogCaptureOptions.builder().build())
         postHog.captureException(reported)
-        assertTrue(postHog.consumeReportedByApp(reported))
-        assertFalse(postHog.consumeReportedByApp(reported))
+        assertTrue(postHog.consumeReported(reported))
+        assertFalse(postHog.consumeReported(reported))
 
         postHog.captureException(reported)
         postHog.close()
-        assertFalse(postHog.consumeReportedByApp(reported))
+        assertFalse(postHog.consumeReported(reported))
     }
 
     @Test
-    fun `an exception an integration captures does not count as reported by the app`() {
+    fun `an exception an integration captures only counts as reported when it is marked`() {
         val postHog = PostHog()
         postHog.setup(PostHogConfig.builder(TEST_PROJECT_TOKEN).host("http://localhost:1").build())
         val exception = RuntimeException("boom")
 
         postHog.captureException(PostHogThrowable(exception, handled = false, mechanism = "middleware"))
 
-        assertFalse(postHog.consumeReportedByApp(exception))
+        assertFalse(postHog.consumeReported(exception))
+        postHog.markReported(exception)
+        assertTrue(postHog.consumeReported(exception))
         postHog.close()
     }
 

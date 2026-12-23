@@ -21,10 +21,10 @@ import reactor.core.publisher.Hooks;
 final class DroppedErrors implements DisposableBean {
 
     private static final Log logger = LogFactory.getLog("reactor.core.publisher.Operators");
-    private static final Consumer<Throwable> HOOK = DroppedErrors::onErrorDropped;
     private static final List<ExceptionReporter> reporters = new CopyOnWriteArrayList<>();
-    private static final Field installedHook = installedHook();
-    private static boolean installed;
+    private static final Field reactorsHook = reactorsHook();
+    private static volatile Hook hook;
+    private static Object installed;
 
     private final ExceptionReporter reporter;
 
@@ -37,11 +37,27 @@ final class DroppedErrors implements DisposableBean {
         }
     }
 
+    /**
+     * What Reactor calls. The application can add its own hooks before and after this one, and can remove all of
+     * them. So a new one is added whenever it isn't sure that the last one is still there, and only the newest
+     * does anything.
+     */
+    private static final class Hook implements Consumer<Throwable> {
+
+        @Override
+        public void accept(Throwable error) {
+            if (this == hook) {
+                onErrorDropped(error);
+            }
+        }
+    }
+
     private static synchronized void install() {
-        // The application can reset Reactor's hooks, which removes this one too.
-        if (!installed || installedHook != null && ReflectionUtils.getField(installedHook, null) == null) {
-            Hooks.onErrorDropped(HOOK);
-            installed = true;
+        if (hook == null || reactorsHook == null || ReflectionUtils.getField(reactorsHook, null) != installed) {
+            Hook next = new Hook();
+            Hooks.onErrorDropped(next);
+            installed = reactorsHook == null ? null : ReflectionUtils.getField(reactorsHook, null);
+            hook = next;
         }
     }
 
@@ -50,8 +66,9 @@ final class DroppedErrors implements DisposableBean {
                 Exceptions.isErrorCallbackNotImplemented(error) && error.getCause() != null ? error.getCause() : error;
         // Nothing tells which of two applications the error belongs to. Even with the same project, only the
         // client of the right one runs the hooks that remove its sensitive data.
-        if (reporters.size() == 1 && !ClientDisconnect.caused(exception)) {
-            reporters.forEach(reporter -> reporter.report(exception, Boundary.ERROR_DROPPED));
+        List<ExceptionReporter> running = List.copyOf(reporters);
+        if (running.size() == 1 && !ClientDisconnect.caused(exception)) {
+            running.get(0).report(exception, Boundary.ERROR_DROPPED);
         }
         if (isOnlyHook()) {
             // What Reactor does itself when there is no hook. A hook of the application decides for itself.
@@ -60,11 +77,11 @@ final class DroppedErrors implements DisposableBean {
     }
 
     private static boolean isOnlyHook() {
-        return installedHook == null || ReflectionUtils.getField(installedHook, null) == HOOK;
+        return reactorsHook == null || ReflectionUtils.getField(reactorsHook, null) == hook;
     }
 
     /** Reactor has no getter for the hook. Without this field, the error is logged once more than needed. */
-    private static Field installedHook() {
+    private static Field reactorsHook() {
         try {
             Field field = ReflectionUtils.findField(Hooks.class, "onErrorDroppedHook");
             if (field != null) {
@@ -77,10 +94,13 @@ final class DroppedErrors implements DisposableBean {
     }
 
     private static synchronized void uninstall() {
-        // Resetting removes every hook, so only when there is no other.
-        if (reporters.isEmpty() && installedHook != null && isOnlyHook()) {
-            Hooks.resetOnErrorDropped();
-            installed = false;
+        if (reporters.isEmpty() && reactorsHook != null) {
+            // Resetting removes every hook, so only when there is no other.
+            if (isOnlyHook()) {
+                Hooks.resetOnErrorDropped();
+            }
+            hook = null;
+            installed = null;
         }
     }
 

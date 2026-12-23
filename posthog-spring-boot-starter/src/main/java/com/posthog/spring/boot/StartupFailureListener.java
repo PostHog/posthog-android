@@ -49,9 +49,12 @@ class StartupFailureListener implements ApplicationListener<ApplicationFailedEve
     }
 
     private static void sendOnce(Throwable exception, PostHogConfig config) {
+        // The client that closed did all of this already, and here only the exception is left to send.
         config.setCaptureUncaughtExceptions(false);
         config.setLocalEvaluation(false);
         config.setPreloadFeatureFlags(false);
+        config.setOnFeatureFlags(null);
+        config.setFlagDefinitionCacheProvider(null);
         PostHogInterface postHog = PostHog.with(config);
         try {
             new ExceptionReporter(postHog).report(exception, Boundary.APPLICATION_FAILED);

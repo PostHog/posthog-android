@@ -10,11 +10,16 @@ import static org.junit.Assert.assertTrue;
 import com.example.shop.ShopApplication;
 import com.posthog.server.PostHog;
 import com.posthog.server.PostHogConfig;
+import com.posthog.server.PostHogFlagDefinitionCacheProvider;
 import com.posthog.server.PostHogInterface;
 import com.posthog.spring.boot.FakePostHog.CapturedException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.WebApplicationType;
@@ -144,6 +149,20 @@ public class ClientConfigurationTest {
 
             postHog.exception("bean failed");
             assertEquals(List.of("/batch"), postHog.requests);
+        }
+    }
+
+    @Test
+    public void aFailedStartCallsTheFlagHooksOnlyOnce() throws Exception {
+        FlagHooks.loaded.set(0);
+        FlagHooks.shutDown.set(0);
+        try (FakePostHog postHog = new FakePostHog()) {
+            assertThrows(RuntimeException.class, () -> TestApp.run(
+                    WebApplicationType.NONE, List.of(FailsAfterClient.class, FlagHooks.class), postHog));
+
+            postHog.exception("bean failed");
+            assertEquals(1, FlagHooks.loaded.get());
+            assertEquals(1, FlagHooks.shutDown.get());
         }
     }
 
@@ -304,6 +323,42 @@ public class ClientConfigurationTest {
                 event.getProperties().put("redacted", "yes");
                 return event;
             });
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class FlagHooks {
+
+        static final AtomicInteger loaded = new AtomicInteger();
+        static final AtomicInteger shutDown = new AtomicInteger();
+
+        @Bean
+        PostHogConfigCustomizer flagHooks() {
+            return config -> {
+                config.setOnFeatureFlags(loaded::incrementAndGet);
+                config.setFlagDefinitionCacheProvider(new PostHogFlagDefinitionCacheProvider() {
+                    @Override
+                    public CompletionStage<Map<String, Object>> getFlagDefinitions() {
+                        return CompletableFuture.completedFuture(null);
+                    }
+
+                    @Override
+                    public CompletionStage<Boolean> shouldFetchFlagDefinitions() {
+                        return CompletableFuture.completedFuture(false);
+                    }
+
+                    @Override
+                    public CompletionStage<Void> onFlagDefinitionsReceived(Map<String, ?> data) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+
+                    @Override
+                    public CompletionStage<Void> shutdown() {
+                        shutDown.incrementAndGet();
+                        return CompletableFuture.completedFuture(null);
+                    }
+                });
+            };
         }
     }
 

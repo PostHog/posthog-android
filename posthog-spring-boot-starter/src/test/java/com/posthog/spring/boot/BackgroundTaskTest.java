@@ -49,6 +49,8 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ConcurrentTaskScheduler;
 import org.springframework.scheduling.concurrent.SimpleAsyncTaskScheduler;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
 
 public class BackgroundTaskTest {
 
@@ -170,27 +172,37 @@ public class BackgroundTaskTest {
     public void aTaskOnTheCallersThreadStillFailsItsCaller() throws Exception {
         try (TestApp app = TestApp.start(WebApplicationType.NONE, CallersThread.class)) {
             ConcurrentTaskScheduler scheduler = app.context.getBean(ConcurrentTaskScheduler.class);
-            Runnable failing = () -> {
+            assertThrows(IllegalStateException.class, () -> scheduler.execute(() -> {
                 throw new IllegalStateException("on the caller's thread");
-            };
-            assertThrows(IllegalStateException.class, () -> scheduler.execute(failing));
+            }));
+            app.postHog.exception("on the caller's thread");
 
             // Also when that caller is a repeating task itself, which can handle the exception.
             CountDownLatch caught = new CountDownLatch(2);
             scheduler.scheduleWithFixedDelay(() -> {
                 try {
-                    scheduler.execute(failing);
+                    scheduler.execute(() -> {
+                        throw new IllegalStateException("inside a repeating task");
+                    });
                 } catch (IllegalStateException e) {
                     caught.countDown();
                 }
             }, Duration.ofMillis(20));
             assertTrue(caught.await(5, TimeUnit.SECONDS));
-            assertEquals(List.of(), app.postHog.exceptions("on the caller's thread", 0));
 
             scheduler.scheduleWithFixedDelay(() -> {
                 throw new IllegalStateException("repeating");
             }, Duration.ofMillis(20));
             assertTrue(app.postHog.exceptions("repeating", 2).size() >= 2);
+        }
+    }
+
+    @Test
+    public void aTaskOnTheThreadOfARequestIsReportedOnce() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.SERVLET, CallersThread.class)) {
+            assertEquals(500, app.get("/task").statusCode());
+
+            assertEquals("spring.scheduled", app.postHog.exception("task of a request").get("$exception_source"));
         }
     }
 
@@ -259,11 +271,23 @@ public class BackgroundTaskTest {
                 throw new IllegalStateException("task on its own thread");
             });
 
-            assertEquals("onuncaughtexception unhandled", app.postHog.exception("task on its own thread").mechanism());
+            assertEquals("spring.scheduled", app.postHog.exception("task on its own thread").get("$exception_source"));
             assertTrue(ended.contains("task on its own thread"));
             assertFalse(ended.contains("simple run"));
         } finally {
             Thread.setDefaultUncaughtExceptionHandler(original);
+        }
+    }
+
+    @Test
+    public void capturesATaskOnAThreadOfItsOwnWithoutTheJvmsHandler() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.NONE, OwnThreadHandler.class)) {
+            app.context.getBean(SimpleAsyncTaskScheduler.class).execute(() -> {
+                throw new IllegalStateException("thread with a handler");
+            });
+
+            assertEquals("spring.scheduled", app.postHog.exception("thread with a handler").get("$exception_source"));
+            assertEquals(List.of("thread with a handler"), app.context.getBean(OwnThreadHandler.class).ended);
         }
     }
 
@@ -413,6 +437,48 @@ public class BackgroundTaskTest {
 
     @Configuration
     @EnableAutoConfiguration
+    static class OwnThreadHandler {
+
+        final List<String> ended = new CopyOnWriteArrayList<>();
+
+        @Bean
+        PostHogConfigCustomizer withoutTheJvmsHandler() {
+            return config -> config.setCaptureUncaughtExceptions(false);
+        }
+
+        @Bean
+        SimpleAsyncTaskScheduler taskScheduler() {
+            SimpleAsyncTaskScheduler scheduler = new SimpleAsyncTaskScheduler();
+            scheduler.setThreadFactory(task -> {
+                Thread thread = new Thread(task);
+                thread.setUncaughtExceptionHandler((ignored, exception) -> ended.add(exception.getMessage()));
+                return thread;
+            });
+            return scheduler;
+        }
+    }
+
+    @RestController
+    static class TaskController {
+
+        private final ConcurrentTaskScheduler scheduler;
+
+        TaskController(ConcurrentTaskScheduler scheduler) {
+            this.scheduler = scheduler;
+        }
+
+        @GetMapping("/task")
+        String task() {
+            scheduler.execute(() -> {
+                throw new IllegalStateException("task of a request");
+            });
+            return "done";
+        }
+    }
+
+    @Configuration
+    @EnableAutoConfiguration
+    @Import(TaskController.class)
     static class CallersThread {
 
         @Bean(destroyMethod = "shutdownNow")

@@ -68,13 +68,13 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
         try (PostHogRequestContext.Scope ignored = PostHogRequestContext.beginScope(postHog, visitor.asContext(), true)) {
             chain.doFilter(request, response);
         } catch (IOException | ServletException | RuntimeException | Error exception) {
-            report(cause(exception), Boundary.SERVLET_FILTER, visitor, request, 500);
+            report(exception, Boundary.SERVLET_FILTER, visitor, request, 500);
             throw exception;
         }
         if (!isAsyncStarted(request)
                 && response.getStatus() >= 500
                 && request.getAttribute(EXCEPTION) instanceof Throwable exception) {
-            report(cause(exception), Boundary.EXCEPTION_RESOLVER, visitor, request, response.getStatus());
+            report(exception, Boundary.EXCEPTION_RESOLVER, visitor, request, response.getStatus());
         }
     }
 
@@ -83,8 +83,13 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
         return exception instanceof ServletException && exception.getCause() != null ? exception.getCause() : exception;
     }
 
-    private void report(Throwable exception, Boundary boundary, Visitor visitor, HttpServletRequest request, int status) {
+    private void report(Throwable thrown, Boundary boundary, Visitor visitor, HttpServletRequest request, int status) {
+        Throwable exception = cause(thrown);
         if (reporter == null || ClientDisconnect.caused(exception)) {
+            return;
+        }
+        // The application can have captured either of the two.
+        if (exception != thrown && reporter.consumeReported(thrown)) {
             return;
         }
         Map<String, Object> properties = new HashMap<>();

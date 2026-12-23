@@ -104,21 +104,13 @@ final class TaskSchedulerPostProcessor implements BeanPostProcessor, SmartInitia
             }
             boolean repeats = run == Run.REPEATED || run == Run.UNTIL_SHUTDOWN;
             ErrorHandler next = handler != null ? handler : TaskUtils.getDefaultErrorHandler(repeats);
-            if (run == Run.DIRECT) {
-                // What this throws reaches the caller, or ends the thread and with that the JVM's handler captures it.
-                next.handleError(exception);
-                report(exception);
-            } else {
-                report(exception);
-                next.handleError(exception);
-            }
-        }
-
-        private void report(Throwable exception) {
             ExceptionReporter found = reporter.get();
-            if (found != null) {
+            if (found != null && run == Run.DIRECT) {
+                found.reportAndPassOn(exception, Boundary.SCHEDULED);
+            } else if (found != null) {
                 found.report(exception, Boundary.SCHEDULED);
             }
+            next.handleError(exception);
         }
     }
 
