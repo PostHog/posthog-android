@@ -26,6 +26,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -1241,5 +1243,76 @@ internal class PostHogReplayNetworkStateTest {
         assertEquals(stopGenerationBefore, state.getStopGeneration())
         assertEquals(0, cleanups)
         assertFalse(state.hasReplayStoppedSince(snapshotB, currentlyActiveFromInstance = true))
+    }
+
+    @Test
+    fun `notifyMirrorListener serializes concurrent callers and preserves monotonic state delivery`() {
+        val state = PostHogReplayNetworkState()
+        val versionCounter = AtomicLong(0L)
+        val activeListeners = AtomicInteger(0)
+        val maxConcurrentListeners = AtomicInteger(0)
+        val outOfOrderCount = AtomicInteger(0)
+        val lastSeenVersion = AtomicLong(0L)
+
+        state.bindStateSupplier {
+            val v = versionCounter.incrementAndGet()
+            PostHogReplayNetworkMirrorState(
+                replayActive = (v % 2L) == 0L,
+                explicitlyStopped = false,
+                replayActivationGeneration = v,
+                stopGeneration = 0L,
+                networkLifecycleGeneration = v,
+                captureNetworkTimingRemotely = true,
+                captureNetworkHeadersRemotely = true,
+                captureNetworkBodyRemotely = true,
+                optedOut = false,
+            )
+        }
+
+        state.setMirrorListener { mirror ->
+            val currentConcurrent = activeListeners.incrementAndGet()
+            maxConcurrentListeners.accumulateAndGet(currentConcurrent, ::maxOf)
+            val prev = lastSeenVersion.getAndSet(mirror.networkLifecycleGeneration)
+            if (mirror.networkLifecycleGeneration < prev) {
+                outOfOrderCount.incrementAndGet()
+            }
+            var spin = 0
+            while (spin < 50) {
+                spin++
+            }
+            activeListeners.decrementAndGet()
+        }
+
+        val stop = AtomicBoolean(false)
+        val threads =
+            (1..4).map { idx ->
+                Thread(
+                    {
+                        var iter = 0
+                        while (!stop.get() && iter < 80_000) {
+                            state.notifyMirrorListener()
+                            if (maxConcurrentListeners.get() > 1 && outOfOrderCount.get() > 0) {
+                                stop.set(true)
+                                break
+                            }
+                            iter++
+                        }
+                    },
+                    "MirrorRace-$idx",
+                )
+            }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(10_000L) }
+
+        assertEquals(
+            1,
+            maxConcurrentListeners.get(),
+            "notifyMirrorListener ran concurrently: maxConcurrent=${maxConcurrentListeners.get()}, outOfOrder=${outOfOrderCount.get()}",
+        )
+        assertEquals(
+            0,
+            outOfOrderCount.get(),
+            "notifyMirrorListener delivered mirror states out of order: outOfOrder=${outOfOrderCount.get()}",
+        )
     }
 }

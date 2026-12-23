@@ -142,12 +142,14 @@ public class PostHogReplayNetworkState {
             }
             mirrorNotifyInProgress = true
         }
+        var ownsNotify = true
         try {
             while (true) {
                 val listener: ((PostHogReplayNetworkMirrorState) -> Unit)?
                 synchronized(notifyLock) {
                     if (!mirrorNotifyPending) {
                         mirrorNotifyInProgress = false
+                        ownsNotify = false
                         return
                     }
                     mirrorNotifyPending = false
@@ -174,8 +176,10 @@ public class PostHogReplayNetworkState {
                 }
             }
         } finally {
-            synchronized(notifyLock) {
-                mirrorNotifyInProgress = false
+            if (ownsNotify) {
+                synchronized(notifyLock) {
+                    mirrorNotifyInProgress = false
+                }
             }
         }
     }
