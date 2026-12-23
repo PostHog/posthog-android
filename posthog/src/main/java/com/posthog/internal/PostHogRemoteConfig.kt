@@ -904,6 +904,12 @@ public class PostHogRemoteConfig(
     public fun isNativeCrashCaptureEnabled(): Boolean = autoCaptureExceptions && config.errorTrackingConfig.captureNativeCrashes
 
     /**
+     * Returns whether the project enables exception autocapture (errorTracking.autocaptureExceptions),
+     * regardless of local config. Off until a cached or live config enables it.
+     */
+    public fun isAutocaptureExceptionsEnabledRemotely(): Boolean = autoCaptureExceptions
+
+    /**
      * Whether a disk-cached error tracking config was present at SDK startup, before any live
      * `/config` fetch. Together with [hasRemoteConfigFetched] this tells the error-tracking
      * integration whether the server's autocapture stance is already known: when neither is true

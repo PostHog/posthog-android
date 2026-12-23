@@ -57,8 +57,8 @@ import kotlin.concurrent.withLock
  * Native crashes require Android 12 (API 31), where native crash records carry
  * a tombstone; enable with `errorTrackingConfig.captureNativeCrashes`. Low memory
  * kills require Android 11 (API 30) and a device that reports them; enable with
- * `errorTrackingConfig.captureLowMemoryKills`, a local-only setting. Native crash
- * capture also needs error tracking autocapture enabled in the project settings. The integration is registered even
+ * `errorTrackingConfig.captureLowMemoryKills`. Both also need exception autocapture enabled in the
+ * project's error tracking settings. The integration is registered even
  * when capture is off, so opt-out intervals are recorded and records from those
  * intervals are never sent once capture is enabled.
  */
@@ -233,8 +233,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         if (!canRecordConsent()) {
             return
         }
-        // Low memory capture is local-only and can already be running when remote config later
-        // enables native crash capture, so each guard is acquired on its own.
+        // Each reason has its own local setting, so one can already be running when remote config
+        // later enables the other; each guard is acquired on its own.
         val wasInstalled = installedByThisInstance
         val acquiredNative = !ownsNativeScanner && isNativeCrashCaptureEnabled() && nativeScannerInstalled.compareAndSet(false, true)
         val acquiredLowMemory =
@@ -317,8 +317,8 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
         releaseScanners()
     }
 
-    // The kill switch only covers native crashes, so local-only low memory capture, its memory monitor and
-    // the run's saved state keep going. The running scan checks native capture before each record, and the
+    // Native capture alone was turned off, so low memory capture, its memory monitor and the run's saved
+    // state keep going. The running scan checks native capture before each record, and the
     // previous scan finishes before the guard is released, so the next owner doesn't race it.
     private fun releaseNativeScannerOnly() {
         try {
@@ -648,6 +648,7 @@ public class PostHogNativeCrashIntegration : PostHogIntegration {
     private fun isLowMemoryKillCaptureEnabled(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
             captureLowMemoryKills &&
+            config.remoteConfigHolder?.isAutocaptureExceptionsEnabledRemotely() == true &&
             lowMemoryKillReportSupported()
 
     @RequiresApi(Build.VERSION_CODES.R)

@@ -77,8 +77,8 @@ internal class PostHogLowMemoryKillTest {
         config =
             PostHogAndroidConfig(PROJECT_TOKEN).apply {
                 errorTrackingConfig.captureLowMemoryKills = true
-                // exception autocapture off remotely: low memory capture is local-only
-                remoteConfigHolder = mock<PostHogRemoteConfig>()
+                // native crash capture off, exception autocapture on in the project
+                remoteConfigHolder = mock<PostHogRemoteConfig> { on { isAutocaptureExceptionsEnabledRemotely() } doReturn true }
             }
         // as if a previous launch already scanned, so fixtures recorded before "now" are eligible
         lowMemoryWatermarkStore().advance(0)
@@ -1573,7 +1573,7 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `a loaded remote config does not stop low memory capture`() {
+    fun `a loaded remote config with exception autocapture on keeps low memory capture`() {
         PostHogSessionManager.startSession()
         val integration = install()
 
@@ -1588,13 +1588,57 @@ internal class PostHogLowMemoryKillTest {
     }
 
     @Test
-    fun `low memory capture ignores autoCapture and a remote config with exceptions off`() {
-        config.errorTrackingConfig.autoCapture = false
-        whenever(config.remoteConfigHolder!!.isAutocaptureExceptionsEnabled()).doReturn(false)
+    fun `does not capture low memory kills while exception autocapture is off in the project`() {
+        whenever(config.remoteConfigHolder!!.isAutocaptureExceptionsEnabledRemotely()).doReturn(false)
+        PostHogSessionManager.startSession()
         addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
 
         val integration = install()
+        integration.onChange()
+        (context.applicationContext as android.app.Application).onLowMemory()
+
+        verify(postHog, never()).capture(any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(0, lowMemoryWatermark())
+        assertEquals(true, summaries.isEmpty())
+        assertNull(identities().identityFor(currentRunId()))
+        assertNull(identities().memoryFor(currentRunId()))
+    }
+
+    @Test
+    fun `a remote config turning exception autocapture on starts low memory capture`() {
+        whenever(config.remoteConfigHolder!!.isAutocaptureExceptionsEnabledRemotely()).doReturn(false)
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+        val integration = install()
+
+        whenever(config.remoteConfigHolder!!.isAutocaptureExceptionsEnabledRemotely()).doReturn(true)
         integration.onRemoteConfig(true)
+
+        verify(postHog).capture(eq("\$exception"), anyOrNull(), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(300, lowMemoryWatermark())
+    }
+
+    @Test
+    fun `a remote config turning exception autocapture off stops low memory capture`() {
+        PostHogSessionManager.startSession()
+        val integration = install()
+        integration.onChange()
+        assertEquals(true, summaries.last().isNotEmpty())
+
+        whenever(config.remoteConfigHolder!!.isAutocaptureExceptionsEnabledRemotely()).doReturn(false)
+        integration.onRemoteConfig(true)
+        (context.applicationContext as android.app.Application).onLowMemory()
+
+        assertEquals(0, summaries.last().size)
+        assertNull(identities().identityFor(currentRunId()))
+        assertNull(identities().memoryFor(currentRunId()))
+    }
+
+    @Test
+    fun `low memory capture does not need autoCapture`() {
+        config.errorTrackingConfig.autoCapture = false
+        addExitRecord(ApplicationExitInfo.REASON_LOW_MEMORY, timestamp = 300)
+
+        install()
 
         verify(postHog).capture(eq("\$exception"), anyOrNull(), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
     }

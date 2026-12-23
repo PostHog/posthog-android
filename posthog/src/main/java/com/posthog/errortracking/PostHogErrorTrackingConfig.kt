@@ -114,8 +114,9 @@ public class PostHogErrorTrackingConfig
          * user, does not carry the current run's registered properties, groups, feature flags,
          * screen name or exception steps, because those describe a different run.
          *
-         * Controlled only by this SDK setting, read once at setup. It does not depend on [autoCapture]
-         * or on any project setting, and remote config never enables or disables it.
+         * Read once at setup. Like [captureNativeCrashes], it only runs while exception autocapture is
+         * enabled in the project's error tracking settings, so turning that off also stops this. It
+         * does not need [autoCapture].
          *
          * A kill is only reported when the run that was killed saved its user, so the first
          * launch after enabling this reports nothing. The event does not carry
