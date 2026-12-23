@@ -738,10 +738,11 @@ private fun planRequestBodyCapture(
             return RequestBodyCapturePlan()
         }
         val bodyContentType = body.contentType()
-        val headerContentType = request.header("Content-Type")
-        if (isBinaryContentType(bodyContentType?.toString()) || isBinaryContentType(headerContentType)) {
+        val headerContentTypes = request.headers("Content-Type")
+        if (hasDisallowedBodyContentType(bodyContentType, headerContentTypes)) {
             return RequestBodyCapturePlan()
         }
+        val headerContentType = headerContentTypes.lastOrNull()
         hostDenyListMarker(request.url.host)?.let {
             return RequestBodyCapturePlan(presetBody = CapturedRawBody.Marker(it))
         }
@@ -798,15 +799,11 @@ private fun planResponseBodyCapture(
         } catch (_: Throwable) {
             null
         }
-    val headerContentType = response.header("Content-Type")
-    val bodyTypeString = bodyContentType?.toString()
-    if (isBinaryContentType(bodyTypeString) ||
-        isBinaryContentType(headerContentType) ||
-        isEventStreamContentType(bodyTypeString) ||
-        isEventStreamContentType(headerContentType)
-    ) {
+    val headerContentTypes = response.headers("Content-Type")
+    if (hasDisallowedBodyContentType(bodyContentType, headerContentTypes)) {
         return ResponseBodyCapturePlan()
     }
+    val headerContentType = headerContentTypes.lastOrNull()
     hostDenyListMarker(request.url.host)?.let {
         return ResponseBodyCapturePlan(presetBody = CapturedRawBody.Marker(it))
     }
@@ -829,6 +826,16 @@ private fun planResponseBodyCapture(
             copyChunk = chunkCopier,
         )
     return ResponseBodyCapturePlan(streamCapture = streamCapture, charset = charset)
+}
+
+private fun hasDisallowedBodyContentType(
+    bodyContentType: MediaType?,
+    headerContentTypes: List<String>,
+): Boolean {
+    val bodyTypeString = bodyContentType?.toString()
+    return isBinaryContentType(bodyTypeString) ||
+        isEventStreamContentType(bodyTypeString) ||
+        headerContentTypes.any { isBinaryContentType(it) || isEventStreamContentType(it) }
 }
 
 private fun wasTransparentlyDecompressed(response: Response): Boolean {

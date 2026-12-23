@@ -6434,6 +6434,49 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `skips body capture when any Content-Type header line is binary or event-stream`() {
+        withBodyRecording { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .addHeader("Content-Type", "image/png")
+                    .addHeader("Content-Type", "text/plain")
+                    .setBody("hello"),
+            )
+            r.server.enqueue(
+                MockResponse()
+                    .addHeader("Content-Type", "text/event-stream")
+                    .addHeader("Content-Type", "text/plain")
+                    .setBody("data: hi\n\n"),
+            )
+            r.withClient { client ->
+                val req1 =
+                    Request.Builder()
+                        .url(r.server.url("/multi-ct-req-and-resp"))
+                        .addHeader("Content-Type", "image/png")
+                        .addHeader("Content-Type", "text/plain")
+                        .post("request-body".toRequestBody("text/plain".toMediaType()))
+                        .build()
+                assertEquals(200, client.fetch(req1))
+
+                val req2 =
+                    Request.Builder()
+                        .url(r.server.url("/multi-ct-sse"))
+                        .addHeader("Content-Type", "text/event-stream")
+                        .addHeader("Content-Type", "text/plain")
+                        .post("request-body-2".toRequestBody("text/plain".toMediaType()))
+                        .build()
+                assertEquals(200, client.fetch(req2))
+            }
+            val items = r.items()
+            assertEquals(2, items.size)
+            assertNull(items[0]["requestBody"])
+            assertNull(items[0]["responseBody"])
+            assertNull(items[1]["requestBody"])
+            assertNull(items[1]["responseBody"])
+        }
+    }
+
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,
         block: (Recording) -> Unit,
