@@ -195,6 +195,23 @@ public class ClientConfigurationTest {
     }
 
     @Test
+    public void respectsAnOptOutWhenTheRequestContextIsOff() throws Exception {
+        for (WebApplicationType type : List.of(WebApplicationType.SERVLET, WebApplicationType.REACTIVE)) {
+            try (TestApp app = TestApp.start(type, Web.class, "posthog.request-context.enabled=false")) {
+                app.get("/fail", "Cookie", "__ph_opt_in_out_" + TestApp.TOKEN + "=0", "User-Agent", "secret-browser");
+                CapturedException optedOut = app.postHog.exception("controller failed");
+                assertFalse(type + " " + optedOut, optedOut.event().toString().contains("secret-browser"));
+            }
+            try (TestApp app = TestApp.start(type, Web.class, "posthog.request-context.enabled=false")) {
+                app.get("/fail", "X-POSTHOG-DISTINCT-ID", "user-1", "User-Agent", "some-browser");
+                CapturedException exception = app.postHog.exception("controller failed");
+                assertEquals("some-browser", exception.get("$user_agent"));
+                assertFalse(type + " " + exception, exception.event().toString().contains("user-1"));
+            }
+        }
+    }
+
+    @Test
     public void aFailedStartIsNotCapturedWhenErrorTrackingIsOff() throws Exception {
         try (FakePostHog postHog = new FakePostHog()) {
             assertThrows(RuntimeException.class, () -> TestApp.run(WebApplicationType.NONE, List.of(FailingRunner.class), postHog, "posthog.error-tracking.enabled=false"));

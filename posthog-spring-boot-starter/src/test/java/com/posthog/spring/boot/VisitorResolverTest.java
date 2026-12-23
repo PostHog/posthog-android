@@ -109,6 +109,15 @@ public class VisitorResolverTest {
     }
 
     @Test
+    public void consentStillCountsWhenTheRequestContextIsOff() {
+        VisitorResolver off = new VisitorResolver(settings(false, false), () -> TOKEN, Clock.systemUTC());
+        assertEquals(Visitor.OPTED_OUT, off.resolve(name -> "user", Map.of(CONSENT, "0")::get));
+
+        VisitorResolver unsure = new VisitorResolver(settings(false, false), () -> null, Clock.systemUTC());
+        assertEquals(Visitor.OPTED_OUT, unsure.resolve(name -> "user", name -> null));
+    }
+
+    @Test
     public void theCookieIsOnlyReadWhenTheApplicationAllowsIt() {
         VisitorResolver byDefault = new VisitorResolver(
                 new PostHogProperties.RequestContext(), () -> TOKEN, Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));

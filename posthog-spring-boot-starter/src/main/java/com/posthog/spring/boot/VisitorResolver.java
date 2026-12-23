@@ -40,9 +40,6 @@ final class VisitorResolver {
 
     /** Resolves with the given lookups for a header and a cookie, which return null when it is absent. */
     Visitor resolve(UnaryOperator<String> header, UnaryOperator<String> cookie) {
-        if (!settings.isEnabled()) {
-            return Visitor.UNKNOWN;
-        }
         String token = projectToken.get();
         if (token == null) {
             // The cookies are named after the project, because several projects can share a parent domain. So
@@ -52,6 +49,10 @@ final class VisitorResolver {
         String consent = cookie.apply("__ph_opt_in_out_" + token);
         if (consent != null && OPTED_OUT_VALUES.contains(consent.trim().toLowerCase(Locale.ROOT))) {
             return Visitor.OPTED_OUT;
+        }
+        // Only now, because consent also decides about what else a request tells, such as the browser.
+        if (!settings.isEnabled()) {
+            return Visitor.UNKNOWN;
         }
         Visitor fromHeaders = visitor(
                 header.apply(PostHogRequestContext.DISTINCT_ID_HEADER),
