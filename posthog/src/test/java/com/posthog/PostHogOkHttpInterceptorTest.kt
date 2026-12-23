@@ -5889,6 +5889,87 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `multi-header Content-Encoding gzip then identity skips body copy`() {
+        withBodyRecording { r ->
+            val copierCalls = AtomicInteger(0)
+            r.server.enqueue(
+                MockResponse()
+                    .addHeader("Content-Encoding", "gzip")
+                    .addHeader("Content-Encoding", "identity")
+                    .addHeader("Content-Type", "text/plain")
+                    .setBody("encoded-payload-bytes"),
+            )
+            r.withClient(
+                interceptorConfigure = { interceptor ->
+                    interceptor.responseBodyChunkCopier = { src, dst, offset, count ->
+                        copierCalls.incrementAndGet()
+                        src.copyTo(dst, offset, count)
+                    }
+                },
+            ) { client ->
+                assertEquals(200, client.fetch(r.get("/multi-ce")))
+            }
+
+            val item = r.items().single()
+            assertEquals(0, copierCalls.get())
+            assertFalse(item.containsKey("responseBody"))
+        }
+    }
+
+    @Test
+    fun `maskCapturedNetworkRequest without local payload opts drops request spanning non-explicit stop and restart`() {
+        val callbackCount = AtomicInteger(0)
+        val requestStarted = CountDownLatch(1)
+        val releaseResponse = CountDownLatch(1)
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to false, "recordBody" to false)),
+                )
+                captureNetworkHeadersProvider = { false }
+                captureNetworkBodiesProvider = { false }
+                maskCapturedNetworkRequestProvider = {
+                    PostHogMaskCapturedNetworkRequest { req ->
+                        callbackCount.incrementAndGet()
+                        req
+                    }
+                }
+            },
+        ) { r ->
+            r.server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        requestStarted.countDown()
+                        assertTrue(releaseResponse.await(5, TimeUnit.SECONDS))
+                        return MockResponse().setBody("ok")
+                    }
+                }
+            val config = r.postHog.getConfig<PostHogConfig>()!!
+            config.replayNetworkState.resetForSetup()
+            r.replay.start(true)
+
+            val requestThread =
+                Thread {
+                    r.withClient { client ->
+                        assertEquals(200, client.fetch(r.get("/masked-timing")))
+                    }
+                }
+            requestThread.start()
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+
+            r.replay.stop()
+            config.replayNetworkState.onReplayDeactivated()
+            r.replay.start(true)
+
+            releaseResponse.countDown()
+            requestThread.join(5_000L)
+            assertTrue(r.items().isEmpty())
+            assertEquals(0, callbackCount.get())
+        }
+    }
+
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,
         block: (Recording) -> Unit,

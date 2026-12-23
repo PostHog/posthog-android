@@ -244,8 +244,9 @@ public class PostHogOkHttpInterceptor(
 
     private fun withStartSnapshot(baseToken: NetworkLifecycleToken): NetworkLifecycleToken {
         val config = baseToken.config
+        val localPayloadsConfigured = isLocalPayloadCaptureConfigured(config)
         val startSnapshot =
-            if (isLocalPayloadCaptureConfigured(config)) {
+            if (localPayloadsConfigured || resolveMaskCallback(config) != null) {
                 val activeAtStart =
                     try {
                         baseToken.instance.isSessionReplayActive()
@@ -256,7 +257,13 @@ public class PostHogOkHttpInterceptor(
             } else {
                 config?.replayNetworkState?.captureTimingOnlyStartSnapshot()
             }
-        return NetworkLifecycleToken(baseToken.instance, baseToken.generation, config, startSnapshot)
+        return NetworkLifecycleToken(
+            instance = baseToken.instance,
+            generation = baseToken.generation,
+            config = config,
+            startSnapshot = startSnapshot,
+            localPayloadsConfigured = localPayloadsConfigured,
+        )
     }
 
     private fun isLifecycleCurrent(token: NetworkLifecycleToken): Boolean {
@@ -681,7 +688,7 @@ private fun planRequestBodyCapture(
         if (declaredLength == 0L || (declaredLength < 0L && contentLengthHeader?.trim()?.toLongOrNull() == 0L)) {
             return RequestBodyCapturePlan()
         }
-        if (hasNonIdentityContentEncoding(request.header("Content-Encoding"))) {
+        if (hasNonIdentityContentEncoding(request.headers("Content-Encoding"))) {
             return RequestBodyCapturePlan()
         }
         val bodyContentType = body.contentType()
@@ -720,7 +727,7 @@ private fun planResponseBodyCapture(
     if (!bodyCaptureEnabled) {
         return ResponseBodyCapturePlan()
     }
-    if (hasNonIdentityContentEncoding(response.header("Content-Encoding"))) {
+    if (hasNonIdentityContentEncoding(response.headers("Content-Encoding"))) {
         return ResponseBodyCapturePlan()
     }
     val bodyContentType =
@@ -763,14 +770,17 @@ private fun planResponseBodyCapture(
 }
 
 private fun wasTransparentlyDecompressed(response: Response): Boolean {
-    return hasNonIdentityContentEncoding(response.networkResponse?.header("Content-Encoding")) &&
-        !hasNonIdentityContentEncoding(response.header("Content-Encoding"))
+    return hasNonIdentityContentEncoding(response.networkResponse?.headers("Content-Encoding").orEmpty()) &&
+        !hasNonIdentityContentEncoding(response.headers("Content-Encoding"))
 }
 
-private fun hasNonIdentityContentEncoding(contentEncoding: String?): Boolean {
-    val trimmed = contentEncoding?.trim() ?: return false
-    return trimmed.isNotEmpty() && !trimmed.equals("identity", ignoreCase = true)
-}
+private fun hasNonIdentityContentEncoding(contentEncodings: List<String>): Boolean =
+    contentEncodings.any { header ->
+        header.split(',').any { token ->
+            val trimmed = token.trim()
+            trimmed.isNotEmpty() && !trimmed.equals("identity", ignoreCase = true)
+        }
+    }
 
 private fun resolveCharset(
     bodyContentType: MediaType?,
@@ -790,9 +800,10 @@ private class NetworkLifecycleToken(
     val generation: Long?,
     val config: PostHogConfig?,
     val startSnapshot: RequestReplayStartSnapshot? = null,
+    private val localPayloadsConfigured: Boolean = false,
 ) {
     val allowPayloads: Boolean
-        get() = startSnapshot?.replayActiveAtStart == true
+        get() = localPayloadsConfigured && startSnapshot?.replayActiveAtStart == true
 }
 
 private fun isOwnIngestionRequest(
