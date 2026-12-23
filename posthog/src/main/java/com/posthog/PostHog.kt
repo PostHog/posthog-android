@@ -3537,11 +3537,18 @@ public class PostHog private constructor(
         if (!isEnabled()) return
         val handler = sessionReplayHandler ?: return
         try {
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CRASH_REPLAY_SEND_TIMEOUT_MS)
-            handler.sendPendingReplayEvents(CRASH_REPLAY_SEND_TIMEOUT_MS)
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CRASH_REPLAY_SEND_TIMEOUT_MS)
+            val remainingBeforeProcessorMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+            if (remainingBeforeProcessorMs > 0) {
+                config?.replayNetworkCaptureProcessor?.awaitIdle(remainingBeforeProcessorMs)
+            }
+            val remainingBeforeSendMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+            if (remainingBeforeSendMs > 0) {
+                handler.sendPendingReplayEvents(remainingBeforeSendMs)
+            }
             // The send only hands the batch to the replay queue, which writes it to disk on its own
             // executor: wait for that too, within the same budget.
-            val remainingNanos = deadline - System.nanoTime()
+            val remainingNanos = deadlineNs - System.nanoTime()
             if (remainingNanos > 0) {
                 replayExecutor.submit {}.get(remainingNanos, TimeUnit.NANOSECONDS)
             }

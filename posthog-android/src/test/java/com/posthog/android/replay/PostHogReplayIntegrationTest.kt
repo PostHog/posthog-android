@@ -10694,6 +10694,184 @@ internal class PostHogReplayIntegrationTest {
             com.posthog.vendor.uuid.TimeBasedEpochGenerator.setDateProvider(com.posthog.internal.PostHogDeviceDateProvider())
         }
     }
+
+    private fun isNetworkSnapshotEvent(event: PostHogEvent): Boolean {
+        if (event.event != "\$snapshot") return false
+        val data = event.properties?.get("\$snapshot_data") as? List<*>
+        return data?.any { item ->
+            ((item as? RRPluginEvent)?.data as? Map<*, *>)?.get("plugin") == "rrweb/network@1"
+        } == true
+    }
+
+    @Test
+    fun `crash drain awaits delayed maskCapturedNetworkRequest callback inside crash budget`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer()
+        appServer.start()
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                sessionReplayConfig.maskCapturedNetworkRequest =
+                    PostHogMaskCapturedNetworkRequest { req ->
+                        Thread.sleep(50)
+                        req
+                    }
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                maskCapturedNetworkRequestProvider = { sessionReplayConfig.maskCapturedNetworkRequest }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val previousDefaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, _ -> }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"crashTrigger":true}"""))
+            val req = Request.Builder().url(appServer.url("/before-crash").newBuilder().host("api.example.com").build()).build()
+            client.newCall(req).execute().use { assertEquals("""{"crashTrigger":true}""", it.body?.string()) }
+
+            Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(Thread.currentThread(), RuntimeException("simulated crash"))
+            assertEquals(1, capturedSnapshots.size, "Expected completed network record to be drained before crash exit")
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            Thread.setDefaultUncaughtExceptionHandler(previousDefaultHandler)
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `crash drain delivers timing-only network records immediately after response read`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer()
+        appServer.start()
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue("sessionReplay", mapOf("endpoint" to "/s/"))
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val previousDefaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, _ -> }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            var missedCount = 0
+            for (i in 1..20) {
+                capturedSnapshots.clear()
+                appServer.enqueue(MockResponse().setBody("ok-$i"))
+                val req = Request.Builder().url(appServer.url("/timing-$i").newBuilder().host("api.example.com").build()).build()
+                client.newCall(req).execute().use { assertEquals("ok-$i", it.body?.string()) }
+
+                Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(Thread.currentThread(), RuntimeException("crash-$i"))
+                if (capturedSnapshots.isEmpty()) {
+                    missedCount++
+                }
+                config.replayNetworkCaptureProcessor.awaitIdle(5_000L)
+                integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            }
+
+            assertEquals(0, missedCount, "Timing-only crash drain missed $missedCount of 20 completed network records")
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            Thread.setDefaultUncaughtExceptionHandler(previousDefaultHandler)
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
 }
 
 private fun bitmap(image: RRWireframe): Bitmap {
