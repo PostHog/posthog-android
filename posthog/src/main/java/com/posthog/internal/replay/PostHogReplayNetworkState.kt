@@ -10,52 +10,58 @@ public enum class PostHogWrapperNetworkStartState {
 }
 
 @PostHogInternal
-public class PostHogReplayNetworkMirrorState(
-    public val replayActive: Boolean,
-    public val explicitlyStopped: Boolean,
-    public val replayActivationGeneration: Long,
-    public val stopGeneration: Long,
-    public val networkLifecycleGeneration: Long,
-    public val captureNetworkTimingRemotely: Boolean,
-    public val captureNetworkHeadersRemotely: Boolean,
-    public val captureNetworkBodyRemotely: Boolean,
-) {
-    override fun equals(other: Any?): Boolean {
-        if (this === other) return true
-        if (other !is PostHogReplayNetworkMirrorState) return false
-        return replayActive == other.replayActive &&
-            explicitlyStopped == other.explicitlyStopped &&
-            replayActivationGeneration == other.replayActivationGeneration &&
-            stopGeneration == other.stopGeneration &&
-            networkLifecycleGeneration == other.networkLifecycleGeneration &&
-            captureNetworkTimingRemotely == other.captureNetworkTimingRemotely &&
-            captureNetworkHeadersRemotely == other.captureNetworkHeadersRemotely &&
-            captureNetworkBodyRemotely == other.captureNetworkBodyRemotely
-    }
+public class PostHogReplayNetworkMirrorState
+    @JvmOverloads
+    public constructor(
+        public val replayActive: Boolean,
+        public val explicitlyStopped: Boolean,
+        public val replayActivationGeneration: Long,
+        public val stopGeneration: Long,
+        public val networkLifecycleGeneration: Long,
+        public val captureNetworkTimingRemotely: Boolean,
+        public val captureNetworkHeadersRemotely: Boolean,
+        public val captureNetworkBodyRemotely: Boolean,
+        public val optedOut: Boolean = false,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is PostHogReplayNetworkMirrorState) return false
+            return replayActive == other.replayActive &&
+                explicitlyStopped == other.explicitlyStopped &&
+                replayActivationGeneration == other.replayActivationGeneration &&
+                stopGeneration == other.stopGeneration &&
+                networkLifecycleGeneration == other.networkLifecycleGeneration &&
+                captureNetworkTimingRemotely == other.captureNetworkTimingRemotely &&
+                captureNetworkHeadersRemotely == other.captureNetworkHeadersRemotely &&
+                captureNetworkBodyRemotely == other.captureNetworkBodyRemotely &&
+                optedOut == other.optedOut
+        }
 
-    override fun hashCode(): Int {
-        var result = if (replayActive) 1 else 0
-        result = 31 * result + (if (explicitlyStopped) 1 else 0)
-        result = 31 * result + longHash(replayActivationGeneration)
-        result = 31 * result + longHash(stopGeneration)
-        result = 31 * result + longHash(networkLifecycleGeneration)
-        result = 31 * result + (if (captureNetworkTimingRemotely) 1 else 0)
-        result = 31 * result + (if (captureNetworkHeadersRemotely) 1 else 0)
-        result = 31 * result + (if (captureNetworkBodyRemotely) 1 else 0)
-        return result
-    }
+        override fun hashCode(): Int {
+            var result = if (replayActive) 1 else 0
+            result = 31 * result + (if (explicitlyStopped) 1 else 0)
+            result = 31 * result + longHash(replayActivationGeneration)
+            result = 31 * result + longHash(stopGeneration)
+            result = 31 * result + longHash(networkLifecycleGeneration)
+            result = 31 * result + (if (captureNetworkTimingRemotely) 1 else 0)
+            result = 31 * result + (if (captureNetworkHeadersRemotely) 1 else 0)
+            result = 31 * result + (if (captureNetworkBodyRemotely) 1 else 0)
+            result = 31 * result + (if (optedOut) 1 else 0)
+            return result
+        }
 
-    override fun toString(): String =
-        "PostHogReplayNetworkMirrorState(" +
-            "replayActive=$replayActive, " +
-            "explicitlyStopped=$explicitlyStopped, " +
-            "replayActivationGeneration=$replayActivationGeneration, " +
-            "stopGeneration=$stopGeneration, " +
-            "networkLifecycleGeneration=$networkLifecycleGeneration, " +
-            "captureNetworkTimingRemotely=$captureNetworkTimingRemotely, " +
-            "captureNetworkHeadersRemotely=$captureNetworkHeadersRemotely, " +
-            "captureNetworkBodyRemotely=$captureNetworkBodyRemotely)"
-}
+        override fun toString(): String =
+            "PostHogReplayNetworkMirrorState(" +
+                "replayActive=$replayActive, " +
+                "explicitlyStopped=$explicitlyStopped, " +
+                "replayActivationGeneration=$replayActivationGeneration, " +
+                "stopGeneration=$stopGeneration, " +
+                "networkLifecycleGeneration=$networkLifecycleGeneration, " +
+                "captureNetworkTimingRemotely=$captureNetworkTimingRemotely, " +
+                "captureNetworkHeadersRemotely=$captureNetworkHeadersRemotely, " +
+                "captureNetworkBodyRemotely=$captureNetworkBodyRemotely, " +
+                "optedOut=$optedOut)"
+    }
 
 private fun longHash(value: Long): Int = (value xor (value ushr 32)).toInt()
 
@@ -69,6 +75,7 @@ internal val INACTIVE_REPLAY_NETWORK_MIRROR_STATE: PostHogReplayNetworkMirrorSta
         captureNetworkTimingRemotely = false,
         captureNetworkHeadersRemotely = false,
         captureNetworkBodyRemotely = false,
+        optedOut = true,
     )
 
 internal class RequestReplayStartSnapshot(
@@ -190,12 +197,15 @@ public class PostHogReplayNetworkState {
 
     public fun isSessionRotationInProgress(): Boolean = synchronized(lock) { sessionRotationInProgress }
 
-    internal fun resetForSetup() {
+    internal fun resetForSetup(
+        minReplayActivationGeneration: Long = 0L,
+        minStopGeneration: Long = 0L,
+    ) {
         synchronized(lock) {
             active = false
             explicitlyStopped = false
-            replayActivationGeneration = 0L
-            stopGeneration = 0L
+            replayActivationGeneration = maxOf(replayActivationGeneration, minReplayActivationGeneration)
+            stopGeneration = maxOf(stopGeneration, minStopGeneration)
             sessionRotationInProgress = false
         }
         lastDeliveredMirrorState = null
@@ -315,6 +325,7 @@ public class PostHogReplayNetworkState {
         captureNetworkHeadersRemotely: Boolean,
         captureNetworkBodyRemotely: Boolean,
         reconcile: Boolean = true,
+        optedOut: Boolean = !enabledAndOptedIn,
     ): PostHogReplayNetworkMirrorState {
         var reconciled = false
         var stopped = false
@@ -334,6 +345,7 @@ public class PostHogReplayNetworkState {
                     captureNetworkTimingRemotely = captureNetworkTimingRemotely,
                     captureNetworkHeadersRemotely = captureNetworkHeadersRemotely,
                     captureNetworkBodyRemotely = captureNetworkBodyRemotely,
+                    optedOut = optedOut,
                 )
             }
         postReconcile(reconciled, stopped)

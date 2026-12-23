@@ -12,6 +12,7 @@ import com.posthog.internal.PostHogMemoryPreferences
 import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
 import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogSerializer
+import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.shutdownAndAwaitTermination
 import com.posthog.unGzip
@@ -52,6 +53,7 @@ internal class PostHogReplayNetworkStateTest {
     @AfterTest
     fun tearDown() {
         PostHog.setReplayNetworkMirrorStateListener(null)
+        PostHog.close()
         PostHog.resetSharedInstance()
         clients.forEach { it.close() }
         processors.forEach { it.shutdown() }
@@ -63,6 +65,7 @@ internal class PostHogReplayNetworkStateTest {
             remoteConfigExecutor,
             cachedEventsExecutor,
         ).forEach { it.shutdownAndAwaitTermination() }
+        PostHogSessionManager.endSession()
         tmpDir.root.deleteRecursively()
     }
 
@@ -253,8 +256,8 @@ internal class PostHogReplayNetworkStateTest {
 
         state.setMirrorListener { throw IllegalStateException("listener boom") }
         state.resetForSetup()
-        assertEquals(0L, state.getReplayActivationGeneration())
-        assertEquals(0L, state.getStopGeneration())
+        assertEquals(1L, state.getReplayActivationGeneration())
+        assertEquals(2L, state.getStopGeneration())
     }
 
     @Test
@@ -296,7 +299,22 @@ internal class PostHogReplayNetworkStateTest {
         assertEquals(a, b)
         assertEquals(a.hashCode(), b.hashCode())
         assertNotEquals(a, c)
+        assertNotEquals(
+            a,
+            PostHogReplayNetworkMirrorState(
+                replayActive = true,
+                explicitlyStopped = false,
+                replayActivationGeneration = 3L,
+                stopGeneration = 1L,
+                networkLifecycleGeneration = 9L,
+                captureNetworkTimingRemotely = true,
+                captureNetworkHeadersRemotely = true,
+                captureNetworkBodyRemotely = false,
+                optedOut = true,
+            ),
+        )
         assertTrue(a.toString().contains("replayActivationGeneration=3"))
+        assertTrue(a.toString().contains("optedOut=false"))
     }
 
     @Test
@@ -760,5 +778,279 @@ internal class PostHogReplayNetworkStateTest {
         replayQueueExecutor.awaitExecution()
         assertEquals(0, http.requestCount)
         assertTrue(mirrorUpdates.size >= 4)
+    }
+
+    @Test
+    fun `close and setup with new config drops pre-close wrapper record`() {
+        val http = httpServers.mockHttp(total = 10)
+        val replayA = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+        val storageA = tmpDir.newFolder().absolutePath
+        val prefsA =
+            PostHogMemoryPreferences().apply {
+                setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                setValue(
+                    SESSION_REPLAY,
+                    mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+            }
+        val configA =
+            PostHogConfig("phc_project_A", http.url("/").toString()).apply {
+                storagePrefix = File(storageA, "events").absolutePath
+                replayStoragePrefix = File(storageA, "snapshots").absolutePath
+                logsStoragePrefix = File(storageA, "logs").absolutePath
+                aiStoragePrefix = File(storageA, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                cachePreferences = prefsA
+                context = TestPostHogContext()
+                sessionReplay = true
+                addIntegration(replayA)
+            }
+        PostHog.setup(configA)
+        val mirrorA = PostHog.getReplayNetworkMirrorState()
+        assertTrue(mirrorA.replayActive)
+
+        PostHog.close()
+
+        val replayB = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+        val storageB = tmpDir.newFolder().absolutePath
+        val prefsB =
+            PostHogMemoryPreferences().apply {
+                setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                setValue(
+                    SESSION_REPLAY,
+                    mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+            }
+        val configB =
+            PostHogConfig("phc_project_B", http.url("/").toString()).apply {
+                storagePrefix = File(storageB, "events").absolutePath
+                replayStoragePrefix = File(storageB, "snapshots").absolutePath
+                logsStoragePrefix = File(storageB, "logs").absolutePath
+                aiStoragePrefix = File(storageB, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                cachePreferences = prefsB
+                context = TestPostHogContext()
+                sessionReplay = true
+                addIntegration(replayB)
+            }
+        PostHog.setup(configB)
+        val mirrorB = PostHog.getReplayNetworkMirrorState()
+        assertNotEquals(mirrorA.networkLifecycleGeneration, mirrorB.networkLifecycleGeneration)
+        assertNotEquals(mirrorA.replayActivationGeneration, mirrorB.replayActivationGeneration)
+        assertNotEquals(mirrorA.stopGeneration, mirrorB.stopGeneration)
+
+        val accepted =
+            PostHog.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://project-a.example.com/secret",
+                        "method" to "POST",
+                        "requestHeaders" to mapOf("x-tenant" to "project-a"),
+                        "requestBody" to """{"tenant":"A"}""",
+                        "timestamp" to 1_000L,
+                        "duration" to 50L,
+                        "initiatorType" to "fetch",
+                        "entryType" to "resource",
+                    ),
+                eventTimestamp = 1_050L,
+                startState = PostHogWrapperNetworkStartState.ACTIVE,
+                replayActivationGenerationAtStart = mirrorA.replayActivationGeneration,
+                stopGenerationAtStart = mirrorA.stopGeneration,
+                networkLifecycleGenerationAtStart = mirrorA.networkLifecycleGeneration,
+            )
+
+        assertFalse(accepted)
+        assertEquals(0, replayB.replayEvents.size)
+    }
+
+    @Test
+    fun `UNKNOWN wrapper record started while replay inactive before reset is dropped`() {
+        val http = httpServers.mockHttp(total = 10)
+        val replay =
+            PostHogSessionReplayHandlerFake(false).apply {
+                batchesReplayEvents = true
+                activateOnStart = false
+            }
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                setValue(
+                    SESSION_REPLAY,
+                    mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+            }
+        val config =
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                context = TestPostHogContext()
+                sessionReplay = true
+                addIntegration(replay)
+            }
+        val sut =
+            PostHog.withInternal(
+                config,
+                queueExecutor,
+                replayQueueExecutor,
+                remoteConfigExecutor,
+                cachedEventsExecutor,
+                reloadFeatureFlags = false,
+                logsExecutor = logsExecutor,
+                aiExecutor = aiExecutor,
+            ) as PostHog
+        clients.add(sut)
+        assertFalse(sut.isSessionReplayActive())
+
+        sut.reset()
+        replay.activateOnStart = true
+        replay.start(true)
+        config.replayNetworkState.onReplayActivated()
+
+        val accepted =
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/user-a-before-reset",
+                        "method" to "GET",
+                        "timestamp" to 1_000L,
+                        "duration" to 20L,
+                        "initiatorType" to "fetch",
+                        "entryType" to "resource",
+                    ),
+                eventTimestamp = 1_020L,
+                startState = PostHogWrapperNetworkStartState.UNKNOWN,
+            )
+
+        assertFalse(accepted)
+        assertEquals(0, replay.replayEvents.size)
+    }
+
+    @Test
+    fun `UNKNOWN wrapper record started while opted out is dropped after optIn`() {
+        val http = httpServers.mockHttp(total = 10)
+        val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                setValue(
+                    SESSION_REPLAY,
+                    mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+            }
+        val config =
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                context = TestPostHogContext()
+                sessionReplay = true
+                optOut = true
+                addIntegration(replay)
+            }
+        val sut =
+            PostHog.withInternal(
+                config,
+                queueExecutor,
+                replayQueueExecutor,
+                remoteConfigExecutor,
+                cachedEventsExecutor,
+                reloadFeatureFlags = false,
+                logsExecutor = logsExecutor,
+                aiExecutor = aiExecutor,
+            ) as PostHog
+        clients.add(sut)
+        assertTrue(sut.isOptOut())
+        assertTrue(sut.getReplayNetworkMirrorState().optedOut)
+
+        sut.optIn()
+        val mirrorAfterOptIn = sut.getReplayNetworkMirrorState()
+        assertTrue(mirrorAfterOptIn.replayActive)
+        assertFalse(mirrorAfterOptIn.optedOut)
+
+        val accepted =
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/started-while-opted-out",
+                        "method" to "GET",
+                        "timestamp" to 1_000L,
+                        "duration" to 20L,
+                        "initiatorType" to "fetch",
+                        "entryType" to "resource",
+                    ),
+                eventTimestamp = 1_020L,
+                startState = PostHogWrapperNetworkStartState.UNKNOWN,
+            )
+
+        assertFalse(accepted)
+        assertEquals(0, replay.replayEvents.size)
+    }
+
+    @Test
+    fun `ACTIVE and KNOWN_INACTIVE wrapper records fail closed on null networkLifecycleGenerationAtStart`() {
+        val http = httpServers.mockHttp(total = 10)
+        val sut =
+            createSut(
+                http = http,
+                replayInitiallyActive = true,
+                networkTimingEnabled = true,
+                recordHeaders = true,
+                recordBody = true,
+            )
+        val mirror = sut.getReplayNetworkMirrorState()
+
+        val activeNullAccepted =
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/a",
+                        "method" to "GET",
+                        "timestamp" to 1L,
+                        "duration" to 1L,
+                        "initiatorType" to "fetch",
+                        "entryType" to "resource",
+                    ),
+                eventTimestamp = 2L,
+                startState = PostHogWrapperNetworkStartState.ACTIVE,
+                replayActivationGenerationAtStart = mirror.replayActivationGeneration,
+                stopGenerationAtStart = mirror.stopGeneration,
+                networkLifecycleGenerationAtStart = null,
+            )
+        val inactiveNullAccepted =
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/b",
+                        "method" to "GET",
+                        "timestamp" to 1L,
+                        "duration" to 1L,
+                        "initiatorType" to "fetch",
+                        "entryType" to "resource",
+                    ),
+                eventTimestamp = 2L,
+                startState = PostHogWrapperNetworkStartState.KNOWN_INACTIVE,
+                stopGenerationAtStart = mirror.stopGeneration,
+                networkLifecycleGenerationAtStart = null,
+            )
+
+        assertFalse(activeNullAccepted)
+        assertFalse(inactiveNullAccepted)
     }
 }

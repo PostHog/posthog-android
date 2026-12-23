@@ -64,6 +64,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 private const val PUSH_NOTIFICATION_OPENED_EVENT = "\$push_notification_opened"
 private const val MAX_DEBUG_ERROR_LENGTH = 500
@@ -247,6 +248,18 @@ public class PostHog private constructor(
 
     @Volatile
     private var replayNetworkMirrorListener: ((PostHogReplayNetworkMirrorState) -> Unit)? = null
+
+    private val networkLifecycleGeneration = AtomicLong(0L)
+    private var hasCompletedInitialSetup = false
+    private var maxReplayActivationGeneration = 0L
+    private var maxStopGeneration = 0L
+
+    private fun bumpNetworkLifecycleGeneration(cfg: PostHogConfig? = config): Long {
+        val next = networkLifecycleGeneration.incrementAndGet()
+        cfg?.networkLifecycleGeneration?.set(next)
+        return next
+    }
+
     private var surveysHandler: PostHogSurveysHandler? = null
 
     @Volatile
@@ -540,7 +553,16 @@ public class PostHog private constructor(
                 applyBootstrapIfNeeded(config)
 
                 clearWrapperBuilds()
-                config.networkLifecycleGeneration.incrementAndGet()
+                val initialLifecycleGen =
+                    if (hasCompletedInitialSetup) {
+                        networkLifecycleGeneration.incrementAndGet()
+                    } else {
+                        hasCompletedInitialSetup = true
+                        maxOf(networkLifecycleGeneration.get(), config.networkLifecycleGeneration.get()).also {
+                            networkLifecycleGeneration.set(it)
+                        }
+                    }
+                config.networkLifecycleGeneration.set(initialLifecycleGen)
                 super.enabled = true
 
                 // Captured before any user callout below (integrations, session hooks), any of
@@ -570,7 +592,10 @@ public class PostHog private constructor(
                 config.replayNetworkCaptureProcessor.prepareForSetup()
                 config.replayNetworkState.setMirrorListenerWithoutPush(replayNetworkMirrorListener)
                 config.replayNetworkState.bindStateSupplier { getReplayNetworkMirrorState(reconcile = false) }
-                config.replayNetworkState.resetForSetup()
+                config.replayNetworkState.resetForSetup(
+                    minReplayActivationGeneration = maxReplayActivationGeneration,
+                    minStopGeneration = maxStopGeneration,
+                )
                 pushSubscriptionManager?.retryPending()
 
                 PostHogSessionManager.setOnSessionIdChangedListener {
@@ -846,22 +871,28 @@ public class PostHog private constructor(
                     return
                 }
 
-                config?.networkLifecycleGeneration?.incrementAndGet()
+                bumpNetworkLifecycleGeneration(config)
 
                 // flush pending events before tearing down so queued data isn't lost
                 flush()
 
                 enabled = false
-                config?.networkLifecycleGeneration?.incrementAndGet()
+                bumpNetworkLifecycleGeneration(config)
 
                 config?.let { config ->
                     projectTokens.remove(config.projectToken)
                     uninstallIntegrations()
                 }
-                config?.replayNetworkState?.onReplayDeactivated()
-                config?.replayNetworkState?.notifyMirrorListener()
-                config?.replayNetworkState?.bindStateSupplier(null)
-                config?.replayNetworkState?.setMirrorListenerWithoutPush(null)
+                config?.let { cfg ->
+                    cfg.replayNetworkState.onReplayDeactivated()
+                    maxReplayActivationGeneration =
+                        maxOf(maxReplayActivationGeneration, cfg.replayNetworkState.getReplayActivationGeneration())
+                    maxStopGeneration =
+                        maxOf(maxStopGeneration, cfg.replayNetworkState.getStopGeneration())
+                    cfg.replayNetworkState.notifyMirrorListener()
+                    cfg.replayNetworkState.bindStateSupplier(null)
+                    cfg.replayNetworkState.setMirrorListenerWithoutPush(null)
+                }
                 config?.replayNetworkCaptureProcessor?.shutdown()
 
                 queue?.stop()
@@ -2103,7 +2134,7 @@ public class PostHog private constructor(
             }
 
             if (wasOptedOut) {
-                config?.networkLifecycleGeneration?.incrementAndGet()
+                bumpNetworkLifecycleGeneration(config)
                 config?.replayNetworkCaptureProcessor?.clearPending()
                 // rotate even if the linked flag or remote config then holds replay off, so a later start
                 // doesn't resume the session that was active while opted out
@@ -2111,7 +2142,7 @@ public class PostHog private constructor(
                     PostHogSessionManager.endSession()
                     PostHogSessionManager.startSession()
                 }
-                config?.networkLifecycleGeneration?.incrementAndGet()
+                bumpNetworkLifecycleGeneration(config)
                 installIntegrations(resumeSessionReplay = false, startSessionReplay = sessionReplayWanted, surveys = surveys)
                 // the uninstall on optOut dropped the stop hold with the rest of the handler's state; put it
                 // back before the remote config below, or any later automatic start, can restart replay the
@@ -2150,7 +2181,7 @@ public class PostHog private constructor(
             if (!isEnabled()) {
                 return
             }
-            config?.networkLifecycleGeneration?.incrementAndGet()
+            bumpNetworkLifecycleGeneration(config)
             val wasOptedOut = isOptedOut()
             if (!wasOptedOut) config.notifyIntegrationsChanged()
             synchronized(optOutLock) {
@@ -2161,7 +2192,7 @@ public class PostHog private constructor(
                 optOutLoaded = true
                 exceptionStepsBuffer?.clear()
             }
-            config?.networkLifecycleGeneration?.incrementAndGet()
+            bumpNetworkLifecycleGeneration(config)
             config?.replayNetworkState?.onReplayDeactivated()
 
             if (!wasOptedOut) {
@@ -3107,7 +3138,7 @@ public class PostHog private constructor(
             return
         }
 
-        config?.networkLifecycleGeneration?.incrementAndGet()
+        bumpNetworkLifecycleGeneration(config)
         config?.replayNetworkCaptureProcessor?.clearPending()
         config.notifyIntegrationsChanged()
         resetGeneration++
@@ -3173,7 +3204,7 @@ public class PostHog private constructor(
         }
 
         endSession()
-        config?.networkLifecycleGeneration?.incrementAndGet()
+        bumpNetworkLifecycleGeneration(config)
         config?.replayNetworkState?.onReplayDeactivated()
         startSession()
         if (isSessionReplayActive()) {
@@ -3624,11 +3655,13 @@ public class PostHog private constructor(
     private fun getReplayNetworkMirrorState(reconcile: Boolean): PostHogReplayNetworkMirrorState {
         val cfg = config ?: return INACTIVE_REPLAY_NETWORK_MIRROR_STATE
         val remote = cfg.remoteConfigHolder
-        val enabledAndOptedIn = isEnabled() && !isOptedOut()
+        val optedOut = !isEnabled() || isOptedOut()
+        val enabledAndOptedIn = !optedOut
         val currentlyActive = enabledAndOptedIn && isSessionReplayActive()
         return cfg.replayNetworkState.buildMirrorState(
             currentlyActiveFromInstance = currentlyActive,
             enabledAndOptedIn = enabledAndOptedIn,
+            optedOut = optedOut,
             networkLifecycleGeneration = cfg.networkLifecycleGeneration.get(),
             captureNetworkTimingRemotely = enabledAndOptedIn && remote?.isCaptureNetworkTimingEnabled() == true,
             captureNetworkHeadersRemotely = enabledAndOptedIn && remote?.isSessionRecordingNetworkHeadersEnabled() == true,
@@ -3681,16 +3714,25 @@ public class PostHog private constructor(
                 when (startState) {
                     PostHogWrapperNetworkStartState.ACTIVE ->
                         !mirror.explicitlyStopped &&
+                            !mirror.optedOut &&
                             replayActivationGenerationAtStart != null &&
                             mirror.replayActivationGeneration == replayActivationGenerationAtStart &&
                             stopGenerationAtStart != null &&
-                            mirror.stopGeneration == stopGenerationAtStart
+                            mirror.stopGeneration == stopGenerationAtStart &&
+                            networkLifecycleGenerationAtStart != null &&
+                            mirror.networkLifecycleGeneration == networkLifecycleGenerationAtStart
                     PostHogWrapperNetworkStartState.KNOWN_INACTIVE ->
                         !mirror.explicitlyStopped &&
+                            !mirror.optedOut &&
                             stopGenerationAtStart != null &&
-                            mirror.stopGeneration == stopGenerationAtStart
+                            mirror.stopGeneration == stopGenerationAtStart &&
+                            networkLifecycleGenerationAtStart != null &&
+                            mirror.networkLifecycleGeneration == networkLifecycleGenerationAtStart
                     PostHogWrapperNetworkStartState.UNKNOWN ->
-                        !mirror.explicitlyStopped && mirror.stopGeneration == 0L
+                        !mirror.explicitlyStopped &&
+                            !mirror.optedOut &&
+                            mirror.stopGeneration == 0L &&
+                            mirror.networkLifecycleGeneration == 0L
                 }
             if (!generationValid) {
                 return false
@@ -3704,12 +3746,7 @@ public class PostHog private constructor(
                 sanitizedItem.remove("requestBody")
                 sanitizedItem.remove("responseBody")
             }
-            if (isOptOut() ||
-                (
-                    networkLifecycleGenerationAtStart != null &&
-                        cfg.networkLifecycleGeneration.get() != networkLifecycleGenerationAtStart
-                )
-            ) {
+            if (isOptOut() || cfg.networkLifecycleGeneration.get() != mirror.networkLifecycleGeneration) {
                 return false
             }
             val events =
