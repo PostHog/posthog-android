@@ -1271,7 +1271,12 @@ internal class PostHogReplayNetworkStateTest {
 
         state.setMirrorListener { mirror ->
             val currentConcurrent = activeListeners.incrementAndGet()
-            maxConcurrentListeners.accumulateAndGet(currentConcurrent, ::maxOf)
+            while (true) {
+                val prevMax = maxConcurrentListeners.get()
+                if (currentConcurrent <= prevMax || maxConcurrentListeners.compareAndSet(prevMax, currentConcurrent)) {
+                    break
+                }
+            }
             val prev = lastSeenVersion.getAndSet(mirror.networkLifecycleGeneration)
             if (mirror.networkLifecycleGeneration < prev) {
                 outOfOrderCount.incrementAndGet()

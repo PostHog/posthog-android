@@ -164,7 +164,7 @@ internal class PostHogNetworkPayloadCleanerTest {
     @Test
     fun `sensitive header matching is locale-independent under Turkish default locale`() {
         val previous = Locale.getDefault()
-        Locale.setDefault(Locale("tr", "TR"))
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"))
         try {
             assertTrue(isSensitiveHeader("COOKIE"))
             assertTrue(isSensitiveHeader("X-API-KEY"))
@@ -643,7 +643,7 @@ internal class PostHogNetworkPayloadCleanerTest {
     @Test
     fun `body eligibility, deny list, and keyword scrubbing are locale-independent under Turkish locale`() {
         val previous = Locale.getDefault()
-        Locale.setDefault(Locale("tr", "TR"))
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"))
         try {
             assertTrue(isBinaryContentType("IMAGE/PNG"))
             assertTrue(isBinaryContentType("AUDIO/MPEG"))
