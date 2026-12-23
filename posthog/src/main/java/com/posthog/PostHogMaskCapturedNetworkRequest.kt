@@ -4,6 +4,9 @@ package com.posthog
  * Callback invoked to inspect, redact, or drop a captured network request before it is recorded
  * for session replay.
  *
+ * [mask] runs sequentially on a background SDK thread (not the main thread or the HTTP caller
+ * thread). Implementations must be thread-safe when accessing shared application state.
+ *
  * Mandatory privacy cleaning — own-ingestion filtering, URL credential and `#fragment` removal,
  * sensitive header redaction, body eligibility checks, host deny-list replacement, and body size
  * limits — runs before [mask] and is not reapplied to the returned [PostHogCapturedNetworkRequest].

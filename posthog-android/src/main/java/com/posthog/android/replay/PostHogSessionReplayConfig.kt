@@ -112,53 +112,46 @@ public class PostHogSessionReplayConfig
 
         /**
          * Captures HTTP request and response headers on network requests recorded for session replay
-         * by [com.posthog.PostHogOkHttpInterceptor]. Defaults to `false`.
-         *
-         * Requires both this option and header capture in the project's remote session replay
-         * settings to be enabled, in addition to network timing capture and session replay staying
-         * continuously active from request start until the record is placed in a replay batch.
-         *
-         * Header names are normalized to lowercase, multi-value headers are joined with `", "`, and
-         * sensitive header values (such as authorization, cookies, API keys, tokens, secrets,
-         * sessions, credentials, passwords, CSRF/XSRF tokens, forwarding headers, `location`,
-         * AppCheck, and JWT headers) are replaced with `"redacted"` before
-         * [maskCapturedNetworkRequest] runs.
+         * by [com.posthog.PostHogOkHttpInterceptor]. Defaults to `false`. Requires both this option
+         * and header capture in the project's remote session replay settings to be enabled, in
+         * addition to network timing capture and session replay staying continuously active from
+         * request start until the record is placed in a replay batch. Header names are normalized
+         * to lowercase, multi-value headers are joined with `", "`, and sensitive header values
+         * (such as authorization, cookies, API keys, tokens, secrets, sessions, credentials,
+         * passwords, CSRF/XSRF tokens, forwarding headers, `location`, AppCheck, and JWT headers)
+         * are replaced with `"redacted"` before [maskCapturedNetworkRequest] runs.
          */
         @Volatile
         public var captureNetworkHeaders: Boolean = false
 
         /**
          * Captures HTTP request and response bodies on network requests recorded for session replay
-         * by [com.posthog.PostHogOkHttpInterceptor]. Defaults to `false`.
-         *
-         * Requires both this option and body capture in the project's remote session replay settings
-         * to be enabled, in addition to network timing capture and session replay staying
-         * continuously active from request start until the record is placed in a replay batch.
-         *
-         * Binary, protobuf/gRPC, `text/event-stream`, undecoded compressed, invalid-text, and
-         * non-whitespace ASCII control-character bodies, one-shot or duplex request bodies, and
-         * streamed response bodies closed before completion are skipped. Denied analytics and
-         * monitoring hosts record a deny-list marker, and bodies over `1,000,000` bytes record a
-         * size-limit marker without truncating. When [maskCapturedNetworkRequest] is `null`, a
-         * default scrubber redacts bodies matching payment card numbers, US Social Security numbers,
-         * or common secret keywords.
+         * by [com.posthog.PostHogOkHttpInterceptor]. Defaults to `false`. Requires both this option
+         * and body capture in the project's remote session replay settings to be enabled, in
+         * addition to network timing capture and session replay staying continuously active from
+         * request start until the record is placed in a replay batch. Binary, protobuf/gRPC,
+         * `text/event-stream`, undecoded compressed, invalid-text, and non-whitespace ASCII
+         * control-character bodies, one-shot or duplex request bodies, and streamed response
+         * bodies closed before completion are skipped. Denied analytics and monitoring hosts
+         * record a deny-list marker, and bodies over `1,000,000` bytes record a size-limit marker
+         * without truncating. When [maskCapturedNetworkRequest] is `null`, a default scrubber
+         * redacts bodies matching payment card numbers, US Social Security numbers, or common
+         * secret keywords.
          */
         @Volatile
         public var captureNetworkBodies: Boolean = false
 
         /**
          * Optional callback to inspect, redact, or drop each network request recorded for session
-         * replay by [com.posthog.PostHogOkHttpInterceptor]. Defaults to `null`.
-         *
-         * Runs off the application's HTTP thread on a bounded serial background queue after mandatory
+         * replay by [com.posthog.PostHogOkHttpInterceptor]. Defaults to `null`. Runs sequentially
+         * off the application's HTTP thread on a bounded serial background queue after mandatory
          * cleaning (own-ingestion and WebSocket filtering, URL credential and `#fragment` stripping,
          * sensitive header redaction, body eligibility checks, host deny-list replacement, and the
          * `1,000,000`-byte body cap). Setting this callback replaces the default body keyword and
          * pattern scrubber, and mandatory content cleaning is not re-applied to the returned value
-         * (runtime capture and lifecycle gates are re-checked after it returns).
-         *
-         * Return a [com.posthog.PostHogCapturedNetworkRequest] to record it, or return `null` to drop
-         * the network record from the replay. Uncaught exceptions from this callback are caught and
+         * (runtime capture and lifecycle gates are re-checked after it returns). Return a
+         * [com.posthog.PostHogCapturedNetworkRequest] to record it, or return `null` to drop the
+         * network record from the replay. Uncaught exceptions from this callback are caught and
          * drop the record.
          */
         @Volatile

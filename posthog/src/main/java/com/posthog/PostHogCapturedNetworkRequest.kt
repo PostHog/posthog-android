@@ -21,7 +21,8 @@ package com.posthog
  *   `null` when body capture is disabled, absent, incomplete, or ineligible.
  * @property timestamp Request start timestamp in epoch milliseconds.
  * @property duration Request duration in milliseconds.
- * @property transferSize Encoded transfer size in bytes, or `null` when unknown.
+ * @property transferSize Combined request and response byte length (`0` for cache hits), or `null`
+ *   when unknown or incomplete.
  */
 public data class PostHogCapturedNetworkRequest
     @JvmOverloads
