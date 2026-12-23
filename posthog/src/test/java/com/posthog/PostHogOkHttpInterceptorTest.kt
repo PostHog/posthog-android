@@ -18,6 +18,7 @@ import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -40,8 +41,10 @@ import okio.GzipSink
 import okio.Source
 import okio.Timeout
 import okio.buffer
+import okio.source
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -3406,7 +3409,7 @@ internal class PostHogOkHttpInterceptorTest {
                     localHeadersProvider = { true },
                     localBodiesProvider = { true },
                     cachedSessionReplay = remoteBodiesOnly,
-                    expectedWriteToCount = 2,
+                    expectedWriteToCount = 1,
                     expectHeaders = false,
                     expectBodies = true,
                 ),
@@ -3415,7 +3418,7 @@ internal class PostHogOkHttpInterceptorTest {
                     localHeadersProvider = { true },
                     localBodiesProvider = { true },
                     cachedSessionReplay = remoteBothOn,
-                    expectedWriteToCount = 2,
+                    expectedWriteToCount = 1,
                     expectHeaders = true,
                     expectBodies = true,
                 ),
@@ -3698,9 +3701,9 @@ internal class PostHogOkHttpInterceptorTest {
         }
 
     @Test
-    fun `throwing request body pre-read is isolated and undecoded compressed or invalid utf-8 bodies are omitted`() =
+    fun `throwing request body writeTo propagates unchanged and undecoded compressed or invalid utf-8 bodies are omitted`() =
         withBodyRecording { r ->
-            // Throws on first writeTo (pre-read) and succeeds on second writeTo (OkHttp transport).
+            // Passive capture does not pre-read, so a throwing writeTo propagates once without partial capture.
             r.server.enqueue(
                 MockResponse()
                     .setHeader("Content-Type", "application/json")
@@ -3712,26 +3715,25 @@ internal class PostHogOkHttpInterceptorTest {
                     override fun contentType(): MediaType = "application/json".toMediaType()
 
                     override fun writeTo(sink: BufferedSink) {
-                        if (transientWrites.incrementAndGet() == 1) {
-                            throw IllegalStateException("pre-read failed")
-                        }
-                        sink.writeUtf8("""{"recovered":true}""")
+                        transientWrites.incrementAndGet()
+                        sink.writeUtf8("""{"partial":true}""")
+                        throw IllegalStateException("wire write failed")
                     }
                 }
 
             r.withClient { client ->
-                val code =
+                assertFailsWith<IllegalStateException> {
                     client.fetch(
                         Request.Builder().url(r.server.url("/transient")).post(transientThrowingBody).build(),
                     )
-                assertEquals(200, code)
+                }
             }
 
-            assertEquals(2, transientWrites.get())
-            assertEquals("""{"recovered":true}""", takeRecordedRequest(r.server).body.readUtf8())
+            assertEquals(1, transientWrites.get())
             val transientItem = r.items().single()
             assertFalse(transientItem.containsKey("requestBody"))
-            assertEquals("""{"ok":true}""", transientItem["responseBody"])
+            assertFalse(transientItem.containsKey("responseBody"))
+            assertFalse(transientItem.containsKey("responseStatus"))
 
             // Always-throwing RequestBody: pre-read does not crash interceptor; chain.proceed throws IOException.
             r.clearRecorded()
@@ -4205,19 +4207,29 @@ internal class PostHogOkHttpInterceptorTest {
                     ),
                 )
 
+                r.server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+                assertFailsWith<IOException> {
+                    client.fetch(
+                        Request.Builder()
+                            .url(r.server.url("/drop-after-write"))
+                            .post("""{"password":"failed-call-secret"}""".toRequestBody("application/json".toMediaType()))
+                            .build(),
+                    )
+                }
+
                 val deadUrl = r.server.url("/down").newBuilder().port(closedPort()).build()
                 assertFailsWith<IOException> {
                     client.fetch(
                         Request.Builder()
                             .url(deadUrl)
-                            .post("""{"password":"failed-call-secret"}""".toRequestBody("application/json".toMediaType()))
+                            .post("""{"password":"never-written-secret"}""".toRequestBody("application/json".toMediaType()))
                             .build(),
                     )
                 }
             }
 
             val items = r.items()
-            assertEquals(4, items.size)
+            assertEquals(5, items.size)
 
             assertEquals("[SessionRecording] Request body redacted as might contain: password", items[0]["requestBody"])
             assertEquals("[SessionRecording] Response body redacted as might contain: token", items[0]["responseBody"])
@@ -4232,12 +4244,17 @@ internal class PostHogOkHttpInterceptorTest {
             assertFalse(items[3].containsKey("responseBody"))
             assertFalse(items[3].containsKey("responseStatus"))
 
+            assertFalse(items[4].containsKey("requestBody"))
+            assertFalse(items[4].containsKey("responseBody"))
+            assertFalse(items[4].containsKey("responseStatus"))
+
             val serialized = r.recorded()
             assertFalse("raw-user-pw" in serialized)
             assertFalse("raw-server-token" in serialized)
             assertFalse("4242 4242 4242 4242" in serialized)
             assertFalse("123-45-6789" in serialized)
             assertFalse("failed-call-secret" in serialized)
+            assertFalse("never-written-secret" in serialized)
         }
 
         // 2. With maskCapturedNetworkRequest: callback receives unscrubbed bodies and replaces default scrubber.
@@ -4388,7 +4405,7 @@ internal class PostHogOkHttpInterceptorTest {
                                 .post(reqBody)
                                 .build()
                         client.newCall(request).execute().use { response ->
-                            assertEquals(2, reqBody.writeToCount.get(), "Request body was pre-captured before proceed")
+                            assertEquals(1, reqBody.writeToCount.get(), "Request body must be captured passively in a single write")
                             assertTrue(response.body is PostHogNetworkTimingResponseBody)
                             assertTrue(r.items().isEmpty())
 
@@ -5602,6 +5619,99 @@ internal class PostHogOkHttpInterceptorTest {
             sut.close()
             executors.shutdown()
             PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `stream-backed RequestBody without isOneShot override reaches server intact when body capture is enabled`() {
+        withBodyRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val stream = ByteArrayInputStream("hello-upload".toByteArray(Charsets.UTF_8))
+            val streamBody =
+                object : RequestBody() {
+                    override fun contentType(): MediaType = "text/plain".toMediaType()
+
+                    override fun writeTo(sink: BufferedSink) {
+                        stream.source().use { src -> sink.writeAll(src) }
+                    }
+                }
+            r.withClient { client ->
+                val req = Request.Builder().url(r.server.url("/upload")).post(streamBody).build()
+                assertEquals(200, client.fetch(req))
+            }
+
+            assertEquals("hello-upload", r.server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8())
+            val item = r.items().single()
+            assertEquals("hello-upload", item["requestBody"])
+        }
+    }
+
+    @Test
+    fun `MultipartBody with explicit isOneShot part reaches server intact when body capture is enabled`() {
+        withBodyRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val stream = ByteArrayInputStream("csv,row,1\ncsv,row,2".toByteArray(Charsets.UTF_8))
+            val oneShotPart =
+                object : RequestBody() {
+                    override fun contentType(): MediaType = "text/csv".toMediaType()
+
+                    override fun isOneShot(): Boolean = true
+
+                    override fun writeTo(sink: BufferedSink) {
+                        stream.source().use { src -> sink.writeAll(src) }
+                    }
+                }
+            val multipart =
+                MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("meta", "report")
+                    .addFormDataPart("file", "data.csv", oneShotPart)
+                    .build()
+            assertFalse(multipart.isOneShot())
+
+            r.withClient { client ->
+                val req = Request.Builder().url(r.server.url("/multipart")).post(multipart).build()
+                assertEquals(200, client.fetch(req))
+            }
+
+            val received = r.server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
+            assertTrue(received.contains("csv,row,1"), "MultipartBody lost its CSV part: $received")
+            val item = r.items().single()
+            assertNull(item["requestBody"])
+        }
+    }
+
+    @Test
+    fun `unknown-length 8MB RequestBody is written once and marked too large`() {
+        withBodyRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            val bytesPerPass = Collections.synchronizedList(mutableListOf<Long>())
+            val totalSize = 8 * 1024 * 1024L
+            val chunk = ByteArray(64 * 1024) { 'a'.code.toByte() }
+            val streamingBody =
+                object : RequestBody() {
+                    override fun contentType(): MediaType = "text/plain".toMediaType()
+
+                    override fun contentLength(): Long = -1L
+
+                    override fun writeTo(sink: BufferedSink) {
+                        var written = 0L
+                        while (written < totalSize) {
+                            sink.write(chunk)
+                            written += chunk.size
+                        }
+                        bytesPerPass.add(written)
+                    }
+                }
+
+            r.withClient { client ->
+                val req = Request.Builder().url(r.server.url("/big")).post(streamingBody).build()
+                assertEquals(200, client.fetch(req))
+            }
+
+            val item = r.items().single()
+            assertEquals("[SessionReplay] Body too large to record (> 1000000 bytes)", item["requestBody"])
+            assertEquals(listOf(totalSize), bytesPerPass.toList())
         }
     }
 

@@ -252,6 +252,28 @@ internal class BoundedCaptureSink(
         }
     }
 
+    internal fun copyFrom(
+        source: Buffer,
+        byteCount: Long,
+    ) {
+        if (byteCount <= 0L) {
+            return
+        }
+        if (overflowed || byteCount > maxBytes.toLong() - totalWritten) {
+            overflowed = true
+            releaseBuffer()
+            return
+        }
+        totalWritten += byteCount
+        val target = buffer ?: return
+        source.copyTo(target, 0L, byteCount)
+    }
+
+    internal fun abort() {
+        overflowed = false
+        releaseBuffer()
+    }
+
     override fun flush() {
         // Bytes stay buffered in memory up to maxBytes.
     }

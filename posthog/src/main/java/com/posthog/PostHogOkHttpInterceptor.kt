@@ -22,10 +22,14 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okio.Buffer
+import okio.BufferedSink
+import okio.ForwardingSink
 import okio.buffer
 import java.io.IOException
 import java.net.HttpURLConnection.HTTP_NOT_MODIFIED
@@ -113,28 +117,37 @@ public class PostHogOkHttpInterceptor(
             return chain.proceed(request)
         }
 
-        val preCapturedRequestBody =
+        val requestBodyPlan =
             if (request.body != null &&
                 lifecycleToken.allowPayloads &&
                 isBodyCaptureEnabled(lifecycleToken.config) &&
                 canRecordSafely(lifecycleToken)
             ) {
-                captureRequestBodyRawSafely(request)
+                planRequestBodyCapture(
+                    request = request,
+                    shouldContinueCopying = { canContinueBodyCopyMidStream(lifecycleToken) },
+                )
             } else {
-                null
+                RequestBodyCapturePlan()
+            }
+        val wireRequest =
+            if (requestBodyPlan.wrappedBody != null) {
+                request.newBuilder().method(request.method, requestBodyPlan.wrappedBody).build()
+            } else {
+                request
             }
 
         val start = currentTimeMillis(lifecycleToken.config)
         val response =
             try {
-                chain.proceed(request)
+                chain.proceed(wireRequest)
             } catch (e: IOException) {
                 recordNetworkEvent(
                     request,
                     null,
                     start,
                     lifecycleToken,
-                    NetworkCaptureOutcome(requestBody = preCapturedRequestBody),
+                    NetworkCaptureOutcome(requestBody = requestBodyPlan.currentCapturedBody()),
                 )
                 throw e
             } catch (e: RuntimeException) {
@@ -143,7 +156,7 @@ public class PostHogOkHttpInterceptor(
                     null,
                     start,
                     lifecycleToken,
-                    NetworkCaptureOutcome(requestBody = preCapturedRequestBody),
+                    NetworkCaptureOutcome(requestBody = requestBodyPlan.currentCapturedBody()),
                 )
                 throw e
             }
@@ -152,6 +165,7 @@ public class PostHogOkHttpInterceptor(
             return response
         }
 
+        val preCapturedRequestBody = requestBodyPlan.currentCapturedBody()
         val body = response.body
         if (body == null || !hasBodyToRead(request, response, body)) {
             recordNetworkEvent(
@@ -552,39 +566,126 @@ private fun decodeCapturedRawBody(rawBody: CapturedRawBody?): DecodedBody? {
     }
 }
 
-private fun captureRequestBodyRawSafely(request: Request): CapturedRawBody? {
-    val body = request.body ?: return null
+private class RequestBodyCapturePlan(
+    val wrappedBody: PostHogNetworkCaptureRequestBody? = null,
+    val presetBody: CapturedRawBody? = null,
+) {
+    fun currentCapturedBody(): CapturedRawBody? = presetBody ?: wrappedBody?.capturedBody
+}
+
+private class PostHogNetworkCaptureRequestBody(
+    private val delegate: RequestBody,
+    private val charset: Charset,
+    private val shouldContinueCopying: () -> Boolean,
+) : RequestBody() {
+    @Volatile
+    var capturedBody: CapturedRawBody? = null
+        private set
+
+    override fun contentType(): MediaType? = delegate.contentType()
+
+    override fun contentLength(): Long = delegate.contentLength()
+
+    override fun isDuplex(): Boolean = delegate.isDuplex()
+
+    override fun isOneShot(): Boolean = delegate.isOneShot()
+
+    override fun writeTo(sink: BufferedSink) {
+        capturedBody = null
+        val attemptSink = BoundedCaptureSink()
+        var copyingAllowed =
+            try {
+                shouldContinueCopying()
+            } catch (_: Throwable) {
+                false
+            }
+        val teeSink =
+            object : ForwardingSink(sink) {
+                override fun write(
+                    source: Buffer,
+                    byteCount: Long,
+                ) {
+                    if (copyingAllowed && !attemptSink.overflowed && byteCount > 0L) {
+                        try {
+                            if (!shouldContinueCopying()) {
+                                copyingAllowed = false
+                                attemptSink.abort()
+                            } else {
+                                attemptSink.copyFrom(source, byteCount)
+                                if (attemptSink.overflowed) {
+                                    copyingAllowed = false
+                                }
+                            }
+                        } catch (_: Throwable) {
+                            copyingAllowed = false
+                            attemptSink.abort()
+                        }
+                    }
+                    super.write(source, byteCount)
+                }
+            }
+        val teeBufferedSink = teeSink.buffer()
+        try {
+            delegate.writeTo(teeBufferedSink)
+            teeBufferedSink.emit()
+        } catch (e: Throwable) {
+            attemptSink.abort()
+            throw e
+        }
+        capturedBody =
+            if (copyingAllowed || attemptSink.overflowed) {
+                attemptSink.finishRawBytes().toCapturedRawBody(charset)
+            } else {
+                attemptSink.abort()
+                null
+            }
+    }
+}
+
+private fun isUnsupportedStreamingRequestBody(body: RequestBody): Boolean =
+    body.isOneShot() ||
+        body.isDuplex() ||
+        (body is MultipartBody && body.parts.any { isUnsupportedStreamingRequestBody(it.body) })
+
+private fun planRequestBodyCapture(
+    request: Request,
+    shouldContinueCopying: () -> Boolean,
+): RequestBodyCapturePlan {
+    val body = request.body ?: return RequestBodyCapturePlan()
     return try {
-        if (body.isOneShot() || body.isDuplex()) {
-            return null
+        if (isUnsupportedStreamingRequestBody(body)) {
+            return RequestBodyCapturePlan()
         }
         val declaredLength = body.contentLength()
         val contentLengthHeader = request.header("Content-Length")
         if (declaredLength == 0L || (declaredLength < 0L && contentLengthHeader?.trim()?.toLongOrNull() == 0L)) {
-            return null
+            return RequestBodyCapturePlan()
         }
         if (hasNonIdentityContentEncoding(request.header("Content-Encoding"))) {
-            return null
+            return RequestBodyCapturePlan()
         }
         val bodyContentType = body.contentType()
         val headerContentType = request.header("Content-Type")
         if (isBinaryContentType(bodyContentType?.toString()) || isBinaryContentType(headerContentType)) {
-            return null
+            return RequestBodyCapturePlan()
         }
         hostDenyListMarker(request.url.host)?.let {
-            return CapturedRawBody.Marker(it)
+            return RequestBodyCapturePlan(presetBody = CapturedRawBody.Marker(it))
         }
         if (exceedsPayloadSizeLimit(declaredLength, contentLengthHeader)) {
-            return CapturedRawBody.Marker(BODY_TOO_LARGE_MARKER)
+            return RequestBodyCapturePlan(presetBody = CapturedRawBody.Marker(BODY_TOO_LARGE_MARKER))
         }
         val charset = resolveCharset(bodyContentType, headerContentType)
-        val sink = BoundedCaptureSink()
-        val bufferedSink = sink.buffer()
-        body.writeTo(bufferedSink)
-        bufferedSink.close()
-        sink.finishRawBytes().toCapturedRawBody(charset)
+        RequestBodyCapturePlan(
+            wrappedBody =
+                PostHogNetworkCaptureRequestBody(
+                    delegate = body,
+                    charset = charset,
+                    shouldContinueCopying = shouldContinueCopying,
+                ),
+        )
     } catch (_: Throwable) {
-        null
+        RequestBodyCapturePlan()
     }
 }
 
