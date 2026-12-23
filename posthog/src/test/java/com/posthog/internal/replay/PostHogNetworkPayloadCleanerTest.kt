@@ -1239,6 +1239,29 @@ internal class PostHogNetworkPayloadCleanerTest {
         assertTrue(elapsedMs < 250L, "Expected 1MB zero run scrub under 250ms, took ${elapsedMs}ms")
     }
 
+    @Test
+    fun `scrubBody redacts 19-digit Visa PANs and preserves Luhn-invalid and UUID values`() {
+        assertEquals(
+            "[SessionRecording] Request body redacted",
+            scrubBody("""{"pan":"4479667352342682672"}""", isRequest = true),
+        )
+        assertEquals(
+            "[SessionRecording] Response body redacted",
+            scrubBody("""{"pan":"4479 6673 5234 2682 672"}""", isRequest = false),
+        )
+        assertEquals(
+            "[SessionRecording] Request body redacted",
+            scrubBody("""{"pan":"4479-6673-5234-2682-672"}""", isRequest = true),
+        )
+        val invalid = """{"pan":"4479667352342682673"}"""
+        assertEquals(invalid, scrubBody(invalid, isRequest = false))
+
+        val cardLikeUuid = """{"id":"41111111-1111-1111-a716-446655440000"}"""
+        assertEquals(cardLikeUuid, scrubBody(cardLikeUuid, isRequest = false))
+        val regularUuid = """{"optionId":"a2086e30-2564-40d2-b260-074641cd3b89"}"""
+        assertEquals(regularUuid, scrubBody(regularUuid, isRequest = false))
+    }
+
     private fun hexToBytes(hex: String): ByteArray {
         return ByteArray(hex.length / 2) { index ->
             val offset = index * 2

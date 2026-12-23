@@ -24,6 +24,7 @@ internal const val BODY_TOO_LARGE_MARKER: String =
 
 private const val EVENT_STREAM_CONTENT_TYPE = "text/event-stream"
 private const val MIN_CREDIT_CARD_LENGTH = 13
+private const val UUID_LENGTH = 36
 private const val LUHN_MAX_SINGLE_DIGIT = 9
 private const val LUHN_MODULUS = 10
 private const val ASCII_NUL = 0x00
@@ -39,7 +40,7 @@ private const val MASK_CALLBACK_FAILURE_MESSAGE =
         "Further masking failures will not be logged for this interceptor."
 
 private const val CREDIT_CARD_NETWORK_PATTERN =
-    "^(?:(4[0-9]{12}(?:[0-9]{3})?)" +
+    "^(?:(4[0-9]{12}(?:[0-9]{3}){0,2})" +
         "|((?:5[1-5][0-9]{2}|222[1-9]|22[3-9][0-9]|2[3-6][0-9]{2}|27[01][0-9]|2720)[0-9]{12})" +
         "|(6(?:011|5[0-9]{2})[0-9]{12})" +
         "|(3[47][0-9]{13})" +
@@ -136,7 +137,10 @@ private val SENSITIVE_BODY_KEYWORDS =
         "token",
     )
 
-private val CREDIT_CARD_LENGTHS = intArrayOf(16, 15, 14, 13)
+private val CREDIT_CARD_LENGTHS = intArrayOf(19, 16, 15, 14, 13)
+
+private val UUID_REGEX =
+    Regex("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
 
 private val CREDIT_CARD_CANDIDATE_REGEX =
     Regex("(?<![0-9A-Za-z_])([0-9][0-9 -]{11,}[0-9])(?![0-9A-Za-z_])")
@@ -434,10 +438,36 @@ private fun containsValidCardInCandidate(candidate: String): Boolean {
     return false
 }
 
+private fun isInsideUuid(
+    payload: String,
+    start: Int,
+    end: Int,
+): Boolean {
+    if (end - start > UUID_LENGTH) {
+        return false
+    }
+    val windowStart = maxOf(0, start - UUID_LENGTH)
+    val windowEnd = minOf(payload.length, end + UUID_LENGTH)
+    val nearby = payload.substring(windowStart, windowEnd)
+    var searchFrom = 0
+    while (searchFrom <= nearby.length - UUID_LENGTH) {
+        val match = UUID_REGEX.find(nearby, searchFrom) ?: return false
+        val uuidStart = windowStart + match.range.first
+        if (uuidStart <= start && end <= uuidStart + UUID_LENGTH) {
+            return true
+        }
+        searchFrom = match.range.first + 1
+    }
+    return false
+}
+
 private fun containsCreditCardNumber(payload: String): Boolean {
     for (match in CREDIT_CARD_CANDIDATE_REGEX.findAll(payload)) {
         val digits = stripSpacesAndHyphens(match.value)
-        if (digits.length >= MIN_CREDIT_CARD_LENGTH && containsValidCardInCandidate(digits)) {
+        if (digits.length >= MIN_CREDIT_CARD_LENGTH &&
+            containsValidCardInCandidate(digits) &&
+            !isInsideUuid(payload, match.range.first, match.range.last + 1)
+        ) {
             return true
         }
     }
