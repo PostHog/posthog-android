@@ -427,12 +427,14 @@ public class PostHogReplayNetworkState {
         var stopped = false
         val snapshot =
             synchronized(lock) {
+                val epochCurrent = observedTransitionEpoch == null || observedTransitionEpoch == transitionEpoch
                 val previousStopGeneration = stopGeneration
                 reconciled = reconcileActiveLocked(currentlyActiveFromInstance, observedTransitionEpoch = observedTransitionEpoch)
                 stopped = stopGeneration != previousStopGeneration
+                val effectiveActiveInput = if (epochCurrent) currentlyActiveFromInstance else (currentlyActiveFromInstance && active)
                 RequestReplayStartSnapshot(
                     explicitlyStoppedAtStart = explicitlyStopped,
-                    replayActiveAtStart = isEffectiveActiveLocked(currentlyActiveFromInstance),
+                    replayActiveAtStart = isEffectiveActiveLocked(effectiveActiveInput),
                     activationGenerationAtStart = replayActivationGeneration,
                     stopGenerationAtStart = stopGeneration,
                 )
@@ -464,13 +466,15 @@ public class PostHogReplayNetworkState {
         var stopped = false
         val hasStopped =
             synchronized(lock) {
+                val epochCurrent = observedTransitionEpoch == null || observedTransitionEpoch == transitionEpoch
                 stopped =
                     reconcileActiveLocked(
                         currentlyActiveFromInstance,
                         allowActivation = false,
                         observedTransitionEpoch = observedTransitionEpoch,
                     )
-                hasStoppedSinceLocked(snapshot, currentlyActiveFromInstance)
+                val effectiveActiveInput = if (epochCurrent) currentlyActiveFromInstance else active
+                hasStoppedSinceLocked(snapshot, effectiveActiveInput)
             }
         postReconcile(reconciled = stopped, stopped = stopped)
         return hasStopped
@@ -484,6 +488,15 @@ public class PostHogReplayNetworkState {
         var stopped = false
         val allowed =
             synchronized(lock) {
+                val epochCurrent = observedTransitionEpoch == null || observedTransitionEpoch == transitionEpoch
+                val effectiveActiveInput =
+                    if (epochCurrent) {
+                        currentlyActiveFromInstance
+                    } else if (snapshot?.replayActiveAtStart == true) {
+                        active
+                    } else {
+                        currentlyActiveFromInstance && active
+                    }
                 if (snapshot != null) {
                     stopped =
                         reconcileActiveLocked(
@@ -491,11 +504,11 @@ public class PostHogReplayNetworkState {
                             allowActivation = false,
                             observedTransitionEpoch = observedTransitionEpoch,
                         )
-                    if (hasStoppedSinceLocked(snapshot, currentlyActiveFromInstance)) {
+                    if (hasStoppedSinceLocked(snapshot, effectiveActiveInput)) {
                         return@synchronized false
                     }
                 }
-                isEffectiveActiveLocked(currentlyActiveFromInstance)
+                isEffectiveActiveLocked(effectiveActiveInput)
             }
         postReconcile(reconciled = stopped, stopped = stopped)
         return allowed

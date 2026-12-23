@@ -1315,4 +1315,35 @@ internal class PostHogReplayNetworkStateTest {
             "notifyMirrorListener delivered mirror states out of order: outOfOrder=${outOfOrderCount.get()}",
         )
     }
+
+    @Test
+    fun `captureStartSnapshot ignores stale true activity read from earlier transition epoch`() {
+        val state = PostHogReplayNetworkState()
+        state.onReplayActivated()
+        val observedEpoch = state.currentTransitionEpoch()
+        state.onReplayDeactivated()
+
+        val snapshot = state.captureStartSnapshot(currentlyActiveFromInstance = true, observedTransitionEpoch = observedEpoch)
+        assertEquals(1L, snapshot.stopGenerationAtStart)
+        assertFalse(
+            snapshot.replayActiveAtStart,
+            "Torn snapshot: replayActiveAtStart=true paired with post-stop stopGenerationAtStart=${snapshot.stopGenerationAtStart}",
+        )
+    }
+
+    @Test
+    fun `canRecordContinuous and hasReplayStoppedSince ignore stale false read across rotation completion`() {
+        val state = PostHogReplayNetworkState()
+        state.onReplayActivated()
+        val snapshot = state.captureStartSnapshot(currentlyActiveFromInstance = true)
+
+        state.beginSessionRotation()
+        val observedEpoch = state.currentTransitionEpoch()
+        state.completeSessionRotation(resumed = true)
+
+        val stopped = state.hasReplayStoppedSince(snapshot, currentlyActiveFromInstance = false, observedTransitionEpoch = observedEpoch)
+        val allowed = state.canRecordContinuous(snapshot, currentlyActiveFromInstance = false, observedTransitionEpoch = observedEpoch)
+        assertFalse(stopped, "hasReplayStoppedSince reported true after continuous rotation completed")
+        assertTrue(allowed, "canRecordContinuous dropped continuous request on stale false across rotation completion")
+    }
 }
