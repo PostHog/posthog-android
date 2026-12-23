@@ -1203,6 +1203,16 @@ internal class PostHogNetworkPayloadCleanerTest {
         assertNull(hostDenyListMarker("..."))
     }
 
+    @Test
+    fun `scrubBody handles 1MB zero digit run quickly without redacting`() {
+        val payload = "0".repeat(1_000_000)
+        val startNs = System.nanoTime()
+        val result = scrubBody(payload, isRequest = false)
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertEquals(payload, result)
+        assertTrue(elapsedMs < 250L, "Expected 1MB zero run scrub under 250ms, took ${elapsedMs}ms")
+    }
+
     private fun hexToBytes(hex: String): ByteArray {
         return ByteArray(hex.length / 2) { index ->
             val offset = index * 2

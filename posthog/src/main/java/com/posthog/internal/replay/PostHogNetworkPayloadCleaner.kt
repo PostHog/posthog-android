@@ -374,10 +374,14 @@ private fun stripSpacesAndHyphens(value: String): String {
     return sb.toString()
 }
 
-private fun passesLuhnCheck(cardNumber: String): Boolean {
+private fun passesLuhnCheck(
+    cardNumber: String,
+    start: Int,
+    length: Int,
+): Boolean {
     var sum = 0
     var shouldDouble = false
-    for (index in cardNumber.length - 1 downTo 0) {
+    for (index in start + length - 1 downTo start) {
         var digit = cardNumber[index] - '0'
         if (shouldDouble) {
             digit *= 2
@@ -391,15 +395,15 @@ private fun passesLuhnCheck(cardNumber: String): Boolean {
     return sum % LUHN_MODULUS == 0
 }
 
-private fun isValidCreditCardNumber(value: String): Boolean {
-    return passesLuhnCheck(value) && CREDIT_CARD_NETWORK_REGEX.matches(value)
-}
-
 private fun containsValidCardInCandidate(candidate: String): Boolean {
     for (start in 0..(candidate.length - MIN_CREDIT_CARD_LENGTH)) {
+        if (candidate[start] !in '1'..'6') {
+            continue
+        }
         for (length in CREDIT_CARD_LENGTHS) {
             if (start + length <= candidate.length &&
-                isValidCreditCardNumber(candidate.substring(start, start + length))
+                passesLuhnCheck(candidate, start, length) &&
+                CREDIT_CARD_NETWORK_REGEX.matches(candidate.substring(start, start + length))
             ) {
                 return true
             }
