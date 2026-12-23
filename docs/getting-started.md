@@ -75,6 +75,8 @@ With session replay, the interceptor also records network timing. The SDK's own 
 To include request and response headers or bodies in session replay, turn on the matching options on `config.sessionReplayConfig` and enable header or payload capture in your PostHog project settings:
 
 ```kotlin
+import com.posthog.PostHogMaskCapturedNetworkRequest
+
 config.sessionReplayConfig.captureNetworkHeaders = true
 config.sessionReplayConfig.captureNetworkBodies = true
 config.sessionReplayConfig.maskCapturedNetworkRequest = PostHogMaskCapturedNetworkRequest { request ->

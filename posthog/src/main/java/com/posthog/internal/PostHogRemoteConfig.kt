@@ -941,8 +941,20 @@ public class PostHogRemoteConfig(
      */
     public fun isCaptureNetworkTimingEnabled(): Boolean = captureNetworkTiming
 
+    /**
+     * Returns whether network header capture is enabled remotely for session replay.
+     * Off until a remote config, cached or new, enables `sessionRecording.networkPayloadCapture.recordHeaders`.
+     * Both remote config AND local `PostHogSessionReplayConfig.captureNetworkHeaders` must be enabled.
+     * This method only checks the remote side; callers should AND with their local config.
+     */
     public fun isSessionRecordingNetworkHeadersEnabled(): Boolean = sessionRecordingNetworkHeaders
 
+    /**
+     * Returns whether network body capture is enabled remotely for session replay.
+     * Off until a remote config, cached or new, enables `sessionRecording.networkPayloadCapture.recordBody`.
+     * Both remote config AND local `PostHogSessionReplayConfig.captureNetworkBodies` must be enabled.
+     * This method only checks the remote side; callers should AND with their local config.
+     */
     public fun isSessionRecordingNetworkBodyEnabled(): Boolean = sessionRecordingNetworkBody
 
     private fun executeFeatureFlags(

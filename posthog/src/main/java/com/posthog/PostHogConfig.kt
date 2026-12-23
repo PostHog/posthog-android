@@ -534,7 +534,7 @@ public open class PostHogConfig(
             return "$sdkName/$sdkVersion"
         }
 
-    // Incremented on reset(), optOut(), effective optIn(), close(), and setup() so network timing
+    // Incremented on reset(), optOut(), effective optIn(), close(), and subsequent setup() so network timing
     // records started before an identity or SDK lifecycle change are discarded, including through
     // custom PostHogInterface wrappers.
     internal val networkLifecycleGeneration: AtomicLong = AtomicLong(0L)
