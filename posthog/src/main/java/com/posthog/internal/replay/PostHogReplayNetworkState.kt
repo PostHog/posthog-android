@@ -275,23 +275,34 @@ public class PostHogReplayNetworkState {
     }
 
     public fun completeSessionRotation(resumed: Boolean) {
-        val stopped =
-            synchronized(lock) {
-                if (!sessionRotationInProgress) {
+        var shouldNotify = false
+        var stopped = false
+        synchronized(lock) {
+            if (!sessionRotationInProgress) {
+                if (!resumed) {
                     return
                 }
+                if (!active) {
+                    active = true
+                    replayActivationGeneration++
+                    shouldNotify = true
+                }
+            } else {
                 sessionRotationInProgress = false
                 if (resumed) {
                     active = true
-                    false
                 } else {
                     active = false
                     stopGeneration++
-                    true
+                    stopped = true
+                    shouldNotify = true
                 }
             }
+        }
         if (stopped) {
             invokeStopCleanup()
+        }
+        if (shouldNotify) {
             notifyMirrorListener()
         }
     }

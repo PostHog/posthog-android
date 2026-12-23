@@ -86,6 +86,7 @@ import com.posthog.internal.PostHogQueue
 import com.posthog.internal.PostHogQueueInterface
 import com.posthog.internal.PostHogRemoteConfig
 import com.posthog.internal.PostHogSessionManager
+import com.posthog.internal.replay.PostHogReplayNetworkMirrorState
 import com.posthog.internal.replay.RREvent
 import com.posthog.internal.replay.RREventType
 import com.posthog.internal.replay.RRFullSnapshotEvent
@@ -126,6 +127,7 @@ import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowLegacyBitmap
 import org.robolectric.shadows.ShadowPixelCopy
 import org.robolectric.util.ReflectionHelpers
+import java.io.File
 import java.lang.ref.Reference
 import java.lang.ref.WeakReference
 import java.time.Duration
@@ -133,6 +135,7 @@ import java.util.Collections
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.Callable
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -9842,6 +9845,108 @@ internal class PostHogReplayIntegrationTest {
         }
         assertEquals("disabled", sut.debugProperties()["\$recording_status"])
         assertFalse(sut.debugProperties().containsKey("\$sdk_debug_replay_flush_hold_reason"))
+    }
+
+    @Test
+    fun `onSessionIdChanged from inactive to active activates replayNetworkState and tracks later stop`() {
+        var samplingPasses = false
+        val remoteConfig =
+            mock<PostHogRemoteConfig> {
+                on { isSessionReplayFlagActive() } doReturn true
+                on { makeSamplingDecision(any()) }.thenAnswer { samplingPasses }
+                on { getEventTriggers() } doReturn emptySet()
+                on { hasRemoteConfigFetched() } doReturn true
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN).apply {
+                remoteConfigHolder = remoteConfig
+                sessionReplay = true
+            }
+        val sut = PostHogReplayIntegration(context, config, MainHandler())
+        val postHog = mock<PostHogInterface>()
+        whenever(postHog.getSessionId()).thenAnswer { PostHogSessionManager.peekSessionId() }
+
+        sut.install(postHog)
+        try {
+            PostHogSessionManager.startSession()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(sut.isActive())
+            assertEquals(0L, config.replayNetworkState.getReplayActivationGeneration())
+
+            samplingPasses = true
+            PostHogSessionManager.setSessionId(UUID.randomUUID())
+            sut.onSessionIdChanged()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertTrue(sut.isActive())
+            assertEquals(1L, config.replayNetworkState.getReplayActivationGeneration())
+
+            sut.uninstall()
+            assertEquals(1L, config.replayNetworkState.getStopGeneration())
+        } finally {
+            sut.uninstall()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `endSession then startSession reactivates replayNetworkState mirror and tracks later stop`() {
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                cachePreferences = prefs
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                sessionReplay = true
+            }
+        val sut = PostHogReplayIntegration(context, config, MainHandler())
+        config.addIntegration(sut)
+        val core = PostHog.with(config) as PostHog
+        val delivered = CopyOnWriteArrayList<PostHogReplayNetworkMirrorState>()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            core.setReplayNetworkMirrorStateListener { delivered.add(it) }
+            assertTrue(sut.isActive())
+            assertEquals(1L, config.replayNetworkState.getReplayActivationGeneration())
+            assertEquals(0L, config.replayNetworkState.getStopGeneration())
+            assertTrue(delivered.last().replayActive)
+            delivered.clear()
+
+            core.endSession()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(sut.isActive())
+            assertEquals(1L, config.replayNetworkState.getStopGeneration())
+            assertEquals(false, delivered.lastOrNull()?.replayActive)
+            delivered.clear()
+
+            core.startSession()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive())
+            assertEquals(2L, config.replayNetworkState.getReplayActivationGeneration())
+            assertTrue(delivered.any { it.replayActive })
+
+            sut.uninstall()
+            assertEquals(2L, config.replayNetworkState.getStopGeneration())
+        } finally {
+            core.close()
+            PostHogSessionManager.endSession()
+        }
     }
 }
 
