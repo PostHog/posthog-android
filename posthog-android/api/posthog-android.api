@@ -64,6 +64,7 @@ public final class com/posthog/android/appfunctions/PostHogAppFunctions {
 public final class com/posthog/android/errortracking/PostHogNativeCrashIntegration : com/posthog/PostHogIntegration {
 	public fun <init> (Landroid/content/Context;Lcom/posthog/android/PostHogAndroidConfig;)V
 	public fun install (Lcom/posthog/PostHogInterface;)V
+	public fun onChange ()V
 	public fun onRemoteConfig (Z)V
 	public fun uninstall ()V
 }

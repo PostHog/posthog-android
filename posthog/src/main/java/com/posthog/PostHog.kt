@@ -267,6 +267,9 @@ public class PostHog private constructor(
     @Volatile
     private var exceptionStepsBuffer: PostHogExceptionStepsBuffer? = null
 
+    @Volatile
+    private var sessionIdChangedListener: (() -> Unit)? = null
+
     private var isIdentifiedLoaded: Boolean = false
     private var isPersonProcessingLoaded: Boolean = false
 
@@ -610,7 +613,7 @@ public class PostHog private constructor(
                 )
                 pushSubscriptionManager?.retryPending()
 
-                PostHogSessionManager.setOnSessionIdChangedListener {
+                val listener: () -> Unit = {
                     config.notifyIntegrationsChanged()
                     try {
                         sessionReplayHandler?.onSessionIdChanged()
@@ -618,6 +621,8 @@ public class PostHog private constructor(
                         config.logger.log("onSessionIdChanged listener failed: $e.")
                     }
                 }
+                sessionIdChangedListener = listener
+                PostHogSessionManager.addOnSessionIdChangedListener(listener)
 
                 startSession()
 
@@ -929,7 +934,8 @@ public class PostHog private constructor(
                     replayDebugClaimOutstanding = false
                 }
 
-                PostHogSessionManager.setOnSessionIdChangedListener(null)
+                sessionIdChangedListener?.let { PostHogSessionManager.removeOnSessionIdChangedListener(it) }
+                sessionIdChangedListener = null
 
                 exceptionStepsBuffer?.clear()
                 exceptionStepsBuffer = null
@@ -1029,6 +1035,8 @@ public class PostHog private constructor(
         groups: Map<String, String>?,
         appendSharedProps: Boolean = true,
         appendGroups: Boolean = true,
+        // false for an event about a previous run, which must not carry the current user's state
+        appendCurrentUserState: Boolean = true,
         timestamp: Date? = null,
         isIdentityEvent: Boolean = false,
         claimReplayDebugBundle: () -> Boolean = { false },
@@ -1052,7 +1060,7 @@ public class PostHog private constructor(
                 props[APP_LANGUAGE] = it
             }
 
-            if (config?.sendFeatureFlagEvent == true) {
+            if (appendCurrentUserState && config?.sendFeatureFlagEvent == true) {
                 remoteConfig?.getLoadedFeatureFlags()?.let {
                     if (it.isNotEmpty()) {
                         val keys = mutableListOf<String>()
@@ -1071,9 +1079,10 @@ public class PostHog private constructor(
                 }
             }
 
-            stampCachedScreenName(props)
-
-            props["\$is_identified"] = isIdentified
+            if (appendCurrentUserState) {
+                stampCachedScreenName(props)
+                props["\$is_identified"] = isIdentified
+            }
             // No `$process_person_profile`: person processing is sent as the `process_person_profile`
             // option, only when it's off (see optionsForEvent). A registered or caller
             // `$process_person_profile` wins over it when the send hoists the property.
@@ -1086,7 +1095,9 @@ public class PostHog private constructor(
         val propSessionId = properties?.get("\$session_id") as? String
         val sessionIdString =
             propSessionId?.takeIf { it.isNotBlank() }
-                ?: PostHogSessionManager.getActiveSessionId()?.toString()
+                // An event about a previous run keeps only the session it brought, and doesn't read the current
+                // one: the read can rotate an expired session.
+                ?: if (appendCurrentUserState) PostHogSessionManager.getActiveSessionId()?.toString() else null
 
         sessionIdString?.let { tempSessionId ->
             props["\$session_id"] = tempSessionId
@@ -1104,7 +1115,7 @@ public class PostHog private constructor(
             props.putAll(sdkDebugProperties(sessionIdString, timestamp, claimReplayDebugBundle, readReplayDebugProperties))
 
             // Registered super properties win over everything the SDK set above.
-            val registeredPrefs = getPreferences().getAll()
+            val registeredPrefs = if (appendCurrentUserState) getPreferences().getAll() else emptyMap()
             if (registeredPrefs.isNotEmpty()) {
                 props.putAll(registeredPrefs)
             }
@@ -1274,6 +1285,8 @@ public class PostHog private constructor(
         properties: Map<String, Any>,
         personProcessingPending: Boolean = false,
         isIdentityEvent: Boolean = false,
+        // The person processing of the run the event describes, used instead of the current state.
+        personProcessingOverride: Boolean? = null,
     ): MutableMap<String, Any?>? {
         val registered = getRegisteredOptions().let { if (isIdentityEvent) it - "process_person_profile" else it }
         val eventOptions =
@@ -1283,7 +1296,7 @@ public class PostHog private constructor(
                 registered.toMutableMap<String, Any?>().apply { options?.let { putAll(it) } }
             }
         if ((personProcessingPending && config?.personProfiles != PersonProfiles.NEVER) ||
-            hasPersonProcessing() ||
+            (personProcessingOverride ?: hasPersonProcessing()) ||
             properties["\$process_person_profile"] != null
         ) {
             return eventOptions
@@ -1552,12 +1565,22 @@ public class PostHog private constructor(
             return null
         }
 
+        // An event about a previous run (a crash or kill found on this launch) belongs to that run's
+        // user, so none of the current user's steps, registered properties or groups are attached.
+        // Even for the current user: this run's screen, flags and properties don't describe the dead run,
+        // and comparing users here would race an identify() landing before the properties are read.
+        val isPreviousRunEvent = properties?.get(PREVIOUS_RUN_EVENT_KEY) == true
+        // that run's person processing, if it was saved; the current user's state doesn't describe it
+        val previousRunPersonProcessing = if (isPreviousRunEvent) properties?.get(PREVIOUS_RUN_PERSON_PROCESSING_KEY) as? Boolean else null
+
         // Attach the buffered exception steps to any $exception event (unless the caller
         // already supplied them), so externally-built exceptions (e.g. from the Flutter/RN
         // bridge) carry steps too, not only those captured via captureException(throwable).
         val stepsBuffer = exceptionStepsBuffer
         val effectiveProperties =
-            if (event == PostHogEventName.EXCEPTION.event && stepsBuffer != null) {
+            if (isPreviousRunEvent) {
+                properties?.minus(setOf(PREVIOUS_RUN_EVENT_KEY, PREVIOUS_RUN_PERSON_PROCESSING_KEY))
+            } else if (event == PostHogEventName.EXCEPTION.event && stepsBuffer != null) {
                 val mutableProperties = properties?.toMutableMap() ?: mutableMapOf()
                 stepsBuffer.attachTo(mutableProperties)
                 mutableProperties
@@ -1575,7 +1598,8 @@ public class PostHog private constructor(
                 // only append shared props if not a snapshot event
                 appendSharedProps = !isSnapshotEvent,
                 // only append groups if not a group identify event and not a snapshot
-                appendGroups = !groupIdentify,
+                appendGroups = !groupIdentify && !isPreviousRunEvent,
+                appendCurrentUserState = !isPreviousRunEvent,
                 timestamp = timestamp,
                 isIdentityEvent = isIdentityEvent,
                 claimReplayDebugBundle = { isReplayDebugEvent(event) && claimReplayDebugBundle() },
@@ -1598,7 +1622,13 @@ public class PostHog private constructor(
             if (isSnapshotEvent) {
                 options?.toMutableMap()
             } else {
-                optionsForEvent(options, mergedProperties, deferPersonProcessing && requiresPersonProcessing, isIdentityEvent)
+                optionsForEvent(
+                    options,
+                    mergedProperties,
+                    deferPersonProcessing && requiresPersonProcessing,
+                    isIdentityEvent,
+                    personProcessingOverride = previousRunPersonProcessing,
+                )
             }
 
         // This capture's identity, kept through beforeSend.
@@ -2493,6 +2523,8 @@ public class PostHog private constructor(
                 }
             }
             this.distinctId = distinctId
+            // again now the new distinct id is stored: the call above ran before it was
+            config.notifyIntegrationsChanged()
 
             // Automatically set person properties for feature flags during identify() call
             setPersonPropertiesForFlagsIfNeeded(userProperties, userPropertiesSetOnce)
@@ -2513,6 +2545,7 @@ public class PostHog private constructor(
             // anonymous id to merge, so no $identify (matches posthog-js).
             // isIdentified was already set above under identifiedLock.
             this.distinctId = distinctId
+            config.notifyIntegrationsChanged()
 
             setPersonPropertiesForFlagsIfNeeded(userProperties, userPropertiesSetOnce)
 
@@ -2751,7 +2784,9 @@ public class PostHog private constructor(
             }
             return false
         }
+        val wasEnabled = isPersonProcessingEnabled
         isPersonProcessingEnabled = true
+        if (!wasEnabled) config.notifyIntegrationsChanged()
         return true
     }
 
@@ -3229,6 +3264,8 @@ public class PostHog private constructor(
             config?.replayNetworkState?.onReplayActivated()
         }
         config?.replayNetworkState?.notifyMirrorListener()
+        // again now the new anonymous id and session exist: the call above ran before them
+        config.notifyIntegrationsChanged()
 
         // See the setup() call site: hydrate opt-out before the manager reads the raw config field.
         isOptedOut()
@@ -3264,6 +3301,9 @@ public class PostHog private constructor(
 
     @Suppress("UNCHECKED_CAST")
     private fun getRegisteredOptions(): Map<String, Any> = getPreferences().getValue(REGISTERED_OPTIONS) as? Map<String, Any> ?: emptyMap()
+
+    @PostHogInternal
+    override fun hasPersonProcessingForInternalUse(): Boolean = hasPersonProcessing()
 
     @PostHogInternal
     override fun registerOptionsForWrapper(options: Map<String, Any>) {
@@ -3806,6 +3846,21 @@ public class PostHog private constructor(
     }
 
     public companion object : PostHogInterface {
+        /**
+         * Marks an event as describing a previous run of the app (a crash or kill found on the next
+         * launch), so the current user's registered properties, groups and exception steps are not
+         * attached. Removed before the event is sent.
+         */
+        @PostHogInternal
+        public const val PREVIOUS_RUN_EVENT_KEY: String = "\$posthog_internal_previous_run"
+
+        /**
+         * Whether the previous run an event describes had person processing on, so the event keeps that
+         * run's setting rather than the current one. Removed before the event is sent.
+         */
+        @PostHogInternal
+        public const val PREVIOUS_RUN_PERSON_PROCESSING_KEY: String = "\$posthog_internal_previous_run_person_processing"
+
         @Volatile
         private var shared: PostHogInterface = PostHog()
         private var defaultSharedInstance = shared
@@ -4176,6 +4231,9 @@ public class PostHog private constructor(
             event: PostHogEvent,
             ai: Boolean,
         ): UUID? = shared.sendBuiltEventForWrapper(event, ai)
+
+        @PostHogInternal
+        override fun hasPersonProcessingForInternalUse(): Boolean = shared.hasPersonProcessingForInternalUse()
 
         @PostHogInternal
         override fun registerOptionsForWrapper(options: Map<String, Any>) {

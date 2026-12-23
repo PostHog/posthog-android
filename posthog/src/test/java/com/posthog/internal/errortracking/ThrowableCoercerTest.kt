@@ -297,4 +297,15 @@ internal class ThrowableCoercerTest {
         val frames = coercer.fromThrowableToPostHogProperties(t).exceptionList()[0].frames()
         assertTrue(frames.all { it["in_app"] == true })
     }
+
+    @Test
+    fun `adds the uncaught boundary's properties to the event`() {
+        val properties =
+            coercer.fromThrowableToPostHogProperties(
+                PostHogThrowable(OutOfMemoryError("heap"), properties = mapOf("\$heap_used_bytes" to 42L)),
+            )
+
+        assertEquals(42L, properties["\$heap_used_bytes"])
+        assertEquals("fatal", properties["\$exception_level"])
+    }
 }

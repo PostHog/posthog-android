@@ -160,6 +160,11 @@ public class PostHogRemoteConfig(
     @Volatile
     private var autoCaptureExceptions = false
 
+    // The project's setting, null until a cached or live config is applied. Unlike [autoCaptureExceptions], kept
+    // across clear(): it's project config, like the cached error tracking config it comes from.
+    @Volatile
+    private var autoCaptureExceptionsSetting: Boolean? = null
+
     // The app_ids this project accepts push registrations for, or null when we have never heard
     // from a server that sends the key. Null means "attempt the registration" — an SDK cannot tell an
     // unconfigured project from a server older than the key, so absent has to stay permissive.
@@ -744,6 +749,7 @@ public class PostHogRemoteConfig(
                 // skips the default first-launch install before /config responds. Persisted only
                 // when actually disabled.
                 autoCaptureExceptions = false
+                autoCaptureExceptionsSetting = false
                 if (persist && !errorTracking) {
                     config.cachePreferences?.setValue(ERROR_TRACKING, mapOf("autocaptureExceptions" to false))
                 }
@@ -753,6 +759,7 @@ public class PostHogRemoteConfig(
                 (errorTracking as? Map<String, Any>)?.let {
                     val autocaptureExceptions = it["autocaptureExceptions"]
                     autoCaptureExceptions = autocaptureExceptions as? Boolean ?: false
+                    autoCaptureExceptionsSetting = autoCaptureExceptions
                     if (persist) {
                         config.cachePreferences?.setValue(ERROR_TRACKING, it)
                     }
@@ -773,6 +780,7 @@ public class PostHogRemoteConfig(
                     errorTrackingConfigCached = true
                     val autocaptureExceptions = errorTracking["autocaptureExceptions"]
                     autoCaptureExceptions = autocaptureExceptions as? Boolean ?: false
+                    autoCaptureExceptionsSetting = autoCaptureExceptions
                 }
             }
         }
@@ -913,6 +921,12 @@ public class PostHogRemoteConfig(
      * (PostHogConfig.errorTrackingConfig.captureNativeCrashes) must be enabled.
      */
     public fun isNativeCrashCaptureEnabled(): Boolean = autoCaptureExceptions && config.errorTrackingConfig.captureNativeCrashes
+
+    /**
+     * The project's exception autocapture setting (errorTracking.autocaptureExceptions), regardless of local
+     * config: null until a cached or live config is applied. Project config, so `reset()` keeps it.
+     */
+    public fun autocaptureExceptionsSetting(): Boolean? = autoCaptureExceptionsSetting
 
     /**
      * Whether a disk-cached error tracking config was present at SDK startup, before any live

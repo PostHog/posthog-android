@@ -36,6 +36,17 @@ internal class NativeCrashWatermarkStoreTest {
     }
 
     @Test
+    fun `never moves backwards`() {
+        val store = NativeCrashWatermarkStore(context)
+        store.advance(200L)
+
+        // a scan that outlived uninstall resumes with an older record
+        store.advance(100L)
+
+        assertEquals(200L, store.get())
+    }
+
+    @Test
     fun `starts at zero and persists advances across instances`() {
         val store = NativeCrashWatermarkStore(context)
         assertEquals(0L, store.get())

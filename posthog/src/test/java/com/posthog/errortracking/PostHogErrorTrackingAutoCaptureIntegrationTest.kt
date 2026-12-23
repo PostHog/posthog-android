@@ -731,6 +731,22 @@ internal class PostHogErrorTrackingAutoCaptureIntegrationTest {
     }
 
     @Test
+    fun `an OutOfMemoryError carries heap usage, other throwables do not`() {
+        val target = RecordingTarget()
+        val integration = PostHogErrorTrackingAutoCaptureIntegration(mockConfig, mockAdapter, enabledGate = { true })
+        integration.installWith(target)
+
+        integration.uncaughtException(Thread.currentThread(), RuntimeException("wrapped", OutOfMemoryError("heap")))
+        integration.uncaughtException(Thread.currentThread(), RuntimeException("boom"))
+
+        val oom = (target.captured[0] as PostHogThrowable).properties
+        assertEquals(setOf("\$heap_used_bytes", "\$heap_max_bytes", "\$heap_total_bytes"), oom.keys)
+        assertEquals(emptyMap(), (target.captured[1] as PostHogThrowable).properties)
+
+        integration.uninstall()
+    }
+
+    @Test
     fun `uninstall by a non-installing instance does not tear down the installed handler`() {
         // First instance installs and owns the global handler.
         currentHandler = mockExceptionHandler

@@ -1,5 +1,12 @@
 ## Next
 
+## 7.6.0
+
+### Minor Changes
+
+- 6894856: Add `errorTrackingConfig.captureLowMemoryKills` (Android 11+, off by default). Like native crash capture, kills are only sent while exception autocapture is on in the project's error tracking settings, and it does not need `autoCapture`. Before a config says whether that setting is on, the run is still saved and its kill is sent once it is on. When the setting or the option is off, the saved runs are deleted, so earlier kills are never sent. It captures a fatal `OutOfMemory` `$exception` when the system killed the app because the device was low on memory, while the app was in the foreground, visible or perceptible. Background kills are ignored. The event carries the app's memory at the last memory warning (`$memory_footprint_bytes`, `$memory_available_bytes`, `$memory_pressure`, `$memory_pressure_events`, `$memory_pressure_at`, named like the iOS SDK's but measured the Android way: total PSS and device-wide available memory) and its memory when it was killed (`$app_exit_rss_bytes`, `$app_exit_pss_bytes`). While it is on, native crashes and low memory kills are linked to the user of the run that died, and to its session if one was active. A low memory kill is only sent when that run saved its user. Native crash and low memory kill events no longer carry the current run's `$exception_steps`. An event linked to a previous run, including the current user's own native crash, no longer carries the current run's registered properties, groups, feature flags, screen name or session, and keeps that run's person processing.
+- 6894856: An uncaught `OutOfMemoryError` now adds `$heap_used_bytes`, `$heap_max_bytes` and `$heap_total_bytes` to its `$exception` event, and the SDK keeps a small memory reserve that it frees when one arrives, so the event can still be built.
+
 ## 7.5.0
 
 ### Minor Changes

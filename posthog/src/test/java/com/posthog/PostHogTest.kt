@@ -8259,6 +8259,171 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `an event from a previous run does not carry the current user's registered properties or groups`() {
+        val http = mockHttp()
+        val url = http.url("/")
+
+        val sut = getSut(url.toString(), preloadFeatureFlags = false, reloadFeatureFlags = false)
+        sut.identify("current-user")
+        sut.register("plan", "pro")
+        sut.group("company", "acme")
+        sut.addExceptionStep("current run")
+
+        sut.capture(
+            "\$exception",
+            distinctId = "dead-user",
+            properties = mapOf("\$exception_level" to "fatal", PostHog.PREVIOUS_RUN_EVENT_KEY to true),
+        )
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val events = mutableListOf<com.posthog.PostHogEvent>()
+        while (true) {
+            val request = http.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS) ?: break
+            events += serializer.deserialize<PostHogBatchEvent>(request.body.unGzip().reader()).batch
+        }
+        val event = events.first { it.event == "\$exception" }
+        assertEquals("dead-user", event.distinctId)
+        assertNull(event.properties!!["plan"])
+        assertNull(event.properties!!["\$groups"])
+        assertNull(event.properties!!["\$exception_steps"])
+        assertNull(event.properties!![PostHog.PREVIOUS_RUN_EVENT_KEY])
+        assertEquals("fatal", event.properties!!["\$exception_level"])
+
+        sut.close()
+    }
+
+    @Test
+    fun `an event from a previous run does not carry the current user's flags, identified state or screen`() {
+        val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
+        http.enqueue(MockResponse().setBody(""))
+        val url = http.url("/")
+
+        val sut = getSut(url.toString(), preloadFeatureFlags = false)
+        sut.reloadFeatureFlags()
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+        http.takeRequest()
+        sut.identify("current-user")
+        sut.screen("Checkout")
+
+        sut.capture(
+            "\$exception",
+            distinctId = "dead-user",
+            properties = mapOf("\$exception_level" to "fatal", PostHog.PREVIOUS_RUN_EVENT_KEY to true),
+        )
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val events = mutableListOf<com.posthog.PostHogEvent>()
+        while (true) {
+            val request = http.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS) ?: break
+            events += serializer.deserialize<PostHogBatchEvent>(request.body.unGzip().reader()).batch
+        }
+        val event = events.first { it.event == "\$exception" }
+        assertEquals("dead-user", event.distinctId)
+        assertNull(event.properties!!["\$feature/4535-funnel-bar-viz"])
+        assertNull(event.properties!!["\$active_feature_flags"])
+        assertNull(event.properties!!["\$is_identified"])
+        assertNull(event.properties!!["\$screen_name"])
+
+        sut.close()
+    }
+
+    @Test
+    fun `an event from a previous run keeps its own session and never gets the current one`() {
+        val http = mockHttp()
+        val url = http.url("/")
+
+        val sut = getSut(url.toString(), preloadFeatureFlags = false, reloadFeatureFlags = false)
+        assertNotNull(sut.getSessionId())
+
+        sut.capture("\$exception", distinctId = "dead-user", properties = mapOf(PostHog.PREVIOUS_RUN_EVENT_KEY to true))
+        sut.capture(
+            "\$exception",
+            distinctId = "dead-user",
+            properties = mapOf(PostHog.PREVIOUS_RUN_EVENT_KEY to true, "\$session_id" to "dead-session"),
+        )
+        queueExecutor.shutdownAndAwaitTermination()
+
+        // capture v1 sends the session at the event's root
+        val events = mutableListOf<Map<String, Any?>>()
+        while (true) {
+            val request = http.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS) ?: break
+            events += captureV1Events(request.body.unGzip())
+        }
+        val exceptions = events.filter { it["event"] == "\$exception" }
+        assertEquals(2, exceptions.size)
+        assertNull(exceptions[0]["session_id"])
+        assertEquals("dead-session", exceptions[1]["session_id"])
+
+        sut.close()
+    }
+
+    @Test
+    fun `an event from a previous run does not rotate the current session`() {
+        val http = mockHttp()
+        val url = http.url("/")
+
+        val sut = getSut(url.toString(), preloadFeatureFlags = false, reloadFeatureFlags = false)
+        val before = PostHogSessionManager.peekSessionId()
+        // the current session is past its 24 hours, so reading it through the manager would rotate it
+        val later = System.currentTimeMillis() + (1000L * 60 * 60 * 24) + 1
+        PostHogSessionManager.setDateProvider(
+            object : com.posthog.internal.PostHogDateProvider {
+                override fun currentDate() = java.util.Date(later)
+
+                override fun addSecondsToCurrentDate(seconds: Int) = java.util.Date(later + seconds * 1000L)
+
+                override fun currentTimeMillis() = later
+
+                override fun nanoTime() = System.nanoTime()
+            },
+        )
+        try {
+            sut.capture("\$exception", distinctId = "dead-user", properties = mapOf(PostHog.PREVIOUS_RUN_EVENT_KEY to true))
+            assertEquals(before, PostHogSessionManager.peekSessionId())
+        } finally {
+            PostHogSessionManager.setDateProvider(com.posthog.internal.PostHogDeviceDateProvider())
+            sut.close()
+        }
+    }
+
+    @Test
+    fun `an event from a previous run keeps that run's person processing, not the current one`() {
+        val http = mockHttp()
+        val url = http.url("/")
+
+        val sut = getSut(url.toString(), preloadFeatureFlags = false, reloadFeatureFlags = false)
+        // the current user is anonymous, so its own events go without person processing
+        sut.capture(
+            "\$exception",
+            distinctId = "dead-user",
+            properties = mapOf(PostHog.PREVIOUS_RUN_EVENT_KEY to true, PostHog.PREVIOUS_RUN_PERSON_PROCESSING_KEY to true),
+        )
+        sut.capture(
+            "\$exception",
+            distinctId = "dead-anonymous-user",
+            properties = mapOf(PostHog.PREVIOUS_RUN_EVENT_KEY to true, PostHog.PREVIOUS_RUN_PERSON_PROCESSING_KEY to false),
+        )
+        queueExecutor.shutdownAndAwaitTermination()
+
+        val events = mutableListOf<Map<String, Any?>>()
+        while (true) {
+            val request = http.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS) ?: break
+            events += captureV1Events(request.body.unGzip())
+        }
+        val exceptions = events.filter { it["event"] == "\$exception" }
+
+        @Suppress("UNCHECKED_CAST")
+        fun personProcessing(event: Map<String, Any?>) = (event["options"] as? Map<String, Any?>)?.get("process_person_profile")
+        assertNull(personProcessing(exceptions[0]))
+        assertEquals(false, personProcessing(exceptions[1]))
+        @Suppress("UNCHECKED_CAST")
+        val properties = exceptions[0]["properties"] as Map<String, Any?>
+        assertNull(properties[PostHog.PREVIOUS_RUN_PERSON_PROCESSING_KEY])
+
+        sut.close()
+    }
+
+    @Test
     fun `addExceptionStep attaches ordered steps to the exception event`() {
         val http = mockHttp()
         val url = http.url("/")
