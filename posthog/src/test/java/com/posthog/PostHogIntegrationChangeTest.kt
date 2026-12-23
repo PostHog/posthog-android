@@ -58,6 +58,49 @@ internal class PostHogIntegrationChangeTest {
     }
 
     @Test
+    fun `turning person processing on notifies integrations`() {
+        val actions: List<Pair<String, (PostHogInterface) -> Unit>> =
+            listOf(
+                "group" to { it.group("company", "acme") },
+                "alias" to { it.alias("other") },
+                "setPersonProperties" to { it.setPersonProperties(mapOf("plan" to "pro")) },
+                "capture with user properties" to { it.capture("event", userProperties = mapOf("plan" to "pro")) },
+            )
+        for ((name, action) in actions) {
+            var seen: Boolean? = null
+            lateinit var anonymous: PostHogInterface
+            val observer =
+                object : PostHogIntegration {
+                    override fun onChange() {
+                        seen = anonymous.hasPersonProcessingForInternalUse()
+                    }
+                }
+
+            @Suppress("DEPRECATION")
+            anonymous =
+                PostHog.with(
+                    PostHogConfig("person-processing", "http://127.0.0.1:1").apply {
+                        cachePreferences = PostHogMemoryPreferences()
+                        preloadFeatureFlags = false
+                        personProfiles = PersonProfiles.IDENTIFIED_ONLY
+                        addBeforeSend { null }
+                        addIntegration(observer)
+                    },
+                )
+            try {
+                anonymous.screen("Home")
+                assertEquals(false, seen, name)
+
+                action(anonymous)
+
+                assertEquals(true, seen, name)
+            } finally {
+                anonymous.close()
+            }
+        }
+    }
+
+    @Test
     fun `integrations see the new identity once identify and reset notify them`() {
         val seen = mutableListOf<String>()
         changeCallback = { seen.add(client.distinctId()) }

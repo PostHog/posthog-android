@@ -2685,7 +2685,9 @@ public class PostHog private constructor(
             }
             return false
         }
+        val wasEnabled = isPersonProcessingEnabled
         isPersonProcessingEnabled = true
+        if (!wasEnabled) config.notifyIntegrationsChanged()
         return true
     }
 
