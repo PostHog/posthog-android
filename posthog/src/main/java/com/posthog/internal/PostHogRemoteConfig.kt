@@ -192,6 +192,12 @@ public class PostHogRemoteConfig(
     @Volatile
     private var sessionRecordingMaskAllImages = false
 
+    @Volatile
+    private var sessionRecordingNetworkHeaders = false
+
+    @Volatile
+    private var sessionRecordingNetworkBody = false
+
     /**
      * Event triggers for session recording.
      * When configured, session recording only starts after one of these events is captured.
@@ -654,6 +660,26 @@ public class PostHogRemoteConfig(
         sessionRecordingMaskAllImages = mobile?.get("maskAllImages") == true
     }
 
+    private fun parseNetworkPayloadCapture(networkPayloadCapture: Any?) {
+        val payloadCapture = networkPayloadCapture as? Map<*, *>
+        sessionRecordingNetworkHeaders = payloadCapture?.get("recordHeaders") == true
+        sessionRecordingNetworkBody = payloadCapture?.get("recordBody") == true
+    }
+
+    private fun applySessionRecordingSettings(sessionRecording: Map<String, Any?>) {
+        // keeps the value from config.sessionReplay since having sessionRecording
+        // means its enabled on the project settings, but its only enabled
+        // when local config.sessionReplay is also enabled
+        config.snapshotEndpoint = sessionRecording["endpoint"] as? String
+            ?: config.snapshotEndpoint
+        consoleLogRecordingEnabled = sessionRecording["consoleLogRecordingEnabled"] as? Boolean ?: false
+        sessionRecordingSampleRate = parseSampleRate(sessionRecording["sampleRate"])
+        sessionRecordingEventTriggers = parseEventTriggers(sessionRecording["eventTriggers"])
+        sessionRecordingMinimumDurationMs = parseMinimumDurationMs(sessionRecording["minimumDurationMilliseconds"])
+        parseMobileMasking(sessionRecording["masking"])
+        parseNetworkPayloadCapture(sessionRecording["networkPayloadCapture"])
+    }
+
     private fun processSessionRecordingConfig(
         sessionRecording: Any?,
         // persist=true writes the config to the cache (the /config path); false only evaluates it
@@ -670,6 +696,7 @@ public class PostHogRemoteConfig(
                 }
                 consoleLogRecordingEnabled = false
                 sessionRecordingTriggerGroups = null
+                parseNetworkPayloadCapture(null)
 
                 if (!sessionRecording) {
                     config.cachePreferences?.remove(SESSION_REPLAY)
@@ -681,12 +708,6 @@ public class PostHogRemoteConfig(
             is Map<*, *> -> {
                 @Suppress("UNCHECKED_CAST")
                 (sessionRecording as? Map<String, Any?>)?.let {
-                    // keeps the value from config.sessionReplay since having sessionRecording
-                    // means its enabled on the project settings, but its only enabled
-                    // when local config.sessionReplay is also enabled
-                    config.snapshotEndpoint = it["endpoint"] as? String
-                        ?: config.snapshotEndpoint
-
                     val triggerGroups = applyTriggerGroupsConfig(it, groupsLoaded = persist)
                     val decisionConfig = linkedFlagFreeConfig(it, triggerGroups)
 
@@ -699,27 +720,19 @@ public class PostHogRemoteConfig(
                         sessionReplayFlagActive = isRecordingActive(this.featureFlags ?: mapOf(), decisionConfig)
                     }
 
-                    consoleLogRecordingEnabled = it["consoleLogRecordingEnabled"] as? Boolean ?: false
-
-                    sessionRecordingSampleRate = parseSampleRate(it["sampleRate"])
-
-                    sessionRecordingEventTriggers = parseEventTriggers(it["eventTriggers"])
-
-                    sessionRecordingMinimumDurationMs = parseMinimumDurationMs(it["minimumDurationMilliseconds"])
-
-                    parseMobileMasking(it["masking"])
+                    applySessionRecordingSettings(it)
 
                     if (persist) {
                         config.cachePreferences?.setValue(SESSION_REPLAY, normalizeTriggerGroupNullSampleRates(it))
                     }
-
-                    // TODO:
-                    // networkPayloadCapture -> Boolean or null, can also be networkPayloadCapture={recordBody=true, recordHeaders=true},
                 }
             }
             else -> {
-                // do nothing
+                parseNetworkPayloadCapture(null)
             }
+        }
+        if (persist) {
+            config.replayNetworkState.notifyMirrorListener()
         }
     }
 
@@ -792,6 +805,7 @@ public class PostHogRemoteConfig(
             is Boolean, is Map<*, *> -> config.cachePreferences?.setValue(CAPTURE_PERFORMANCE, capturePerformance)
             else -> config.cachePreferences?.remove(CAPTURE_PERFORMANCE)
         }
+        config.replayNetworkState.notifyMirrorListener()
     }
 
     private fun preloadCapturePerformanceConfig() {
@@ -929,6 +943,10 @@ public class PostHogRemoteConfig(
      * This method only checks the remote side; callers should AND with their local config.
      */
     public fun isCaptureNetworkTimingEnabled(): Boolean = captureNetworkTiming
+
+    public fun isSessionRecordingNetworkHeadersEnabled(): Boolean = sessionRecordingNetworkHeaders
+
+    public fun isSessionRecordingNetworkBodyEnabled(): Boolean = sessionRecordingNetworkBody
 
     private fun executeFeatureFlags(
         distinctId: String,
@@ -1355,18 +1373,7 @@ public class PostHogRemoteConfig(
                             true
                         }
 
-                    config.snapshotEndpoint = sessionRecording["endpoint"] as? String
-                        ?: config.snapshotEndpoint
-
-                    consoleLogRecordingEnabled = sessionRecording["consoleLogRecordingEnabled"] as? Boolean ?: false
-
-                    sessionRecordingSampleRate = parseSampleRate(sessionRecording["sampleRate"])
-
-                    sessionRecordingEventTriggers = parseEventTriggers(sessionRecording["eventTriggers"])
-
-                    sessionRecordingMinimumDurationMs = parseMinimumDurationMs(sessionRecording["minimumDurationMilliseconds"])
-
-                    parseMobileMasking(sessionRecording["masking"])
+                    applySessionRecordingSettings(sessionRecording)
                 }
             }
         }

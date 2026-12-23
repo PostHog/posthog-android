@@ -2756,6 +2756,260 @@ internal class PostHogRemoteConfigTest {
         }
     }
 
+    private fun remoteConfigWithNetworkPayloadCapture(networkPayloadCapture: String?): String {
+        val field =
+            if (networkPayloadCapture != null) {
+                """"networkPayloadCapture": $networkPayloadCapture,"""
+            } else {
+                ""
+            }
+        return """{"hasFeatureFlags":false,"sessionRecording":{"endpoint":"/s/",$field""" +
+            """"consoleLogRecordingEnabled":true},"surveys":false}"""
+    }
+
+    @Test
+    fun `processSessionRecordingConfig parses networkPayloadCapture flags independently`() {
+        val http =
+            servers.create().apply {
+                enqueue(
+                    MockResponse().setBody(
+                        remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": false}"""),
+                    ),
+                )
+                enqueue(
+                    MockResponse().setBody(
+                        remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": false, "recordBody": true}"""),
+                    ),
+                )
+                enqueue(
+                    MockResponse().setBody(
+                        remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": true}"""),
+                    ),
+                )
+                start()
+            }
+        val sut = getSut(host = http.url("/").toString())
+
+        assertFalse(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+        assertFalse(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `networkPayloadCapture false, missing, null, non-boolean or non-map resets getters to false`() {
+        val bothEnabled = remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": true}""")
+        val variants =
+            listOf(
+                """{"recordHeaders": false, "recordBody": false}""",
+                """{}""",
+                """{"recordHeaders": null, "recordBody": null}""",
+                """{"recordHeaders": "true", "recordBody": "true"}""",
+                """{"recordHeaders": 1, "recordBody": 1.0}""",
+                """{"recordHeaders": 0, "recordBody": 0}""",
+                """{"recordHeaders": {"request": true, "response": true}, """ +
+                    """"recordBody": {"request": true, "response": true}}""",
+                """{"recordHeaders": ["application/json"], "recordBody": ["application/json"]}""",
+                """null""",
+                """true""",
+                """false""",
+                """"true"""",
+                """1""",
+                """["application/json"]""",
+                null,
+            )
+        val http = servers.create().apply { start() }
+        variants.forEach { variant ->
+            http.enqueue(MockResponse().setBody(bothEnabled))
+            http.enqueue(MockResponse().setBody(remoteConfigWithNetworkPayloadCapture(variant)))
+        }
+        http.enqueue(MockResponse().setBody(bothEnabled))
+        http.enqueue(MockResponse().setBody(remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true}""")))
+        http.enqueue(MockResponse().setBody(bothEnabled))
+        http.enqueue(MockResponse().setBody(remoteConfigWithNetworkPayloadCapture("""{"recordBody": true}""")))
+
+        val sut = getSut(host = http.url("/").toString())
+
+        variants.forEach { variant ->
+            sut.loadRemoteConfigAndAwait()
+            assertTrue(sut.isSessionRecordingNetworkHeadersEnabled(), "headers on before $variant")
+            assertTrue(sut.isSessionRecordingNetworkBodyEnabled(), "body on before $variant")
+
+            sut.loadRemoteConfigAndAwait()
+            assertFalse(sut.isSessionRecordingNetworkHeadersEnabled(), "recordHeaders for $variant")
+            assertFalse(sut.isSessionRecordingNetworkBodyEnabled(), "recordBody for $variant")
+        }
+
+        sut.loadRemoteConfigAndAwait()
+        sut.loadRemoteConfigAndAwait()
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+        sut.loadRemoteConfigAndAwait()
+        assertFalse(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `sessionRecording false, true, null or mobile quota limit resets networkPayloadCapture to false`() {
+        val bothEnabled = remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": true}""")
+        val disabledConfigs =
+            listOf(
+                """{"hasFeatureFlags":false,"sessionRecording":false,"surveys":false}""",
+                """{"hasFeatureFlags":false,"sessionRecording":true,"surveys":false}""",
+                """{"hasFeatureFlags":false,"sessionRecording":null,"surveys":false}""",
+                """{"hasFeatureFlags":false,"surveys":false}""",
+                """{"hasFeatureFlags":false,"quotaLimited":["mobile_recordings"],"sessionRecording":{"endpoint":"/s/",""" +
+                    """"networkPayloadCapture":{"recordHeaders":true,"recordBody":true}},"surveys":false}""",
+            )
+        val http = servers.create().apply { start() }
+        disabledConfigs.forEach { body ->
+            http.enqueue(MockResponse().setBody(bothEnabled))
+            http.enqueue(MockResponse().setBody(body))
+        }
+
+        val sut = getSut(host = http.url("/").toString())
+
+        disabledConfigs.forEach { body ->
+            sut.loadRemoteConfigAndAwait()
+            assertTrue(sut.isSessionRecordingNetworkHeadersEnabled(), "headers on before $body")
+            assertTrue(sut.isSessionRecordingNetworkBodyEnabled(), "body on before $body")
+
+            sut.loadRemoteConfigAndAwait()
+            assertFalse(sut.isSessionRecordingNetworkHeadersEnabled(), "headers reset for $body")
+            assertFalse(sut.isSessionRecordingNetworkBodyEnabled(), "body reset for $body")
+        }
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `preloads networkPayloadCapture from cache on start`() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to false)),
+        )
+        val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
+
+        val first = getSut(host = http.url("/").toString())
+        assertTrue(first.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(first.isSessionRecordingNetworkBodyEnabled())
+
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf("networkPayloadCapture" to mapOf("recordHeaders" to false, "recordBody" to true)),
+        )
+        val second = getSut(host = http.url("/").toString())
+        assertFalse(second.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(second.isSessionRecordingNetworkBodyEnabled())
+
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf("networkPayloadCapture" to mapOf("recordHeaders" to "true", "recordBody" to 1)),
+        )
+        val third = getSut(host = http.url("/").toString())
+        assertFalse(third.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(third.isSessionRecordingNetworkBodyEnabled())
+
+        first.clear()
+        second.clear()
+        third.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `networkPayloadCapture from a live config persists for next launch and sessionRecording false clears it`() {
+        val http =
+            servers.create().apply {
+                enqueue(
+                    MockResponse().setBody(
+                        remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": true}"""),
+                    ),
+                )
+                enqueue(
+                    MockResponse().setBody(
+                        """{"hasFeatureFlags":false,"sessionRecording":false,"surveys":false}""",
+                    ),
+                )
+                start()
+            }
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfigAndAwait()
+
+        val nextLaunch = getSut(host = http.url("/").toString())
+        assertTrue(nextLaunch.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(nextLaunch.isSessionRecordingNetworkBodyEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+        assertFalse(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(sut.isSessionRecordingNetworkBodyEnabled())
+        assertNull(preferences.getValue(SESSION_REPLAY))
+
+        val afterDisableLaunch = getSut(host = http.url("/").toString())
+        assertFalse(afterDisableLaunch.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(afterDisableLaunch.isSessionRecordingNetworkBodyEnabled())
+
+        sut.clear()
+        nextLaunch.clear()
+        afterDisableLaunch.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `networkPayloadCapture survives clear and a subsequent flags reload`() {
+        val bothEnabled = remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": true}""")
+        val flagsWithoutRecording = File("src/test/resources/json/basic-flags-no-session-recording.json").readText()
+        val http =
+            servers.create().apply {
+                enqueue(MockResponse().setBody(bothEnabled))
+                enqueue(MockResponse().setBody(flagsWithoutRecording))
+                start()
+            }
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfigAndAwait()
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.clear()
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        val flagsLoaded = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { flagsLoaded.countDown() },
+        )
+        assertTrue(flagsLoaded.await(5, TimeUnit.SECONDS), "flags reload should complete")
+
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
     @Test
     fun `makeSamplingDecision uses local sample rate when set`() {
         val http =

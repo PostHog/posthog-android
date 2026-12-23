@@ -1,0 +1,778 @@
+package com.posthog.internal.replay
+
+import com.posthog.PROJECT_TOKEN
+import com.posthog.PostHog
+import com.posthog.PostHogConfig
+import com.posthog.PostHogInterface
+import com.posthog.PostHogSessionReplayHandlerFake
+import com.posthog.TestHttpServers
+import com.posthog.TestPostHogContext
+import com.posthog.awaitExecution
+import com.posthog.internal.PostHogMemoryPreferences
+import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
+import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
+import com.posthog.internal.PostHogSerializer
+import com.posthog.internal.PostHogThreadFactory
+import com.posthog.shutdownAndAwaitTermination
+import com.posthog.unGzip
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+internal class PostHogReplayNetworkStateTest {
+    @get:Rule
+    val tmpDir: TemporaryFolder = TemporaryFolder()
+
+    @get:Rule
+    val httpServers: TestHttpServers = TestHttpServers()
+
+    private val queueExecutor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("TestQueue"))
+    private val replayQueueExecutor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("TestReplayQueue"))
+    private val logsExecutor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("TestLogsQueue"))
+    private val aiExecutor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("TestAiQueue"))
+    private val remoteConfigExecutor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("TestRemoteConfig"))
+    private val cachedEventsExecutor = Executors.newSingleThreadScheduledExecutor(PostHogThreadFactory("TestCachedEvents"))
+    private val clients = mutableListOf<PostHogInterface>()
+    private val processors = mutableListOf<PostHogReplayNetworkCaptureProcessor>()
+    private val serializer = PostHogSerializer(PostHogConfig(PROJECT_TOKEN))
+
+    @AfterTest
+    fun tearDown() {
+        PostHog.setReplayNetworkMirrorStateListener(null)
+        PostHog.resetSharedInstance()
+        clients.forEach { it.close() }
+        processors.forEach { it.shutdown() }
+        listOf(
+            queueExecutor,
+            replayQueueExecutor,
+            logsExecutor,
+            aiExecutor,
+            remoteConfigExecutor,
+            cachedEventsExecutor,
+        ).forEach { it.shutdownAndAwaitTermination() }
+        tmpDir.root.deleteRecursively()
+    }
+
+    private fun newProcessor(): PostHogReplayNetworkCaptureProcessor = PostHogReplayNetworkCaptureProcessor().also { processors.add(it) }
+
+    private fun createSut(
+        http: MockWebServer,
+        replayInitiallyActive: Boolean = true,
+        networkTimingEnabled: Boolean = true,
+        recordHeaders: Boolean = true,
+        recordBody: Boolean = true,
+    ): PostHog {
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to networkTimingEnabled))
+                setValue(
+                    SESSION_REPLAY,
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to
+                            mapOf(
+                                "recordHeaders" to recordHeaders,
+                                "recordBody" to recordBody,
+                            ),
+                    ),
+                )
+            }
+        val replayFake = PostHogSessionReplayHandlerFake(replayInitiallyActive)
+        val config =
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                context = TestPostHogContext()
+                sessionReplay = replayInitiallyActive
+                addIntegration(replayFake)
+            }
+        val sut =
+            PostHog.withInternal(
+                config,
+                queueExecutor,
+                replayQueueExecutor,
+                remoteConfigExecutor,
+                cachedEventsExecutor,
+                reloadFeatureFlags = false,
+                logsExecutor = logsExecutor,
+                aiExecutor = aiExecutor,
+            ) as PostHog
+        clients.add(sut)
+        return sut
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun takeSnapshotNetworkRequests(http: MockWebServer): List<Map<String, Any?>> {
+        val recorded: RecordedRequest = assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
+        assertEquals("/s/", recorded.path)
+        val events = serializer.deserialize<List<Map<String, Any?>>>(recorded.body.unGzip().reader())
+        val snapshot = events.single()
+        assertEquals("\$snapshot", snapshot["event"])
+        val props = snapshot["properties"] as Map<String, Any?>
+        val snapshotData = props["\$snapshot_data"] as List<Map<String, Any?>>
+        val pluginEvent = snapshotData.single()
+        val data = pluginEvent["data"] as Map<String, Any?>
+        assertEquals("rrweb/network@1", data["plugin"])
+        val payload = data["payload"] as Map<String, Any?>
+        return payload["requests"] as List<Map<String, Any?>>
+    }
+
+    @Test
+    fun `state initializes at zero and tracks explicit stop before activation`() {
+        val state = PostHogReplayNetworkState()
+
+        assertEquals(0L, state.getReplayActivationGeneration())
+        assertEquals(0L, state.getStopGeneration())
+        assertFalse(state.isExplicitlyStopped())
+        assertFalse(state.isSessionRotationInProgress())
+        assertFalse(state.isContinuousReplayActiveNow(currentlyActiveFromInstance = false))
+
+        state.onExplicitStop()
+
+        assertTrue(state.isExplicitlyStopped())
+        assertEquals(0L, state.getReplayActivationGeneration())
+        assertEquals(1L, state.getStopGeneration())
+
+        state.onStartRequested()
+        assertFalse(state.isExplicitlyStopped())
+        assertEquals(0L, state.getReplayActivationGeneration())
+        assertEquals(1L, state.getStopGeneration())
+
+        state.onReplayActivated()
+        assertFalse(state.isExplicitlyStopped())
+        assertEquals(1L, state.getReplayActivationGeneration())
+        assertEquals(1L, state.getStopGeneration())
+        assertTrue(state.isContinuousReplayActiveNow(currentlyActiveFromInstance = true))
+
+        // Idempotent while already active.
+        state.onReplayActivated()
+        assertEquals(1L, state.getReplayActivationGeneration())
+        assertEquals(1L, state.getStopGeneration())
+    }
+
+    @Test
+    fun `automatic session rotation preserves continuous replay and generations when resumed`() {
+        val state = PostHogReplayNetworkState()
+        state.onReplayActivated()
+        val snapshotBeforeRotation = state.captureStartSnapshot(currentlyActiveFromInstance = true)
+        assertTrue(snapshotBeforeRotation.replayActiveAtStart)
+        assertEquals(1L, snapshotBeforeRotation.activationGenerationAtStart)
+        assertEquals(0L, snapshotBeforeRotation.stopGenerationAtStart)
+
+        state.beginSessionRotation()
+        assertTrue(state.isSessionRotationInProgress())
+        assertTrue(state.isContinuousReplayActiveNow(currentlyActiveFromInstance = false))
+        assertFalse(state.hasReplayStoppedSince(snapshotBeforeRotation, currentlyActiveFromInstance = false))
+
+        val midRotationSnapshot = state.captureStartSnapshot(currentlyActiveFromInstance = false)
+        assertTrue(midRotationSnapshot.replayActiveAtStart)
+        assertEquals(1L, midRotationSnapshot.activationGenerationAtStart)
+        assertEquals(0L, midRotationSnapshot.stopGenerationAtStart)
+
+        state.completeSessionRotation(resumed = true)
+        assertFalse(state.isSessionRotationInProgress())
+        assertEquals(1L, state.getReplayActivationGeneration())
+        assertEquals(0L, state.getStopGeneration())
+        assertFalse(state.hasReplayStoppedSince(snapshotBeforeRotation, currentlyActiveFromInstance = true))
+    }
+
+    @Test
+    fun `failed session rotation increments stopGeneration and marks in-flight snapshot stopped`() {
+        val state = PostHogReplayNetworkState()
+        state.onReplayActivated()
+        val snapshot = state.captureStartSnapshot(currentlyActiveFromInstance = true)
+
+        state.beginSessionRotation()
+        assertTrue(state.isSessionRotationInProgress())
+
+        state.completeSessionRotation(resumed = false)
+        assertFalse(state.isSessionRotationInProgress())
+        assertEquals(1L, state.getReplayActivationGeneration())
+        assertEquals(1L, state.getStopGeneration())
+        assertFalse(state.isContinuousReplayActiveNow(currentlyActiveFromInstance = false))
+        assertTrue(state.hasReplayStoppedSince(snapshot, currentlyActiveFromInstance = false))
+    }
+
+    @Test
+    fun `mirror listener receives initial push and subsequent transitions without propagating listener errors`() {
+        val state = PostHogReplayNetworkState()
+        state.bindStateSupplier {
+            PostHogReplayNetworkMirrorState(
+                replayActive = state.getReplayActivationGeneration() > state.getStopGeneration() && !state.isExplicitlyStopped(),
+                explicitlyStopped = state.isExplicitlyStopped(),
+                replayActivationGeneration = state.getReplayActivationGeneration(),
+                stopGeneration = state.getStopGeneration(),
+                networkLifecycleGeneration = 7L,
+                captureNetworkTimingRemotely = true,
+                captureNetworkHeadersRemotely = true,
+                captureNetworkBodyRemotely = false,
+            )
+        }
+
+        val updates = CopyOnWriteArrayList<PostHogReplayNetworkMirrorState>()
+        state.setMirrorListener { updates.add(it) }
+        assertEquals(1, updates.size)
+        assertFalse(updates.last().replayActive)
+        assertEquals(0L, updates.last().stopGeneration)
+
+        state.onExplicitStop()
+        assertEquals(2, updates.size)
+        assertTrue(updates.last().explicitlyStopped)
+        assertEquals(1L, updates.last().stopGeneration)
+
+        state.onStartRequested()
+        assertEquals(3, updates.size)
+        assertFalse(updates.last().explicitlyStopped)
+
+        state.onReplayActivated()
+        assertEquals(4, updates.size)
+        assertEquals(1L, updates.last().replayActivationGeneration)
+
+        state.onReplayDeactivated()
+        assertEquals(5, updates.size)
+        assertEquals(2L, updates.last().stopGeneration)
+
+        // Throwing listener must never throw into SDK transitions.
+        state.setMirrorListener { throw IllegalStateException("listener boom") }
+        state.resetForSetup()
+        assertEquals(0L, state.getReplayActivationGeneration())
+        assertEquals(0L, state.getStopGeneration())
+    }
+
+    @Test
+    fun `mirror state value equality and hashCode cover all fields`() {
+        val a =
+            PostHogReplayNetworkMirrorState(
+                replayActive = true,
+                explicitlyStopped = false,
+                replayActivationGeneration = 3L,
+                stopGeneration = 1L,
+                networkLifecycleGeneration = 9L,
+                captureNetworkTimingRemotely = true,
+                captureNetworkHeadersRemotely = true,
+                captureNetworkBodyRemotely = false,
+            )
+        val b =
+            PostHogReplayNetworkMirrorState(
+                replayActive = true,
+                explicitlyStopped = false,
+                replayActivationGeneration = 3L,
+                stopGeneration = 1L,
+                networkLifecycleGeneration = 9L,
+                captureNetworkTimingRemotely = true,
+                captureNetworkHeadersRemotely = true,
+                captureNetworkBodyRemotely = false,
+            )
+        val c =
+            PostHogReplayNetworkMirrorState(
+                replayActive = true,
+                explicitlyStopped = false,
+                replayActivationGeneration = 3L,
+                stopGeneration = 2L,
+                networkLifecycleGeneration = 9L,
+                captureNetworkTimingRemotely = true,
+                captureNetworkHeadersRemotely = true,
+                captureNetworkBodyRemotely = false,
+            )
+
+        assertEquals(a, b)
+        assertEquals(a.hashCode(), b.hashCode())
+        assertNotEquals(a, c)
+        assertTrue(a.toString().contains("replayActivationGeneration=3"))
+    }
+
+    @Test
+    fun `processor executes tasks serially in FIFO order off the caller thread`() {
+        val processor = newProcessor()
+        val callerThread = Thread.currentThread()
+        val order = CopyOnWriteArrayList<Int>()
+        val workerThreads = CopyOnWriteArrayList<Thread>()
+
+        assertTrue(
+            processor.enqueue(100L) {
+                workerThreads.add(Thread.currentThread())
+                order.add(1)
+                throw RuntimeException("task 1 error should be isolated")
+            },
+        )
+        assertTrue(
+            processor.enqueue(200L) {
+                workerThreads.add(Thread.currentThread())
+                order.add(2)
+            },
+        )
+        assertTrue(
+            processor.enqueue(300L) {
+                workerThreads.add(Thread.currentThread())
+                order.add(3)
+            },
+        )
+
+        assertTrue(processor.awaitIdle())
+        assertEquals(listOf(1, 2, 3), order.toList())
+        assertEquals(3, workerThreads.size)
+        workerThreads.forEach { thread ->
+            assertNotEquals(callerThread, thread)
+            assertEquals("PostHogReplayNetworkCaptureThread", thread.name)
+        }
+        assertEquals(0, processor.pendingRecordCount)
+        assertEquals(0L, processor.pendingBodyBytes)
+    }
+
+    @Test
+    fun `processor enforces 32-record cap and drops 33rd newest record without blocking`() {
+        val processor = newProcessor()
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val delivered = CopyOnWriteArrayList<Int>()
+
+        assertTrue(
+            processor.enqueue(0L) {
+                firstStarted.countDown()
+                assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                delivered.add(1)
+            },
+        )
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
+
+        for (index in 2..MAX_PENDING_NETWORK_CAPTURE_RECORDS) {
+            assertTrue(
+                processor.enqueue(0L) {
+                    delivered.add(index)
+                },
+                "Expected record $index to be accepted",
+            )
+        }
+        assertEquals(MAX_PENDING_NETWORK_CAPTURE_RECORDS, processor.pendingRecordCount)
+
+        // 33rd record must be dropped immediately without blocking.
+        assertFalse(
+            processor.enqueue(0L) {
+                delivered.add(33)
+            },
+        )
+        assertEquals(MAX_PENDING_NETWORK_CAPTURE_RECORDS, processor.pendingRecordCount)
+
+        releaseFirst.countDown()
+        assertTrue(processor.awaitIdle())
+        assertEquals((1..MAX_PENDING_NETWORK_CAPTURE_RECORDS).toList(), delivered.toList())
+        assertEquals(0, processor.pendingRecordCount)
+        assertEquals(0L, processor.pendingBodyBytes)
+    }
+
+    @Test
+    fun `processor enforces 16MB body-byte cap and drops 17th 1MB record without blocking`() {
+        val processor = newProcessor()
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val delivered = CopyOnWriteArrayList<Int>()
+        val oneMegabyte = 1_000_000L
+
+        assertTrue(
+            processor.enqueue(oneMegabyte) {
+                firstStarted.countDown()
+                assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                delivered.add(1)
+            },
+        )
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
+
+        for (index in 2..16) {
+            assertTrue(
+                processor.enqueue(oneMegabyte) {
+                    delivered.add(index)
+                },
+                "Expected 1MB record $index to fit in 16MB cap",
+            )
+        }
+        assertEquals(16, processor.pendingRecordCount)
+        assertEquals(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES, processor.pendingBodyBytes)
+
+        // 17th 1MB record exceeds 16_000_000 bytes and must be dropped.
+        assertFalse(
+            processor.enqueue(oneMegabyte) {
+                delivered.add(17)
+            },
+        )
+        assertEquals(16, processor.pendingRecordCount)
+        assertEquals(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES, processor.pendingBodyBytes)
+
+        releaseFirst.countDown()
+        assertTrue(processor.awaitIdle())
+        assertEquals((1..16).toList(), delivered.toList())
+        assertEquals(0, processor.pendingRecordCount)
+        assertEquals(0L, processor.pendingBodyBytes)
+    }
+
+    @Test
+    fun `clearPending drops waiting tasks while preserving in-flight counter invariant`() {
+        val processor = newProcessor()
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val delivered = CopyOnWriteArrayList<Int>()
+
+        assertTrue(
+            processor.enqueue(500_000L) {
+                firstStarted.countDown()
+                assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                delivered.add(1)
+            },
+        )
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
+
+        assertTrue(processor.enqueue(300_000L) { delivered.add(2) })
+        assertTrue(processor.enqueue(300_000L) { delivered.add(3) })
+        assertTrue(processor.enqueue(300_000L) { delivered.add(4) })
+        assertEquals(4, processor.pendingRecordCount)
+        assertEquals(1_400_000L, processor.pendingBodyBytes)
+
+        // Clear waiting tasks while task 1 is still executing on the worker thread.
+        processor.clearPending()
+        assertEquals(1, processor.pendingRecordCount)
+        assertEquals(500_000L, processor.pendingBodyBytes)
+
+        releaseFirst.countDown()
+        assertTrue(processor.awaitIdle())
+        assertEquals(listOf(1), delivered.toList())
+        assertEquals(0, processor.pendingRecordCount)
+        assertEquals(0L, processor.pendingBodyBytes)
+    }
+
+    @Test
+    fun `processor shutdown rejects new tasks and prepareForSetup re-enables execution`() {
+        val processor = newProcessor()
+        val delivered = CopyOnWriteArrayList<Int>()
+
+        processor.shutdown()
+        assertFalse(processor.enqueue(10L) { delivered.add(1) })
+        assertEquals(0, processor.pendingRecordCount)
+
+        processor.prepareForSetup()
+        assertTrue(processor.enqueue(10L) { delivered.add(2) })
+        assertTrue(processor.awaitIdle())
+        assertEquals(listOf(2), delivered.toList())
+        assertEquals(0, processor.pendingRecordCount)
+        assertEquals(0L, processor.pendingBodyBytes)
+    }
+
+    @Test
+    fun `ACTIVE startState selectively strips headers or bodies when disabled remotely and requires start generations`() {
+        val http = httpServers.mockHttp(total = 1)
+        val sut =
+            createSut(
+                http = http,
+                replayInitiallyActive = true,
+                networkTimingEnabled = true,
+                recordHeaders = true,
+                recordBody = false,
+            )
+
+        val mirror = sut.getReplayNetworkMirrorState()
+        assertTrue(mirror.captureNetworkHeadersRemotely)
+        assertFalse(mirror.captureNetworkBodyRemotely)
+
+        // Missing generations on ACTIVE or KNOWN_INACTIVE must fail closed.
+        assertFalse(
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem = mapOf("name" to "https://api.example.com/missing-act", "method" to "GET"),
+                eventTimestamp = 1_000L,
+                startState = PostHogWrapperNetworkStartState.ACTIVE,
+                replayActivationGenerationAtStart = null,
+                stopGenerationAtStart = mirror.stopGeneration,
+            ),
+        )
+        assertFalse(
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem = mapOf("name" to "https://api.example.com/missing-stop", "method" to "GET"),
+                eventTimestamp = 1_000L,
+                startState = PostHogWrapperNetworkStartState.KNOWN_INACTIVE,
+                stopGenerationAtStart = null,
+            ),
+        )
+
+        assertTrue(
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/headers-only",
+                        "method" to "POST",
+                        "timestamp" to 1_000L,
+                        "duration" to 15L,
+                        "requestHeaders" to mapOf("accept" to "application/json"),
+                        "responseHeaders" to mapOf("content-type" to "application/json"),
+                        "requestBody" to "{\"secret\":\"no\"}",
+                        "responseBody" to "{\"body\":\"no\"}",
+                    ),
+                eventTimestamp = 1_015L,
+                startState = PostHogWrapperNetworkStartState.ACTIVE,
+                replayActivationGenerationAtStart = mirror.replayActivationGeneration,
+                stopGenerationAtStart = mirror.stopGeneration,
+                networkLifecycleGenerationAtStart = mirror.networkLifecycleGeneration,
+            ),
+        )
+        replayQueueExecutor.awaitExecution()
+
+        val recorded = takeSnapshotNetworkRequests(http).single()
+        assertEquals(mapOf("accept" to "application/json"), recorded["requestHeaders"])
+        assertEquals(mapOf("content-type" to "application/json"), recorded["responseHeaders"])
+        assertFalse(recorded.containsKey("requestBody"))
+        assertFalse(recorded.containsKey("responseBody"))
+
+        // Opt-out immediately blocks wrapper capture and marks mirror replayActive false.
+        sut.optOut()
+        assertFalse(sut.getReplayNetworkMirrorState().replayActive)
+        assertFalse(
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem = mapOf("name" to "https://api.example.com/opted-out", "method" to "GET"),
+                eventTimestamp = 2_000L,
+                startState = PostHogWrapperNetworkStartState.UNKNOWN,
+            ),
+        )
+    }
+
+    @Test
+    fun `Wrapper SDK treats unknown mirrored replay state as off and re-checks natively before queueing`() {
+        val http = httpServers.mockHttp(total = 3)
+        val sut =
+            createSut(
+                http = http,
+                replayInitiallyActive = true,
+                networkTimingEnabled = true,
+                recordHeaders = true,
+                recordBody = true,
+            )
+        PostHog.overrideSharedInstance(sut)
+
+        val mirror = PostHog.getReplayNetworkMirrorState()
+        assertTrue(mirror.replayActive)
+        assertFalse(mirror.explicitlyStopped)
+        assertEquals(1L, mirror.replayActivationGeneration)
+        assertEquals(0L, mirror.stopGeneration)
+        assertTrue(mirror.captureNetworkTimingRemotely)
+        assertTrue(mirror.captureNetworkHeadersRemotely)
+        assertTrue(mirror.captureNetworkBodyRemotely)
+
+        // UNKNOWN start state: allowed as timing-only when replay never stopped (stopGeneration == 0),
+        // stripping any payload fields as defense-in-depth.
+        val unknownAccepted =
+            PostHog.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/unknown",
+                        "method" to "POST",
+                        "timestamp" to 1_000L,
+                        "duration" to 50L,
+                        "responseStatus" to 200,
+                        "requestHeaders" to mapOf("x-test" to "1"),
+                        "responseHeaders" to mapOf("content-type" to "application/json"),
+                        "requestBody" to "{\"hello\":\"world\"}",
+                        "responseBody" to "{\"ok\":true}",
+                    ),
+                eventTimestamp = 1_050L,
+                startState = PostHogWrapperNetworkStartState.UNKNOWN,
+            )
+        assertTrue(unknownAccepted)
+        replayQueueExecutor.awaitExecution()
+
+        val unknownRecorded = takeSnapshotNetworkRequests(http).single()
+        assertEquals("https://api.example.com/unknown", unknownRecorded["name"])
+        assertEquals("POST", unknownRecorded["method"])
+        assertFalse(unknownRecorded.containsKey("requestHeaders"))
+        assertFalse(unknownRecorded.containsKey("responseHeaders"))
+        assertFalse(unknownRecorded.containsKey("requestBody"))
+        assertFalse(unknownRecorded.containsKey("responseBody"))
+
+        // KNOWN_INACTIVE with matching stopGeneration: also strips headers & bodies while keeping timing.
+        val knownInactiveAccepted =
+            PostHog.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/known-inactive",
+                        "method" to "GET",
+                        "timestamp" to 2_000L,
+                        "duration" to 40L,
+                        "requestHeaders" to mapOf("x-test" to "1"),
+                        "responseBody" to "{\"ok\":true}",
+                    ),
+                eventTimestamp = 2_040L,
+                startState = PostHogWrapperNetworkStartState.KNOWN_INACTIVE,
+                stopGenerationAtStart = mirror.stopGeneration,
+                networkLifecycleGenerationAtStart = mirror.networkLifecycleGeneration,
+            )
+        assertTrue(knownInactiveAccepted)
+        replayQueueExecutor.awaitExecution()
+
+        val knownInactiveRecorded = takeSnapshotNetworkRequests(http).single()
+        assertEquals("https://api.example.com/known-inactive", knownInactiveRecorded["name"])
+        assertFalse(knownInactiveRecorded.containsKey("requestHeaders"))
+        assertFalse(knownInactiveRecorded.containsKey("responseBody"))
+
+        // ACTIVE with matching generations: keeps headers & bodies permitted by remote config.
+        val activeAccepted =
+            PostHog.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/active",
+                        "method" to "POST",
+                        "timestamp" to 3_000L,
+                        "duration" to 60L,
+                        "requestHeaders" to mapOf("x-test" to "1"),
+                        "responseHeaders" to mapOf("content-type" to "application/json"),
+                        "requestBody" to "{\"hello\":\"world\"}",
+                        "responseBody" to "{\"ok\":true}",
+                    ),
+                eventTimestamp = 3_060L,
+                startState = PostHogWrapperNetworkStartState.ACTIVE,
+                replayActivationGenerationAtStart = mirror.replayActivationGeneration,
+                stopGenerationAtStart = mirror.stopGeneration,
+                networkLifecycleGenerationAtStart = mirror.networkLifecycleGeneration,
+            )
+        assertTrue(activeAccepted)
+        replayQueueExecutor.awaitExecution()
+
+        val activeRecorded = takeSnapshotNetworkRequests(http).single()
+        assertEquals("https://api.example.com/active", activeRecorded["name"])
+        assertEquals(mapOf("x-test" to "1"), activeRecorded["requestHeaders"])
+        assertEquals("{\"ok\":true}", activeRecorded["responseBody"])
+    }
+
+    @Test
+    fun `Wrapper SDK drops pre-sync requests when replay stopped before native receipt`() {
+        val http = httpServers.mockHttp(total = 2)
+        val sut =
+            createSut(
+                http = http,
+                replayInitiallyActive = false,
+                networkTimingEnabled = true,
+                recordHeaders = false,
+                recordBody = false,
+            )
+        PostHog.overrideSharedInstance(sut)
+
+        val mirrorUpdates = CopyOnWriteArrayList<PostHogReplayNetworkMirrorState>()
+        PostHog.setReplayNetworkMirrorStateListener { mirrorUpdates.add(it) }
+        assertEquals(1, mirrorUpdates.size)
+        assertFalse(mirrorUpdates.last().replayActive)
+        assertEquals(0L, mirrorUpdates.last().stopGeneration)
+
+        // Stop replay BEFORE initial activation: stopGeneration MUST advance to 1 and explicitlyStopped = true.
+        PostHog.stopSessionReplay()
+        val stoppedBeforeStart = PostHog.getReplayNetworkMirrorState()
+        assertTrue(stoppedBeforeStart.explicitlyStopped)
+        assertEquals(1L, stoppedBeforeStart.stopGeneration)
+        assertEquals(0L, stoppedBeforeStart.replayActivationGeneration)
+
+        // Enable sessionReplay flag in remote config via cached replay config reload path by starting replay:
+        // first mark sessionReplayFlagActive via cached sessionRecording + startSessionReplay.
+        // Note: preloadSessionRecordingConfig already set sessionReplayFlagActive = true because SESSION_REPLAY was cached!
+        PostHog.startSessionReplay()
+        val afterRestart = PostHog.getReplayNetworkMirrorState()
+        assertTrue(afterRestart.replayActive)
+        assertFalse(afterRestart.explicitlyStopped)
+        assertEquals(1L, afterRestart.replayActivationGeneration)
+        assertEquals(1L, afterRestart.stopGeneration)
+
+        // Pre-sync UNKNOWN request must now be dropped because stopGeneration > 0 (clock-free fail-closed rule).
+        val unknownAfterPriorStop =
+            PostHog.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/pre-sync",
+                        "method" to "GET",
+                        "timestamp" to 1_000L,
+                        "duration" to 25L,
+                    ),
+                eventTimestamp = 1_025L,
+                startState = PostHogWrapperNetworkStartState.UNKNOWN,
+            )
+        assertFalse(unknownAfterPriorStop)
+
+        // KNOWN_INACTIVE request started before the stop (stopGenerationAtStart = 0) must also be dropped.
+        val staleKnownInactive =
+            PostHog.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/stale-inactive",
+                        "method" to "GET",
+                        "timestamp" to 1_000L,
+                        "duration" to 30L,
+                    ),
+                eventTimestamp = 1_030L,
+                startState = PostHogWrapperNetworkStartState.KNOWN_INACTIVE,
+                stopGenerationAtStart = 0L,
+                networkLifecycleGenerationAtStart = afterRestart.networkLifecycleGeneration,
+            )
+        assertFalse(staleKnownInactive)
+
+        // Stop and restart again: an ACTIVE request from generation 1 must be dropped under generation 2.
+        PostHog.stopSessionReplay()
+        PostHog.startSessionReplay()
+        val secondEpisode = PostHog.getReplayNetworkMirrorState()
+        assertEquals(2L, secondEpisode.replayActivationGeneration)
+        assertEquals(2L, secondEpisode.stopGeneration)
+
+        val staleActive =
+            PostHog.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/stale-active",
+                        "method" to "GET",
+                        "timestamp" to 1_100L,
+                        "duration" to 30L,
+                    ),
+                eventTimestamp = 1_130L,
+                startState = PostHogWrapperNetworkStartState.ACTIVE,
+                replayActivationGenerationAtStart = afterRestart.replayActivationGeneration,
+                stopGenerationAtStart = afterRestart.stopGeneration,
+                networkLifecycleGenerationAtStart = afterRestart.networkLifecycleGeneration,
+            )
+        assertFalse(staleActive)
+
+        // Lifecycle reset invalidates matching replay generations from before reset().
+        val preResetLifecycle = secondEpisode.networkLifecycleGeneration
+        PostHog.reset()
+        val afterReset = PostHog.getReplayNetworkMirrorState()
+        assertNotEquals(preResetLifecycle, afterReset.networkLifecycleGeneration)
+
+        val staleLifecycle =
+            PostHog.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/pre-reset",
+                        "method" to "GET",
+                        "timestamp" to 1_200L,
+                        "duration" to 20L,
+                    ),
+                eventTimestamp = 1_220L,
+                startState = PostHogWrapperNetworkStartState.ACTIVE,
+                replayActivationGenerationAtStart = afterReset.replayActivationGeneration,
+                stopGenerationAtStart = afterReset.stopGeneration,
+                networkLifecycleGenerationAtStart = preResetLifecycle,
+            )
+        assertFalse(staleLifecycle)
+
+        replayQueueExecutor.awaitExecution()
+        assertEquals(0, http.requestCount)
+        assertTrue(mirrorUpdates.size >= 4)
+    }
+}

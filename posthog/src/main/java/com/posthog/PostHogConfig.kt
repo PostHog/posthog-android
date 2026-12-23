@@ -19,6 +19,8 @@ import com.posthog.internal.PostHogQueue
 import com.posthog.internal.PostHogQueueInterface
 import com.posthog.internal.PostHogRemoteConfig
 import com.posthog.internal.PostHogSerializer
+import com.posthog.internal.replay.PostHogReplayNetworkCaptureProcessor
+import com.posthog.internal.replay.PostHogReplayNetworkState
 import com.posthog.logs.PostHogLogsConfig
 import com.posthog.surveys.PostHogSurveysConfig
 import okhttp3.OkHttpClient
@@ -568,6 +570,25 @@ public open class PostHogConfig(
      */
     @PostHogInternal
     public var sampleRateProvider: (() -> Double?)? = null
+
+    @PostHogInternal
+    @Volatile
+    public var captureNetworkHeadersProvider: (() -> Boolean)? = null
+
+    @PostHogInternal
+    @Volatile
+    public var captureNetworkBodiesProvider: (() -> Boolean)? = null
+
+    @PostHogInternal
+    @Volatile
+    public var maskCapturedNetworkRequestProvider: (() -> PostHogMaskCapturedNetworkRequest?)? = null
+
+    @PostHogInternal
+    public val replayNetworkState: PostHogReplayNetworkState = PostHogReplayNetworkState()
+
+    @PostHogInternal
+    public val replayNetworkCaptureProcessor: PostHogReplayNetworkCaptureProcessor =
+        PostHogReplayNetworkCaptureProcessor()
 
     /**
      * Runs the [PostHog.onFeatureFlags] listeners. Set by platform-specific modules (e.g., Android)

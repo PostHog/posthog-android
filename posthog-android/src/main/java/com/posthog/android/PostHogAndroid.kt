@@ -268,6 +268,9 @@ public class PostHogAndroid private constructor() {
 
             // Wire session replay sample rate provider so the core SDK can read the local value
             config.sampleRateProvider = { config.sessionReplayConfig.sampleRate }
+            config.captureNetworkHeadersProvider = { config.sessionReplayConfig.captureNetworkHeaders }
+            config.captureNetworkBodiesProvider = { config.sessionReplayConfig.captureNetworkBodies }
+            config.maskCapturedNetworkRequestProvider = { config.sessionReplayConfig.maskCapturedNetworkRequest }
 
             val mainHandler = MainHandler()
             // onFeatureFlags listeners usually update UI, so deliver them on the main thread
