@@ -10872,6 +10872,132 @@ internal class PostHogReplayIntegrationTest {
             PostHogSessionManager.endSession()
         }
     }
+
+    @Test
+    fun `background-thread onSessionIdChanged rotation preserves deferred original-session record`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer()
+        appServer.start()
+        val callbackEntered = CountDownLatch(1)
+        val releaseCallback = CountDownLatch(1)
+        val rotationReachedPrePost = CountDownLatch(1)
+        val allowRotationPost = CountDownLatch(1)
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus =
+                    object : PostHogNetworkStatus {
+                        override fun isConnected(): Boolean = false
+                    }
+                cachePreferences = prefs
+                sessionReplay = true
+                logger =
+                    object : PostHogLogger {
+                        override fun log(message: String) {
+                            if (message.contains("Re-initializing recording for new session")) {
+                                rotationReachedPrePost.countDown()
+                                allowRotationPost.await(5, TimeUnit.SECONDS)
+                            }
+                        }
+
+                        override fun isEnabled(): Boolean = true
+                    }
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                sessionReplayConfig.maskCapturedNetworkRequest =
+                    PostHogMaskCapturedNetworkRequest { req ->
+                        callbackEntered.countDown()
+                        assertTrue(releaseCallback.await(5, TimeUnit.SECONDS))
+                        req
+                    }
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                maskCapturedNetworkRequestProvider = { sessionReplayConfig.maskCapturedNetworkRequest }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) capturedSnapshots.add(event)
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            val sessionA = postHog.getSessionId()!!.toString()
+
+            appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val req = Request.Builder().url(appServer.url("/items").newBuilder().host("api.example.com").build()).build()
+            client.newCall(req).execute().use { assertEquals("""{"ok":true}""", it.body?.string()) }
+            assertTrue(callbackEntered.await(5, TimeUnit.SECONDS))
+
+            val rotationThread =
+                Thread {
+                    PostHogSessionManager.setSessionId(UUID.randomUUID())
+                }
+            rotationThread.start()
+            assertTrue(rotationReachedPrePost.await(5, TimeUnit.SECONDS))
+
+            releaseCallback.countDown()
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            allowRotationPost.countDown()
+            rotationThread.join(5_000L)
+
+            shadowOf(Looper.getMainLooper()).runOneTask()
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            assertEquals(0L, config.replayNetworkState.getStopGeneration())
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(1, capturedSnapshots.size, "Expected original-session record to survive background rotation")
+            assertEquals(sessionA, capturedSnapshots.single().properties?.get("\$session_id"))
+        } finally {
+            releaseCallback.countDown()
+            allowRotationPost.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
 }
 
 private fun bitmap(image: RRWireframe): Bitmap {

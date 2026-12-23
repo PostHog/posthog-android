@@ -192,6 +192,17 @@ public class PostHogReplayIntegration(
         val keyboardEvent: RRCustomEvent?,
     )
 
+    private class RotationDeferredBatch(
+        val events: List<RREvent>,
+        val epoch: Long?,
+        val sendNow: Boolean,
+        val expectedStopGeneration: Long?,
+        val capturedSessionId: String,
+    )
+
+    // Guarded by decorViews.
+    private val rotationDeferredBatches = ArrayDeque<RotationDeferredBatch>()
+
     private val textPasswordVariations =
         setOf(
             InputType.TYPE_TEXT_VARIATION_PASSWORD,
@@ -1149,7 +1160,6 @@ public class PostHogReplayIntegration(
         sendNow: Boolean,
         expectedStopGeneration: Long? = null,
         capturedSessionId: String? = null,
-        requeuedForRotation: Boolean = false,
     ) {
         batchThread = Thread.currentThread()
         // The same lookup PostHog.capture made per event, so the batch keeps the records' session.
@@ -1160,7 +1170,6 @@ public class PostHogReplayIntegration(
         val queue = replayQueue
         val recordEpoch = epoch ?: queue?.bufferEpoch ?: 0
         var emitForRotatedSession = false
-        var deferForRotation = false
         synchronized(decorViews) {
             val replayState = config.replayNetworkState
             if (expectedStopGeneration != null &&
@@ -1170,44 +1179,27 @@ public class PostHogReplayIntegration(
             }
             if (!isActive()) {
                 if (capturedSessionId != null &&
-                    !requeuedForRotation &&
                     !replayState.isExplicitlyStopped() &&
                     replayState.isSessionRotationInProgress()
                 ) {
-                    deferForRotation = true
-                } else {
-                    return
+                    if (rotationDeferredBatches.size < MAX_ROTATION_DEFERRED_BATCHES) {
+                        rotationDeferredBatches.addLast(
+                            RotationDeferredBatch(
+                                events = events,
+                                epoch = epoch,
+                                sendNow = sendNow,
+                                expectedStopGeneration = expectedStopGeneration,
+                                capturedSessionId = capturedSessionId,
+                            ),
+                        )
+                    }
                 }
+                return
             } else if (capturedSessionId != null && (replaySessionId != capturedSessionId || activeSessionId != capturedSessionId)) {
                 emitForRotatedSession = true
             } else if (activeSessionId == null || replaySessionId != activeSessionId) {
                 return
             }
-        }
-        if (deferForRotation) {
-            // Post behind onSessionIdChanged()'s queued restart runnable so FIFO main-looper order
-            // lets startRecording(completingSessionRotation = true) or failSessionRotation() finish first.
-            mainHandler.handler.post {
-                try {
-                    executor.submit {
-                        try {
-                            bufferReplayEvents(
-                                events,
-                                epoch,
-                                sendNow,
-                                expectedStopGeneration = expectedStopGeneration,
-                                capturedSessionId = capturedSessionId,
-                                requeuedForRotation = true,
-                            )
-                        } catch (e: Throwable) {
-                            config.logger.log("Buffering replay events failed: $e.")
-                        }
-                    }
-                } catch (e: Throwable) {
-                    config.logger.log("Scheduling replay events failed: $e.")
-                }
-            }
-            return
         }
         if (emitForRotatedSession) {
             val rotatedSessionId = capturedSessionId ?: return
@@ -1556,7 +1548,10 @@ public class PostHogReplayIntegration(
 
             // clear to help GC
             clearSnapshotStates()
-            decorViews.clear()
+            synchronized(decorViews) {
+                rotationDeferredBatches.clear()
+                decorViews.clear()
+            }
         } catch (e: Throwable) {
             config.logger.log("Session Replay uninstall failed: $e.")
         } finally {
@@ -3564,7 +3559,41 @@ public class PostHogReplayIntegration(
     private fun isTriggerGroupsEvaluationPermitted(): Boolean = !explicitlyStopped && (config.sessionReplay || replayRequested)
 
     private fun failSessionRotation() {
+        synchronized(decorViews) {
+            rotationDeferredBatches.clear()
+        }
         config.replayNetworkState.completeSessionRotation(resumed = false)
+    }
+
+    private fun drainRotationDeferredBatches() {
+        val deferred =
+            synchronized(decorViews) {
+                if (rotationDeferredBatches.isEmpty()) {
+                    return
+                }
+                val copy = rotationDeferredBatches.toList()
+                rotationDeferredBatches.clear()
+                copy
+            }
+        deferred.forEach { batch ->
+            try {
+                executor.submit {
+                    try {
+                        bufferReplayEvents(
+                            batch.events,
+                            batch.epoch,
+                            batch.sendNow,
+                            expectedStopGeneration = batch.expectedStopGeneration,
+                            capturedSessionId = batch.capturedSessionId,
+                        )
+                    } catch (e: Throwable) {
+                        config.logger.log("Buffering replay events failed: $e.")
+                    }
+                }
+            } catch (e: Throwable) {
+                config.logger.log("Scheduling replay events failed: $e.")
+            }
+        }
     }
 
     private fun startRecording(
@@ -3627,6 +3656,7 @@ public class PostHogReplayIntegration(
             } else {
                 config.replayNetworkState.onReplayActivated()
             }
+            drainRotationDeferredBatches()
 
             // A stop can outlast a drop of the minimum duration, and pending trigger groups leave no
             // minimum to compare against, so only the buffer itself can tell whether a window is still held.
@@ -3700,6 +3730,9 @@ public class PostHogReplayIntegration(
                     finalizes = stoppedSessionId != null
                 }
                 isSessionReplayActive = false
+                if (!forSessionRotation) {
+                    rotationDeferredBatches.clear()
+                }
                 snapshotGeneration++
                 pixelCopyBitmapBuffer.close()
                 sceneImages.clear()
@@ -4567,6 +4600,7 @@ public class PostHogReplayIntegration(
         private const val EVENT_BATCH_IDLE_DELAY_MS: Long = 500
         private const val EVENT_BATCH_MAX_DELAY_MS: Long = 2_000
         private const val EVENT_BATCH_MAX_RECORDS: Int = 100
+        private const val MAX_ROTATION_DEFERRED_BATCHES: Int = 64
 
         // Compose internals, matched by name in textSemantics(). Kept by consumer-rules.pro.
         private const val NODE_COORDINATOR: String = "androidx.compose.ui.node.NodeCoordinator"
