@@ -22,20 +22,17 @@ final class DroppedErrors implements DisposableBean {
 
     private static final Log logger = LogFactory.getLog("reactor.core.publisher.Operators");
     private static final Consumer<Throwable> HOOK = DroppedErrors::onErrorDropped;
-    private static final List<DroppedErrors> running = new CopyOnWriteArrayList<>();
+    private static final List<ExceptionReporter> reporters = new CopyOnWriteArrayList<>();
     private static final Field installedHook = installedHook();
     private static boolean installed;
 
     private final ExceptionReporter reporter;
-    private final Object project;
 
-    /** @param projectToken null when the client has none, and then there is nothing to capture for */
-    DroppedErrors(ExceptionReporter reporter, String projectToken) {
+    DroppedErrors(ExceptionReporter reporter) {
         this.reporter = reporter;
-        // The token of a client the application wrapped can be unknown, and then its project equals no other.
-        this.project = projectToken == null && !(reporter.client() instanceof PostHog) ? this : projectToken;
-        if (project != null) {
-            running.add(this);
+        // A client without a project token sends nothing, so there is nothing to capture for.
+        if (!(reporter.client() instanceof PostHog postHog) || postHog.getProjectToken() != null) {
+            reporters.add(reporter);
             install();
         }
     }
@@ -51,11 +48,10 @@ final class DroppedErrors implements DisposableBean {
     private static void onErrorDropped(Throwable error) {
         Throwable exception =
                 Exceptions.isErrorCallbackNotImplemented(error) && error.getCause() != null ? error.getCause() : error;
-        List<DroppedErrors> contexts = List.copyOf(running);
-        // Nothing tells which application the error belongs to, so it isn't sent when they have different projects.
-        boolean oneProject = contexts.stream().map(context -> context.project).distinct().count() == 1;
-        if (oneProject && !ClientDisconnect.caused(exception)) {
-            contexts.get(0).reporter.report(exception, Boundary.ERROR_DROPPED);
+        // Nothing tells which of two applications the error belongs to. Even with the same project, only the
+        // client of the right one runs the hooks that remove its sensitive data.
+        if (reporters.size() == 1 && !ClientDisconnect.caused(exception)) {
+            reporters.forEach(reporter -> reporter.report(exception, Boundary.ERROR_DROPPED));
         }
         if (isOnlyHook()) {
             // What Reactor does itself when there is no hook. A hook of the application decides for itself.
@@ -82,7 +78,7 @@ final class DroppedErrors implements DisposableBean {
 
     private static synchronized void uninstall() {
         // Resetting removes every hook, so only when there is no other.
-        if (running.isEmpty() && installedHook != null && isOnlyHook()) {
+        if (reporters.isEmpty() && installedHook != null && isOnlyHook()) {
             Hooks.resetOnErrorDropped();
             installed = false;
         }
@@ -90,7 +86,7 @@ final class DroppedErrors implements DisposableBean {
 
     @Override
     public void destroy() {
-        if (running.remove(this)) {
+        if (reporters.remove(reporter)) {
             uninstall();
         }
     }

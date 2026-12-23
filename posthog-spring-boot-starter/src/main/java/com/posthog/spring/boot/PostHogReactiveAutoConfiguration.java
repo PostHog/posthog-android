@@ -31,8 +31,7 @@ public class PostHogReactiveAutoConfiguration {
     }
 
     @Bean
-    DroppedErrors postHogDroppedErrors(
-            PostHogInterface postHog, PostHogProperties properties, Environment environment, ExceptionReporter reporter) {
-        return new DroppedErrors(reporter, PostHogClientFactory.projectToken(postHog, properties, environment));
+    DroppedErrors postHogDroppedErrors(ExceptionReporter reporter) {
+        return new DroppedErrors(reporter);
     }
 }

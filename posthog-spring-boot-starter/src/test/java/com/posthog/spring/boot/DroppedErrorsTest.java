@@ -62,10 +62,10 @@ public class DroppedErrorsTest {
     }
 
     @Test
-    public void sendsNothingWhenItCouldBelongToAnotherProject() throws Exception {
+    public void sendsNothingWhenItCouldBelongToAnotherApplication() throws Exception {
         try (TestApp first = TestApp.start(WebApplicationType.REACTIVE, Reactive.class)) {
-            try (TestApp second = TestApp.start(
-                    WebApplicationType.REACTIVE, Reactive.class, "posthog.project-token=phc_other")) {
+            // The same project, but the hooks that remove sensitive data can differ.
+            try (TestApp second = TestApp.start(WebApplicationType.REACTIVE, Reactive.class)) {
                 drop("whose is it");
 
                 assertEquals(List.of(), first.postHog.exceptions("whose is it", 0));
@@ -78,13 +78,13 @@ public class DroppedErrorsTest {
     }
 
     @Test
-    public void sendsOneEventForApplicationsOfTheSameProject() throws Exception {
-        try (TestApp first = TestApp.start(WebApplicationType.REACTIVE, Reactive.class);
-                TestApp second = TestApp.start(WebApplicationType.REACTIVE, Reactive.class)) {
-            drop("one project");
+    public void anApplicationWithoutAProjectTokenDoesNotCount() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.REACTIVE, Reactive.class);
+                TestApp off = TestApp.start(WebApplicationType.REACTIVE, Reactive.class, "posthog.project-token=")) {
+            drop("only one can send");
 
-            first.postHog.exception("one project");
-            assertEquals(List.of(), second.postHog.exceptions("one project", 0));
+            app.postHog.exception("only one can send");
+            assertEquals(List.of(), off.postHog.exceptions("", 0));
         }
     }
 

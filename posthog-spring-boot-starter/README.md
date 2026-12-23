@@ -60,5 +60,5 @@ For any other option, declare a `PostHogConfigCustomizer` bean. To build the cli
 - Kafka and RabbitMQ listeners aren't covered.
 - When a bean stops the application from starting, the exception isn't captured if you have a client bean of your own, or a `PostHogConfigCustomizer` that hasn't run yet, because `beforeSend` hooks could be left out. A warning says so.
 - Exceptions of servlet filters ordered before `Ordered.HIGHEST_PRECEDENCE + 2` aren't captured. The starter runs there, inside the filter with which Spring Boot traces requests, so that exceptions carry the trace.
-- Errors that Reactor drops aren't captured while applications of different projects run in one JVM. A hook you set with `Hooks.onErrorDropped` still runs and decides about logging.
+- Errors that Reactor drops aren't captured while two applications run in one JVM, because nothing tells which one they belong to. A hook you set with `Hooks.onErrorDropped` still runs and decides about logging.
 - A `ConcurrentTaskScheduler` with an executor from outside the JDK, such as one of an application server, is only covered when it has an error handler.
