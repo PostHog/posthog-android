@@ -25,6 +25,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -1052,5 +1054,127 @@ internal class PostHogReplayNetworkStateTest {
 
         assertFalse(activeNullAccepted)
         assertFalse(inactiveNullAccepted)
+    }
+
+    @Test
+    fun `notifyMirrorListener does not deliver stale active state after newer stopped state`() {
+        val state = PostHogReplayNetworkState()
+        val t1ObtainedState1 = CountDownLatch(1)
+        val allowT1Return = CountDownLatch(1)
+        val delivered = CopyOnWriteArrayList<PostHogReplayNetworkMirrorState>()
+        val firstCall = AtomicBoolean(true)
+
+        state.bindStateSupplier {
+            val snap =
+                state.buildMirrorState(
+                    currentlyActiveFromInstance = state.getStopGeneration() == 0L && state.getReplayActivationGeneration() > 0L,
+                    enabledAndOptedIn = true,
+                    networkLifecycleGeneration = 1L,
+                    captureNetworkTimingRemotely = true,
+                    captureNetworkHeadersRemotely = true,
+                    captureNetworkBodyRemotely = true,
+                    reconcile = false,
+                )
+            if (snap.replayActive && firstCall.compareAndSet(true, false)) {
+                t1ObtainedState1.countDown()
+                assertTrue(allowT1Return.await(5, TimeUnit.SECONDS))
+            }
+            snap
+        }
+        state.setMirrorListener { delivered.add(it) }
+        delivered.clear()
+
+        val t1 = Thread { state.onReplayActivated() }
+        t1.start()
+        assertTrue(t1ObtainedState1.await(5, TimeUnit.SECONDS))
+
+        val t2 = Thread { state.onReplayDeactivated() }
+        t2.start()
+        t2.join(5_000L)
+
+        allowT1Return.countDown()
+        t1.join(5_000L)
+
+        assertTrue(delivered.size >= 2, "Expected at least 2 deliveries, got $delivered")
+        assertFalse(delivered.last().replayActive, "Stale active state delivered last: $delivered")
+    }
+
+    @Test
+    fun `public setReplayNetworkMirrorStateListener serializes concurrent state transitions in order`() {
+        val http = httpServers.mockHttp(total = 10)
+        val replay =
+            PostHogSessionReplayHandlerFake(false).apply {
+                batchesReplayEvents = true
+                activateOnStart = false
+            }
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                setValue(
+                    SESSION_REPLAY,
+                    mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+            }
+        val config =
+            PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                context = TestPostHogContext()
+                sessionReplay = true
+                addIntegration(replay)
+            }
+        val sut =
+            PostHog.withInternal(
+                config,
+                queueExecutor,
+                replayQueueExecutor,
+                remoteConfigExecutor,
+                cachedEventsExecutor,
+                reloadFeatureFlags = false,
+                logsExecutor = logsExecutor,
+                aiExecutor = aiExecutor,
+            ) as PostHog
+        clients.add(sut)
+
+        val t1EnteredListener = CountDownLatch(1)
+        val t2FinishedListener = CountDownLatch(1)
+        val latestMirror = AtomicReference<PostHogReplayNetworkMirrorState?>()
+        val pausedOnce = AtomicBoolean(false)
+
+        sut.setReplayNetworkMirrorStateListener { mirror ->
+            if (mirror.replayActive && pausedOnce.compareAndSet(false, true)) {
+                t1EnteredListener.countDown()
+                assertTrue(t2FinishedListener.await(5, TimeUnit.SECONDS))
+            }
+            latestMirror.set(mirror)
+        }
+
+        val t1 =
+            Thread {
+                replay.activateOnStart = true
+                replay.start(true)
+                config.replayNetworkState.onReplayActivated()
+            }
+        t1.start()
+        assertTrue(t1EnteredListener.await(5, TimeUnit.SECONDS))
+
+        val t2 =
+            Thread {
+                replay.stop()
+                config.replayNetworkState.onReplayDeactivated()
+                t2FinishedListener.countDown()
+            }
+        t2.start()
+        t2.join(5_000L)
+        t1.join(5_000L)
+
+        assertFalse(latestMirror.get()!!.replayActive, "Final mirror reverted to active: ${latestMirror.get()}")
     }
 }

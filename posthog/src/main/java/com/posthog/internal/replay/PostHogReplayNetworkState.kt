@@ -88,11 +88,14 @@ internal class RequestReplayStartSnapshot(
 @PostHogInternal
 public class PostHogReplayNetworkState {
     private val lock = Any()
+    private val notifyLock = Any()
     private var active: Boolean = false
     private var explicitlyStopped: Boolean = false
     private var replayActivationGeneration: Long = 0L
     private var stopGeneration: Long = 0L
     private var sessionRotationInProgress: Boolean = false
+    private var mirrorNotifyInProgress: Boolean = false
+    private var mirrorNotifyPending: Boolean = false
 
     @Volatile
     private var stateSupplier: (() -> PostHogReplayNetworkMirrorState)? = null
@@ -100,7 +103,6 @@ public class PostHogReplayNetworkState {
     @Volatile
     private var mirrorListener: ((PostHogReplayNetworkMirrorState) -> Unit)? = null
 
-    @Volatile
     private var lastDeliveredMirrorState: PostHogReplayNetworkMirrorState? = null
 
     @Volatile
@@ -115,29 +117,66 @@ public class PostHogReplayNetworkState {
     }
 
     internal fun setMirrorListenerWithoutPush(listener: ((PostHogReplayNetworkMirrorState) -> Unit)?) {
-        lastDeliveredMirrorState = null
-        mirrorListener = listener
+        synchronized(notifyLock) {
+            lastDeliveredMirrorState = null
+            mirrorListener = listener
+        }
     }
 
     public fun setMirrorListener(listener: ((PostHogReplayNetworkMirrorState) -> Unit)?) {
-        lastDeliveredMirrorState = null
-        mirrorListener = listener
+        synchronized(notifyLock) {
+            lastDeliveredMirrorState = null
+            mirrorListener = listener
+        }
         if (listener != null) {
-            stateSupplier?.invoke()?.let { state ->
-                lastDeliveredMirrorState = state
-                runCatching { listener(state) }
-            }
+            notifyMirrorListener()
         }
     }
 
     public fun notifyMirrorListener() {
-        val listener = mirrorListener ?: return
-        val state = stateSupplier?.invoke() ?: return
-        if (state == lastDeliveredMirrorState) {
-            return
+        synchronized(notifyLock) {
+            mirrorNotifyPending = true
+            if (mirrorNotifyInProgress) {
+                return
+            }
+            mirrorNotifyInProgress = true
         }
-        lastDeliveredMirrorState = state
-        runCatching { listener(state) }
+        try {
+            while (true) {
+                val listener: ((PostHogReplayNetworkMirrorState) -> Unit)?
+                synchronized(notifyLock) {
+                    if (!mirrorNotifyPending) {
+                        mirrorNotifyInProgress = false
+                        return
+                    }
+                    mirrorNotifyPending = false
+                    listener = mirrorListener
+                }
+                if (listener == null) {
+                    continue
+                }
+                val state = stateSupplier?.invoke() ?: continue
+                val shouldDeliver =
+                    synchronized(notifyLock) {
+                        if (mirrorListener !== listener) {
+                            mirrorNotifyPending = true
+                            false
+                        } else if (state == lastDeliveredMirrorState) {
+                            false
+                        } else {
+                            lastDeliveredMirrorState = state
+                            true
+                        }
+                    }
+                if (shouldDeliver) {
+                    runCatching { listener(state) }
+                }
+            }
+        } finally {
+            synchronized(notifyLock) {
+                mirrorNotifyInProgress = false
+            }
+        }
     }
 
     private fun invokeStopCleanup() {
@@ -208,7 +247,9 @@ public class PostHogReplayNetworkState {
             stopGeneration = maxOf(stopGeneration, minStopGeneration)
             sessionRotationInProgress = false
         }
-        lastDeliveredMirrorState = null
+        synchronized(notifyLock) {
+            lastDeliveredMirrorState = null
+        }
         notifyMirrorListener()
     }
 
