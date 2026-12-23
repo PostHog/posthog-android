@@ -10195,6 +10195,235 @@ internal class PostHogReplayIntegrationTest {
             PostHogSessionManager.endSession()
         }
     }
+
+    @Test
+    fun `network record completing during continuous session rotation handoff is deferred and emitted for original session`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer()
+        appServer.start()
+        val callbackEntered = CountDownLatch(1)
+        val releaseCallback = CountDownLatch(1)
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                sessionReplayConfig.maskCapturedNetworkRequest =
+                    PostHogMaskCapturedNetworkRequest { req ->
+                        callbackEntered.countDown()
+                        assertTrue(releaseCallback.await(5, TimeUnit.SECONDS))
+                        req
+                    }
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                maskCapturedNetworkRequestProvider = { sessionReplayConfig.maskCapturedNetworkRequest }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (event.event == "\$snapshot") {
+                            val data = event.properties?.get("\$snapshot_data") as? List<*>
+                            val hasNetwork =
+                                data?.any { item ->
+                                    ((item as? RRPluginEvent)?.data as? Map<*, *>)?.get("plugin") == "rrweb/network@1"
+                                } == true
+                            if (hasNetwork) {
+                                capturedSnapshots.add(event)
+                            }
+                        }
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            val sessionA = postHog.getSessionId()!!.toString()
+
+            appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val req = Request.Builder().url(appServer.url("/items").newBuilder().host("api.example.com").build()).build()
+            client.newCall(req).execute().use { assertEquals("""{"ok":true}""", it.body?.string()) }
+
+            assertTrue(callbackEntered.await(5, TimeUnit.SECONDS))
+
+            val sessionB = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionB)
+            integration.onSessionIdChanged()
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+            assertEquals(0L, config.replayNetworkState.getStopGeneration())
+
+            // Callback finishes and hands off to integrationExecutor BEFORE main thread runs startRecording.
+            releaseCallback.countDown()
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            // Main thread now completes the continuous session rotation cleanly and runs the deferred task.
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            assertEquals(0L, config.replayNetworkState.getStopGeneration())
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(1, capturedSnapshots.size)
+            assertEquals(sessionA, capturedSnapshots.single().properties?.get("\$session_id"))
+        } finally {
+            releaseCallback.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `network record deferred during session rotation is dropped when new session is sampled out`() {
+        val integrationExecutor = createReplayExecutor()
+        val appServer = MockWebServer()
+        appServer.start()
+        val callbackEntered = CountDownLatch(1)
+        val releaseCallback = CountDownLatch(1)
+        val capturedSnapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+        var localSampleRate: Double? = null
+
+        val storage = tmpDir.newFolder().absolutePath
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue("capturePerformance", mapOf("network_timing" to true))
+                setValue(
+                    "sessionReplay",
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                sessionReplay = true
+                sampleRateProvider = { localSampleRate }
+                sessionReplayConfig.captureNetworkHeaders = true
+                sessionReplayConfig.captureNetworkBodies = true
+                sessionReplayConfig.maskCapturedNetworkRequest =
+                    PostHogMaskCapturedNetworkRequest { req ->
+                        callbackEntered.countDown()
+                        assertTrue(releaseCallback.await(5, TimeUnit.SECONDS))
+                        req
+                    }
+                captureNetworkHeadersProvider = { sessionReplayConfig.captureNetworkHeaders }
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                maskCapturedNetworkRequestProvider = { sessionReplayConfig.maskCapturedNetworkRequest }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (event.event == "\$snapshot") {
+                            val data = event.properties?.get("\$snapshot_data") as? List<*>
+                            val hasNetwork =
+                                data?.any { item ->
+                                    ((item as? RRPluginEvent)?.data as? Map<*, *>)?.get("plugin") == "rrweb/network@1"
+                                } == true
+                            if (hasNetwork) {
+                                capturedSnapshots.add(event)
+                            }
+                        }
+                        event
+                    },
+                )
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), integrationExecutor)
+        config.addIntegration(integration)
+
+        val postHog = PostHog.with(config) as PostHog
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+
+            appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val req = Request.Builder().url(appServer.url("/items").newBuilder().host("api.example.com").build()).build()
+            client.newCall(req).execute().use { assertEquals("""{"ok":true}""", it.body?.string()) }
+
+            assertTrue(callbackEntered.await(5, TimeUnit.SECONDS))
+
+            val sessionB = UUID.randomUUID()
+            PostHogSessionManager.setSessionId(sessionB)
+            localSampleRate = 0.0
+            integration.onSessionIdChanged()
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+            assertEquals(0L, config.replayNetworkState.getStopGeneration())
+
+            // Callback finishes and hands off to integrationExecutor BEFORE main thread runs rotation decision.
+            releaseCallback.countDown()
+            assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            // Main thread rejects sessionB via sampling, fails rotation, and runs the deferred task.
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(integration.isActive())
+            assertEquals(1L, config.replayNetworkState.getStopGeneration())
+            integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
+
+            assertEquals(0, capturedSnapshots.size)
+        } finally {
+            releaseCallback.countDown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            postHog.close()
+            integrationExecutor.shutdownNow()
+            appServer.shutdown()
+            PostHogSessionManager.endSession()
+        }
+    }
 }
 
 private fun bitmap(image: RRWireframe): Bitmap {

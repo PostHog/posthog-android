@@ -1144,6 +1144,7 @@ public class PostHogReplayIntegration(
         sendNow: Boolean,
         expectedStopGeneration: Long? = null,
         capturedSessionId: String? = null,
+        requeuedForRotation: Boolean = false,
     ) {
         batchThread = Thread.currentThread()
         // The same lookup PostHog.capture made per event, so the batch keeps the records' session.
@@ -1154,19 +1155,54 @@ public class PostHogReplayIntegration(
         val queue = replayQueue
         val recordEpoch = epoch ?: queue?.bufferEpoch ?: 0
         var emitForRotatedSession = false
+        var deferForRotation = false
         synchronized(decorViews) {
-            if (!isActive()) return
-            if (expectedStopGeneration != null) {
-                val replayState = config.replayNetworkState
-                if (replayState.isExplicitlyStopped() || replayState.getStopGeneration() != expectedStopGeneration) {
+            val replayState = config.replayNetworkState
+            if (expectedStopGeneration != null &&
+                (replayState.isExplicitlyStopped() || replayState.getStopGeneration() != expectedStopGeneration)
+            ) {
+                return
+            }
+            if (!isActive()) {
+                if (capturedSessionId != null &&
+                    !requeuedForRotation &&
+                    !replayState.isExplicitlyStopped() &&
+                    replayState.isSessionRotationInProgress()
+                ) {
+                    deferForRotation = true
+                } else {
                     return
                 }
-            }
-            if (capturedSessionId != null && (replaySessionId != capturedSessionId || activeSessionId != capturedSessionId)) {
+            } else if (capturedSessionId != null && (replaySessionId != capturedSessionId || activeSessionId != capturedSessionId)) {
                 emitForRotatedSession = true
             } else if (activeSessionId == null || replaySessionId != activeSessionId) {
                 return
             }
+        }
+        if (deferForRotation) {
+            // Post behind onSessionIdChanged()'s queued restart runnable so FIFO main-looper order
+            // lets startRecording(completingSessionRotation = true) or failSessionRotation() finish first.
+            mainHandler.handler.post {
+                try {
+                    executor.submit {
+                        try {
+                            bufferReplayEvents(
+                                events,
+                                epoch,
+                                sendNow,
+                                expectedStopGeneration = expectedStopGeneration,
+                                capturedSessionId = capturedSessionId,
+                                requeuedForRotation = true,
+                            )
+                        } catch (e: Throwable) {
+                            config.logger.log("Buffering replay events failed: $e.")
+                        }
+                    }
+                } catch (e: Throwable) {
+                    config.logger.log("Scheduling replay events failed: $e.")
+                }
+            }
+            return
         }
         if (emitForRotatedSession) {
             val rotatedSessionId = capturedSessionId ?: return
