@@ -38,6 +38,7 @@ import java.net.HttpURLConnection.HTTP_NOT_MODIFIED
 import java.net.HttpURLConnection.HTTP_NO_CONTENT
 import java.nio.charset.Charset
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Interceptor that captures network telemetry for session replay and, when
@@ -140,16 +141,19 @@ public class PostHogOkHttpInterceptor(
             }
 
         val start = currentTimeMillis(lifecycleToken.config)
+        var preCapturedRequestBody: CapturedRawBody? = null
         val response =
             try {
-                chain.proceed(wireRequest)
+                chain.proceed(wireRequest).also {
+                    preCapturedRequestBody = requestBodyPlan.consumeCapturedBody()
+                }
             } catch (e: IOException) {
                 recordNetworkEvent(
                     request,
                     null,
                     start,
                     lifecycleToken,
-                    NetworkCaptureOutcome(requestBody = requestBodyPlan.currentCapturedBody()),
+                    NetworkCaptureOutcome(requestBody = requestBodyPlan.consumeCapturedBody()),
                 )
                 throw e
             } catch (e: RuntimeException) {
@@ -158,16 +162,17 @@ public class PostHogOkHttpInterceptor(
                     null,
                     start,
                     lifecycleToken,
-                    NetworkCaptureOutcome(requestBody = requestBodyPlan.currentCapturedBody()),
+                    NetworkCaptureOutcome(requestBody = requestBodyPlan.consumeCapturedBody()),
                 )
                 throw e
+            } finally {
+                requestBodyPlan.release()
             }
 
         if (!canRecordSafely(lifecycleToken)) {
             return response
         }
 
-        val preCapturedRequestBody = requestBodyPlan.currentCapturedBody()
         val body = response.body
         if (body == null || !hasBodyToRead(request, response, body)) {
             recordNetworkEvent(
@@ -595,19 +600,34 @@ private fun decodeCapturedRawBody(rawBody: CapturedRawBody?): DecodedBody? {
 
 private class RequestBodyCapturePlan(
     val wrappedBody: PostHogNetworkCaptureRequestBody? = null,
-    val presetBody: CapturedRawBody? = null,
+    private var presetBody: CapturedRawBody? = null,
 ) {
-    fun currentCapturedBody(): CapturedRawBody? = presetBody ?: wrappedBody?.capturedBody
+    fun consumeCapturedBody(): CapturedRawBody? {
+        val preset = presetBody
+        presetBody = null
+        return preset ?: wrappedBody?.consumeCapturedBody()
+    }
+
+    fun release() {
+        presetBody = null
+        wrappedBody?.release()
+    }
 }
 
 private class PostHogNetworkCaptureRequestBody(
     private val delegate: RequestBody,
     private val charset: Charset,
-    private val shouldContinueCopying: () -> Boolean,
+    shouldContinueCopying: () -> Boolean,
 ) : RequestBody() {
-    @Volatile
-    var capturedBody: CapturedRawBody? = null
-        private set
+    private val capturedBodyRef = AtomicReference<CapturedRawBody?>(null)
+    private val shouldContinueCopyingRef = AtomicReference<(() -> Boolean)?>(shouldContinueCopying)
+
+    fun consumeCapturedBody(): CapturedRawBody? = capturedBodyRef.getAndSet(null)
+
+    fun release() {
+        capturedBodyRef.set(null)
+        shouldContinueCopyingRef.set(null)
+    }
 
     override fun contentType(): MediaType? = delegate.contentType()
 
@@ -618,13 +638,18 @@ private class PostHogNetworkCaptureRequestBody(
     override fun isOneShot(): Boolean = delegate.isOneShot()
 
     override fun writeTo(sink: BufferedSink) {
-        capturedBody = null
+        capturedBodyRef.set(null)
         val attemptSink = BoundedCaptureSink()
+        val initialCheck = shouldContinueCopyingRef.get()
         var copyingAllowed =
-            try {
-                shouldContinueCopying()
-            } catch (_: Throwable) {
+            if (initialCheck == null) {
                 false
+            } else {
+                try {
+                    initialCheck()
+                } catch (_: Throwable) {
+                    false
+                }
             }
         val teeSink =
             object : ForwardingSink(sink) {
@@ -634,7 +659,8 @@ private class PostHogNetworkCaptureRequestBody(
                 ) {
                     if (copyingAllowed && !attemptSink.overflowed && byteCount > 0L) {
                         try {
-                            if (!shouldContinueCopying()) {
+                            val check = shouldContinueCopyingRef.get()
+                            if (check == null || !check()) {
                                 copyingAllowed = false
                                 attemptSink.abort()
                             } else {
@@ -659,13 +685,19 @@ private class PostHogNetworkCaptureRequestBody(
             attemptSink.abort()
             throw e
         }
-        capturedBody =
+        val result =
             if (copyingAllowed || attemptSink.overflowed) {
                 attemptSink.finishRawBytes().toCapturedRawBody(charset)
             } else {
                 attemptSink.abort()
                 null
             }
+        if (shouldContinueCopyingRef.get() != null) {
+            capturedBodyRef.set(result)
+            if (shouldContinueCopyingRef.get() == null) {
+                capturedBodyRef.set(null)
+            }
+        }
     }
 }
 

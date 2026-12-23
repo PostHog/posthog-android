@@ -6000,6 +6000,73 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `request body wrapper releases captured raw bytes and callback after normal completion`() {
+        withBodyRecording { r ->
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val rawSecret = """{"password":"super-secret-value"}"""
+            var capturedResponse: Response? = null
+            r.withClient { client ->
+                val req =
+                    Request.Builder()
+                        .url(r.server.url("/login"))
+                        .post(rawSecret.toRequestBody("application/json".toMediaType()))
+                        .build()
+                val resp = client.newCall(req).execute()
+                assertEquals("""{"ok":true}""", resp.body?.string())
+                resp.close()
+                capturedResponse = resp
+            }
+            val item = r.items().single()
+            assertEquals("[SessionRecording] Request body redacted as might contain: password", item["requestBody"])
+            assertRequestBodyWrapperCleared(capturedResponse!!.request.body!!)
+        }
+    }
+
+    @Test
+    fun `request body wrapper releases captured raw bytes and callback after mid-request stop`() {
+        withBodyRecording { r ->
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val rawSecret = """{"password":"secret-stopped-mid-flight"}"""
+            var capturedResponse: Response? = null
+            r.withClient(
+                inner =
+                    Interceptor { chain ->
+                        val resp = chain.proceed(chain.request())
+                        r.postHog.stopSessionReplay()
+                        resp
+                    },
+            ) { client ->
+                val req =
+                    Request.Builder()
+                        .url(r.server.url("/login-stopped"))
+                        .post(rawSecret.toRequestBody("application/json".toMediaType()))
+                        .build()
+                val resp = client.newCall(req).execute()
+                assertEquals("""{"ok":true}""", resp.body?.string())
+                resp.close()
+                capturedResponse = resp
+            }
+            assertEquals(0, r.items().size)
+            assertRequestBodyWrapperCleared(capturedResponse!!.request.body!!)
+        }
+    }
+
+    private fun assertRequestBodyWrapperCleared(reqBody: RequestBody) {
+        val fields = reqBody.javaClass.declaredFields.associateBy { it.name }
+        val bodyField = fields["capturedBodyRef"] ?: fields["capturedBody"]
+        assertNotNull(bodyField, "Expected captured body field on ${reqBody.javaClass.name}")
+        bodyField!!.isAccessible = true
+        val rawBodyValue = bodyField.get(reqBody).let { if (it is AtomicReference<*>) it.get() else it }
+        assertNull(rawBodyValue, "response.request.body still retains raw unscrubbed request body: $rawBodyValue")
+
+        val callbackField = fields["shouldContinueCopyingRef"] ?: fields["shouldContinueCopying"]
+        assertNotNull(callbackField, "Expected shouldContinueCopying field on ${reqBody.javaClass.name}")
+        callbackField!!.isAccessible = true
+        val callbackValue = callbackField.get(reqBody).let { if (it is AtomicReference<*>) it.get() else it }
+        assertNull(callbackValue, "response.request.body still retains shouldContinueCopying reference: $callbackValue")
+    }
+
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,
         block: (Recording) -> Unit,
