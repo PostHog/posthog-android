@@ -698,10 +698,8 @@ public class PostHogRemoteConfig(
                 sessionRecordingTriggerGroups = null
                 parseNetworkPayloadCapture(null)
 
-                if (!sessionRecording) {
+                if (persist) {
                     config.cachePreferences?.remove(SESSION_REPLAY)
-                } else {
-                    // do nothing
                 }
             }
 
@@ -729,6 +727,9 @@ public class PostHogRemoteConfig(
             }
             else -> {
                 parseNetworkPayloadCapture(null)
+                if (persist) {
+                    config.cachePreferences?.remove(SESSION_REPLAY)
+                }
             }
         }
     }

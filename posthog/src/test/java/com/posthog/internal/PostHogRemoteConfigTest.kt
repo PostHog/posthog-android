@@ -2902,6 +2902,99 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
+    fun `non-object sessionRecording clears cached networkPayloadCapture before flags reload`() {
+        val cases =
+            listOf(
+                "null" to """{"hasFeatureFlags":true,"sessionRecording":null,"surveys":false}""",
+                "true" to """{"hasFeatureFlags":true,"sessionRecording":true,"surveys":false}""",
+                "string" to """{"hasFeatureFlags":true,"sessionRecording":"invalid","surveys":false}""",
+            )
+        val flagsBody = """{"featureFlags":{"flag-a":true},"featureFlagPayloads":{},"errorsWhileComputingFlags":false}"""
+
+        cases.forEach { (label, configBody) ->
+            val prefs =
+                PostHogMemoryPreferences().apply {
+                    setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                    setValue(
+                        SESSION_REPLAY,
+                        mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                    )
+                }
+            val http =
+                servers.create().apply {
+                    dispatcher =
+                        object : Dispatcher() {
+                            override fun dispatch(request: RecordedRequest): MockResponse =
+                                if (request.path?.contains("/config") == true) {
+                                    MockResponse().setBody(configBody)
+                                } else {
+                                    MockResponse().setBody(flagsBody)
+                                }
+                        }
+                    start()
+                }
+            val cfg =
+                PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+                    cachePreferences = prefs
+                    preloadFeatureFlags = true
+                }
+            val remote =
+                PostHogRemoteConfig(
+                    cfg,
+                    PostHogApi(cfg),
+                    executor = executor,
+                    defaultPersonPropertiesProvider = { emptyMap() },
+                )
+            assertTrue(remote.isSessionRecordingNetworkHeadersEnabled(), "preloaded headers for $label")
+            assertTrue(remote.isSessionRecordingNetworkBodyEnabled(), "preloaded body for $label")
+
+            remote.loadRemoteConfig("user-1", "anon-1", emptyMap())
+            executor.awaitExecution()
+
+            assertFalse(remote.isSessionRecordingNetworkHeadersEnabled(), "headers cleared for $label")
+            assertFalse(remote.isSessionRecordingNetworkBodyEnabled(), "body cleared for $label")
+            assertNull(prefs.getValue(SESSION_REPLAY), "cache cleared for $label")
+            remote.clear()
+            http.shutdown()
+        }
+    }
+
+    @Test
+    fun `non-object sessionRecording clears cached networkPayloadCapture across relaunch when hasFeatureFlags is false`() {
+        val cases =
+            listOf(
+                "null" to """{"hasFeatureFlags":false,"sessionRecording":null,"surveys":false}""",
+                "true" to """{"hasFeatureFlags":false,"sessionRecording":true,"surveys":false}""",
+                "string" to """{"hasFeatureFlags":false,"sessionRecording":"invalid","surveys":false}""",
+            )
+
+        cases.forEach { (label, configBody) ->
+            val prefs =
+                PostHogMemoryPreferences().apply {
+                    setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                    setValue(
+                        SESSION_REPLAY,
+                        mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                    )
+                }
+            val http = mockHttp(total = 2, response = MockResponse().setBody(configBody))
+            val cfg1 = PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply { cachePreferences = prefs }
+            val remote1 = PostHogRemoteConfig(cfg1, PostHogApi(cfg1), executor = executor, defaultPersonPropertiesProvider = { emptyMap() })
+            remote1.loadRemoteConfig("user-1", "anon-1", emptyMap())
+            executor.awaitExecution()
+            assertFalse(remote1.isSessionRecordingNetworkHeadersEnabled(), "in-memory false for $label")
+
+            val cfg2 = PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply { cachePreferences = prefs }
+            val remote2 = PostHogRemoteConfig(cfg2, PostHogApi(cfg2), executor = executor, defaultPersonPropertiesProvider = { emptyMap() })
+            assertFalse(remote2.isSessionRecordingNetworkHeadersEnabled(), "relaunch headers false for $label")
+            assertFalse(remote2.isSessionRecordingNetworkBodyEnabled(), "relaunch body false for $label")
+            remote1.clear()
+            remote2.clear()
+            http.shutdown()
+        }
+    }
+
+    @Test
     fun `preloads networkPayloadCapture from cache on start`() {
         preferences.setValue(
             SESSION_REPLAY,
