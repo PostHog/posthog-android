@@ -308,7 +308,7 @@ public class PostHogAndroid private constructor() {
                     PostHogPushSubscriptionIntegration(config)
                 }
             }
-            // added even when captureNativeCrashes is off, so consent changes are still recorded
+            // added even when exit record capture is off, so consent changes are still recorded
             config.addIntegrationSafely("PostHogNativeCrashIntegration") {
                 PostHogNativeCrashIntegration(context, config)
             }

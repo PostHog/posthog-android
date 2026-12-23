@@ -725,6 +725,16 @@ public interface PostHogInterface : PostHogCoreInterface {
     public fun registerOptionsForWrapper(options: Map<String, Any>) {}
 
     /**
+     * For SDK integrations only; not for app code.
+     *
+     * Whether events of the current user are sent with person processing on. Defaults to true.
+     *
+     * @suppress
+     */
+    @PostHogInternal
+    public fun hasPersonProcessingForInternalUse(): Boolean = true
+
+    /**
      * For wrapper SDKs only (Flutter, React Native); not for app code.
      *
      * Removes an option registered with [registerOptionsForWrapper].
