@@ -1177,4 +1177,48 @@ internal class PostHogReplayNetworkStateTest {
 
         assertFalse(latestMirror.get()!!.replayActive, "Final mirror reverted to active: ${latestMirror.get()}")
     }
+
+    @Test
+    fun `setReplayNetworkMirrorStateListener after close immediately pushes inactive optedOut mirror state`() {
+        val http = MockWebServer()
+        http.start()
+        try {
+            val storage = tmpDir.newFolder().absolutePath
+            val config =
+                PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+                    storagePrefix = File(storage, "events").absolutePath
+                    replayStoragePrefix = File(storage, "snapshots").absolutePath
+                    logsStoragePrefix = File(storage, "logs").absolutePath
+                    aiStoragePrefix = File(storage, "ai").absolutePath
+                    preloadFeatureFlags = false
+                    sendFeatureFlagEvent = false
+                    cachePreferences = PostHogMemoryPreferences()
+                    context = TestPostHogContext()
+                    sessionReplay = true
+                }
+            val sut =
+                PostHog.withInternal(
+                    config,
+                    queueExecutor,
+                    replayQueueExecutor,
+                    remoteConfigExecutor,
+                    cachedEventsExecutor,
+                    reloadFeatureFlags = false,
+                    logsExecutor = logsExecutor,
+                    aiExecutor = aiExecutor,
+                ) as PostHog
+            clients.add(sut)
+
+            sut.close()
+
+            val received = mutableListOf<PostHogReplayNetworkMirrorState>()
+            sut.setReplayNetworkMirrorStateListener { received.add(it) }
+
+            assertEquals(1, received.size)
+            assertTrue(received.single().optedOut)
+            assertFalse(received.single().replayActive)
+        } finally {
+            http.shutdown()
+        }
+    }
 }

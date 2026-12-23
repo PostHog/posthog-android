@@ -3683,7 +3683,7 @@ public class PostHog private constructor(
     public fun setReplayNetworkMirrorStateListener(listener: ((PostHogReplayNetworkMirrorState) -> Unit)?) {
         replayNetworkMirrorListener = listener
         val cfg = config
-        if (cfg != null) {
+        if (isEnabled() && cfg != null) {
             cfg.replayNetworkState.setMirrorListener(listener)
         } else if (listener != null) {
             runCatching { listener(getReplayNetworkMirrorState(reconcile = false)) }
