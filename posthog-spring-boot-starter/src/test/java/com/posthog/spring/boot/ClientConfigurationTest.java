@@ -5,7 +5,9 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
+import com.example.shop.ShopApplication;
 import com.posthog.server.PostHog;
 import com.posthog.server.PostHogConfig;
 import com.posthog.server.PostHogInterface;
@@ -59,6 +61,47 @@ public class ClientConfigurationTest {
     }
 
     @Test
+    public void marksTheFramesOfTheApplication() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.SERVLET, ShopApplication.class)) {
+            app.get("/checkout");
+            assertInApp("com.example.shop.", app.postHog.exception("checkout failed"));
+        }
+        try (TestApp app = TestApp.start(
+                WebApplicationType.SERVLET, ShopApplication.class, "posthog.error-tracking.in-app-includes=com.example.payments.")) {
+            app.get("/checkout");
+            assertInApp("com.example.payments.", app.postHog.exception("checkout failed"));
+        }
+    }
+
+    private static void assertInApp(String prefix, CapturedException exception) {
+        List<String> modules = exception.inAppModules();
+        assertFalse(modules.isEmpty());
+        assertTrue(modules.toString(), modules.stream().allMatch(name -> name.startsWith(prefix)));
+    }
+
+    @Test
+    public void startsWithoutTheAutoConfiguredClient() throws Exception {
+        for (WebApplicationType type : List.of(WebApplicationType.SERVLET, WebApplicationType.REACTIVE)) {
+            try (TestApp app = TestApp.start(type, ExcludedClient.class)) {
+                assertEquals(0, app.context.getBeanNamesForType(PostHogInterface.class).length);
+                assertEquals(500, app.get("/plain-failure").statusCode());
+            }
+            try (TestApp app = TestApp.start(type, ExcludedForOwnClient.class)) {
+                assertEquals(500, app.get("/fail").statusCode());
+                app.postHog.exception("controller failed");
+            }
+        }
+    }
+
+    @Test
+    public void staysOutWhenThereAreTwoClients() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.SERVLET, TwoClients.class)) {
+            assertEquals(500, app.get("/plain-failure").statusCode());
+            assertEquals(List.of(), app.postHog.exceptions("", 0));
+        }
+    }
+
+    @Test
     public void usesTheApplicationsOwnClient() throws Exception {
         try (TestApp app = TestApp.start(WebApplicationType.SERVLET, OwnClient.class)) {
             assertSame(app.context.getBean("analytics"), app.client());
@@ -81,19 +124,35 @@ public class ClientConfigurationTest {
     @Test
     public void aFailedStartGoesThroughTheApplicationsHooks() throws Exception {
         try (FakePostHog postHog = new FakePostHog()) {
-            assertThrows(RuntimeException.class, () -> TestApp.builder(
-                    WebApplicationType.NONE, FailsAfterClient.class, postHog).run());
+            assertThrows(RuntimeException.class, () -> TestApp.run(WebApplicationType.NONE, List.of(FailsAfterClient.class), postHog));
 
             assertEquals("yes", postHog.exception("bean failed").get("redacted"));
+        }
+        try (FakePostHog postHog = new FakePostHog()) {
+            assertThrows(RuntimeException.class, () -> TestApp.run(
+                    WebApplicationType.NONE, List.of(FailsAfterClient.class, DropAll.class), postHog));
+
+            assertEquals(List.of(), postHog.exceptions("", 0));
+        }
+    }
+
+    @Test
+    public void aFailedStartDoesNotPollForFeatureFlags() throws Exception {
+        try (FakePostHog postHog = new FakePostHog()) {
+            assertThrows(RuntimeException.class, () -> TestApp.run(
+                    WebApplicationType.NONE, List.of(FailingBean.class), postHog, "posthog.personal-api-key=phx_test"));
+
+            postHog.exception("bean failed");
+            assertEquals(List.of("/batch"), postHog.requests);
         }
     }
 
     @Test
     public void aFailedStartIsNotSentPastHooksThatNeverRan() throws Exception {
-        for (Class<?> application : List.of(FailsBeforeClient.class, FailsBeforeOwnClient.class)) {
+        for (Class<?> application :
+                List.of(FailsBeforeClient.class, FailsBeforeOwnClient.class, FailsAfterOwnClient.class, FailsWithoutClient.class)) {
             try (FakePostHog postHog = new FakePostHog()) {
-                assertThrows(RuntimeException.class, () -> TestApp.builder(
-                        WebApplicationType.NONE, application, postHog).run());
+                assertThrows(RuntimeException.class, () -> TestApp.run(WebApplicationType.NONE, List.of(application), postHog));
                 assertEquals(application.getSimpleName(), List.of(), postHog.exceptions("", 0));
             }
         }
@@ -119,8 +178,7 @@ public class ClientConfigurationTest {
     @Test
     public void aFailedStartIsNotCapturedWhenErrorTrackingIsOff() throws Exception {
         try (FakePostHog postHog = new FakePostHog()) {
-            assertThrows(RuntimeException.class, () -> TestApp.builder(
-                    WebApplicationType.NONE, FailingRunner.class, postHog, "posthog.error-tracking.enabled=false").run());
+            assertThrows(RuntimeException.class, () -> TestApp.run(WebApplicationType.NONE, List.of(FailingRunner.class), postHog, "posthog.error-tracking.enabled=false"));
             assertEquals(List.of(), postHog.exceptions("", 0));
         }
     }
@@ -129,7 +187,7 @@ public class ClientConfigurationTest {
         try (FakePostHog postHog = new FakePostHog()) {
             assertThrows(
                     RuntimeException.class,
-                    () -> TestApp.builder(WebApplicationType.NONE, application, postHog).run());
+                    () -> TestApp.run(WebApplicationType.NONE, List.of(application), postHog));
 
             CapturedException exception = postHog.exception(message);
             assertEquals("fatal", exception.get("$exception_level"));
@@ -166,8 +224,11 @@ public class ClientConfigurationTest {
 
     @Configuration(proxyBeanMethods = false)
     @EnableAutoConfiguration
-    @Import(Failing.class)
-    static class OwnClient {
+    @Import({Failing.class, OwnBean.class})
+    static class OwnClient {}
+
+    @Configuration(proxyBeanMethods = false)
+    static class OwnBean {
 
         @Bean(destroyMethod = "close")
         PostHogInterface analytics(Environment environment) {
@@ -175,6 +236,36 @@ public class ClientConfigurationTest {
                     .host(environment.getRequiredProperty("posthog.host"))
                     .flushAt(1)
                     .build());
+        }
+    }
+
+    @RestController
+    static class PlainFailure {
+
+        @GetMapping("/plain-failure")
+        String fail() {
+            throw new IllegalStateException("plain failure");
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration(exclude = PostHogAutoConfiguration.class)
+    @Import(PlainFailure.class)
+    static class ExcludedClient {}
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration(exclude = PostHogAutoConfiguration.class)
+    @Import({Failing.class, OwnBean.class})
+    static class ExcludedForOwnClient {}
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    @Import({PlainFailure.class, OwnBean.class})
+    static class TwoClients {
+
+        @Bean(destroyMethod = "close")
+        PostHogInterface second(Environment environment) {
+            return new OwnBean().analytics(environment);
         }
     }
 
@@ -192,7 +283,11 @@ public class ClientConfigurationTest {
 
     @Configuration(proxyBeanMethods = false)
     @EnableAutoConfiguration
-    static class FailingBean {
+    @Import(Failure.class)
+    static class FailingBean {}
+
+    @Configuration(proxyBeanMethods = false)
+    static class Failure {
 
         @Bean
         Object failing() {
@@ -211,6 +306,31 @@ public class ClientConfigurationTest {
             });
         }
     }
+
+    @Configuration(proxyBeanMethods = false)
+    static class DropAll {
+
+        @Bean
+        PostHogConfigCustomizer dropAll() {
+            return config -> config.addBeforeSend(event -> null);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    @Import(OwnBean.class)
+    static class FailsAfterOwnClient {
+
+        @Bean
+        Object failing(PostHogInterface postHog) {
+            throw new IllegalStateException("bean failed");
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration(exclude = PostHogAutoConfiguration.class)
+    @Import(Failure.class)
+    static class FailsWithoutClient {}
 
     @Configuration(proxyBeanMethods = false)
     @EnableAutoConfiguration

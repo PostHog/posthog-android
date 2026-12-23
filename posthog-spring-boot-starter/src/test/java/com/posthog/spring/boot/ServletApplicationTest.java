@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import com.google.gson.JsonObject;
 import com.posthog.server.PostHogInterface;
 import com.posthog.spring.boot.FakePostHog.CapturedException;
 import jakarta.servlet.FilterChain;
@@ -32,6 +33,7 @@ import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.core.Ordered;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -84,7 +86,7 @@ public class ServletApplicationTest {
         assertEquals("500", exception.get("$response_status_code"));
         assertEquals("true", exception.get("$geoip_disable"));
         assertFalse(exception.event().toString().contains("secret"));
-        assertTrue(exception.inAppModules().toString(), exception.inAppModules().stream().allMatch(name -> name.startsWith("com.posthog.spring.boot.")));
+        assertEquals("still open", exception.get("request_span"));
     }
 
     @Test
@@ -174,41 +176,83 @@ public class ServletApplicationTest {
     }
 
     @Test
-    public void readsTheVisitorOfAPageLoadFromTheCookie() throws Exception {
-        long now = System.currentTimeMillis();
-        String anonymous = "ph_phc_testtoken_posthog=" + VisitorResolverTest.state("anonymous-7", "anonymous", now, now);
+    public void eventsOfTheRequestCarryItsVisitor() throws Exception {
+        app.get("/event/from-header", VISITOR);
+        app.get("/callable/event", VISITOR);
 
-        app.get("/orders/cookie-visitor/pay", "Cookie", anonymous);
-        CapturedException exception = app.postHog.exception("payment of cookie-visitor");
-        assertEquals("anonymous-7", exception.distinctId());
-        assertEquals("session-c", exception.get("$session_id"));
-
-        app.get("/orders/opted-out/pay", "Cookie", anonymous + "; __ph_opt_in_out_" + TestApp.TOKEN + "=0", "User-Agent", "secret-browser");
-        CapturedException optedOut = app.postHog.exception("payment of opted-out");
-        assertFalse(optedOut.event().toString().contains("anonymous-7"));
-        assertFalse(optedOut.event().toString().contains("secret-browser"));
-        assertNull(optedOut.get("$session_id"));
-        assertEquals("false", optedOut.get("$process_person_profile"));
+        for (String name : List.of("from-header", "from-callable")) {
+            JsonObject event = app.postHog.event(name);
+            assertEquals("user-1", event.get("distinct_id").getAsString());
+            assertEquals("session-1", event.getAsJsonObject("properties").get("$session_id").getAsString());
+        }
     }
 
     @Test
-    public void eventsOfTheRequestCarryItsVisitorButNoAnonymousId() throws Exception {
-        long now = System.currentTimeMillis();
-        app.get("/event/from-header", VISITOR);
-        app.get("/event/anonymous", "Cookie",
-                "ph_phc_testtoken_posthog=" + VisitorResolverTest.state("anonymous-8", "anonymous", now, now));
-        app.postHog.exceptions("only waits for the events", 0);
+    public void leavesTheCookieAloneByDefault() throws Exception {
+        String identified = cookie("cookie-user", "identified");
+        app.get("/event/without-cookie", "Cookie", identified);
+        app.get("/orders/without-cookie/pay", "Cookie", identified);
 
-        assertEquals("user-1", app.postHog.events("from-header").get(0).get("distinct_id").getAsString());
-        assertFalse(app.postHog.events("anonymous").get(0).get("distinct_id").getAsString().equals("anonymous-8"));
-        assertEquals("session-c", app.postHog.events("anonymous").get(0)
-                .getAsJsonObject("properties").get("$session_id").getAsString());
+        assertFalse(app.postHog.event("without-cookie").toString().contains("cookie-user"));
+        assertFalse(app.postHog.event("without-cookie").toString().contains("session-c"));
+        String exception = app.postHog.exception("payment of without-cookie").event().toString();
+        assertFalse(exception.contains("cookie-user"));
+        assertFalse(exception.contains("session-c"));
+    }
+
+    @Test
+    public void readsTheVisitorOfAPageLoadFromTheCookieWhenAllowed() throws Exception {
+        try (TestApp app = TestApp.start(
+                WebApplicationType.SERVLET, Shop.class, "posthog.request-context.read-posthog-cookie=true")) {
+            app.get("/orders/identified/pay", "Cookie", cookie("cookie-user", "identified"));
+            CapturedException identified = app.postHog.exception("payment of identified");
+            assertEquals("cookie-user", identified.distinctId());
+            assertNull(identified.get("$process_person_profile"));
+
+            String anonymous = cookie("anonymous-7", "anonymous");
+            app.get("/orders/anonymous/pay", "Cookie", anonymous);
+            CapturedException exception = app.postHog.exception("payment of anonymous");
+            assertEquals("anonymous-7", exception.distinctId());
+            assertEquals("session-c", exception.get("$session_id"));
+            assertEquals("false", exception.get("$process_person_profile"));
+
+            // An event would create a person for the anonymous ID.
+            app.get("/event/anonymous", "Cookie", anonymous);
+            assertFalse(app.postHog.event("anonymous").toString().contains("anonymous-7"));
+            assertTrue(app.postHog.event("anonymous").toString().contains("session-c"));
+
+            app.get("/orders/opted-out/pay", "Cookie", anonymous + "; __ph_opt_in_out_" + TestApp.TOKEN + "=0", "User-Agent", "secret-browser");
+            CapturedException optedOut = app.postHog.exception("payment of opted-out");
+            assertFalse(optedOut.event().toString().contains("anonymous-7"));
+            assertFalse(optedOut.event().toString().contains("secret-browser"));
+            assertNull(optedOut.get("$session_id"));
+            assertEquals("false", optedOut.get("$process_person_profile"));
+        }
+    }
+
+    private static String cookie(String distinctId, String userState) {
+        long now = System.currentTimeMillis();
+        return "ph_phc_testtoken_posthog=" + VisitorResolverTest.state(distinctId, userState, now, now);
     }
 
     @Configuration(proxyBeanMethods = false)
     @EnableAutoConfiguration
     @Import({Orders.class, Handlers.class})
     static class Shop {
+
+        /** Stands for the filter in which Spring Boot traces a request, at the same place. */
+        @Bean
+        TracingFilter tracingFilter() {
+            return new TracingFilter();
+        }
+
+        @Bean
+        PostHogConfigCustomizer noteSpan() {
+            return config -> config.addBeforeSend(event -> {
+                event.getProperties().put("request_span", TracingFilter.open.get() == null ? "closed" : "still open");
+                return event;
+            });
+        }
 
         @Bean
         OncePerRequestFilter regionFilter() {
@@ -228,6 +272,27 @@ public class ServletApplicationTest {
                     chain.doFilter(request, response);
                 }
             };
+        }
+    }
+
+    static class TracingFilter extends OncePerRequestFilter implements Ordered {
+
+        static final ThreadLocal<Boolean> open = new ThreadLocal<>();
+
+        @Override
+        public int getOrder() {
+            return HIGHEST_PRECEDENCE + 1;
+        }
+
+        @Override
+        protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
+                throws ServletException, IOException {
+            open.set(true);
+            try {
+                chain.doFilter(request, response);
+            } finally {
+                open.remove();
+            }
         }
     }
 
@@ -288,6 +353,14 @@ public class ServletApplicationTest {
                 IllegalStateException exception = new IllegalStateException("callable captured it");
                 postHog.captureException(exception);
                 throw exception;
+            };
+        }
+
+        @GetMapping("/callable/event")
+        Callable<String> callableEvent() {
+            return () -> {
+                postHog.capture("from-callable");
+                return "ok";
             };
         }
 

@@ -38,6 +38,10 @@ final class ExceptionReporter {
         this.client = client;
     }
 
+    PostHogInterface client() {
+        return client;
+    }
+
     void report(Throwable exception, Boundary boundary) {
         report(exception, boundary, null, Map.of());
     }
@@ -54,6 +58,9 @@ final class ExceptionReporter {
             all.put("$geoip_disable", true);
             if (visitor != null && visitor.sessionId() != null) {
                 all.put("$session_id", visitor.sessionId());
+            }
+            if (visitor != null && visitor.distinctId() != null && !visitor.identified()) {
+                all.put("$process_person_profile", false);
             }
             client.captureException(wrap(exception, boundary), visitor == null ? null : visitor.distinctId(), all);
         } catch (RuntimeException ignored) {

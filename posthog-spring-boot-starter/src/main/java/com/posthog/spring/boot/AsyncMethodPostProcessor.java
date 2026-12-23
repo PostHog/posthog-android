@@ -1,6 +1,5 @@
 package com.posthog.spring.boot;
 
-import com.posthog.server.PostHogInterface;
 import com.posthog.server.PostHogRequestContext;
 import com.posthog.server.PostHogRequestContextData;
 import com.posthog.spring.boot.ExceptionReporter.Boundary;
@@ -12,7 +11,7 @@ import org.springframework.aop.Pointcut;
 import org.springframework.aop.ProxyMethodInvocation;
 import org.springframework.aop.framework.Advised;
 import org.springframework.aop.support.DefaultPointcutAdvisor;
-import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.scheduling.annotation.AsyncAnnotationAdvisor;
 
@@ -24,16 +23,19 @@ import org.springframework.scheduling.annotation.AsyncAnnotationAdvisor;
  *
  * <p>Not ordered on purpose: Spring then runs it after the ordered processor that makes the proxies.
  */
-final class AsyncMethodPostProcessor implements BeanPostProcessor {
+final class AsyncMethodPostProcessor implements BeanPostProcessor, SmartInitializingSingleton {
 
     private static final String CONTEXT = AsyncMethodPostProcessor.class.getName() + ".context";
 
-    private final ObjectProvider<PostHogInterface> postHog;
-    private final ObjectProvider<ExceptionReporter> reporter;
+    private final ReporterLookup reporter;
 
-    AsyncMethodPostProcessor(ObjectProvider<PostHogInterface> postHog, ObjectProvider<ExceptionReporter> reporter) {
-        this.postHog = postHog;
+    AsyncMethodPostProcessor(ReporterLookup reporter) {
         this.reporter = reporter;
+    }
+
+    @Override
+    public void afterSingletonsInstantiated() {
+        reporter.get();
     }
 
     @Override
@@ -60,22 +62,26 @@ final class AsyncMethodPostProcessor implements BeanPostProcessor {
     }
 
     private Object runTask(MethodInvocation invocation) throws Throwable {
+        ExceptionReporter found = reporter.get();
+        if (found == null) {
+            return invocation.proceed();
+        }
         Object context = invocation instanceof ProxyMethodInvocation proxied ? proxied.getUserAttribute(CONTEXT) : null;
         if (!(context instanceof PostHogRequestContextData data)) {
-            return proceed(invocation);
+            return proceed(invocation, found);
         }
-        try (PostHogRequestContext.Scope ignored = PostHogRequestContext.beginScope(postHog.getObject(), data, true)) {
-            return proceed(invocation);
+        try (PostHogRequestContext.Scope ignored = PostHogRequestContext.beginScope(found.client(), data, true)) {
+            return proceed(invocation, found);
         }
     }
 
-    private Object proceed(MethodInvocation invocation) throws Throwable {
+    private static Object proceed(MethodInvocation invocation, ExceptionReporter reporter) throws Throwable {
         try {
             return invocation.proceed();
         } catch (Throwable exception) {
             // A caller that holds a Future receives the exception and decides what it means.
             if (!Future.class.isAssignableFrom(invocation.getMethod().getReturnType())) {
-                reporter.getObject().report(exception, Boundary.ASYNC);
+                reporter.report(exception, Boundary.ASYNC);
             }
             throw exception;
         }

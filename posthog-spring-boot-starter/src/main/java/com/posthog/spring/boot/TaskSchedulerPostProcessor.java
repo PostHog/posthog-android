@@ -2,12 +2,15 @@ package com.posthog.spring.boot;
 
 import com.posthog.spring.boot.ExceptionReporter.Boundary;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.function.Consumer;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
-import org.springframework.beans.BeansException;
+import org.springframework.aop.framework.AopProxyUtils;
+import org.springframework.aop.support.AopUtils;
 import org.springframework.beans.DirectFieldAccessor;
-import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.scheduling.concurrent.ConcurrentTaskScheduler;
 import org.springframework.scheduling.concurrent.SimpleAsyncTaskScheduler;
@@ -16,79 +19,139 @@ import org.springframework.scheduling.support.TaskUtils;
 import org.springframework.util.ErrorHandler;
 
 /** Captures in front of the error handler each scheduler has, or of Spring's default when it has none. */
-final class TaskSchedulerPostProcessor implements BeanPostProcessor {
+final class TaskSchedulerPostProcessor implements BeanPostProcessor, SmartInitializingSingleton {
 
     private static final Log logger = LogFactory.getLog(TaskSchedulerPostProcessor.class);
 
-    private final ObjectProvider<ExceptionReporter> reporter;
+    private final ReporterLookup reporter;
 
-    TaskSchedulerPostProcessor(ObjectProvider<ExceptionReporter> reporter) {
+    TaskSchedulerPostProcessor(ReporterLookup reporter) {
         this.reporter = reporter;
     }
 
     @Override
+    public void afterSingletonsInstantiated() {
+        reporter.get();
+    }
+
+    @Override
     public Object postProcessAfterInitialization(Object bean, String beanName) {
-        if (bean instanceof ThreadPoolTaskScheduler scheduler) {
-            captureErrors(scheduler, scheduler::setErrorHandler);
-        } else if (bean instanceof SimpleAsyncTaskScheduler scheduler) {
-            captureErrors(scheduler, scheduler::setErrorHandler);
-        } else if (bean instanceof ConcurrentTaskScheduler scheduler) {
-            captureErrors(scheduler, scheduler::setErrorHandler);
+        // The fields of a proxy are empty. One without a fixed target, such as the proxy of a scoped bean, leads
+        // to other beans, which come by here themselves.
+        Object target = bean;
+        while (AopUtils.isAopProxy(target)) {
+            target = AopProxyUtils.getSingletonTarget(target);
+        }
+        if (target instanceof ThreadPoolTaskScheduler scheduler) {
+            captureErrors(scheduler, scheduler::setErrorHandler, null, null);
+        } else if (target instanceof SimpleAsyncTaskScheduler scheduler) {
+            captureErrors(scheduler, scheduler::setErrorHandler, null, "triggerExecutor");
+        } else if (target instanceof ConcurrentTaskScheduler scheduler) {
+            captureErrors(scheduler, scheduler::setErrorHandler, "scheduledExecutor", null);
         }
         return bean;
     }
 
-    private void captureErrors(Object scheduler, Consumer<ErrorHandler> setErrorHandler) {
-        ErrorHandler current;
+    /**
+     * @param foreignExecutor the field with an executor the application may have brought, or null
+     * @param ownExecutor the field with the executor whose shutdown makes Spring ignore errors, or null
+     */
+    private void captureErrors(
+            Object scheduler, Consumer<ErrorHandler> setErrorHandler, String foreignExecutor, String ownExecutor) {
         try {
             // The schedulers have no getter, and replacing the application's handler unseen would lose it.
-            current = (ErrorHandler) new DirectFieldAccessor(scheduler).getPropertyValue("errorHandler");
-        } catch (BeansException | ClassCastException e) {
-            logger.warn("PostHog can't capture the errors of " + scheduler.getClass().getName() + ": " + e.getMessage());
-            return;
-        }
-        boolean startsThreads = scheduler instanceof SimpleAsyncTaskScheduler;
-        setErrorHandler.accept(exception -> {
-            Run run = current != null ? Run.REPEATED : currentRun(startsThreads);
-            // Spring rethrows this one, it ends the thread, and the uncaught exception handler captures it.
-            if (run != Run.ONCE_ON_ITS_OWN_THREAD) {
-                reporter.getObject().report(exception, Boundary.SCHEDULED);
+            DirectFieldAccessor fields = new DirectFieldAccessor(scheduler);
+            ErrorHandler current = (ErrorHandler) fields.getPropertyValue("errorHandler");
+            if (current instanceof Capturing) {
+                return;
             }
-            (current != null ? current : TaskUtils.getDefaultErrorHandler(run == Run.REPEATED)).handleError(exception);
-        });
+            if (current == null
+                    && foreignExecutor != null
+                    && !runsFutureTasks(fields.getPropertyValue(foreignExecutor))) {
+                logger.warn("PostHog can't capture the errors of " + scheduler.getClass().getName()
+                        + " with an executor of its own. Set an error handler on it to change that.");
+                return;
+            }
+            ExecutorService executor =
+                    ownExecutor == null ? null : (ExecutorService) fields.getPropertyValue(ownExecutor);
+            setErrorHandler.accept(new Capturing(reporter, current, executor, LogFactory.getLog(scheduler.getClass())));
+        } catch (RuntimeException e) {
+            // Such as when the module path keeps the field closed.
+            logger.warn("PostHog can't capture the errors of " + scheduler.getClass().getName() + ": " + e.getMessage());
+        }
     }
 
-    private enum Run {
-        REPEATED,
-        ONCE_IN_A_FUTURE,
-        ONCE_ON_ITS_OWN_THREAD
+    /** Whether the stack tells what kind of task runs, see {@link Run}. Null stands for the JDK's own executor. */
+    private static boolean runsFutureTasks(Object executor) {
+        return executor == null
+                || executor instanceof ScheduledThreadPoolExecutor
+                || executor.getClass().getName().startsWith("java.util.concurrent.Executors$");
     }
 
     /**
-     * Without a handler, Spring logs the error of a repeating task and also rethrows the one of a one-time
-     * task, for its Future or its thread. A handler isn't told which it serves, but the stack is:
-     * FutureTask runs a one-time task with run() and a periodic one with runAndReset(), ReschedulingRunnable
-     * runs the ones with a trigger, such as cron, and SimpleAsyncTaskScheduler has a method of its own
-     * between a scheduled task and the handler.
-     *
-     * @param startsThreads whether the scheduler runs a task that isn't scheduled on a new thread, without a
-     *     Future
+     * @param handler the application's handler, or null when it has none
+     * @param executor the executor whose shutdown makes Spring ignore errors, or null
      */
-    private static Run currentRun(boolean startsThreads) {
-        return StackWalker.getInstance().walk(frames -> frames
-                .map(TaskSchedulerPostProcessor::runOf)
-                .filter(Objects::nonNull)
-                .findFirst()
-                .orElse(startsThreads ? Run.ONCE_ON_ITS_OWN_THREAD : Run.REPEATED));
+    private record Capturing(ReporterLookup reporter, ErrorHandler handler, ExecutorService executor, Log schedulerLog)
+            implements ErrorHandler {
+
+        @Override
+        public void handleError(Throwable exception) {
+            Run run = Run.current();
+            if (handler == null && run == Run.UNTIL_SHUTDOWN && executor != null && executor.isShutdown()) {
+                schedulerLog.debug("Ignoring scheduled task exception after shutdown", exception);
+                return;
+            }
+            boolean repeats = run == Run.REPEATED || run == Run.UNTIL_SHUTDOWN;
+            ErrorHandler next = handler != null ? handler : TaskUtils.getDefaultErrorHandler(repeats);
+            if (run == Run.DIRECT) {
+                // What this throws reaches the caller, or ends the thread and with that the JVM's handler captures it.
+                next.handleError(exception);
+                report(exception);
+            } else {
+                report(exception);
+                next.handleError(exception);
+            }
+        }
+
+        private void report(Throwable exception) {
+            ExceptionReporter found = reporter.get();
+            if (found != null) {
+                found.report(exception, Boundary.SCHEDULED);
+            }
+        }
     }
 
-    private static Run runOf(StackWalker.StackFrame frame) {
-        String type = frame.getClassName();
-        if (type.equals("java.util.concurrent.FutureTask")) {
-            return frame.getMethodName().equals("run") ? Run.ONCE_IN_A_FUTURE : Run.REPEATED;
+    /**
+     * How a task runs. Without a handler, Spring logs the error of a repeating task and also rethrows the one of
+     * any other, for its Future, its thread or its caller. A handler isn't told which it serves, but the stack is.
+     */
+    private enum Run {
+        REPEATED,
+        /** Repeated, and Spring ignores the errors that come after the scheduler shut down. */
+        UNTIL_SHUTDOWN,
+        IN_A_FUTURE,
+        DIRECT;
+
+        static Run current() {
+            return StackWalker.getInstance()
+                    .walk(frames -> frames.map(Run::of).filter(Objects::nonNull).findFirst().orElse(DIRECT));
         }
-        boolean scheduled = type.endsWith(".ReschedulingRunnable")
-                || type.endsWith(".SimpleAsyncTaskScheduler") && frame.getMethodName().equals("shutdownAwareErrorHandler");
-        return scheduled ? Run.REPEATED : null;
+
+        private static Run of(StackWalker.StackFrame frame) {
+            String type = frame.getClassName();
+            return switch (frame.getMethodName()) {
+                case "runAndReset" -> type.equals("java.util.concurrent.FutureTask") ? REPEATED : null;
+                // ReschedulingRunnable runs the tasks with a trigger, such as cron.
+                case "run" -> type.equals("java.util.concurrent.FutureTask")
+                        ? IN_A_FUTURE
+                        : type.endsWith(".ReschedulingRunnable") ? REPEATED : null;
+                // SimpleAsyncTaskScheduler passes the errors of scheduled tasks, but of no others, through this one.
+                case "shutdownAwareErrorHandler" -> UNTIL_SHUTDOWN;
+                // An executor can run the task on the caller's thread, whose own frames say nothing about it.
+                case "execute" -> type.endsWith("TaskScheduler") ? DIRECT : null;
+                default -> null;
+            };
+        }
     }
 }

@@ -1,6 +1,7 @@
 package com.posthog.spring.boot;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -18,8 +19,8 @@ public class VisitorResolverTest {
     private static final String COOKIE = "ph_phc_aPLbSLcEQ_posthog";
     private static final String CONSENT = "__ph_opt_in_out_" + TOKEN;
 
-    private final VisitorResolver resolver =
-            new VisitorResolver(true, () -> TOKEN, Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));
+    private final VisitorResolver resolver = new VisitorResolver(
+            settings(true, true), () -> TOKEN, Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));
 
     @Test
     public void headersWinOverTheCookie() {
@@ -47,6 +48,31 @@ public class VisitorResolverTest {
 
         assertEquals(new Visitor("user", null, true, false), resolve(Map.of(), Map.of(COOKIE, idle)));
         assertEquals(new Visitor("user", null, true, false), resolve(Map.of(), Map.of(COOKIE, tooLong)));
+    }
+
+    @Test
+    public void aClockThatRunsAheadDoesNotKeepASessionAlive() {
+        String idle = state("user", "identified", NOW + 31 * MINUTE, NOW);
+        String tooLong = state("user", "identified", NOW, NOW + 25 * 60 * MINUTE);
+
+        assertEquals(new Visitor("user", null, true, false), resolve(Map.of(), Map.of(COOKIE, idle)));
+        assertEquals(new Visitor("user", null, true, false), resolve(Map.of(), Map.of(COOKIE, tooLong)));
+    }
+
+    @Test
+    public void aSessionWithoutAStartBeginsAtItsLastActivity() {
+        String live = encode("{\"distinct_id\":\"user\",\"$sesid\":[" + (NOW - 5 * MINUTE) + ",\"session-2\"]}");
+        String idle = encode("{\"distinct_id\":\"user\",\"$sesid\":[" + (NOW - 31 * MINUTE) + ",\"session-2\"]}");
+
+        assertEquals("session-2", resolve(Map.of(), Map.of(COOKIE, live)).sessionId());
+        assertNull(resolve(Map.of(), Map.of(COOKIE, idle)).sessionId());
+    }
+
+    @Test
+    public void anIdThatIsNotAStringIsIgnored() {
+        String odd = encode("{\"distinct_id\":false,\"$sesid\":[" + NOW + ",123," + NOW + "]}");
+
+        assertEquals(Visitor.UNKNOWN, resolve(Map.of(), Map.of(COOKIE, odd)));
     }
 
     @Test
@@ -78,14 +104,32 @@ public class VisitorResolverTest {
 
     @Test
     public void nothingIsReadWhenTheRequestContextIsOff() {
-        VisitorResolver off = new VisitorResolver(false, () -> TOKEN, Clock.systemUTC());
+        VisitorResolver off = new VisitorResolver(settings(false, true), () -> TOKEN, Clock.systemUTC());
         assertEquals(Visitor.UNKNOWN, off.resolve(name -> "user", name -> "user"));
     }
 
     @Test
+    public void theCookieIsOnlyReadWhenTheApplicationAllowsIt() {
+        VisitorResolver byDefault = new VisitorResolver(
+                new PostHogProperties.RequestContext(), () -> TOKEN, Clock.fixed(Instant.ofEpochMilli(NOW), ZoneOffset.UTC));
+        Map<String, String> cookies = Map.of(COOKIE, state("user", "identified", NOW, NOW));
+
+        assertEquals(Visitor.UNKNOWN, byDefault.resolve(name -> null, cookies::get));
+        // Consent also counts for the headers.
+        assertEquals(Visitor.OPTED_OUT, byDefault.resolve(name -> "user", Map.of(CONSENT, "0")::get));
+    }
+
+    @Test
     public void withoutATokenTheVisitorCountsAsOptedOut() {
-        VisitorResolver unsure = new VisitorResolver(true, () -> null, Clock.systemUTC());
+        VisitorResolver unsure = new VisitorResolver(settings(true, true), () -> null, Clock.systemUTC());
         assertEquals(Visitor.OPTED_OUT, unsure.resolve(name -> "user", name -> "0"));
+    }
+
+    private static PostHogProperties.RequestContext settings(boolean enabled, boolean readPosthogCookie) {
+        PostHogProperties.RequestContext settings = new PostHogProperties.RequestContext();
+        settings.setEnabled(enabled);
+        settings.setReadPosthogCookie(readPosthogCookie);
+        return settings;
     }
 
     private Visitor resolve(Map<String, String> headers, Map<String, String> cookies) {

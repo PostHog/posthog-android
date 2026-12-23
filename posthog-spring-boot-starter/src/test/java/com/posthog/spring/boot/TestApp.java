@@ -6,8 +6,9 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -31,23 +32,29 @@ final class TestApp implements AutoCloseable {
     static TestApp start(WebApplicationType type, Class<?> application, String... properties) throws IOException {
         FakePostHog postHog = new FakePostHog();
         try {
-            return new TestApp(
-                    postHog, builder(type, application, postHog, properties).sources(SendAtOnce.class).run());
+            return new TestApp(postHog, run(type, List.of(application, SendAtOnce.class), postHog, properties));
         } catch (RuntimeException e) {
             postHog.close();
             throw e;
         }
     }
 
-    static SpringApplicationBuilder builder(WebApplicationType type, Class<?> application, FakePostHog postHog, String... properties) {
-        List<String> all = new ArrayList<>(List.of(
-                "server.port=0",
-                "spring.main.banner-mode=off",
-                "spring.jmx.enabled=false",
-                "posthog.project-token=" + TOKEN,
-                "posthog.host=" + postHog.url()));
-        all.addAll(List.of(properties));
-        return new SpringApplicationBuilder(application).web(type).properties(all.toArray(String[]::new));
+    static ConfigurableApplicationContext run(
+            WebApplicationType type, List<Class<?>> sources, FakePostHog postHog, String... properties) {
+        Map<String, String> all = new LinkedHashMap<>(Map.of(
+                "server.port", "0",
+                "spring.main.banner-mode", "off",
+                "spring.jmx.enabled", "false",
+                "posthog.project-token", TOKEN,
+                "POSTHOG_PROJECT_TOKEN", "",
+                "posthog.host", postHog.url()));
+        for (String property : properties) {
+            all.put(property.substring(0, property.indexOf('=')), property.substring(property.indexOf('=') + 1));
+        }
+        // Arguments win over the environment variables of the machine that runs the tests.
+        return new SpringApplicationBuilder(sources.toArray(Class<?>[]::new))
+                .web(type)
+                .run(all.entrySet().stream().map(property -> "--" + property).toArray(String[]::new));
     }
 
     HttpResponse<String> get(String path, String... headers) throws IOException, InterruptedException {

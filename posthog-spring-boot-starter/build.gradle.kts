@@ -18,6 +18,11 @@ java {
     targetCompatibility = JavaVersion.VERSION_17
 }
 
+// Keeps a newer JDK from compiling calls to methods that Java 17 doesn't have.
+tasks.named<JavaCompile>("compileJava") {
+    options.release.set(17)
+}
+
 // Compiled against the oldest supported Spring Boot, and tested on that and on the newest one.
 val springBoot3Version = PosthogBuildConfig.Dependencies.SPRING_BOOT_3
 val springBoot4Version = PosthogBuildConfig.Dependencies.SPRING_BOOT_4

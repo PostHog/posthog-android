@@ -18,8 +18,9 @@ import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 /**
- * Reads the visitor of a request: the tracing headers posthog-js adds to fetches, else the cookie it
- * sets, which is all a page load carries. A visitor who opted out stays unknown.
+ * Reads the visitor of a request: the tracing headers posthog-js adds to fetches, else, when the
+ * application allows it, the cookie posthog-js sets, which is all a page load carries. A visitor whose
+ * consent cookie says they opted out stays unknown.
  */
 final class VisitorResolver {
 
@@ -27,19 +28,19 @@ final class VisitorResolver {
     private static final Duration SESSION_LENGTH_LIMIT = Duration.ofHours(24);
     private static final Set<String> OPTED_OUT_VALUES = Set.of("0", "false", "no");
 
-    private final boolean enabled;
+    private final PostHogProperties.RequestContext settings;
     private final Supplier<String> projectToken;
     private final Clock clock;
 
-    VisitorResolver(boolean enabled, Supplier<String> projectToken, Clock clock) {
-        this.enabled = enabled;
+    VisitorResolver(PostHogProperties.RequestContext settings, Supplier<String> projectToken, Clock clock) {
+        this.settings = settings;
         this.projectToken = projectToken;
         this.clock = clock;
     }
 
     /** Resolves with the given lookups for a header and a cookie, which return null when it is absent. */
     Visitor resolve(UnaryOperator<String> header, UnaryOperator<String> cookie) {
-        if (!enabled) {
+        if (!settings.isEnabled()) {
             return Visitor.UNKNOWN;
         }
         String token = projectToken.get();
@@ -56,7 +57,7 @@ final class VisitorResolver {
                 header.apply(PostHogRequestContext.DISTINCT_ID_HEADER),
                 header.apply(PostHogRequestContext.SESSION_ID_HEADER),
                 true);
-        if (fromHeaders != Visitor.UNKNOWN) {
+        if (fromHeaders != Visitor.UNKNOWN || !settings.isReadPosthogCookie()) {
             return fromHeaders;
         }
         String state = cookie.apply(cookieName(token));
@@ -80,28 +81,36 @@ final class VisitorResolver {
         }
     }
 
-    /** posthog-js keeps [last activity, ID, start] and starts a new session once one of the limits passes. */
+    /**
+     * posthog-js keeps [last activity, ID, start] and starts a new session once one of the limits passes. Its
+     * older versions leave out the start, which then counts as the last activity.
+     */
     private String liveSession(JsonElement session) {
-        if (session == null || !session.isJsonArray() || session.getAsJsonArray().size() < 3) {
+        if (session == null || !session.isJsonArray()) {
             return null;
         }
         JsonArray parts = session.getAsJsonArray();
-        String id = text(parts.get(1));
-        if (id == null || !isNumber(parts.get(0)) || !isNumber(parts.get(2))) {
+        if (parts.size() != 2 && parts.size() != 3) {
             return null;
         }
-        long now = clock.millis();
-        boolean live = now - parts.get(0).getAsLong() <= SESSION_IDLE_LIMIT.toMillis()
-                && now - parts.get(2).getAsLong() <= SESSION_LENGTH_LIMIT.toMillis();
-        return live ? id : null;
+        JsonElement lastActivity = parts.get(0);
+        JsonElement start = parts.size() == 3 ? parts.get(2) : lastActivity;
+        return isWithin(SESSION_IDLE_LIMIT, lastActivity) && isWithin(SESSION_LENGTH_LIMIT, start)
+                ? text(parts.get(1))
+                : null;
     }
 
-    private static boolean isNumber(JsonElement element) {
-        return element.isJsonPrimitive() && element.getAsJsonPrimitive().isNumber();
+    /** Counts in both directions, so that a browser clock that runs ahead can't keep a session alive. */
+    private boolean isWithin(Duration limit, JsonElement time) {
+        return time.isJsonPrimitive()
+                && time.getAsJsonPrimitive().isNumber()
+                && Math.abs(clock.millis() - time.getAsDouble()) <= limit.toMillis();
     }
 
     private static String text(JsonElement element) {
-        return element != null && element.isJsonPrimitive() ? element.getAsString() : null;
+        return element != null && element.isJsonPrimitive() && element.getAsJsonPrimitive().isString()
+                ? element.getAsString()
+                : null;
     }
 
     /** The SDK trims, cleans and caps header values. Cookie values are as untrusted, so they take the same way. */

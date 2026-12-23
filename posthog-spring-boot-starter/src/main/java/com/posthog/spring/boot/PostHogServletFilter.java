@@ -21,13 +21,12 @@ import org.springframework.web.context.request.async.WebAsyncUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
- * The outermost filter, so it also sees what other filters and the view throw. It changes nothing about
- * the response: the exception goes on to the container, which logs it and renders the error page.
+ * One of the outermost filters, so it also sees what other filters and the view throw. It changes nothing
+ * about the response: the exception goes on to the container, which logs it and renders the error page.
  */
 final class PostHogServletFilter extends OncePerRequestFilter implements Ordered {
 
     static final String EXCEPTION = PostHogServletFilter.class.getName() + ".exception";
-    private static final String REPORTED = PostHogServletFilter.class.getName() + ".reported";
     private static final String ROUTE = "org.springframework.web.servlet.HandlerMapping.bestMatchingPattern";
 
     private final PostHogInterface postHog;
@@ -43,7 +42,8 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
 
     @Override
     public int getOrder() {
-        return HIGHEST_PRECEDENCE;
+        // Right inside the filter with which Spring Boot traces a request, so that exceptions carry its trace.
+        return HIGHEST_PRECEDENCE + 2;
     }
 
     @Override
@@ -63,7 +63,7 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
         Visitor visitor = visitors.resolve(request::getHeader, name -> cookie(request, name));
         WebAsyncManager async = WebAsyncUtils.getAsyncManager(request);
         if (async.getCallableInterceptor(CallableContext.class) == null) {
-            async.registerCallableInterceptor(CallableContext.class, new CallableContext(visitor, request));
+            async.registerCallableInterceptor(CallableContext.class, new CallableContext(visitor));
         }
         try (PostHogRequestContext.Scope ignored = PostHogRequestContext.beginScope(postHog, visitor.asContext(), true)) {
             chain.doFilter(request, response);
@@ -84,7 +84,7 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
     }
 
     private void report(Throwable exception, Boundary boundary, Visitor visitor, HttpServletRequest request, int status) {
-        if (reporter == null || ClientDisconnect.caused(exception) || request.getAttribute(REPORTED) == exception) {
+        if (reporter == null || ClientDisconnect.caused(exception)) {
             return;
         }
         Map<String, Object> properties = new HashMap<>();
@@ -100,19 +100,14 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
         reporter.report(exception, boundary, visitor, properties);
     }
 
-    /**
-     * A controller can return a Callable, which Spring runs on another thread. This opens the request
-     * context there, and notes when the application captured the exception on that thread itself.
-     */
+    /** A controller can return a Callable, which Spring runs on another thread. This opens the context there. */
     private final class CallableContext implements CallableProcessingInterceptor {
 
         private final Visitor visitor;
-        private final HttpServletRequest request;
         private PostHogRequestContext.Scope scope;
 
-        CallableContext(Visitor visitor, HttpServletRequest request) {
+        CallableContext(Visitor visitor) {
             this.visitor = visitor;
-            this.request = request;
         }
 
         @Override
@@ -123,11 +118,6 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
         @Override
         public <T> void postProcess(NativeWebRequest webRequest, Callable<T> task, Object result) {
             scope.close();
-            if (result instanceof Throwable exception
-                    && postHog instanceof PostHog client
-                    && client.consumeReportedByApp(exception)) {
-                request.setAttribute(REPORTED, exception);
-            }
         }
     }
 

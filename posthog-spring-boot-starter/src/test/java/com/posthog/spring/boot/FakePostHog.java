@@ -19,10 +19,12 @@ final class FakePostHog implements AutoCloseable {
 
     private final HttpServer server;
     private final List<JsonObject> events = new CopyOnWriteArrayList<>();
+    final List<String> requests = new CopyOnWriteArrayList<>();
 
     FakePostHog() throws IOException {
         server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
         server.createContext("/", exchange -> {
+            requests.add(exchange.getRequestURI().getPath());
             try (InputStream raw = exchange.getRequestBody()) {
                 if (exchange.getRequestURI().getPath().contains("batch")) {
                     try (InputStream unzipped = new GZIPInputStream(raw);
@@ -60,6 +62,18 @@ final class FakePostHog implements AutoCloseable {
         List<CapturedException> found = exceptions(message, 1);
         if (found.size() != 1) {
             throw new AssertionError("Expected one exception with \"" + message + "\" but got " + found.size() + " of " + events);
+        }
+        return found.get(0);
+    }
+
+    JsonObject event(String name) throws InterruptedException {
+        long deadline = System.nanoTime() + 10_000_000_000L;
+        while (events(name).isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        List<JsonObject> found = events(name);
+        if (found.size() != 1) {
+            throw new AssertionError("Expected one event \"" + name + "\" but got " + found.size() + " of " + events);
         }
         return found.get(0);
     }

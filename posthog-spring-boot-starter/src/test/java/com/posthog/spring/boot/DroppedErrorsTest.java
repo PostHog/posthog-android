@@ -1,10 +1,12 @@
 package com.posthog.spring.boot;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import java.lang.reflect.Field;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.After;
@@ -14,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.util.ReflectionUtils;
 import reactor.core.publisher.Hooks;
 import reactor.core.publisher.Operators;
 import reactor.util.context.Context;
@@ -59,13 +62,39 @@ public class DroppedErrorsTest {
     }
 
     @Test
-    public void sendsNothingWhenItCouldBelongToAnotherApplication() throws Exception {
+    public void sendsNothingWhenItCouldBelongToAnotherProject() throws Exception {
+        try (TestApp first = TestApp.start(WebApplicationType.REACTIVE, Reactive.class)) {
+            try (TestApp second = TestApp.start(
+                    WebApplicationType.REACTIVE, Reactive.class, "posthog.project-token=phc_other")) {
+                drop("whose is it");
+
+                assertEquals(List.of(), first.postHog.exceptions("whose is it", 0));
+                assertEquals(List.of(), second.postHog.exceptions("whose is it", 0));
+            }
+            drop("the other one closed");
+
+            first.postHog.exception("the other one closed");
+        }
+    }
+
+    @Test
+    public void sendsOneEventForApplicationsOfTheSameProject() throws Exception {
         try (TestApp first = TestApp.start(WebApplicationType.REACTIVE, Reactive.class);
                 TestApp second = TestApp.start(WebApplicationType.REACTIVE, Reactive.class)) {
-            drop("whose is it");
+            drop("one project");
 
-            assertEquals(List.of(), first.postHog.exceptions("whose is it", 0));
-            assertEquals(List.of(), second.postHog.exceptions("whose is it", 0));
+            first.postHog.exception("one project");
+            assertEquals(List.of(), second.postHog.exceptions("one project", 0));
+        }
+    }
+
+    @Test
+    public void leavesReactorAloneWithoutAProjectToken() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.REACTIVE, Reactive.class, "posthog.project-token=")) {
+            Field hook = ReflectionUtils.findField(Hooks.class, "onErrorDroppedHook");
+            ReflectionUtils.makeAccessible(hook);
+
+            assertNull(ReflectionUtils.getField(hook, null));
         }
     }
 

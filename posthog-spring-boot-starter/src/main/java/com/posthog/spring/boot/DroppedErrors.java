@@ -1,9 +1,10 @@
 package com.posthog.spring.boot;
 
+import com.posthog.server.PostHog;
 import com.posthog.spring.boot.ExceptionReporter.Boundary;
 import java.lang.reflect.Field;
-import java.util.Set;
-import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
@@ -21,16 +22,22 @@ final class DroppedErrors implements DisposableBean {
 
     private static final Log logger = LogFactory.getLog("reactor.core.publisher.Operators");
     private static final Consumer<Throwable> HOOK = DroppedErrors::onErrorDropped;
-    private static final Set<ExceptionReporter> reporters = new CopyOnWriteArraySet<>();
+    private static final List<DroppedErrors> running = new CopyOnWriteArrayList<>();
     private static final Field installedHook = installedHook();
     private static boolean installed;
 
     private final ExceptionReporter reporter;
+    private final Object project;
 
-    DroppedErrors(ExceptionReporter reporter) {
+    /** @param projectToken null when the client has none, and then there is nothing to capture for */
+    DroppedErrors(ExceptionReporter reporter, String projectToken) {
         this.reporter = reporter;
-        reporters.add(reporter);
-        install();
+        // The token of a client the application wrapped can be unknown, and then its project equals no other.
+        this.project = projectToken == null && !(reporter.client() instanceof PostHog) ? this : projectToken;
+        if (project != null) {
+            running.add(this);
+            install();
+        }
     }
 
     private static synchronized void install() {
@@ -44,9 +51,11 @@ final class DroppedErrors implements DisposableBean {
     private static void onErrorDropped(Throwable error) {
         Throwable exception =
                 Exceptions.isErrorCallbackNotImplemented(error) && error.getCause() != null ? error.getCause() : error;
-        // Two contexts can send to two projects, and nothing tells which of them the error belongs to.
-        if (reporters.size() == 1 && !ClientDisconnect.caused(exception)) {
-            reporters.forEach(reporter -> reporter.report(exception, Boundary.ERROR_DROPPED));
+        List<DroppedErrors> contexts = List.copyOf(running);
+        // Nothing tells which application the error belongs to, so it isn't sent when they have different projects.
+        boolean oneProject = contexts.stream().map(context -> context.project).distinct().count() == 1;
+        if (oneProject && !ClientDisconnect.caused(exception)) {
+            contexts.get(0).reporter.report(exception, Boundary.ERROR_DROPPED);
         }
         if (isOnlyHook()) {
             // What Reactor does itself when there is no hook. A hook of the application decides for itself.
@@ -73,7 +82,7 @@ final class DroppedErrors implements DisposableBean {
 
     private static synchronized void uninstall() {
         // Resetting removes every hook, so only when there is no other.
-        if (reporters.isEmpty() && installedHook != null && isOnlyHook()) {
+        if (running.isEmpty() && installedHook != null && isOnlyHook()) {
             Hooks.resetOnErrorDropped();
             installed = false;
         }
@@ -81,7 +90,8 @@ final class DroppedErrors implements DisposableBean {
 
     @Override
     public void destroy() {
-        reporters.remove(reporter);
-        uninstall();
+        if (running.remove(this)) {
+            uninstall();
+        }
     }
 }

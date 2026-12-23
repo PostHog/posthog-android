@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import com.posthog.server.PostHogInterface;
 import com.posthog.spring.boot.FakePostHog.CapturedException;
 import java.io.IOException;
 import java.net.http.HttpResponse;
@@ -27,6 +28,7 @@ import org.springframework.web.reactive.function.server.ServerResponse;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.WebFilter;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 public class ReactiveApplicationTest {
 
@@ -56,6 +58,13 @@ public class ReactiveApplicationTest {
         assertEquals("user-1", exception.distinctId());
         assertEquals("session-1", exception.get("$session_id"));
         assertEquals("/ferries/{id}/seats", exception.get("$request_path"));
+    }
+
+    @Test
+    public void sendsOneEventWhenTheApplicationCapturedItItself() throws Exception {
+        assertEquals(500, app.get("/captured-by-app", VISITOR).statusCode());
+
+        assertNull(app.postHog.exception("captured on another thread").get("$exception_source"));
     }
 
     @Test
@@ -116,6 +125,21 @@ public class ReactiveApplicationTest {
 
     @RestController
     static class FerryController {
+
+        private final PostHogInterface postHog;
+
+        FerryController(PostHogInterface postHog) {
+            this.postHog = postHog;
+        }
+
+        @GetMapping("/captured-by-app")
+        Mono<String> capturedByApp() {
+            return Mono.<String>fromCallable(() -> {
+                IllegalStateException exception = new IllegalStateException("captured on another thread");
+                postHog.captureException(exception);
+                throw exception;
+            }).subscribeOn(Schedulers.boundedElastic()).publishOn(Schedulers.parallel());
+        }
 
         @GetMapping("/ferries/{id}/seats")
         Mono<String> seats(@PathVariable("id") String id) {
