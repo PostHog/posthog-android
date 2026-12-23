@@ -5832,6 +5832,63 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `requestHeaders include content-type from RequestBody when header is not duplicated`() {
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                )
+                captureNetworkHeadersProvider = { true }
+                captureNetworkBodiesProvider = { true }
+            },
+        ) { r ->
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":1}"""))
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":2}"""))
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":3}"""))
+
+            r.withClient { client ->
+                val req1 =
+                    Request.Builder()
+                        .url(r.server.url("/string-body"))
+                        .post("""{"a":1}""".toRequestBody("application/json".toMediaType()))
+                        .build()
+                assertEquals(200, client.fetch(req1))
+
+                val req2 =
+                    Request.Builder()
+                        .url(r.server.url("/bytes-body"))
+                        .post("""{"b":2}""".toByteArray(Charsets.UTF_8).toRequestBody("application/json".toMediaType()))
+                        .build()
+                assertEquals(200, client.fetch(req2))
+
+                val req3 =
+                    Request.Builder()
+                        .url(r.server.url("/explicit-header"))
+                        .header("Content-Type", "application/vnd.custom+json")
+                        .post("""{"c":3}""".toRequestBody("application/json".toMediaType()))
+                        .build()
+                assertEquals(200, client.fetch(req3))
+            }
+
+            val items = r.items()
+            assertEquals(3, items.size)
+            @Suppress("UNCHECKED_CAST")
+            val headers1 = items[0]["requestHeaders"] as Map<String, String>
+
+            @Suppress("UNCHECKED_CAST")
+            val headers2 = items[1]["requestHeaders"] as Map<String, String>
+
+            @Suppress("UNCHECKED_CAST")
+            val headers3 = items[2]["requestHeaders"] as Map<String, String>
+
+            assertEquals("application/json; charset=utf-8", headers1["content-type"])
+            assertEquals("application/json", headers2["content-type"])
+            assertEquals("application/vnd.custom+json", headers3["content-type"])
+        }
+    }
+
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,
         block: (Recording) -> Unit,

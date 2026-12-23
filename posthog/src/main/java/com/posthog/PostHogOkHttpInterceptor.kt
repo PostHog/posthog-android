@@ -4,6 +4,7 @@ import com.posthog.internal.BoundedResponseBodyCapture
 import com.posthog.internal.PostHogNetworkTimingResponseBody
 import com.posthog.internal.replay.BODY_TOO_LARGE_MARKER
 import com.posthog.internal.replay.BoundedCaptureSink
+import com.posthog.internal.replay.REDACTED_HEADER_VALUE
 import com.posthog.internal.replay.RRPluginEvent
 import com.posthog.internal.replay.RawBodyCaptureResult
 import com.posthog.internal.replay.RequestReplayStartSnapshot
@@ -15,6 +16,7 @@ import com.posthog.internal.replay.exceedsPayloadSizeLimit
 import com.posthog.internal.replay.hostDenyListMarker
 import com.posthog.internal.replay.isBinaryContentType
 import com.posthog.internal.replay.isEventStreamContentType
+import com.posthog.internal.replay.isSensitiveHeader
 import com.posthog.internal.replay.stripUrlCredentialsAndFragment
 import okhttp3.Headers
 import okhttp3.HttpUrl
@@ -372,6 +374,16 @@ public class PostHogOkHttpInterceptor(
         val processor = lifecycleToken.config?.replayNetworkCaptureProcessor ?: return
         val allowPayloads = lifecycleToken.allowPayloads
         val rawRequestHeaders = if (allowPayloads) request.headers else null
+        val requestBodyContentType =
+            if (allowPayloads) {
+                try {
+                    request.body?.contentType()?.toString()
+                } catch (_: Throwable) {
+                    null
+                }
+            } else {
+                null
+            }
         val rawResponseHeaders = if (allowPayloads) response?.headers else null
         val bodyEnabledNow = allowPayloads && isBodyCaptureEnabled(lifecycleToken.config)
         val queuedReqBody = if (bodyEnabledNow) outcome.requestBody else null
@@ -387,6 +399,7 @@ public class PostHogOkHttpInterceptor(
                 statusCode = response?.code,
                 transferSize = if (response != null && !outcome.incomplete) transferSizeOf(request, response) else null,
                 rawRequestHeaders = rawRequestHeaders,
+                requestBodyContentType = requestBodyContentType,
                 rawResponseHeaders = rawResponseHeaders,
                 requestBody = queuedReqBody,
                 responseBody = queuedRespBody,
@@ -412,7 +425,13 @@ public class PostHogOkHttpInterceptor(
             val captureHeaders = allowPayloads && isHeaderCaptureEnabled(lifecycleToken.config)
             val requestHeaders =
                 if (captureHeaders && queued.rawRequestHeaders != null) {
-                    cleanHeaders(queued.rawRequestHeaders)
+                    cleanHeaders(queued.rawRequestHeaders).also { cleaned ->
+                        val bodyContentType = queued.requestBodyContentType
+                        if (queued.rawRequestHeaders["Content-Type"] == null && bodyContentType != null) {
+                            cleaned["content-type"] =
+                                if (isSensitiveHeader("content-type")) REDACTED_HEADER_VALUE else bodyContentType
+                        }
+                    }
                 } else {
                     null
                 }
@@ -541,6 +560,7 @@ private class QueuedNetworkCapture(
     val statusCode: Int?,
     val transferSize: Long?,
     val rawRequestHeaders: Headers?,
+    val requestBodyContentType: String?,
     val rawResponseHeaders: Headers?,
     val requestBody: CapturedRawBody?,
     val responseBody: CapturedRawBody?,
