@@ -249,7 +249,7 @@ internal class InteractionDetectorIntegrationTest {
 
     @Test
     @Suppress("DEPRECATION")
-    fun `secondary session changes use normal capture context when owner is not notified`() {
+    fun `a session change through a secondary client also cancels the owner's pending dead tap`() {
         val secondary =
             PostHog.with(
                 PostHogAndroidConfig("secondary-test-key", "http://127.0.0.1:1").apply {
@@ -263,8 +263,8 @@ internal class InteractionDetectorIntegrationTest {
             secondary.endSession()
             secondary.startSession()
             waitForTimeout()
-            assertEquals(listOf("\$dead_click"), events.map { it.event })
-            assertEquals(client.getSessionId().toString(), events.single().properties?.get("\$session_id"))
+            // every client hears session changes, so the owner drops a tap from the ended session
+            assertEquals(emptyList(), events.map { it.event })
         } finally {
             secondary.close()
         }

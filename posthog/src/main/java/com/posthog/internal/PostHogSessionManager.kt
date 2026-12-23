@@ -47,8 +47,8 @@ public object PostHogSessionManager {
     @Volatile
     private var isAppInBackground: Boolean = false
 
-    @Volatile
-    private var onSessionIdChangedListener: (() -> Unit)? = null
+    // One per SDK client, so a second client's setup doesn't stop the first from hearing session changes.
+    private val onSessionIdChangedListeners = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
 
     /**
      * Update the foreground/background state. Set from lifecycle callbacks to control
@@ -83,8 +83,22 @@ public object PostHogSessionManager {
      * Registered by PostHog.setup; invoked after getActiveSessionId rotates the session
      * silently, so the session replay handler can react to the change.
      */
+    internal fun addOnSessionIdChangedListener(listener: () -> Unit) {
+        onSessionIdChangedListeners.add(listener)
+    }
+
+    internal fun removeOnSessionIdChangedListener(listener: () -> Unit) {
+        onSessionIdChangedListeners.remove(listener)
+    }
+
+    // Replaces every listener; for tests that drive the manager on its own.
     internal fun setOnSessionIdChangedListener(listener: (() -> Unit)?) {
-        onSessionIdChangedListener = listener
+        onSessionIdChangedListeners.clear()
+        listener?.let { onSessionIdChangedListeners.add(it) }
+    }
+
+    private fun notifySessionIdChanged() {
+        onSessionIdChangedListeners.forEach { it.invoke() }
     }
 
     public fun startSession() {
@@ -98,7 +112,7 @@ public object PostHogSessionManager {
             sessionChanged = true
         }
         if (sessionChanged) {
-            onSessionIdChangedListener?.invoke()
+            notifySessionIdChanged()
         }
     }
 
@@ -110,7 +124,7 @@ public object PostHogSessionManager {
             sessionChanged = true
         }
         if (sessionChanged) {
-            onSessionIdChangedListener?.invoke()
+            notifySessionIdChanged()
         }
     }
 
@@ -184,7 +198,7 @@ public object PostHogSessionManager {
             }
         }
         if (sessionChanged) {
-            onSessionIdChangedListener?.invoke()
+            notifySessionIdChanged()
         }
         return tempSessionId
     }
@@ -207,7 +221,7 @@ public object PostHogSessionManager {
             }
         }
         if (sessionChanged) {
-            onSessionIdChangedListener?.invoke()
+            notifySessionIdChanged()
         }
     }
 
@@ -224,7 +238,7 @@ public object PostHogSessionManager {
             sessionChanged = true
         }
         if (sessionChanged) {
-            onSessionIdChangedListener?.invoke()
+            notifySessionIdChanged()
         }
     }
 

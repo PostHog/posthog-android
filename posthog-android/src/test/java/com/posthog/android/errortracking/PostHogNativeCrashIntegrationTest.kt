@@ -183,6 +183,28 @@ internal class PostHogNativeCrashIntegrationTest {
     }
 
     @Test
+    fun `native crash events do not carry the current run's exception steps`() {
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 200, trace = tombstoneBytes())
+
+        install()
+
+        val properties = org.mockito.kotlin.argumentCaptor<Map<String, Any>>()
+        verify(
+            postHog,
+        ).capture(eq("\$exception"), anyOrNull(), properties.capture(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+        assertEquals(emptyList<Any>(), properties.firstValue["\$exception_steps"])
+    }
+
+    @Test
+    fun `a native crash without a saved identity is still sent`() {
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 200, trace = tombstoneBytes())
+
+        install()
+
+        verify(postHog).capture(eq("\$exception"), eq(null), any(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull())
+    }
+
+    @Test
     fun `stamps crashes on the date provider clock and acknowledges the raw exit timestamp`() {
         dateProvider.nowMs = wallClockMs - 200_000
         addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 900_000, trace = tombstoneBytes())
@@ -601,6 +623,24 @@ internal class PostHogNativeCrashIntegrationTest {
     }
 
     @Test
+    fun `prunes acknowledged opt-out intervals when low memory capture was never enabled`() {
+        NativeCrashOptOutIntervalStore(context, PROJECT_TOKEN).apply {
+            open(100)
+            close(150)
+        }
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 200, trace = tombstoneBytes())
+        install()
+        addExitRecord(ApplicationExitInfo.REASON_CRASH_NATIVE, timestamp = 300, trace = tombstoneBytes())
+
+        // the second scan prunes below the native watermark the first scan left at 200
+        installed.forEach { it.uninstall() }
+        installed.clear()
+        install()
+
+        assertEquals(emptyList(), NativeCrashOptOutIntervalStore(context, PROJECT_TOKEN).intervals(wallClockMs))
+    }
+
+    @Test
     fun `does not scan when the remote toggle is off`() {
         whenever(config.remoteConfigHolder!!.isNativeCrashCaptureEnabled()).doReturn(false)
         val executor = RecordingExecutorService()
@@ -617,7 +657,8 @@ internal class PostHogNativeCrashIntegrationTest {
 
         integration.recordOptedOutStart()
 
-        assertEquals(1, consentExecutor.submitted)
+        // the opt-out, and forgetting the saved runs (captureLowMemoryKills is off), which shares this executor here
+        assertEquals(2, consentExecutor.submitted)
         assertEquals(emptyList(), NativeCrashOptOutIntervalStore(context, PROJECT_TOKEN).intervals(wallClockMs))
     }
 
