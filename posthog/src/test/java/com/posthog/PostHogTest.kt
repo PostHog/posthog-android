@@ -301,7 +301,7 @@ internal class PostHogTest {
         val event = batch.batch.single()
         assertEquals("\$feature_flag_called", event.event)
         assertEquals(true, event.properties!!["\$geoip_disable"])
-        assertFalse(event.properties!!.containsKey("\$active_feature_flags"))
+        assertFalse(event.properties!!.containsKey("\$is_identified"))
     }
 
     @Test

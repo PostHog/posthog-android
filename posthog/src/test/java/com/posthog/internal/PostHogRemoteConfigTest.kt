@@ -3699,9 +3699,9 @@ internal class PostHogRemoteConfigTest {
                 host = http.url("/").toString(),
                 bootstrap =
                     PostHogBootstrapConfig(
-                        featureFlags = mapOf("good" to true, "bad" to Double.NaN),
+                        featureFlags = mapOf("good" to true, "bad" to Double.NaN, "bad-payload" to true),
                         featureFlagPayloads =
-                            mapOf("good" to mapOf("k" to "v"), "bad" to mapOf("n" to Double.POSITIVE_INFINITY)),
+                            mapOf("good" to mapOf("k" to "v"), "bad-payload" to mapOf("n" to Double.POSITIVE_INFINITY)),
                     ),
             )
 
@@ -3709,7 +3709,8 @@ internal class PostHogRemoteConfigTest {
         assertEquals(mapOf("k" to "v"), sut.getFeatureFlagPayload("good"))
         assertNull(sut.getFeatureFlag("bad"))
         assertNull(sut.getBootstrappedFeatureFlag("bad"))
-        assertNull(sut.getFeatureFlagPayload("bad"))
+        assertEquals(true, sut.getFeatureFlag("bad-payload"))
+        assertNull(sut.getFeatureFlagPayload("bad-payload"))
 
         sut.clear()
         http.shutdown()
