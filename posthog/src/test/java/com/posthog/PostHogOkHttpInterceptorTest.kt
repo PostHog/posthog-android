@@ -6067,6 +6067,85 @@ internal class PostHogOkHttpInterceptorTest {
         assertNull(callbackValue, "response.request.body still retains shouldContinueCopying reference: $callbackValue")
     }
 
+    private class SinkClosingRequestBody(private val text: String) : RequestBody() {
+        override fun contentType(): MediaType? = "application/json; charset=utf-8".toMediaType()
+
+        override fun writeTo(sink: BufferedSink) {
+            java.io.OutputStreamWriter(sink.outputStream(), Charsets.UTF_8).use { it.write(text) }
+        }
+    }
+
+    private class GsonStreamingRequestBody(private val value: Map<String, Any>) : RequestBody() {
+        override fun contentType(): MediaType? = "application/json; charset=UTF-8".toMediaType()
+
+        override fun writeTo(sink: BufferedSink) {
+            val gson = com.google.gson.Gson()
+            val writer = java.io.OutputStreamWriter(sink.outputStream(), Charsets.UTF_8)
+            val jsonWriter = gson.newJsonWriter(writer)
+            gson.getAdapter(Map::class.java).write(jsonWriter, value)
+            jsonWriter.close()
+        }
+    }
+
+    @Test
+    fun `sink-closing request body succeeds synchronously with body capture enabled`() {
+        withBodyRecording { r ->
+            r.server.enqueue(MockResponse().setBody("ok"))
+            r.withClient { client ->
+                val code = client.fetch(post(r.server.url("/upload"), SinkClosingRequestBody("""{"a":1}""")))
+                val sent = r.server.takeRequest(5, TimeUnit.SECONDS)?.body?.readUtf8()
+                assertEquals(200, code)
+                assertEquals("""{"a":1}""", sent)
+            }
+            val item = r.items().single()
+            assertEquals("""{"a":1}""", item["requestBody"])
+        }
+    }
+
+    @Test
+    fun `sink-closing Gson streaming request body succeeds on enqueue without crashing dispatcher`() {
+        val uncaught = AtomicReference<Throwable>()
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> uncaught.set(e) }
+        try {
+            withBodyRecording { r ->
+                r.server.enqueue(MockResponse().setBody("ok"))
+                val result = AtomicReference<String>()
+                val done = CountDownLatch(1)
+                r.withClient { client ->
+                    client.newCall(post(r.server.url("/gson"), GsonStreamingRequestBody(mapOf("a" to 1)))).enqueue(
+                        object : okhttp3.Callback {
+                            override fun onFailure(
+                                call: okhttp3.Call,
+                                e: IOException,
+                            ) {
+                                result.set("onFailure ${e.message}")
+                                done.countDown()
+                            }
+
+                            override fun onResponse(
+                                call: okhttp3.Call,
+                                response: Response,
+                            ) {
+                                result.set("onResponse ${response.code}")
+                                response.close()
+                                done.countDown()
+                            }
+                        },
+                    )
+                    assertTrue(done.await(5, TimeUnit.SECONDS))
+                    Thread.sleep(200)
+                }
+                assertEquals("onResponse 200", result.get())
+                assertNull(uncaught.get())
+                val item = r.items().single()
+                assertEquals("""{"a":1}""", item["requestBody"])
+            }
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previous)
+        }
+    }
+
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,
         block: (Recording) -> Unit,

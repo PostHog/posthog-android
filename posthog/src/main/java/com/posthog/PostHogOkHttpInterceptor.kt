@@ -680,23 +680,30 @@ private class PostHogNetworkCaptureRequestBody(
         val teeBufferedSink = teeSink.buffer()
         try {
             delegate.writeTo(teeBufferedSink)
-            teeBufferedSink.emit()
+            if (teeBufferedSink.isOpen) {
+                teeBufferedSink.emit()
+            }
         } catch (e: Throwable) {
-            attemptSink.abort()
+            runCatching { attemptSink.abort() }
             throw e
         }
-        val result =
-            if (copyingAllowed || attemptSink.overflowed) {
-                attemptSink.finishRawBytes().toCapturedRawBody(charset)
-            } else {
-                attemptSink.abort()
-                null
+        try {
+            val result =
+                if (copyingAllowed || attemptSink.overflowed) {
+                    attemptSink.finishRawBytes().toCapturedRawBody(charset)
+                } else {
+                    attemptSink.abort()
+                    null
+                }
+            if (shouldContinueCopyingRef.get() != null) {
+                capturedBodyRef.set(result)
+                if (shouldContinueCopyingRef.get() == null) {
+                    capturedBodyRef.set(null)
+                }
             }
-        if (shouldContinueCopyingRef.get() != null) {
-            capturedBodyRef.set(result)
-            if (shouldContinueCopyingRef.get() == null) {
-                capturedBodyRef.set(null)
-            }
+        } catch (_: Throwable) {
+            runCatching { attemptSink.abort() }
+            capturedBodyRef.set(null)
         }
     }
 }
