@@ -207,7 +207,7 @@ internal fun isEventStreamContentType(contentType: String?): Boolean {
 }
 
 internal fun hostDenyListMarker(hostname: String?): String? {
-    val lower = hostname?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    val lower = hostname?.trim()?.trimEnd('.')?.lowercase(Locale.ROOT).orEmpty()
     return if (lower.isNotEmpty() && PAYLOAD_HOST_DENY_LIST.any { lower.endsWith(it) }) {
         "$lower is in deny list"
     } else {

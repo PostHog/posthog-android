@@ -5970,6 +5970,36 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    @Test
+    fun `trailing-dot FQDN denied host is replaced with deny list marker`() {
+        val fqdnDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+        withBodyRecording { r ->
+            r.server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+            val client =
+                OkHttpClient.Builder()
+                    .dns(fqdnDns)
+                    .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = r.postHog))
+                    .build()
+            try {
+                val req =
+                    Request.Builder()
+                        .url(r.server.url("/v1/t").newBuilder().host("api.segment.io.").build())
+                        .post("""{"event":"checkout"}""".toRequestBody("application/json".toMediaType()))
+                        .build()
+                assertEquals(200, client.fetch(req))
+            } finally {
+                client.shutdown()
+            }
+
+            val item = r.items().single()
+            assertEquals("api.segment.io is in deny list", item["requestBody"])
+            assertEquals("api.segment.io is in deny list", item["responseBody"])
+        }
+    }
+
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,
         block: (Recording) -> Unit,

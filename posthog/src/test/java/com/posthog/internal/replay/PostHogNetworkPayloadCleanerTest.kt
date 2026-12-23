@@ -1195,6 +1195,14 @@ internal class PostHogNetworkPayloadCleanerTest {
         assertTrue(logger.messages.isEmpty())
     }
 
+    @Test
+    fun `hostDenyListMarker strips trailing dots from FQDN hosts`() {
+        assertEquals("api.segment.io is in deny list", hostDenyListMarker("api.segment.io."))
+        assertEquals("api.segment.io is in deny list", hostDenyListMarker("API.SEGMENT.IO..."))
+        assertEquals("app.lr-ingest.io is in deny list", hostDenyListMarker("app.lr-ingest.io."))
+        assertNull(hostDenyListMarker("..."))
+    }
+
     private fun hexToBytes(hex: String): ByteArray {
         return ByteArray(hex.length / 2) { index ->
             val offset = index * 2
