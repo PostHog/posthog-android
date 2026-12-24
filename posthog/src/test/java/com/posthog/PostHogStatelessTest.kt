@@ -604,7 +604,30 @@ internal class PostHogStatelessTest {
         val event = mockQueue.events.first()
         assertEquals(true, event.properties!!["\$feature/test_flag"])
         assertEquals("", event.properties!!["\$feature/empty_variant_flag"])
-        assertEquals(listOf("test_flag"), event.properties!!["\$active_feature_flags"])
+        assertFalse(event.properties!!.containsKey("\$active_feature_flags"))
+    }
+
+    @Test
+    fun `captureStateless keeps a registered active_feature_flags value`() {
+        val mockQueue = MockQueue()
+        val mockFeatureFlags = MockFeatureFlags()
+        mockFeatureFlags.setFlag("test_flag", true)
+
+        sut = createStatelessInstance()
+        config = createConfig(sendFeatureFlagEvent = true)
+
+        sut.setup(config)
+        sut.setMockQueue(mockQueue)
+        sut.setMockFeatureFlags(mockFeatureFlags)
+        sut.getPreferencesPublic().setValue("\$active_feature_flags", listOf("registered"))
+
+        sut.captureStateless("test", "user123")
+        sut.captureStateless("test", "user123", properties = mapOf("\$active_feature_flags" to listOf("custom")))
+
+        assertEquals(2, mockQueue.events.size)
+        assertEquals(true, mockQueue.events[0].properties!!["\$feature/test_flag"])
+        assertEquals(listOf("registered"), mockQueue.events[0].properties!!["\$active_feature_flags"])
+        assertEquals(listOf("custom"), mockQueue.events[1].properties!!["\$active_feature_flags"])
     }
 
     // Feature Flags Tests

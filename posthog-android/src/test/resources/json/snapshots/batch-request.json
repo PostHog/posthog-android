@@ -39,9 +39,6 @@
           "$network_type": "wifi",
           "$network_carrier": "Snapshot Telecom",
           "$feature/snapshot-flag": "snapshot-variant",
-          "$active_feature_flags": [
-            "snapshot-flag"
-          ],
           "$is_identified": false,
           "$lib": "posthog-android",
           "$lib_version": "<sdk-version>",
@@ -91,9 +88,6 @@
           "$network_type": "wifi",
           "$network_carrier": "Snapshot Telecom",
           "$feature/snapshot-flag": "snapshot-variant",
-          "$active_feature_flags": [
-            "snapshot-flag"
-          ],
           "$is_identified": true,
           "$lib": "posthog-android",
           "$lib_version": "<sdk-version>",
@@ -136,9 +130,6 @@
           "$network_type": "wifi",
           "$network_carrier": "Snapshot Telecom",
           "$feature/snapshot-flag": "snapshot-variant",
-          "$active_feature_flags": [
-            "snapshot-flag"
-          ],
           "$is_identified": true,
           "$lib": "posthog-android",
           "$lib_version": "<sdk-version>",
@@ -177,9 +168,6 @@
           "$network_type": "wifi",
           "$network_carrier": "Snapshot Telecom",
           "$feature/snapshot-flag": "snapshot-variant",
-          "$active_feature_flags": [
-            "snapshot-flag"
-          ],
           "$is_identified": true,
           "$lib": "posthog-android",
           "$lib_version": "<sdk-version>",
@@ -221,9 +209,6 @@
           "$network_type": "wifi",
           "$network_carrier": "Snapshot Telecom",
           "$feature/snapshot-flag": "snapshot-variant",
-          "$active_feature_flags": [
-            "snapshot-flag"
-          ],
           "$is_identified": true,
           "$lib": "posthog-android",
           "$lib_version": "<sdk-version>",

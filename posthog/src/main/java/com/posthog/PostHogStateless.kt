@@ -184,19 +184,8 @@ public open class PostHogStateless protected constructor(
 
         if (config?.sendFeatureFlagEvent == true) {
             featureFlags?.getFeatureFlags()?.let {
-                if (it.isNotEmpty()) {
-                    val keys = mutableListOf<String>()
-                    for (entry in it.entries) {
-                        props["\$feature/${entry.key}"] = entry.value
-
-                        // only add active feature flags; an empty variant reads as disabled
-                        val active = entry.value != false && entry.value != ""
-
-                        if (active) {
-                            keys.add(entry.key)
-                        }
-                    }
-                    props["\$active_feature_flags"] = keys
+                for (entry in it.entries) {
+                    props["\$feature/${entry.key}"] = entry.value
                 }
             }
         }

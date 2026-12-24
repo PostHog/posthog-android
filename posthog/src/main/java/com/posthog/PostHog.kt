@@ -1160,19 +1160,8 @@ public class PostHog private constructor(
 
             if (appendCurrentUserState && config?.sendFeatureFlagEvent == true) {
                 remoteConfig?.getLoadedFeatureFlags()?.let {
-                    if (it.isNotEmpty()) {
-                        val keys = mutableListOf<String>()
-                        for (entry in it.entries) {
-                            props["\$feature/${entry.key}"] = entry.value
-
-                            // only add active feature flags; an empty variant reads as disabled
-                            val active = entry.value != false && entry.value != ""
-
-                            if (active) {
-                                keys.add(entry.key)
-                            }
-                        }
-                        props["\$active_feature_flags"] = keys
+                    for (entry in it.entries) {
+                        props["\$feature/${entry.key}"] = entry.value
                     }
                 }
             }
@@ -3156,15 +3145,11 @@ public class PostHog private constructor(
                         }
                         props["\$feature_flag_reason"] = it.reason?.description ?: ""
                     }
-                    // Snapshot the three bootstrap fields under one lock so a concurrent reset()
-                    // can't tear this event (a response present but its payload dropped, or a
-                    // $used_bootstrap_value from a different instant). Null when the key had no
-                    // bootstrap value, preserving the per-key gating of these properties.
+                    // Snapshot the bootstrap fields under one lock so a concurrent reset() can't
+                    // tear this event (a $used_bootstrap_value from a different instant). Null when
+                    // the key had no bootstrap value, preserving the per-key gating of these properties.
                     it.getBootstrapCalledValues(key)?.let { bootstrap ->
                         props["\$feature_flag_bootstrapped_response"] = bootstrap.response
-                        bootstrap.payload?.let { payload ->
-                            props["\$feature_flag_bootstrapped_payload"] = payload
-                        }
                         props["\$used_bootstrap_value"] = bootstrap.usedBootstrapValue
                     }
                     capture(PostHogEventName.FEATURE_FLAG_CALLED.event, properties = props)

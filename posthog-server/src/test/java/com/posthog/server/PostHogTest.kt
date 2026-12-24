@@ -769,12 +769,8 @@ internal class PostHogTest {
 
         val props = batchRequest.parseBatch().firstEventProperties()
 
-        @Suppress("UNCHECKED_CAST")
-        val activeFlags = props["\$active_feature_flags"] as? List<String>
-
         assertEquals(true, props["\$feature/test-flag"])
-        assertNotNull(activeFlags, "Expected \$active_feature_flags to be present")
-        assertTrue(activeFlags.contains("test-flag"))
+        assertFalse(props.containsKey("\$active_feature_flags"))
         assertEquals("value", props["custom"])
 
         postHog.close()
@@ -893,7 +889,7 @@ internal class PostHogTest {
     }
 
     @Test
-    fun `capture with appendFeatureFlags includes truthy flags in active_feature_flags and excludes falsy`() {
+    fun `capture with appendFeatureFlags adds every flag value and omits active_feature_flags`() {
         val localEvalResponse =
             """
             {
@@ -969,16 +965,10 @@ internal class PostHogTest {
 
         val props = batchRequest.parseBatch().firstEventProperties()
 
-        @Suppress("UNCHECKED_CAST")
-        val activeFlags = props["\$active_feature_flags"] as? List<String>
-
         assertEquals(true, props["\$feature/enabled-flag"])
         assertEquals(false, props["\$feature/disabled-flag"])
         assertEquals("test-variant", props["\$feature/variant-flag"])
-        assertNotNull(activeFlags, "Expected \$active_feature_flags to be present")
-        assertTrue(activeFlags.contains("enabled-flag"), "enabled-flag should be in active flags")
-        assertTrue(activeFlags.contains("variant-flag"), "variant-flag should be in active flags")
-        assertFalse(activeFlags.contains("disabled-flag"), "disabled-flag should NOT be in active flags")
+        assertFalse(props.containsKey("\$active_feature_flags"))
 
         postHog.close()
         mockServer.shutdown()
