@@ -3,12 +3,14 @@ package com.posthog.internal.replay
 import com.posthog.PROJECT_TOKEN
 import com.posthog.PostHog
 import com.posthog.PostHogConfig
+import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
 import com.posthog.PostHogSessionReplayHandlerFake
 import com.posthog.TestHttpServers
 import com.posthog.TestPostHogContext
 import com.posthog.awaitExecution
 import com.posthog.internal.PostHogMemoryPreferences
+import com.posthog.internal.PostHogNetworkStatus
 import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
 import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogSerializer
@@ -23,6 +25,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -395,6 +398,74 @@ internal class PostHogReplayNetworkStateTest {
         releaseFirst.countDown()
         assertTrue(processor.awaitIdle())
         assertEquals((1..MAX_PENDING_NETWORK_CAPTURE_RECORDS).toList(), delivered.toList())
+        assertEquals(0, processor.pendingRecordCount)
+        assertEquals(0L, processor.pendingBodyBytes)
+    }
+
+    @Test
+    fun `processor enforces separate 1024-record cap for timing-only rows without consuming 32 payload slots`() {
+        val processor = newProcessor()
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val deliveredTiming = CopyOnWriteArrayList<Int>()
+        val deliveredPayload = CopyOnWriteArrayList<Int>()
+
+        assertTrue(
+            processor.enqueue(0L, countsTowardRecordCap = false) {
+                firstStarted.countDown()
+                assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                deliveredTiming.add(1)
+            },
+        )
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
+
+        for (index in 2..MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS) {
+            assertTrue(
+                processor.enqueue(0L, countsTowardRecordCap = false) {
+                    deliveredTiming.add(index)
+                },
+                "Expected timing-only record $index to be accepted",
+            )
+        }
+        assertEquals(MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS, processor.pendingRecordCount)
+
+        // 1,025th timing-only record is dropped.
+        assertFalse(
+            processor.enqueue(0L, countsTowardRecordCap = false) {
+                deliveredTiming.add(MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS + 1)
+            },
+        )
+        assertEquals(MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS, processor.pendingRecordCount)
+
+        // All 32 payload/masked slots must remain available while 1,024 timing-only rows are pending.
+        for (index in 1..MAX_PENDING_NETWORK_CAPTURE_RECORDS) {
+            assertTrue(
+                processor.enqueue(0L, countsTowardRecordCap = true) {
+                    deliveredPayload.add(index)
+                },
+                "Expected payload record $index to be accepted independently of timing-only cap",
+            )
+        }
+        assertEquals(
+            MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS + MAX_PENDING_NETWORK_CAPTURE_RECORDS,
+            processor.pendingRecordCount,
+        )
+
+        // 33rd payload/masked record is dropped.
+        assertFalse(
+            processor.enqueue(0L, countsTowardRecordCap = true) {
+                deliveredPayload.add(MAX_PENDING_NETWORK_CAPTURE_RECORDS + 1)
+            },
+        )
+        assertEquals(
+            MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS + MAX_PENDING_NETWORK_CAPTURE_RECORDS,
+            processor.pendingRecordCount,
+        )
+
+        releaseFirst.countDown()
+        assertTrue(processor.awaitIdle())
+        assertEquals((1..MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS).toList(), deliveredTiming.toList())
+        assertEquals((1..MAX_PENDING_NETWORK_CAPTURE_RECORDS).toList(), deliveredPayload.toList())
         assertEquals(0, processor.pendingRecordCount)
         assertEquals(0L, processor.pendingBodyBytes)
     }
@@ -1500,5 +1571,709 @@ internal class PostHogReplayNetworkStateTest {
 
         assertFalse(accepted, "Non-batching replay handler must reject wrapper record while replay is paused")
         assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `captureWrapperNetworkReplayRecord forwards expectedStopGeneration and rejects when stop generation advances`() {
+        val server = httpServers.create().apply { start() }
+        val storage = tmpDir.newFolder()
+        val forwardedExpectedGenerations = CopyOnWriteArrayList<Long?>()
+        val activeFlag = AtomicBoolean(true)
+        val bumpBeforeCheck = AtomicBoolean(false)
+        lateinit var configRef: PostHogConfig
+        val handler =
+            object : PostHogIntegration, PostHogSessionReplayHandler {
+                override fun install(postHog: PostHogInterface) {}
+
+                override fun uninstall() {}
+
+                override fun start(resumeCurrent: Boolean) {
+                    activeFlag.set(true)
+                }
+
+                override fun stop() {
+                    activeFlag.set(false)
+                }
+
+                override fun isActive(): Boolean = activeFlag.get()
+
+                override fun debugProperties(): Map<String, Any> = emptyMap()
+
+                override fun onEvent(
+                    event: String,
+                    properties: Map<String, Any>?,
+                ) {}
+
+                override fun onSessionIdChanged() {}
+
+                override fun captureReplayEvents(
+                    events: List<RREvent>,
+                    sessionId: String?,
+                    dropOnNonExplicitStop: Boolean,
+                    onConsumed: (() -> Unit)?,
+                    expectedStopGeneration: Long?,
+                    countsTowardRecordCap: Boolean,
+                ): Boolean {
+                    forwardedExpectedGenerations.add(expectedStopGeneration)
+                    if (bumpBeforeCheck.compareAndSet(true, false)) {
+                        configRef.replayNetworkState.onReplayDeactivated()
+                        configRef.replayNetworkState.onReplayActivated()
+                    }
+                    val currentGen = configRef.replayNetworkState.getStopGeneration()
+                    if (expectedStopGeneration != null && currentGen != expectedStopGeneration) {
+                        onConsumed?.invoke()
+                        return false
+                    }
+                    onConsumed?.invoke()
+                    return true
+                }
+            }
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                setValue(
+                    SESSION_REPLAY,
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        val config =
+            PostHogConfig(PROJECT_TOKEN, server.url("/").toString()).apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                cachePreferences = prefs
+                context = TestPostHogContext()
+                sessionReplay = true
+                addIntegration(handler)
+            }
+        configRef = config
+        val sut =
+            PostHog.withInternal(
+                config,
+                queueExecutor,
+                replayQueueExecutor,
+                remoteConfigExecutor,
+                cachedEventsExecutor,
+                reloadFeatureFlags = false,
+                logsExecutor = logsExecutor,
+                aiExecutor = aiExecutor,
+            ) as PostHog
+        clients.add(sut)
+
+        sut.startSession()
+        assertEquals(0L, config.replayNetworkState.getStopGeneration())
+
+        // UNKNOWN at stopGeneration 0 forwards expectedStopGeneration = 0L.
+        assertTrue(
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/unknown",
+                        "method" to "GET",
+                        "timestamp" to 1_000L,
+                        "duration" to 10L,
+                    ),
+                eventTimestamp = 1_010L,
+                startState = PostHogWrapperNetworkStartState.UNKNOWN,
+            ),
+        )
+        assertEquals(listOf<Long?>(0L), forwardedExpectedGenerations.toList())
+
+        // Advance stopGeneration to 1, then reactivate and verify ACTIVE forwards 1L.
+        config.replayNetworkState.onReplayDeactivated()
+        config.replayNetworkState.onReplayActivated()
+        val mirrorAfterRestart = sut.getReplayNetworkMirrorState()
+        assertEquals(1L, mirrorAfterRestart.stopGeneration)
+        assertTrue(
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/active",
+                        "method" to "GET",
+                        "timestamp" to 2_000L,
+                        "duration" to 10L,
+                    ),
+                eventTimestamp = 2_010L,
+                startState = PostHogWrapperNetworkStartState.ACTIVE,
+                replayActivationGenerationAtStart = mirrorAfterRestart.replayActivationGeneration,
+                stopGenerationAtStart = mirrorAfterRestart.stopGeneration,
+                networkLifecycleGenerationAtStart = mirrorAfterRestart.networkLifecycleGeneration,
+            ),
+        )
+        assertEquals(listOf<Long?>(0L, 1L), forwardedExpectedGenerations.toList())
+
+        // Simulate TOCTOU deactivate+reactivate right before captureReplayEvents validates expectedStopGeneration:
+        // handler rejects with false AND fallback must NOT call events.capture().
+        bumpBeforeCheck.set(true)
+        val rejected =
+            sut.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    mapOf(
+                        "name" to "https://api.example.com/toctou",
+                        "method" to "GET",
+                        "timestamp" to 3_000L,
+                        "duration" to 10L,
+                    ),
+                eventTimestamp = 3_010L,
+                startState = PostHogWrapperNetworkStartState.ACTIVE,
+                replayActivationGenerationAtStart = mirrorAfterRestart.replayActivationGeneration,
+                stopGenerationAtStart = mirrorAfterRestart.stopGeneration,
+                networkLifecycleGenerationAtStart = mirrorAfterRestart.networkLifecycleGeneration,
+            )
+        replayQueueExecutor.awaitExecution()
+
+        assertFalse(rejected, "Stale wrapper record must be rejected when stopGeneration advances before captureReplayEvents")
+        assertEquals(listOf<Long?>(0L, 1L, 1L), forwardedExpectedGenerations.toList())
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `concurrent setReplayNetworkMirrorStateListener before setup serializes callbacks and ends on active state`() {
+        val server = httpServers.create().apply { start() }
+
+        // Deterministic phase: block inside the !isEnabled() fallback while setup() runs concurrently.
+        // Without setupLock guarding the fallback invocation, setup() enters and invokes the listener
+        // concurrently (maxConcurrent == 2) and/or before the fallback appends its stale inactive state.
+        run {
+            PostHog.setReplayNetworkMirrorStateListener(null)
+            PostHog.close()
+            PostHog.resetSharedInstance()
+
+            val storage = tmpDir.newFolder("setup-race-deterministic")
+            val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+            val prefs =
+                PostHogMemoryPreferences().apply {
+                    setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                    setValue(
+                        SESSION_REPLAY,
+                        mapOf(
+                            "endpoint" to "/s/",
+                            "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                        ),
+                    )
+                }
+            val config =
+                PostHogConfig(PROJECT_TOKEN, server.url("/").toString()).apply {
+                    storagePrefix = File(storage, "events").absolutePath
+                    replayStoragePrefix = File(storage, "snapshots").absolutePath
+                    logsStoragePrefix = File(storage, "logs").absolutePath
+                    aiStoragePrefix = File(storage, "ai").absolutePath
+                    preloadFeatureFlags = false
+                    sendFeatureFlagEvent = false
+                    networkStatus =
+                        object : PostHogNetworkStatus {
+                            override fun isConnected(): Boolean = false
+                        }
+                    cachePreferences = prefs
+                    context = TestPostHogContext()
+                    sessionReplay = true
+                    addIntegration(replay)
+                }
+
+            val inFlight = AtomicInteger(0)
+            val maxConcurrent = AtomicInteger(0)
+            val delivered = CopyOnWriteArrayList<PostHogReplayNetworkMirrorState>()
+            val fallbackEntered = CountDownLatch(1)
+            val setupStarted = CountDownLatch(1)
+            val pausedOnce = AtomicBoolean(false)
+
+            val tRegister =
+                Thread {
+                    PostHog.setReplayNetworkMirrorStateListener { mirror ->
+                        val activeNow = inFlight.incrementAndGet()
+                        recordMax(maxConcurrent, activeNow)
+                        try {
+                            if (!mirror.replayActive && pausedOnce.compareAndSet(false, true)) {
+                                fallbackEntered.countDown()
+                                assertTrue(setupStarted.await(5, TimeUnit.SECONDS))
+                                Thread.sleep(50)
+                            }
+                            delivered.add(mirror)
+                        } finally {
+                            inFlight.decrementAndGet()
+                        }
+                    }
+                }
+            val tSetup =
+                Thread {
+                    assertTrue(fallbackEntered.await(5, TimeUnit.SECONDS))
+                    setupStarted.countDown()
+                    PostHog.setup(config)
+                }
+
+            tRegister.start()
+            tSetup.start()
+            tRegister.join(5_000L)
+            tSetup.join(5_000L)
+
+            assertFalse(tRegister.isAlive, "tRegister did not finish")
+            assertFalse(tSetup.isAlive, "tSetup did not finish")
+            assertEquals(1, maxConcurrent.get(), "Deterministic phase: listener callbacks ran concurrently")
+            assertTrue(delivered.size >= 2, "Deterministic phase: expected inactive fallback + active setup delivery, got $delivered")
+            assertFalse(delivered.first().replayActive, "Deterministic phase: expected initial inactive fallback state")
+            assertTrue(delivered.last().replayActive, "Deterministic phase: expected final mirror replayActive=true, got $delivered")
+            assertFalse(delivered.last().optedOut, "Deterministic phase: expected final mirror optedOut=false, got $delivered")
+
+            PostHog.setReplayNetworkMirrorStateListener(null)
+            PostHog.close()
+            PostHog.resetSharedInstance()
+        }
+
+        repeat(20) { iteration ->
+            PostHog.setReplayNetworkMirrorStateListener(null)
+            PostHog.close()
+            PostHog.resetSharedInstance()
+
+            val storage = tmpDir.newFolder("setup-race-$iteration")
+            val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+            val prefs =
+                PostHogMemoryPreferences().apply {
+                    setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                    setValue(
+                        SESSION_REPLAY,
+                        mapOf(
+                            "endpoint" to "/s/",
+                            "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                        ),
+                    )
+                }
+            val config =
+                PostHogConfig(PROJECT_TOKEN, server.url("/").toString()).apply {
+                    storagePrefix = File(storage, "events").absolutePath
+                    replayStoragePrefix = File(storage, "snapshots").absolutePath
+                    logsStoragePrefix = File(storage, "logs").absolutePath
+                    aiStoragePrefix = File(storage, "ai").absolutePath
+                    preloadFeatureFlags = false
+                    sendFeatureFlagEvent = false
+                    networkStatus =
+                        object : PostHogNetworkStatus {
+                            override fun isConnected(): Boolean = false
+                        }
+                    cachePreferences = prefs
+                    context = TestPostHogContext()
+                    sessionReplay = true
+                    addIntegration(replay)
+                }
+
+            val inFlight = AtomicInteger(0)
+            val maxConcurrent = AtomicInteger(0)
+            val delivered = CopyOnWriteArrayList<PostHogReplayNetworkMirrorState>()
+            val barrier = CyclicBarrier(2)
+
+            val tRegister =
+                Thread {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    PostHog.setReplayNetworkMirrorStateListener { mirror ->
+                        val activeNow = inFlight.incrementAndGet()
+                        recordMax(maxConcurrent, activeNow)
+                        try {
+                            Thread.yield()
+                            delivered.add(mirror)
+                        } finally {
+                            inFlight.decrementAndGet()
+                        }
+                    }
+                }
+            val tSetup =
+                Thread {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    PostHog.setup(config)
+                }
+
+            tRegister.start()
+            tSetup.start()
+            tRegister.join(5_000L)
+            tSetup.join(5_000L)
+
+            assertEquals(1, maxConcurrent.get(), "Iteration $iteration: listener callbacks ran concurrently")
+            assertTrue(delivered.isNotEmpty(), "Iteration $iteration: expected at least one mirror delivery")
+            val finalMirror = delivered.last()
+            assertTrue(finalMirror.replayActive, "Iteration $iteration: expected final mirror replayActive=true, got $delivered")
+            assertFalse(finalMirror.optedOut, "Iteration $iteration: expected final mirror optedOut=false, got $delivered")
+
+            PostHog.setReplayNetworkMirrorStateListener(null)
+            PostHog.close()
+            PostHog.resetSharedInstance()
+        }
+    }
+
+    @Test
+    fun `concurrent setReplayNetworkMirrorStateListener on enabled client and close ends on optedOut inactive state`() {
+        val server = httpServers.create().apply { start() }
+        repeat(20) { iteration ->
+            val storage = tmpDir.newFolder("close-race-$iteration")
+            val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+            val prefs =
+                PostHogMemoryPreferences().apply {
+                    setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                    setValue(
+                        SESSION_REPLAY,
+                        mapOf(
+                            "endpoint" to "/s/",
+                            "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                        ),
+                    )
+                }
+            val config =
+                PostHogConfig(PROJECT_TOKEN, server.url("/").toString()).apply {
+                    storagePrefix = File(storage, "events").absolutePath
+                    replayStoragePrefix = File(storage, "snapshots").absolutePath
+                    logsStoragePrefix = File(storage, "logs").absolutePath
+                    aiStoragePrefix = File(storage, "ai").absolutePath
+                    preloadFeatureFlags = false
+                    sendFeatureFlagEvent = false
+                    cachePreferences = prefs
+                    context = TestPostHogContext()
+                    sessionReplay = true
+                    addIntegration(replay)
+                }
+            val sut =
+                PostHog.withInternal(
+                    config,
+                    queueExecutor,
+                    replayQueueExecutor,
+                    remoteConfigExecutor,
+                    cachedEventsExecutor,
+                    reloadFeatureFlags = false,
+                    logsExecutor = logsExecutor,
+                    aiExecutor = aiExecutor,
+                ) as PostHog
+            clients.add(sut)
+            sut.startSession()
+            assertTrue(sut.getReplayNetworkMirrorState().replayActive)
+
+            val inFlight = AtomicInteger(0)
+            val maxConcurrent = AtomicInteger(0)
+            val delivered = CopyOnWriteArrayList<PostHogReplayNetworkMirrorState>()
+            val barrier = CyclicBarrier(2)
+
+            val tRegister =
+                Thread {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    sut.setReplayNetworkMirrorStateListener { mirror ->
+                        val activeNow = inFlight.incrementAndGet()
+                        recordMax(maxConcurrent, activeNow)
+                        try {
+                            Thread.yield()
+                            delivered.add(mirror)
+                        } finally {
+                            inFlight.decrementAndGet()
+                        }
+                    }
+                }
+            val tClose =
+                Thread {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    sut.close()
+                }
+
+            tRegister.start()
+            tClose.start()
+            tRegister.join(5_000L)
+            tClose.join(5_000L)
+
+            assertEquals(1, maxConcurrent.get(), "Iteration $iteration: listener callbacks ran concurrently")
+            assertTrue(delivered.isNotEmpty(), "Iteration $iteration: expected at least one mirror delivery")
+            val finalMirror = delivered.last()
+            assertTrue(finalMirror.optedOut, "Iteration $iteration: expected final mirror optedOut=true, got $delivered")
+            assertFalse(finalMirror.replayActive, "Iteration $iteration: expected final mirror replayActive=false, got $delivered")
+        }
+    }
+
+    @Test
+    fun `setReplayNetworkMirrorStateListener on enabled client does not deadlock on cross-thread startSessionReplay`() {
+        val http = httpServers.mockHttp(total = 1)
+        val sut =
+            createSut(
+                http = http,
+                replayInitiallyActive = true,
+                networkTimingEnabled = true,
+                recordHeaders = true,
+                recordBody = true,
+            )
+        val callbackInvoked = CountDownLatch(1)
+        val helperCompleted = AtomicBoolean(false)
+        val helperError = AtomicReference<Throwable?>(null)
+        val spawnedOnce = AtomicBoolean(false)
+
+        sut.setReplayNetworkMirrorStateListener {
+            if (spawnedOnce.compareAndSet(false, true)) {
+                val worker =
+                    Thread {
+                        try {
+                            sut.startSessionReplay(true)
+                            helperCompleted.set(true)
+                        } catch (t: Throwable) {
+                            helperError.set(t)
+                        }
+                    }
+                worker.start()
+                worker.join(3_000L)
+                assertFalse(worker.isAlive, "startSessionReplay(true) deadlocked waiting on setupLock")
+                callbackInvoked.countDown()
+            }
+        }
+
+        assertTrue(callbackInvoked.await(5, TimeUnit.SECONDS))
+        assertTrue(helperCompleted.get(), "Expected startSessionReplay(true) to complete, error=${helperError.get()}")
+        assertEquals(null, helperError.get())
+    }
+
+    private fun newActiveSharedConfig(
+        name: String,
+        host: String,
+    ): PostHogConfig {
+        val storage = tmpDir.newFolder(name)
+        val replay = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+        val prefs =
+            PostHogMemoryPreferences().apply {
+                setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                setValue(
+                    SESSION_REPLAY,
+                    mapOf(
+                        "endpoint" to "/s/",
+                        "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                    ),
+                )
+            }
+        return PostHogConfig(PROJECT_TOKEN, host).apply {
+            storagePrefix = File(storage, "events").absolutePath
+            replayStoragePrefix = File(storage, "snapshots").absolutePath
+            logsStoragePrefix = File(storage, "logs").absolutePath
+            aiStoragePrefix = File(storage, "ai").absolutePath
+            preloadFeatureFlags = false
+            sendFeatureFlagEvent = false
+            networkStatus =
+                object : PostHogNetworkStatus {
+                    override fun isConnected(): Boolean = false
+                }
+            cachePreferences = prefs
+            context = TestPostHogContext()
+            sessionReplay = true
+            addIntegration(replay)
+        }
+    }
+
+    @Test
+    fun `close while mirror callback is in flight followed by setup with new config leaves active mirror intact`() {
+        val server = httpServers.create().apply { start() }
+        val host = server.url("/").toString()
+        PostHog.setup(newActiveSharedConfig("m1-first", host))
+
+        val callbackEntered = CountDownLatch(1)
+        val releaseCallback = CountDownLatch(1)
+        val pausedOnce = AtomicBoolean(false)
+        val delivered = CopyOnWriteArrayList<PostHogReplayNetworkMirrorState>()
+
+        val registerThread =
+            Thread {
+                PostHog.setReplayNetworkMirrorStateListener { mirror ->
+                    delivered.add(mirror)
+                    if (mirror.replayActive && pausedOnce.compareAndSet(false, true)) {
+                        callbackEntered.countDown()
+                        assertTrue(releaseCallback.await(5, TimeUnit.SECONDS))
+                    }
+                }
+            }
+        registerThread.start()
+        try {
+            assertTrue(callbackEntered.await(5, TimeUnit.SECONDS))
+
+            PostHog.close()
+            PostHog.setup(newActiveSharedConfig("m1-second", host))
+
+            releaseCallback.countDown()
+            registerThread.join(5_000L)
+            assertFalse(registerThread.isAlive, "registerThread did not finish")
+
+            val finalState = delivered.last()
+            assertTrue(
+                finalState.replayActive,
+                "Expected final mirror state after re-setup to be replayActive=true, got $delivered",
+            )
+            assertFalse(
+                finalState.optedOut,
+                "Expected final mirror state after re-setup to be optedOut=false, got $delivered",
+            )
+        } finally {
+            releaseCallback.countDown()
+            registerThread.join(5_000L)
+        }
+    }
+
+    @Test
+    fun `close while mirror callback is in flight followed by unsubscribe does not invoke unsubscribed listener`() {
+        val server = httpServers.create().apply { start() }
+        val host = server.url("/").toString()
+        PostHog.setup(newActiveSharedConfig("m1-unsub", host))
+
+        val callbackEntered = CountDownLatch(1)
+        val releaseCallback = CountDownLatch(1)
+        val pausedOnce = AtomicBoolean(false)
+        val unsubscribed = AtomicBoolean(false)
+        val callsAfterUnsubscribe = AtomicInteger(0)
+
+        val registerThread =
+            Thread {
+                PostHog.setReplayNetworkMirrorStateListener { mirror ->
+                    if (unsubscribed.get()) {
+                        callsAfterUnsubscribe.incrementAndGet()
+                    }
+                    if (mirror.replayActive && pausedOnce.compareAndSet(false, true)) {
+                        callbackEntered.countDown()
+                        assertTrue(releaseCallback.await(5, TimeUnit.SECONDS))
+                    }
+                }
+            }
+        registerThread.start()
+        try {
+            assertTrue(callbackEntered.await(5, TimeUnit.SECONDS))
+
+            PostHog.close()
+            PostHog.setReplayNetworkMirrorStateListener(null)
+            unsubscribed.set(true)
+
+            releaseCallback.countDown()
+            registerThread.join(5_000L)
+            assertFalse(registerThread.isAlive, "registerThread did not finish")
+
+            assertEquals(
+                0,
+                callsAfterUnsubscribe.get(),
+                "Expected no listener invocations after setReplayNetworkMirrorStateListener(null)",
+            )
+        } finally {
+            releaseCallback.countDown()
+            registerThread.join(5_000L)
+        }
+    }
+
+    @Test
+    fun `close while mirror callback is in flight followed by replacing listener does not invoke old listener`() {
+        val server = httpServers.create().apply { start() }
+        val host = server.url("/").toString()
+        PostHog.setup(newActiveSharedConfig("m1-replace", host))
+
+        val callbackEntered = CountDownLatch(1)
+        val releaseCallback = CountDownLatch(1)
+        val pausedOnce = AtomicBoolean(false)
+        val replaced = AtomicBoolean(false)
+        val oldListenerCallsAfterReplace = AtomicInteger(0)
+        val newListenerCalls = AtomicInteger(0)
+
+        val registerThread =
+            Thread {
+                PostHog.setReplayNetworkMirrorStateListener { mirror ->
+                    if (replaced.get()) {
+                        oldListenerCallsAfterReplace.incrementAndGet()
+                    }
+                    if (mirror.replayActive && pausedOnce.compareAndSet(false, true)) {
+                        callbackEntered.countDown()
+                        assertTrue(releaseCallback.await(5, TimeUnit.SECONDS))
+                    }
+                }
+            }
+        registerThread.start()
+        try {
+            assertTrue(callbackEntered.await(5, TimeUnit.SECONDS))
+
+            PostHog.close()
+            PostHog.setReplayNetworkMirrorStateListener {
+                newListenerCalls.incrementAndGet()
+            }
+            replaced.set(true)
+
+            releaseCallback.countDown()
+            registerThread.join(5_000L)
+            assertFalse(registerThread.isAlive, "registerThread did not finish")
+
+            assertTrue(newListenerCalls.get() >= 1, "Expected replacement listener to receive disabled state")
+            assertEquals(
+                0,
+                oldListenerCallsAfterReplace.get(),
+                "Expected replaced listener not to receive closed state after replacement",
+            )
+        } finally {
+            releaseCallback.countDown()
+            registerThread.join(5_000L)
+        }
+    }
+
+    @Test
+    fun `setReplayNetworkMirrorStateListener on uninitialized client does not deadlock on cross-thread PostHog setup`() {
+        val server = httpServers.create().apply { start() }
+        val host = server.url("/").toString()
+        val setupCompleted = AtomicBoolean(false)
+        val invokedOnce = AtomicBoolean(false)
+        val workerRef = AtomicReference<Thread?>(null)
+
+        try {
+            PostHog.setReplayNetworkMirrorStateListener { mirror ->
+                if (!mirror.replayActive && invokedOnce.compareAndSet(false, true)) {
+                    val setupThread =
+                        Thread {
+                            PostHog.setup(newActiveSharedConfig("m2-cross-thread-setup", host))
+                            setupCompleted.set(true)
+                        }
+                    workerRef.set(setupThread)
+                    setupThread.start()
+                    setupThread.join(2_000L)
+                }
+            }
+
+            assertTrue(setupCompleted.get(), "Cross-thread PostHog.setup deadlocked waiting on setupLock")
+        } finally {
+            workerRef.get()?.join(5_000L)
+        }
+    }
+
+    @Test
+    fun `setReplayNetworkMirrorStateListener after close does not deadlock on cross-thread PostHog setup`() {
+        val server = httpServers.create().apply { start() }
+        val host = server.url("/").toString()
+        PostHog.setup(newActiveSharedConfig("m2-initial", host))
+        PostHog.close()
+
+        val setupCompleted = AtomicBoolean(false)
+        val invokedOnce = AtomicBoolean(false)
+        val workerRef = AtomicReference<Thread?>(null)
+
+        try {
+            PostHog.setReplayNetworkMirrorStateListener { mirror ->
+                if (!mirror.replayActive && invokedOnce.compareAndSet(false, true)) {
+                    val setupThread =
+                        Thread {
+                            PostHog.setup(newActiveSharedConfig("m2-post-close-setup", host))
+                            setupCompleted.set(true)
+                        }
+                    workerRef.set(setupThread)
+                    setupThread.start()
+                    setupThread.join(2_000L)
+                }
+            }
+
+            assertTrue(setupCompleted.get(), "Cross-thread PostHog.setup after close deadlocked waiting on setupLock")
+        } finally {
+            workerRef.get()?.join(5_000L)
+        }
+    }
+
+    private fun recordMax(
+        target: AtomicInteger,
+        candidate: Int,
+    ) {
+        while (true) {
+            val prev = target.get()
+            if (candidate <= prev || target.compareAndSet(prev, candidate)) {
+                return
+            }
+        }
     }
 }

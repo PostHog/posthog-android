@@ -66,14 +66,18 @@ public interface PostHogSessionReplayHandler {
     ): Boolean = captureReplayEvents(events)
 
     /**
-     * Variant of [captureReplayEvents] that also scopes non-explicit stop invalidation and accepts
-     * an [onConsumed] callback invoked once the handler consumes or drops the batch.
+     * Variant of [captureReplayEvents] that also scopes non-explicit stop invalidation, validates
+     * an optional [expectedStopGeneration] against the current stop generation, accepts an
+     * [onConsumed] callback invoked once the handler consumes or drops the batch, and indicates
+     * whether the batch [countsTowardRecordCap] (payload/wrapper records vs timing-only records).
      */
     public fun captureReplayEvents(
         events: List<RREvent>,
         sessionId: String?,
         dropOnNonExplicitStop: Boolean,
         onConsumed: (() -> Unit)? = null,
+        expectedStopGeneration: Long? = null,
+        countsTowardRecordCap: Boolean = true,
     ): Boolean {
         val taken = captureReplayEvents(events, sessionId)
         if (taken) {

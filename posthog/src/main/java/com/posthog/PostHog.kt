@@ -247,8 +247,105 @@ public class PostHog private constructor(
     @Volatile
     private var sessionReplayWanted = false
 
-    @Volatile
+    private val mirrorNotifyLock = Any()
+    private var mirrorNotifyInProgress: Boolean = false
+    private var mirrorNotifyPending: Boolean = false
+    private var lastDeliveredMirrorState: PostHogReplayNetworkMirrorState? = null
     private var replayNetworkMirrorListener: ((PostHogReplayNetworkMirrorState) -> Unit)? = null
+
+    private inline fun <T> withSetupLock(block: () -> T): T {
+        try {
+            return synchronized(setupLock) { block() }
+        } finally {
+            if (!Thread.holdsLock(setupLock)) {
+                flushPendingReplayNetworkMirrorNotifications()
+            }
+        }
+    }
+
+    private fun markReplayNetworkMirrorNotifyPending() {
+        synchronized(mirrorNotifyLock) {
+            mirrorNotifyPending = true
+        }
+    }
+
+    private fun notifyReplayNetworkMirrorListener() {
+        if (Thread.holdsLock(setupLock)) {
+            markReplayNetworkMirrorNotifyPending()
+            return
+        }
+        val runNow =
+            synchronized(mirrorNotifyLock) {
+                mirrorNotifyPending = true
+                if (mirrorNotifyInProgress) {
+                    false
+                } else {
+                    mirrorNotifyInProgress = true
+                    true
+                }
+            }
+        if (runNow) {
+            drainReplayNetworkMirrorNotifications()
+        }
+    }
+
+    private fun flushPendingReplayNetworkMirrorNotifications() {
+        val runNow =
+            synchronized(mirrorNotifyLock) {
+                if (!mirrorNotifyPending || mirrorNotifyInProgress) {
+                    false
+                } else {
+                    mirrorNotifyInProgress = true
+                    true
+                }
+            }
+        if (runNow) {
+            drainReplayNetworkMirrorNotifications()
+        }
+    }
+
+    private fun drainReplayNetworkMirrorNotifications() {
+        var ownsNotify = true
+        try {
+            while (true) {
+                val listener: ((PostHogReplayNetworkMirrorState) -> Unit)? =
+                    synchronized(mirrorNotifyLock) {
+                        if (!mirrorNotifyPending) {
+                            mirrorNotifyInProgress = false
+                            ownsNotify = false
+                            return
+                        }
+                        mirrorNotifyPending = false
+                        replayNetworkMirrorListener
+                    }
+                if (listener == null) {
+                    continue
+                }
+                val state = synchronized(setupLock) { getReplayNetworkMirrorState(reconcile = false) }
+                val shouldDeliver =
+                    synchronized(mirrorNotifyLock) {
+                        if (replayNetworkMirrorListener !== listener) {
+                            mirrorNotifyPending = true
+                            false
+                        } else if (state == lastDeliveredMirrorState) {
+                            false
+                        } else {
+                            lastDeliveredMirrorState = state
+                            true
+                        }
+                    }
+                if (shouldDeliver) {
+                    runCatching { listener(state) }
+                }
+            }
+        } finally {
+            if (ownsNotify) {
+                synchronized(mirrorNotifyLock) {
+                    mirrorNotifyInProgress = false
+                }
+            }
+        }
+    }
 
     private val networkLifecycleGeneration = AtomicLong(0L)
     private var hasCompletedInitialSetup = false
@@ -314,13 +411,16 @@ public class PostHog private constructor(
     // this is called if the feature flags are loaded for the first time and recording isn't started yet
     private fun startSessionReplayOnFeatureFlagsLoaded() {
         // under setupLock so a concurrent optOut can't uninstall replay between the check and the start
-        synchronized(setupLock) {
-            val wasReplayActive = isSessionReplayActive()
+        withSetupLock {
+            val wasReplayActive =
+                isSessionReplayActive() || config?.replayNetworkState?.isSessionRotationInProgress() == true
             sessionReplayHandler?.let {
                 it.onFeatureFlagsLoaded()
                 // an explicit stopSessionReplay holds until the app asks to start again;
-                // an in-progress automatic session rotation already owns its main-thread restart
-                if (isSessionReplayConfigEnabled() &&
+                // an in-progress automatic session rotation already owns its main-thread restart,
+                // and a recording that onFeatureFlagsLoaded() just stopped must not be reactivated here
+                if (!wasReplayActive &&
+                    isSessionReplayConfigEnabled() &&
                     sessionReplayWanted &&
                     config?.replayNetworkState?.isSessionRotationInProgress() != true
                 ) {
@@ -377,7 +477,7 @@ public class PostHog private constructor(
     }
 
     public override fun <T : PostHogConfig> setup(config: T) {
-        synchronized(setupLock) {
+        withSetupLock {
             try {
                 if (enabled) {
                     config.logger.log("Setup called despite already being setup!")
@@ -604,8 +704,7 @@ public class PostHog private constructor(
                 // first isOptedOut() call, which retryPending() here would race ahead of.
                 isOptedOut()
                 config.replayNetworkCaptureProcessor.prepareForSetup()
-                config.replayNetworkState.setMirrorListenerWithoutPush(replayNetworkMirrorListener)
-                config.replayNetworkState.bindStateSupplier { getReplayNetworkMirrorState(reconcile = false) }
+                config.replayNetworkState.bindMirrorChangeHook { notifyReplayNetworkMirrorListener() }
                 config.replayNetworkState.resetForSetup(
                     minReplayActivationGeneration = maxReplayActivationGeneration,
                     minStopGeneration = maxStopGeneration,
@@ -670,11 +769,11 @@ public class PostHog private constructor(
         // under setupLock so it can't interleave with close/optOut/optIn, where some integrations
         // would otherwise reinstall themselves on a closed or opted-out client, and a reply from
         // a closed setup can't re-arm its integrations once the client is set up again
-        synchronized(setupLock) {
+        withSetupLock {
             if (!isEnabled() || isOptedOut() || config !== this.config || loader !== remoteConfig) {
                 return
             }
-            val wasReplayActive = isSessionReplayActive()
+            val wasReplayActive = isSessionReplayActive() || config.replayNetworkState.isSessionRotationInProgress()
             config.integrations.forEach { integration ->
                 try {
                     integration.onRemoteConfig(loaded)
@@ -886,7 +985,7 @@ public class PostHog private constructor(
 
     public override fun close() {
         if (isEnabled()) config.notifyIntegrationsChanged()
-        synchronized(setupLock) {
+        withSetupLock {
             try {
                 if (!isEnabled()) {
                     return
@@ -912,9 +1011,8 @@ public class PostHog private constructor(
                         maxOf(maxStopGeneration, cfg.replayNetworkState.getStopGeneration())
                     maxExplicitStopGeneration =
                         maxOf(maxExplicitStopGeneration, cfg.replayNetworkState.getExplicitStopGeneration())
-                    cfg.replayNetworkState.notifyMirrorListener()
-                    cfg.replayNetworkState.bindStateSupplier(null)
-                    cfg.replayNetworkState.setMirrorListenerWithoutPush(null)
+                    cfg.replayNetworkState.bindMirrorChangeHook(null)
+                    markReplayNetworkMirrorNotifyPending()
                 }
                 config?.replayNetworkCaptureProcessor?.shutdown()
 
@@ -2166,7 +2264,7 @@ public class PostHog private constructor(
 
         // under setupLock so the consent write and its integration transition apply together:
         // a concurrent optOut can't land between them and leave integrations out of step
-        synchronized(setupLock) {
+        withSetupLock {
             // close() may have run since the isEnabled() check above
             if (!isEnabled()) {
                 return
@@ -2225,7 +2323,7 @@ public class PostHog private constructor(
         }
 
         // under setupLock for the same reason as optIn
-        synchronized(setupLock) {
+        withSetupLock {
             if (!isEnabled()) {
                 return
             }
@@ -3589,7 +3687,17 @@ public class PostHog private constructor(
         sessionId: String?,
         dropOnNonExplicitStop: Boolean = true,
         onConsumed: (() -> Unit)? = null,
-    ): Boolean = sessionReplayHandler?.captureReplayEvents(events, sessionId, dropOnNonExplicitStop, onConsumed) == true
+        expectedStopGeneration: Long? = null,
+        countsTowardRecordCap: Boolean = true,
+    ): Boolean =
+        sessionReplayHandler?.captureReplayEvents(
+            events,
+            sessionId,
+            dropOnNonExplicitStop,
+            onConsumed,
+            expectedStopGeneration,
+            countsTowardRecordCap,
+        ) == true
 
     // For the uncaught exception handler, before its flush: the replay's pending batch would
     // otherwise die with the process.
@@ -3636,7 +3744,7 @@ public class PostHog private constructor(
 
         // under setupLock so the intent and the start apply together, against a concurrent
         // stopSessionReplay or optOut
-        synchronized(setupLock) {
+        withSetupLock {
             // a start asked for while opted out is ignored, so it doesn't change the intent either
             if (!isOptedOut()) {
                 sessionReplayWanted = true
@@ -3702,7 +3810,7 @@ public class PostHog private constructor(
         }
 
         // under setupLock for the same reason as startSessionReplay
-        synchronized(setupLock) {
+        withSetupLock {
             // also reached from optOut's uninstall, by which point consent is already opted out
             val optedOut = isOptedOut()
             if (!optedOut) {
@@ -3749,12 +3857,24 @@ public class PostHog private constructor(
 
     @PostHogInternal
     public fun setReplayNetworkMirrorStateListener(listener: ((PostHogReplayNetworkMirrorState) -> Unit)?) {
-        replayNetworkMirrorListener = listener
-        val cfg = config
-        if (isEnabled() && cfg != null) {
-            cfg.replayNetworkState.setMirrorListener(listener)
-        } else if (listener != null) {
-            runCatching { listener(getReplayNetworkMirrorState(reconcile = false)) }
+        val runNow =
+            synchronized(mirrorNotifyLock) {
+                replayNetworkMirrorListener = listener
+                lastDeliveredMirrorState = null
+                if (listener != null) {
+                    mirrorNotifyPending = true
+                    if (mirrorNotifyInProgress || Thread.holdsLock(setupLock)) {
+                        false
+                    } else {
+                        mirrorNotifyInProgress = true
+                        true
+                    }
+                } else {
+                    false
+                }
+            }
+        if (runNow) {
+            drainReplayNetworkMirrorNotifications()
         }
     }
 
@@ -3832,8 +3952,17 @@ public class PostHog private constructor(
                         eventTimestamp,
                     ),
                 )
-            if (!captureReplayEvents(events, capturedSessionId)) {
-                if (!isSessionReplayActive()) {
+            val expectedStopGeneration = mirror.stopGeneration
+            if (!captureReplayEvents(
+                    events = events,
+                    sessionId = capturedSessionId,
+                    expectedStopGeneration = expectedStopGeneration,
+                )
+            ) {
+                if (!isSessionReplayActive() ||
+                    cfg.replayNetworkState.isExplicitlyStopped() ||
+                    cfg.replayNetworkState.getStopGeneration() != expectedStopGeneration
+                ) {
                     return false
                 }
                 events.capture(this, capturedSessionId)

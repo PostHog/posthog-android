@@ -220,9 +220,21 @@ public class PostHogOkHttpInterceptor(
             }
         val response = restoreOriginalRequest(rawResponse, request, wireRequest)
 
+        if (response.request.url != request.url && isOwnIngestionRequest(response.request.url, lifecycleToken.config)) {
+            return response
+        }
+
         if (!canRecordSafely(lifecycleToken)) {
             return response
         }
+
+        val effectiveRequestBody =
+            if (preCapturedRequestBody != null && response.request.body != null) {
+                hostDenyListMarker(response.request.url.host)?.let { CapturedRawBody.Marker(it) }
+                    ?: preCapturedRequestBody
+            } else {
+                preCapturedRequestBody
+            }
 
         val body = response.body
         if (body == null || !hasBodyToRead(request, response, body)) {
@@ -231,7 +243,7 @@ public class PostHogOkHttpInterceptor(
                 response,
                 start,
                 lifecycleToken,
-                NetworkCaptureOutcome(requestBody = preCapturedRequestBody),
+                NetworkCaptureOutcome(requestBody = effectiveRequestBody),
             )
             return response
         }
@@ -264,7 +276,7 @@ public class PostHogOkHttpInterceptor(
                         lifecycleToken,
                         NetworkCaptureOutcome(
                             incomplete = incomplete,
-                            requestBody = preCapturedRequestBody,
+                            requestBody = effectiveRequestBody,
                             responseBody = capturedResponseBody,
                         ),
                     )
@@ -486,6 +498,11 @@ public class PostHogOkHttpInterceptor(
         val queuedRespBody = if (bodyEnabledNow) outcome.responseBody else null
         val copiedBodyBytes = (queuedReqBody?.copiedByteCount ?: 0L) + (queuedRespBody?.copiedByteCount ?: 0L)
         val capturedSessionId = lifecycleToken.instance.getSessionId()?.toString()
+        val dropOnNonExplicitStop = lifecycleToken.startSnapshot?.dropOnNonExplicitStop != false
+        val hasHeaders = allowHeaders && (rawRequestHeaders != null || rawResponseHeaders != null)
+        val hasBody = copiedBodyBytes > 0L || queuedReqBody != null || queuedRespBody != null
+        val hasMaskCallback = resolveMaskCallback(lifecycleToken.config) != null
+        val countsTowardRecordCap = hasHeaders || hasBody || hasMaskCallback
         val queued =
             QueuedNetworkCapture(
                 requestUrl = request.url,
@@ -501,9 +518,13 @@ public class PostHogOkHttpInterceptor(
                 responseBody = queuedRespBody,
                 capturedSessionId = capturedSessionId,
                 lifecycleToken = lifecycleToken,
+                countsTowardRecordCap = countsTowardRecordCap,
             )
-        val dropOnNonExplicitStop = lifecycleToken.startSnapshot?.dropOnNonExplicitStop != false
-        processor.enqueueWithLease(copiedBodyBytes, dropOnNonExplicitStop = dropOnNonExplicitStop) { lease ->
+        processor.enqueueWithLease(
+            copiedBodyBytes,
+            dropOnNonExplicitStop = dropOnNonExplicitStop,
+            countsTowardRecordCap = countsTowardRecordCap,
+        ) { lease ->
             processQueuedNetworkEvent(queued, lease)
         }
     }
@@ -601,7 +622,12 @@ public class PostHogOkHttpInterceptor(
             val events = listOf(RRPluginEvent("rrweb/network@1", payload, eventTimestamp))
 
             // Sent with the replay's pending touches, in order, when the client's replay handler takes them.
-            val dropOnNonExplicitStop = lifecycleToken.startSnapshot?.dropOnNonExplicitStop != false
+            val startSnapshot = lifecycleToken.startSnapshot
+            val dropOnNonExplicitStop = startSnapshot?.dropOnNonExplicitStop != false
+            val expectedStopGeneration =
+                startSnapshot?.let {
+                    if (dropOnNonExplicitStop) it.stopGenerationAtStart else it.explicitStopGenerationAtStart
+                }
             val onConsumed = lease.deferRelease()
             val batched =
                 try {
@@ -610,6 +636,8 @@ public class PostHogOkHttpInterceptor(
                         sessionId = queued.capturedSessionId,
                         dropOnNonExplicitStop = dropOnNonExplicitStop,
                         onConsumed = onConsumed,
+                        expectedStopGeneration = expectedStopGeneration,
+                        countsTowardRecordCap = queued.countsTowardRecordCap,
                     ) == true
                 } catch (e: Throwable) {
                     onConsumed()
@@ -617,7 +645,9 @@ public class PostHogOkHttpInterceptor(
                 }
             if (!batched) {
                 try {
-                    events.capture(lifecycleToken.instance, queued.capturedSessionId)
+                    if (canRecord(lifecycleToken)) {
+                        events.capture(lifecycleToken.instance, queued.capturedSessionId)
+                    }
                 } finally {
                     onConsumed()
                 }
@@ -683,6 +713,7 @@ private class QueuedNetworkCapture(
     val responseBody: CapturedRawBody?,
     val capturedSessionId: String?,
     val lifecycleToken: NetworkLifecycleToken,
+    val countsTowardRecordCap: Boolean,
 )
 
 private fun RawBodyCaptureResult.toCapturedRawBody(charset: Charset): CapturedRawBody? =
@@ -902,7 +933,7 @@ private fun planResponseBodyCapture(
         return ResponseBodyCapturePlan()
     }
     val headerContentType = headerContentTypes.lastOrNull()
-    hostDenyListMarker(request.url.host)?.let {
+    (hostDenyListMarker(response.request.url.host) ?: hostDenyListMarker(request.url.host))?.let {
         return ResponseBodyCapturePlan(presetBody = CapturedRawBody.Marker(it))
     }
     val declaredLength =
@@ -999,6 +1030,14 @@ private fun isAtOrBelow(
     return base != "/" && (path == base || path.startsWith("$base/"))
 }
 
+private fun isHeadRequest(
+    request: Request,
+    response: Response,
+): Boolean =
+    request.method == "HEAD" ||
+        response.request.method == "HEAD" ||
+        response.networkResponse?.request?.method == "HEAD"
+
 private fun transferSizeOf(
     request: Request,
     response: Response,
@@ -1009,7 +1048,12 @@ private fun transferSizeOf(
     }
 
     val requestSize = request.body?.contentLength() ?: 0
-    val responseSize = if (request.method == "HEAD") 0 else response.body?.contentLength() ?: 0
+    val responseSize =
+        if (isHeadRequest(request, response)) {
+            0
+        } else {
+            response.body?.contentLength() ?: 0
+        }
     if (requestSize < 0 || responseSize < 0) {
         return null
     }
@@ -1023,7 +1067,7 @@ private fun hasBodyToRead(
     response: Response,
     body: ResponseBody,
 ): Boolean {
-    if (request.method == "HEAD") {
+    if (isHeadRequest(request, response)) {
         return false
     }
     if (response.code in 100..199 || response.code == HTTP_NO_CONTENT || response.code == HTTP_NOT_MODIFIED) {

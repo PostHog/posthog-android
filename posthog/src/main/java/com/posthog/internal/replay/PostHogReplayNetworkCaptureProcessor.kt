@@ -11,13 +11,15 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 internal const val MAX_PENDING_NETWORK_CAPTURE_RECORDS: Int = 32
+internal const val MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS: Int = 1_024
 internal const val MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES: Long = 16_000_000L
 
 @PostHogInternal
 public class PostHogReplayNetworkCaptureProcessor {
     internal class BudgetLease(
         private val bytes: Long,
-        private val releaseCallback: (Long) -> Unit,
+        private val countsTowardRecordCap: Boolean,
+        private val releaseCallback: (Long, Boolean) -> Unit,
     ) {
         private val deferred = AtomicBoolean(false)
         private val released = AtomicBoolean(false)
@@ -35,7 +37,7 @@ public class PostHogReplayNetworkCaptureProcessor {
 
         internal fun release() {
             if (released.compareAndSet(false, true)) {
-                releaseCallback(bytes)
+                releaseCallback(bytes, countsTowardRecordCap)
             }
         }
     }
@@ -43,6 +45,7 @@ public class PostHogReplayNetworkCaptureProcessor {
     private class PendingTask(
         val bytes: Long,
         val dropOnNonExplicitStop: Boolean,
+        val countsTowardRecordCap: Boolean,
         val task: (BudgetLease) -> Unit,
     )
 
@@ -50,7 +53,8 @@ public class PostHogReplayNetworkCaptureProcessor {
     private val idleCondition = queueLock.newCondition()
     private val queue = ArrayDeque<PendingTask>()
     private var processorActivePlusQueuedTasks: Int = 0
-    private var retainedRecords: Int = 0
+    private var retainedPayloadRecords: Int = 0
+    private var retainedTimingRecords: Int = 0
     private var retainedBodyBytes: Long = 0L
     private var workerScheduled: Boolean = false
     private var shutdown: Boolean = false
@@ -62,12 +66,14 @@ public class PostHogReplayNetworkCaptureProcessor {
     internal fun enqueue(
         copiedBodyBytes: Long,
         dropOnNonExplicitStop: Boolean = true,
+        countsTowardRecordCap: Boolean = true,
         task: () -> Unit,
-    ): Boolean = enqueueWithLease(copiedBodyBytes, dropOnNonExplicitStop) { task() }
+    ): Boolean = enqueueWithLease(copiedBodyBytes, dropOnNonExplicitStop, countsTowardRecordCap) { task() }
 
     internal fun enqueueWithLease(
         copiedBodyBytes: Long,
         dropOnNonExplicitStop: Boolean = true,
+        countsTowardRecordCap: Boolean = true,
         task: (BudgetLease) -> Unit,
     ): Boolean {
         queueLock.withLock {
@@ -75,14 +81,24 @@ public class PostHogReplayNetworkCaptureProcessor {
                 return false
             }
             val bytes = maxOf(0L, copiedBodyBytes)
-            if (retainedRecords + 1 > MAX_PENDING_NETWORK_CAPTURE_RECORDS ||
+            val exceedsRecordCap =
+                if (countsTowardRecordCap) {
+                    retainedPayloadRecords + 1 > MAX_PENDING_NETWORK_CAPTURE_RECORDS
+                } else {
+                    retainedTimingRecords + 1 > MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS
+                }
+            if (exceedsRecordCap ||
                 retainedBodyBytes + bytes > MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES
             ) {
                 return false
             }
-            queue.addLast(PendingTask(bytes, dropOnNonExplicitStop, task))
+            queue.addLast(PendingTask(bytes, dropOnNonExplicitStop, countsTowardRecordCap, task))
             processorActivePlusQueuedTasks++
-            retainedRecords++
+            if (countsTowardRecordCap) {
+                retainedPayloadRecords++
+            } else {
+                retainedTimingRecords++
+            }
             retainedBodyBytes += bytes
 
             val exec =
@@ -102,7 +118,11 @@ public class PostHogReplayNetworkCaptureProcessor {
                 if (!scheduled) {
                     queue.removeLast()
                     processorActivePlusQueuedTasks = maxOf(0, processorActivePlusQueuedTasks - 1)
-                    retainedRecords = maxOf(0, retainedRecords - 1)
+                    if (countsTowardRecordCap) {
+                        retainedPayloadRecords = maxOf(0, retainedPayloadRecords - 1)
+                    } else {
+                        retainedTimingRecords = maxOf(0, retainedTimingRecords - 1)
+                    }
                     retainedBodyBytes = maxOf(0L, retainedBodyBytes - bytes)
                     workerScheduled = false
                     idleCondition.signalAll()
@@ -113,9 +133,16 @@ public class PostHogReplayNetworkCaptureProcessor {
         }
     }
 
-    private fun releaseRetainedBudget(bytes: Long) {
+    private fun releaseRetainedBudget(
+        bytes: Long,
+        countsTowardRecordCap: Boolean,
+    ) {
         queueLock.withLock {
-            retainedRecords = maxOf(0, retainedRecords - 1)
+            if (countsTowardRecordCap) {
+                retainedPayloadRecords = maxOf(0, retainedPayloadRecords - 1)
+            } else {
+                retainedTimingRecords = maxOf(0, retainedTimingRecords - 1)
+            }
             retainedBodyBytes = maxOf(0L, retainedBodyBytes - bytes)
         }
     }
@@ -137,7 +164,7 @@ public class PostHogReplayNetworkCaptureProcessor {
                         }
                         item
                     }
-                val lease = BudgetLease(next.bytes, ::releaseRetainedBudget)
+                val lease = BudgetLease(next.bytes, next.countsTowardRecordCap, ::releaseRetainedBudget)
                 try {
                     next.task(lease)
                 } catch (_: Throwable) {
@@ -162,7 +189,11 @@ public class PostHogReplayNetworkCaptureProcessor {
             while (queue.isNotEmpty()) {
                 val removed = queue.removeFirst()
                 processorActivePlusQueuedTasks = maxOf(0, processorActivePlusQueuedTasks - 1)
-                retainedRecords = maxOf(0, retainedRecords - 1)
+                if (removed.countsTowardRecordCap) {
+                    retainedPayloadRecords = maxOf(0, retainedPayloadRecords - 1)
+                } else {
+                    retainedTimingRecords = maxOf(0, retainedTimingRecords - 1)
+                }
                 retainedBodyBytes = maxOf(0L, retainedBodyBytes - removed.bytes)
             }
             return
@@ -172,7 +203,11 @@ public class PostHogReplayNetworkCaptureProcessor {
             val task = queue.removeFirst()
             if (task.dropOnNonExplicitStop) {
                 processorActivePlusQueuedTasks = maxOf(0, processorActivePlusQueuedTasks - 1)
-                retainedRecords = maxOf(0, retainedRecords - 1)
+                if (task.countsTowardRecordCap) {
+                    retainedPayloadRecords = maxOf(0, retainedPayloadRecords - 1)
+                } else {
+                    retainedTimingRecords = maxOf(0, retainedTimingRecords - 1)
+                }
                 retainedBodyBytes = maxOf(0L, retainedBodyBytes - task.bytes)
             } else {
                 queue.addLast(task)
@@ -235,7 +270,7 @@ public class PostHogReplayNetworkCaptureProcessor {
 
     @get:PostHogVisibleForTesting
     public val pendingRecordCount: Int
-        get() = queueLock.withLock { retainedRecords }
+        get() = queueLock.withLock { retainedPayloadRecords + retainedTimingRecords }
 
     @get:PostHogVisibleForTesting
     public val pendingBodyBytes: Long

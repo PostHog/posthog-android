@@ -3918,6 +3918,179 @@ internal class PostHogOkHttpInterceptorTest {
         }
 
     @Test
+    fun `302 redirect from allowed host to denied host keeps original URL and emits deny marker without copying response body`() =
+        withBodyRecording { r ->
+            val copierCalls = AtomicInteger(0)
+            val startUrl = r.server.url("/redirect-to-denied").newBuilder().host(PRIMARY_HOST).build()
+            val deniedUrl = r.server.url("/v1/secret").newBuilder().host(DENIED_HOST).build()
+
+            r.server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", deniedUrl.toString()))
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"secret":"do-not-capture"}"""),
+            )
+
+            r.withClient(
+                interceptorConfigure = { interceptor ->
+                    interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                },
+            ) { client ->
+                assertEquals(200, client.fetch(Request.Builder().url(startUrl).get().build()))
+            }
+
+            val item = r.items().single()
+            assertEquals(startUrl.toString(), item["name"])
+            assertFalse(item.containsKey("requestBody"))
+            assertEquals("api.segment.io is in deny list", item["responseBody"])
+            assertEquals(0, copierCalls.get())
+        }
+
+    @Test
+    fun `307 POST redirect from allowed host to denied host emits deny markers for request and response bodies`() =
+        withBodyRecording { r ->
+            val copierCalls = AtomicInteger(0)
+            val startUrl = r.server.url("/redirect-307").newBuilder().host(PRIMARY_HOST).build()
+            val deniedUrl = r.server.url("/v1/batch").newBuilder().host(DENIED_HOST).build()
+
+            r.server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", deniedUrl.toString()))
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"accepted":true}"""),
+            )
+
+            r.withClient(
+                interceptorConfigure = { interceptor ->
+                    interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                },
+            ) { client ->
+                val body = """{"hello":"world"}""".toRequestBody("application/json".toMediaType())
+                assertEquals(200, client.fetch(Request.Builder().url(startUrl).post(body).build()))
+            }
+
+            val item = r.items().single()
+            assertEquals(startUrl.toString(), item["name"])
+            assertEquals("api.segment.io is in deny list", item["requestBody"])
+            assertEquals("api.segment.io is in deny list", item["responseBody"])
+            assertEquals(0, copierCalls.get())
+        }
+
+    @Test
+    fun `302 POST-to-GET redirect from allowed host to denied host keeps request body and masks denied response body`() =
+        withBodyRecording { r ->
+            val copierCalls = AtomicInteger(0)
+            val startUrl = r.server.url("/redirect-302-post").newBuilder().host(PRIMARY_HOST).build()
+            val deniedUrl = r.server.url("/v1/result").newBuilder().host(DENIED_HOST).build()
+
+            r.server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", deniedUrl.toString()))
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"secret":"nope"}"""),
+            )
+
+            r.withClient(
+                interceptorConfigure = { interceptor ->
+                    interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                },
+            ) { client ->
+                val body = """{"hello":"world"}""".toRequestBody("application/json".toMediaType())
+                assertEquals(200, client.fetch(Request.Builder().url(startUrl).post(body).build()))
+            }
+
+            val item = r.items().single()
+            assertEquals(startUrl.toString(), item["name"])
+            assertEquals("""{"hello":"world"}""", item["requestBody"])
+            assertEquals("api.segment.io is in deny list", item["responseBody"])
+            assertEquals(0, copierCalls.get())
+        }
+
+    @Test
+    fun `307 redirect from allowed host to PostHog ingestion endpoint drops record and skips mask callback`() {
+        val maskCalls = AtomicInteger(0)
+        withRecording(
+            ownHost = { server -> server.url("/").newBuilder().host(OTHER_HOST).build().toString() },
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordBody" to true)),
+                )
+                captureNetworkBodiesProvider = { true }
+                maskCapturedNetworkRequestProvider = {
+                    PostHogMaskCapturedNetworkRequest { req ->
+                        maskCalls.incrementAndGet()
+                        req
+                    }
+                }
+            },
+        ) { r ->
+            val startUrl = r.server.url("/redirect-to-ingestion").newBuilder().host(PRIMARY_HOST).build()
+            val ingestionUrl = r.server.url("/batch").newBuilder().host(OTHER_HOST).build()
+            r.server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse =
+                        if (request.path == "/redirect-to-ingestion") {
+                            MockResponse().setResponseCode(307).setHeader("Location", ingestionUrl.toString())
+                        } else {
+                            MockResponse()
+                                .setResponseCode(200)
+                                .setHeader("Content-Type", "application/json")
+                                .setBody("""{"status":1}""")
+                        }
+                }
+
+            r.withClient { client ->
+                val body = """{"payload":"secret"}""".toRequestBody("application/json".toMediaType())
+                assertEquals(200, client.fetch(Request.Builder().url(startUrl).post(body).build()))
+            }
+
+            assertTrue(r.items().isEmpty())
+            assertEquals(0, maskCalls.get())
+        }
+    }
+
+    @Test
+    fun `302 redirect from denied host to allowed host still emits deny marker without copying response body`() =
+        withBodyRecording { r ->
+            val copierCalls = AtomicInteger(0)
+            val startUrl = r.server.url("/v1/bounce").newBuilder().host(DENIED_HOST).build()
+            val allowedUrl = r.server.url("/allowed").newBuilder().host(PRIMARY_HOST).build()
+
+            r.server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", allowedUrl.toString()))
+            r.server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"ok":true}"""),
+            )
+
+            r.withClient(
+                interceptorConfigure = { interceptor ->
+                    interceptor.responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                },
+            ) { client ->
+                assertEquals(200, client.fetch(Request.Builder().url(startUrl).get().build()))
+            }
+
+            val item = r.items().single()
+            assertEquals(startUrl.toString(), item["name"])
+            assertEquals("api.segment.io is in deny list", item["responseBody"])
+            assertEquals(0, copierCalls.get())
+        }
+
+    @Test
     fun `enforces 1000000-byte cap across exact boundary unknown-length streams and declared Content-Length`() {
         val sizeMarker = "[SessionReplay] Body too large to record (> 1000000 bytes)"
         val callbackObserved = java.util.Collections.synchronizedList(mutableListOf<PostHogCapturedNetworkRequest>())
@@ -7454,6 +7627,209 @@ internal class PostHogOkHttpInterceptorTest {
             assertEquals("resp-5", item["responseBody"])
         }
     }
+
+    @Test
+    fun `headers-only requests count toward 32-record pending cap when processor is backed up`() {
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to false)),
+                )
+                captureNetworkHeadersProvider = { true }
+                captureNetworkBodiesProvider = { false }
+            },
+        ) { r ->
+            val processor = r.postHog.getConfig<PostHogConfig>()!!.replayNetworkCaptureProcessor
+            val blockerStarted = CountDownLatch(1)
+            val releaseBlocker = CountDownLatch(1)
+            assertTrue(
+                processor.enqueue(0L, countsTowardRecordCap = false) {
+                    blockerStarted.countDown()
+                    assertTrue(releaseBlocker.await(5, TimeUnit.SECONDS))
+                },
+            )
+            assertTrue(blockerStarted.await(5, TimeUnit.SECONDS))
+
+            try {
+                r.withClient { client ->
+                    repeat(33) { index ->
+                        r.server.enqueue(
+                            MockResponse()
+                                .setHeader("X-Req-Index", "$index")
+                                .setBody("ok-$index"),
+                        )
+                        assertEquals(200, client.fetch(r.get("/headers-cap-$index")))
+                    }
+                }
+            } finally {
+                releaseBlocker.countDown()
+            }
+
+            val items = r.items()
+            assertEquals(32, items.size)
+            assertEquals(0, processor.pendingRecordCount)
+        }
+    }
+
+    @Test
+    fun `mask-callback-configured requests count toward 32-record pending cap when processor is backed up`() {
+        val firstCallbackStarted = CountDownLatch(1)
+        val releaseFirstCallback = CountDownLatch(1)
+        val pausedFirst = AtomicBoolean(false)
+
+        withRecording(
+            configure = {
+                captureNetworkHeadersProvider = { false }
+                captureNetworkBodiesProvider = { false }
+                maskCapturedNetworkRequestProvider = {
+                    PostHogMaskCapturedNetworkRequest { req ->
+                        if (pausedFirst.compareAndSet(false, true)) {
+                            firstCallbackStarted.countDown()
+                            assertTrue(releaseFirstCallback.await(5, TimeUnit.SECONDS))
+                        }
+                        req
+                    }
+                }
+            },
+        ) { r ->
+            val processor = r.postHog.getConfig<PostHogConfig>()!!.replayNetworkCaptureProcessor
+            try {
+                r.withClient { client ->
+                    r.server.enqueue(MockResponse().setBody("ok-0"))
+                    assertEquals(200, client.fetch(r.get("/mask-cap-0")))
+                    assertTrue(firstCallbackStarted.await(5, TimeUnit.SECONDS))
+
+                    // First request occupies 1 of the 32 payload slots; 31 more fit and the 33rd drops.
+                    repeat(32) { index ->
+                        r.server.enqueue(MockResponse().setBody("ok-${index + 1}"))
+                        assertEquals(200, client.fetch(r.get("/mask-cap-${index + 1}")))
+                    }
+                }
+            } finally {
+                releaseFirstCallback.countDown()
+            }
+
+            val items = r.items()
+            assertEquals(32, items.size)
+            assertEquals(0, processor.pendingRecordCount)
+        }
+    }
+
+    @Test
+    fun `timing-only requests bypass 32-record payload cap when processor is backed up`() {
+        withRecording { r ->
+            val processor = r.postHog.getConfig<PostHogConfig>()!!.replayNetworkCaptureProcessor
+            val blockerStarted = CountDownLatch(1)
+            val releaseBlocker = CountDownLatch(1)
+            assertTrue(
+                processor.enqueue(0L, countsTowardRecordCap = false) {
+                    blockerStarted.countDown()
+                    assertTrue(releaseBlocker.await(5, TimeUnit.SECONDS))
+                },
+            )
+            assertTrue(blockerStarted.await(5, TimeUnit.SECONDS))
+
+            try {
+                r.withClient { client ->
+                    repeat(60) { index ->
+                        r.server.enqueue(MockResponse().setBody("ok-$index"))
+                        assertEquals(200, client.fetch(r.get("/timing-cap-$index")))
+                    }
+                }
+            } finally {
+                releaseBlocker.countDown()
+            }
+
+            val items = r.items()
+            assertEquals(60, items.size)
+            assertEquals(0, processor.pendingRecordCount)
+        }
+    }
+
+    @Test
+    fun `request rewritten to HEAD by network interceptor records immediately without body or transferSize`() =
+        withBodyRecording { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Length", "2048")
+                    .setHeader("Content-Type", "application/json"),
+            )
+            val copierCalls = AtomicInteger(0)
+            val interceptor =
+                PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = r.postHog).apply {
+                    responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                }
+            val client =
+                OkHttpClient.Builder()
+                    .addInterceptor(interceptor)
+                    .addNetworkInterceptor { chain ->
+                        chain.proceed(chain.request().newBuilder().method("HEAD", null).build())
+                    }
+                    .build()
+
+            try {
+                client.newCall(r.get("/rewritten-head")).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("HEAD", response.networkResponse?.request?.method)
+                    val item = r.items().single()
+                    assertEquals(200, item["responseStatus"])
+                    assertFalse(item.containsKey("transferSize"), "Expected transferSize omitted for HEAD rewrite: $item")
+                    assertFalse(item.containsKey("responseBody"), "Expected responseBody omitted for HEAD rewrite: $item")
+                    assertEquals(0, copierCalls.get(), "Expected response body copier not to run for HEAD rewrite")
+                }
+                assertEquals(1, r.items().size)
+                assertEquals(0, copierCalls.get())
+            } finally {
+                client.shutdown()
+            }
+        }
+
+    @Test
+    fun `request rewritten to HEAD by downstream application interceptor records immediately without body or transferSize`() =
+        withBodyRecording { r ->
+            r.server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Length", "2048")
+                    .setHeader("Content-Type", "application/json"),
+            )
+            val copierCalls = AtomicInteger(0)
+            val interceptor =
+                PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = r.postHog).apply {
+                    responseBodyChunkCopier = { source, target, offset, byteCount ->
+                        copierCalls.incrementAndGet()
+                        source.copyTo(target, offset, byteCount)
+                    }
+                }
+            val client =
+                OkHttpClient.Builder()
+                    .addInterceptor(interceptor)
+                    .addInterceptor { chain ->
+                        chain.proceed(chain.request().newBuilder().method("HEAD", null).build())
+                    }
+                    .build()
+
+            try {
+                client.newCall(r.get("/rewritten-head-app")).execute().use { response ->
+                    assertEquals(200, response.code)
+                    assertEquals("HEAD", response.request.method)
+                    val item = r.items().single()
+                    assertEquals(200, item["responseStatus"])
+                    assertFalse(item.containsKey("transferSize"), "Expected transferSize omitted for HEAD rewrite: $item")
+                    assertFalse(item.containsKey("responseBody"), "Expected responseBody omitted for HEAD rewrite: $item")
+                    assertEquals(0, copierCalls.get(), "Expected response body copier not to run for HEAD rewrite")
+                }
+                assertEquals(1, r.items().size)
+                assertEquals(0, copierCalls.get())
+            } finally {
+                client.shutdown()
+            }
+        }
 
     private fun withBodyRecording(
         maskCallback: PostHogMaskCapturedNetworkRequest? = null,

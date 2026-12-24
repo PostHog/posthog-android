@@ -102,6 +102,9 @@ public class PostHogReplayNetworkState {
     private var mirrorNotifyPending: Boolean = false
 
     @Volatile
+    private var mirrorChangeHook: (() -> Unit)? = null
+
+    @Volatile
     private var stateSupplier: (() -> PostHogReplayNetworkMirrorState)? = null
 
     @Volatile
@@ -112,19 +115,16 @@ public class PostHogReplayNetworkState {
     @Volatile
     private var stopCleanupHook: ((Boolean) -> Unit)? = null
 
+    internal fun bindMirrorChangeHook(hook: (() -> Unit)?) {
+        mirrorChangeHook = hook
+    }
+
     internal fun bindStateSupplier(supplier: (() -> PostHogReplayNetworkMirrorState)?) {
         stateSupplier = supplier
     }
 
     internal fun bindStopCleanup(hook: ((Boolean) -> Unit)?) {
         stopCleanupHook = hook
-    }
-
-    internal fun setMirrorListenerWithoutPush(listener: ((PostHogReplayNetworkMirrorState) -> Unit)?) {
-        synchronized(notifyLock) {
-            lastDeliveredMirrorState = null
-            mirrorListener = listener
-        }
     }
 
     public fun setMirrorListener(listener: ((PostHogReplayNetworkMirrorState) -> Unit)?) {
@@ -138,26 +138,39 @@ public class PostHogReplayNetworkState {
     }
 
     public fun notifyMirrorListener() {
-        synchronized(notifyLock) {
-            mirrorNotifyPending = true
-            if (mirrorNotifyInProgress) {
-                return
-            }
-            mirrorNotifyInProgress = true
+        mirrorChangeHook?.let { hook ->
+            hook()
+            return
         }
+        val runNow =
+            synchronized(notifyLock) {
+                mirrorNotifyPending = true
+                if (mirrorNotifyInProgress) {
+                    false
+                } else {
+                    mirrorNotifyInProgress = true
+                    true
+                }
+            }
+        if (runNow) {
+            drainMirrorNotifications()
+        }
+    }
+
+    private fun drainMirrorNotifications() {
         var ownsNotify = true
         try {
             while (true) {
-                val listener: ((PostHogReplayNetworkMirrorState) -> Unit)?
-                synchronized(notifyLock) {
-                    if (!mirrorNotifyPending) {
-                        mirrorNotifyInProgress = false
-                        ownsNotify = false
-                        return
+                val listener: ((PostHogReplayNetworkMirrorState) -> Unit)? =
+                    synchronized(notifyLock) {
+                        if (!mirrorNotifyPending) {
+                            mirrorNotifyInProgress = false
+                            ownsNotify = false
+                            return
+                        }
+                        mirrorNotifyPending = false
+                        mirrorListener
                     }
-                    mirrorNotifyPending = false
-                    listener = mirrorListener
-                }
                 if (listener == null) {
                     continue
                 }
