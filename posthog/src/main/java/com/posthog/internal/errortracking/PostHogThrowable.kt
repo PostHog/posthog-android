@@ -7,6 +7,8 @@ internal class PostHogThrowable(
     // or only the crashing thread ($exception_level error). Defaults to fatal: on Android any
     // uncaught exception kills the app; the server SDK supplies a per-thread policy.
     val isFatal: Boolean = true,
+    // Added to the event's properties, e.g. heap usage at the time of an OutOfMemoryError.
+    val properties: Map<String, Any> = emptyMap(),
 ) : Throwable(throwable) {
     val handled: Boolean = false
 

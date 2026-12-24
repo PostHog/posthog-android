@@ -457,8 +457,9 @@ internal class PostHogRemoteConfigTest {
 
     @Test
     fun `re-arms error tracking and capture performance on a quota-limited flags reload`() {
-        // Error tracking & capture performance also come from /config (cached); a flags reload that is
-        // quota-limited for feature_flags must still re-arm them instead of leaving them disabled.
+        // Error tracking comes from /config (cached) and is zeroed by clear(), so a flags reload that
+        // is quota-limited for feature_flags must still re-arm it; capture performance stays enabled
+        // across clear() and must remain untouched.
         preferences.setValue(ERROR_TRACKING, mapOf("autocaptureExceptions" to true))
         preferences.setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
 
@@ -467,10 +468,10 @@ internal class PostHogRemoteConfigTest {
         val sut = getSut(host = http.url("/").toString())
         config!!.errorTrackingConfig.autoCapture = true
 
-        // reset() zeroes the in-memory flags but keeps the cached config.
+        // reset() zeroes error tracking in memory and keeps capture performance; both stay cached.
         sut.clear()
         assertFalse(sut.isAutocaptureExceptionsEnabled())
-        assertFalse(sut.isCaptureNetworkTimingEnabled())
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
 
         val latch = CountDownLatch(1)
         sut.loadFeatureFlags(
@@ -481,7 +482,7 @@ internal class PostHogRemoteConfigTest {
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
-        // Re-armed from the cached config despite the flag quota limit.
+        // Error tracking re-armed from cache and capture performance kept despite the flag quota limit.
         assertTrue(sut.isAutocaptureExceptionsEnabled())
         assertTrue(sut.isCaptureNetworkTimingEnabled())
 
@@ -912,6 +913,20 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
+    fun `the project's exception autocapture setting is unknown until a config is applied and survives clear`() {
+        val first = getSut(host = "http://localhost")
+        assertNull(first.autocaptureExceptionsSetting())
+
+        preferences.setValue(ERROR_TRACKING, mapOf("autocaptureExceptions" to true))
+        val sut = getSut(host = "http://localhost")
+        assertEquals(true, sut.autocaptureExceptionsSetting())
+
+        // reset(): project config, so it stays while the in-memory autocapture flag waits for a reload
+        sut.clear()
+        assertEquals(true, sut.autocaptureExceptionsSetting())
+    }
+
+    @Test
     fun `a returning launch sees the cached disabled stance before its own config lands`() {
         val disabled = File("src/test/resources/json/basic-remote-config-features-disabled.json").readText()
         val http = mockHttp(response = MockResponse().setBody(disabled))
@@ -931,7 +946,7 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
-    fun `explicit capturePerformance false from remote config evicts the cached config`() {
+    fun `explicit capturePerformance false from remote config replaces the cached config`() {
         // Stale cache from when the project had network timing enabled.
         preferences.setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
 
@@ -944,8 +959,8 @@ internal class PostHogRemoteConfigTest {
         executor.shutdownAndAwaitTermination()
 
         assertFalse(sut.isCaptureNetworkTimingEnabled())
-        // Must evict the cache, else a later reset()+reload could re-arm a disabled project.
-        assertNull(preferences.getValue(CAPTURE_PERFORMANCE))
+        // Must replace the cache, else a later relaunch or reload could re-arm a disabled project.
+        assertEquals(false, preferences.getValue(CAPTURE_PERFORMANCE))
 
         sut.clear()
         http.shutdown()
@@ -1586,7 +1601,7 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
-    fun `clear keeps cached capture performance config so it can re-arm`() {
+    fun `clear keeps capture performance in memory and in cache`() {
         val cachedConfig = mapOf("network_timing" to true)
         preferences.setValue(CAPTURE_PERFORMANCE, cachedConfig)
 
@@ -1604,8 +1619,8 @@ internal class PostHogRemoteConfigTest {
 
         sut.clear()
 
-        // reset() zeroes the in-memory flag but keeps the project-level config so a reload can re-arm it.
-        assertFalse(sut.isCaptureNetworkTimingEnabled())
+        // reset() keeps the project-level value in memory and in cache.
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
         assertEquals(cachedConfig, preferences.getValue(CAPTURE_PERFORMANCE))
 
         http.shutdown()
@@ -1729,7 +1744,7 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
-    fun `isCaptureNetworkTimingEnabled is true by default`() {
+    fun `isCaptureNetworkTimingEnabled is false by default`() {
         val http =
             mockHttp(
                 response =
@@ -1740,17 +1755,237 @@ internal class PostHogRemoteConfigTest {
 
         val sut = getSut(host = url.toString())
 
-        assertTrue(sut.isCaptureNetworkTimingEnabled())
+        assertFalse(sut.isCaptureNetworkTimingEnabled())
 
         sut.clear()
         http.shutdown()
+    }
+
+    // --- Remote network timing value (capturePerformance) ---
+
+    // A /config body; null leaves the capturePerformance key out, any other value is inlined as raw JSON.
+    private fun configWithCapturePerformance(capturePerformance: String?): MockResponse {
+        val field = if (capturePerformance == null) "" else "\"capturePerformance\": $capturePerformance,"
+        return MockResponse().setBody("""{$field "hasFeatureFlags": false, "sessionRecording": false}""")
+    }
+
+    private fun networkTimingSut(vararg configs: MockResponse): PostHogRemoteConfig {
+        val http = mockHttp(total = 0)
+        configs.forEach { http.enqueue(it) }
+        return getSut(host = http.url("/").toString())
+    }
+
+    private fun PostHogRemoteConfig.loadRemoteConfigAndWait() {
+        loadRemoteConfig("my_identify", anonymousId = "anonId", emptyMap())
+        executor.awaitExecution()
+    }
+
+    // A fresh instance over the same preferences, as after an app restart.
+    private fun relaunch(): PostHogRemoteConfig = networkTimingSut()
+
+    @Test
+    fun `network timing - a boolean is used as is`() {
+        val sut = networkTimingSut(configWithCapturePerformance("true"), configWithCapturePerformance("false"))
+
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+        assertEquals(true, preferences.getValue(CAPTURE_PERFORMANCE))
+
+        sut.loadRemoteConfigAndWait()
+        assertFalse(sut.isCaptureNetworkTimingEnabled())
+        assertEquals(false, preferences.getValue(CAPTURE_PERFORMANCE))
+    }
+
+    @Test
+    fun `network timing - an object with network_timing false is off`() {
+        val sut =
+            networkTimingSut(
+                configWithCapturePerformance("""{"network_timing": true}"""),
+                configWithCapturePerformance("""{"network_timing": false}"""),
+            )
+
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        sut.loadRemoteConfigAndWait()
+        assertFalse(sut.isCaptureNetworkTimingEnabled())
+    }
+
+    @Test
+    fun `network timing - an object without network_timing is off`() {
+        val sut =
+            networkTimingSut(
+                configWithCapturePerformance("true"),
+                configWithCapturePerformance("""{"web_vitals": true}"""),
+            )
+
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        sut.loadRemoteConfigAndWait()
+        assertFalse(sut.isCaptureNetworkTimingEnabled())
+    }
+
+    @Test
+    fun `network timing - a missing key is off`() {
+        val sut = networkTimingSut(configWithCapturePerformance("true"), configWithCapturePerformance(null))
+
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        sut.loadRemoteConfigAndWait()
+        assertFalse(sut.isCaptureNetworkTimingEnabled())
+    }
+
+    @Test
+    fun `network timing - a null value is off`() {
+        val sut = networkTimingSut(configWithCapturePerformance("true"), configWithCapturePerformance("null"))
+
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        sut.loadRemoteConfigAndWait()
+        assertFalse(sut.isCaptureNetworkTimingEnabled())
+        assertNull(preferences.getValue(CAPTURE_PERFORMANCE))
+    }
+
+    @Test
+    fun `network timing - a network_timing value of another type is off`() {
+        val sut =
+            networkTimingSut(
+                configWithCapturePerformance("true"),
+                configWithCapturePerformance("""{"network_timing": "true"}"""),
+            )
+
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        sut.loadRemoteConfigAndWait()
+        assertFalse(sut.isCaptureNetworkTimingEnabled())
+    }
+
+    @Test
+    fun `network timing - a string or a number is off`() {
+        val sut =
+            networkTimingSut(
+                configWithCapturePerformance("true"),
+                configWithCapturePerformance("\"true\""),
+                configWithCapturePerformance("true"),
+                configWithCapturePerformance("1"),
+            )
+
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        sut.loadRemoteConfigAndWait()
+        assertFalse(sut.isCaptureNetworkTimingEnabled())
+        assertNull(preferences.getValue(CAPTURE_PERFORMANCE))
+
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        sut.loadRemoteConfigAndWait()
+        assertFalse(sut.isCaptureNetworkTimingEnabled())
+        assertNull(preferences.getValue(CAPTURE_PERFORMANCE))
+    }
+
+    @Test
+    fun `network timing - a flags response without the key does not change the value`() {
+        val withoutCapturePerformance = File("src/test/resources/json/basic-flags-no-session-recording.json").readText()
+        val sut =
+            networkTimingSut(
+                configWithCapturePerformance("true"),
+                MockResponse().setBody(withoutCapturePerformance),
+            )
+
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        val latch = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { latch.countDown() },
+        )
+        assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
+
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+    }
+
+    @Test
+    fun `network timing - the value survives reset`() {
+        val sut = networkTimingSut(configWithCapturePerformance("true"))
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        sut.clear()
+
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+        assertEquals(true, preferences.getValue(CAPTURE_PERFORMANCE))
+    }
+
+    @Test
+    fun `network timing - the cached value survives reset and a relaunch`() {
+        val sut = networkTimingSut(configWithCapturePerformance("true"))
+        sut.loadRemoteConfigAndWait()
+
+        sut.clear()
+        val next = relaunch()
+
+        assertTrue(next.isCaptureNetworkTimingEnabled())
+        assertEquals(true, preferences.getValue(CAPTURE_PERFORMANCE))
+    }
+
+    @Test
+    fun `network timing - a cached on value applies at launch`() {
+        val sut = networkTimingSut(configWithCapturePerformance("true"))
+        sut.loadRemoteConfigAndWait()
+
+        val next = relaunch()
+
+        assertTrue(next.isCaptureNetworkTimingEnabled())
+    }
+
+    @Test
+    fun `network timing - an off value survives a relaunch`() {
+        val sut = networkTimingSut(configWithCapturePerformance("true"), configWithCapturePerformance("false"))
+        sut.loadRemoteConfigAndWait()
+        sut.loadRemoteConfigAndWait()
+
+        val next = relaunch()
+
+        assertFalse(next.isCaptureNetworkTimingEnabled())
+        assertEquals(false, preferences.getValue(CAPTURE_PERFORMANCE))
+    }
+
+    @Test
+    fun `network timing - a cached replay config without a capturePerformance value is off until the config loads`() {
+        preferences.setValue(SESSION_REPLAY, mapOf("endpoint" to "/s/"))
+        val sut = networkTimingSut(configWithCapturePerformance("""{"network_timing": true}"""))
+
+        assertFalse(sut.isCaptureNetworkTimingEnabled())
+
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+    }
+
+    @Test
+    fun `network timing - no remote config loaded or cached is off until the config loads`() {
+        val sut = networkTimingSut(configWithCapturePerformance("true"))
+
+        assertFalse(sut.isCaptureNetworkTimingEnabled())
+
+        sut.loadRemoteConfigAndWait()
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
     }
 
     // --- Flags-only path tests (loadFeatureFlags -> executeFeatureFlags) ---
 
     @Test
     fun `re-arms error tracking and capture performance from cached config after reset`() {
-        // /config cached these; production /flags omits them, so the reload must re-arm from the cache.
+        // /config cached these; production /flags omits them, so the reload must re-arm error tracking
+        // from cache and leave capture performance untouched.
         preferences.setValue(ERROR_TRACKING, mapOf("autocaptureExceptions" to true))
         preferences.setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
 
@@ -1766,10 +2001,10 @@ internal class PostHogRemoteConfigTest {
         assertTrue(sut.isAutocaptureExceptionsEnabled())
         assertTrue(sut.isCaptureNetworkTimingEnabled())
 
-        // reset() zeroes the in-memory flags but keeps the cached config.
+        // reset() zeroes error tracking in memory and keeps capture performance; both stay cached.
         sut.clear()
         assertFalse(sut.isAutocaptureExceptionsEnabled())
-        assertFalse(sut.isCaptureNetworkTimingEnabled())
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
 
         val latch = CountDownLatch(1)
         sut.loadFeatureFlags(
@@ -1780,7 +2015,7 @@ internal class PostHogRemoteConfigTest {
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
-        // Re-armed from cache, not clobbered to false by the absent config on /flags.
+        // Error tracking re-armed from cache and capture performance kept, not clobbered to false by /flags.
         assertTrue(sut.isAutocaptureExceptionsEnabled())
         assertTrue(sut.isCaptureNetworkTimingEnabled())
 
@@ -1790,8 +2025,8 @@ internal class PostHogRemoteConfigTest {
 
     @Test
     fun `flags reload with no cached error tracking or capture performance does not re-arm them`() {
-        // Nothing cached, so the reevaluate* null-cache early-return must be a no-op: a reload after
-        // reset() leaves both flags zeroed instead of re-arming them from a non-existent cache.
+        // Nothing cached, so a /flags reload after reset() leaves error tracking off (no cached config
+        // to re-arm) and capture performance off (never mutated by /flags).
         val withoutConfig = File("src/test/resources/json/basic-flags-no-session-recording.json").readText()
         val http = mockHttp(response = MockResponse().setBody(withoutConfig))
         val url = http.url("/")
@@ -1800,7 +2035,7 @@ internal class PostHogRemoteConfigTest {
         // Local autocapture is on, so a true result could only come from the (absent) remote config.
         config!!.errorTrackingConfig.autoCapture = true
 
-        // reset() zeroes both in-memory flags (captureNetworkTiming defaults to true, so this matters).
+        // reset() zeroes error tracking; capture performance is off by default with nothing cached.
         sut.clear()
         assertFalse(sut.isAutocaptureExceptionsEnabled())
         assertFalse(sut.isCaptureNetworkTimingEnabled())
@@ -1814,9 +2049,78 @@ internal class PostHogRemoteConfigTest {
         )
         assertTrue(latch.await(5, TimeUnit.SECONDS), "flags load should complete")
 
-        // Still off: the empty cache means there is nothing to re-arm.
+        // Still off: nothing cached to re-arm error tracking, and /flags never touches capture performance.
         assertFalse(sut.isAutocaptureExceptionsEnabled())
         assertFalse(sut.isCaptureNetworkTimingEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `flags reload does not read cached capture performance or mutate network timing`() {
+        val delegate = PostHogMemoryPreferences()
+        delegate.setValue(CAPTURE_PERFORMANCE, true)
+        val capturePerformanceReads = AtomicInteger(0)
+        val countingPreferences =
+            object : PostHogPreferences {
+                override fun getValue(
+                    key: String,
+                    defaultValue: Any?,
+                ): Any? {
+                    if (key == CAPTURE_PERFORMANCE) {
+                        capturePerformanceReads.incrementAndGet()
+                    }
+                    return delegate.getValue(key, defaultValue)
+                }
+
+                override fun setValue(
+                    key: String,
+                    value: Any,
+                ) = delegate.setValue(key, value)
+
+                override fun clear(except: List<String>) = delegate.clear(except)
+
+                override fun remove(key: String) = delegate.remove(key)
+
+                override fun getAll(): Map<String, Any> = delegate.getAll()
+            }
+
+        val normalFlags = File("src/test/resources/json/basic-flags-no-session-recording.json").readText()
+        val quotaLimitedFlags = File("src/test/resources/json/basic-flags-quota-limited.json").readText()
+        val http = mockHttp(response = MockResponse().setBody(normalFlags))
+        http.enqueue(MockResponse().setBody(quotaLimitedFlags))
+
+        val sut = getSut(host = http.url("/").toString(), cachePreferences = countingPreferences)
+        assertEquals(1, capturePerformanceReads.get(), "init should preload CAPTURE_PERFORMANCE once")
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        // Mutate cache after init to prove /flags neither reads nor re-evaluates CAPTURE_PERFORMANCE.
+        delegate.setValue(CAPTURE_PERFORMANCE, false)
+        capturePerformanceReads.set(0)
+        sut.clear()
+
+        val normalLatch = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { normalLatch.countDown() },
+        )
+        assertTrue(normalLatch.await(5, TimeUnit.SECONDS), "normal flags load should complete")
+        assertEquals(0, capturePerformanceReads.get())
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
+
+        val quotaLatch = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify_2",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { quotaLatch.countDown() },
+        )
+        assertTrue(quotaLatch.await(5, TimeUnit.SECONDS), "quota-limited flags load should complete")
+        assertEquals(0, capturePerformanceReads.get())
+        assertTrue(sut.isCaptureNetworkTimingEnabled())
 
         sut.clear()
         http.shutdown()
@@ -2464,6 +2768,353 @@ internal class PostHogRemoteConfigTest {
             sut.clear()
             http.shutdown()
         }
+    }
+
+    private fun remoteConfigWithNetworkPayloadCapture(networkPayloadCapture: String?): String {
+        val field =
+            if (networkPayloadCapture != null) {
+                """"networkPayloadCapture": $networkPayloadCapture,"""
+            } else {
+                ""
+            }
+        return """{"hasFeatureFlags":false,"sessionRecording":{"endpoint":"/s/",$field""" +
+            """"consoleLogRecordingEnabled":true},"surveys":false}"""
+    }
+
+    @Test
+    fun `processSessionRecordingConfig parses networkPayloadCapture flags independently`() {
+        val http =
+            servers.create().apply {
+                enqueue(
+                    MockResponse().setBody(
+                        remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": false}"""),
+                    ),
+                )
+                enqueue(
+                    MockResponse().setBody(
+                        remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": false, "recordBody": true}"""),
+                    ),
+                )
+                enqueue(
+                    MockResponse().setBody(
+                        remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": true}"""),
+                    ),
+                )
+                start()
+            }
+        val sut = getSut(host = http.url("/").toString())
+
+        assertFalse(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+        assertFalse(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `networkPayloadCapture false, missing, null, non-boolean or non-map resets getters to false`() {
+        val bothEnabled = remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": true}""")
+        val variants =
+            listOf(
+                """{"recordHeaders": false, "recordBody": false}""",
+                """{}""",
+                """{"recordHeaders": null, "recordBody": null}""",
+                """{"recordHeaders": "true", "recordBody": "true"}""",
+                """{"recordHeaders": 1, "recordBody": 1.0}""",
+                """{"recordHeaders": 0, "recordBody": 0}""",
+                """{"recordHeaders": {"request": true, "response": true}, """ +
+                    """"recordBody": {"request": true, "response": true}}""",
+                """{"recordHeaders": ["application/json"], "recordBody": ["application/json"]}""",
+                """null""",
+                """true""",
+                """false""",
+                """"true"""",
+                """1""",
+                """["application/json"]""",
+                null,
+            )
+        val http = servers.create().apply { start() }
+        variants.forEach { variant ->
+            http.enqueue(MockResponse().setBody(bothEnabled))
+            http.enqueue(MockResponse().setBody(remoteConfigWithNetworkPayloadCapture(variant)))
+        }
+        http.enqueue(MockResponse().setBody(bothEnabled))
+        http.enqueue(MockResponse().setBody(remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true}""")))
+        http.enqueue(MockResponse().setBody(bothEnabled))
+        http.enqueue(MockResponse().setBody(remoteConfigWithNetworkPayloadCapture("""{"recordBody": true}""")))
+
+        val sut = getSut(host = http.url("/").toString())
+
+        variants.forEach { variant ->
+            sut.loadRemoteConfigAndAwait()
+            assertTrue(sut.isSessionRecordingNetworkHeadersEnabled(), "headers on before $variant")
+            assertTrue(sut.isSessionRecordingNetworkBodyEnabled(), "body on before $variant")
+
+            sut.loadRemoteConfigAndAwait()
+            assertFalse(sut.isSessionRecordingNetworkHeadersEnabled(), "recordHeaders for $variant")
+            assertFalse(sut.isSessionRecordingNetworkBodyEnabled(), "recordBody for $variant")
+        }
+
+        sut.loadRemoteConfigAndAwait()
+        sut.loadRemoteConfigAndAwait()
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+        sut.loadRemoteConfigAndAwait()
+        assertFalse(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `sessionRecording false, true, null or mobile quota limit resets networkPayloadCapture to false`() {
+        val bothEnabled = remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": true}""")
+        val disabledConfigs =
+            listOf(
+                """{"hasFeatureFlags":false,"sessionRecording":false,"surveys":false}""",
+                """{"hasFeatureFlags":false,"sessionRecording":true,"surveys":false}""",
+                """{"hasFeatureFlags":false,"sessionRecording":null,"surveys":false}""",
+                """{"hasFeatureFlags":false,"surveys":false}""",
+                """{"hasFeatureFlags":false,"quotaLimited":["mobile_recordings"],"sessionRecording":{"endpoint":"/s/",""" +
+                    """"networkPayloadCapture":{"recordHeaders":true,"recordBody":true}},"surveys":false}""",
+            )
+        val http = servers.create().apply { start() }
+        disabledConfigs.forEach { body ->
+            http.enqueue(MockResponse().setBody(bothEnabled))
+            http.enqueue(MockResponse().setBody(body))
+        }
+
+        val sut = getSut(host = http.url("/").toString())
+
+        disabledConfigs.forEach { body ->
+            sut.loadRemoteConfigAndAwait()
+            assertTrue(sut.isSessionRecordingNetworkHeadersEnabled(), "headers on before $body")
+            assertTrue(sut.isSessionRecordingNetworkBodyEnabled(), "body on before $body")
+
+            sut.loadRemoteConfigAndAwait()
+            assertFalse(sut.isSessionRecordingNetworkHeadersEnabled(), "headers reset for $body")
+            assertFalse(sut.isSessionRecordingNetworkBodyEnabled(), "body reset for $body")
+        }
+
+        sut.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `non-object sessionRecording clears cached networkPayloadCapture before flags reload`() {
+        val cases =
+            listOf(
+                "null" to """{"hasFeatureFlags":true,"sessionRecording":null,"surveys":false}""",
+                "true" to """{"hasFeatureFlags":true,"sessionRecording":true,"surveys":false}""",
+                "string" to """{"hasFeatureFlags":true,"sessionRecording":"invalid","surveys":false}""",
+            )
+        val flagsBody = """{"featureFlags":{"flag-a":true},"featureFlagPayloads":{},"errorsWhileComputingFlags":false}"""
+
+        cases.forEach { (label, configBody) ->
+            val prefs =
+                PostHogMemoryPreferences().apply {
+                    setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                    setValue(
+                        SESSION_REPLAY,
+                        mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                    )
+                }
+            val http =
+                servers.create().apply {
+                    dispatcher =
+                        object : Dispatcher() {
+                            override fun dispatch(request: RecordedRequest): MockResponse =
+                                if (request.path?.contains("/config") == true) {
+                                    MockResponse().setBody(configBody)
+                                } else {
+                                    MockResponse().setBody(flagsBody)
+                                }
+                        }
+                    start()
+                }
+            val cfg =
+                PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
+                    cachePreferences = prefs
+                    preloadFeatureFlags = true
+                }
+            val remote =
+                PostHogRemoteConfig(
+                    cfg,
+                    PostHogApi(cfg),
+                    executor = executor,
+                    defaultPersonPropertiesProvider = { emptyMap() },
+                )
+            assertTrue(remote.isSessionRecordingNetworkHeadersEnabled(), "preloaded headers for $label")
+            assertTrue(remote.isSessionRecordingNetworkBodyEnabled(), "preloaded body for $label")
+
+            remote.loadRemoteConfig("user-1", "anon-1", emptyMap())
+            executor.awaitExecution()
+
+            assertFalse(remote.isSessionRecordingNetworkHeadersEnabled(), "headers cleared for $label")
+            assertFalse(remote.isSessionRecordingNetworkBodyEnabled(), "body cleared for $label")
+            assertNull(prefs.getValue(SESSION_REPLAY), "cache cleared for $label")
+            remote.clear()
+            http.shutdown()
+        }
+    }
+
+    @Test
+    fun `non-object sessionRecording clears cached networkPayloadCapture across relaunch when hasFeatureFlags is false`() {
+        val cases =
+            listOf(
+                "null" to """{"hasFeatureFlags":false,"sessionRecording":null,"surveys":false}""",
+                "true" to """{"hasFeatureFlags":false,"sessionRecording":true,"surveys":false}""",
+                "string" to """{"hasFeatureFlags":false,"sessionRecording":"invalid","surveys":false}""",
+            )
+
+        cases.forEach { (label, configBody) ->
+            val prefs =
+                PostHogMemoryPreferences().apply {
+                    setValue(CAPTURE_PERFORMANCE, mapOf("network_timing" to true))
+                    setValue(
+                        SESSION_REPLAY,
+                        mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true)),
+                    )
+                }
+            val http = mockHttp(total = 2, response = MockResponse().setBody(configBody))
+            val cfg1 = PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply { cachePreferences = prefs }
+            val remote1 = PostHogRemoteConfig(cfg1, PostHogApi(cfg1), executor = executor, defaultPersonPropertiesProvider = { emptyMap() })
+            remote1.loadRemoteConfig("user-1", "anon-1", emptyMap())
+            executor.awaitExecution()
+            assertFalse(remote1.isSessionRecordingNetworkHeadersEnabled(), "in-memory false for $label")
+
+            val cfg2 = PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply { cachePreferences = prefs }
+            val remote2 = PostHogRemoteConfig(cfg2, PostHogApi(cfg2), executor = executor, defaultPersonPropertiesProvider = { emptyMap() })
+            assertFalse(remote2.isSessionRecordingNetworkHeadersEnabled(), "relaunch headers false for $label")
+            assertFalse(remote2.isSessionRecordingNetworkBodyEnabled(), "relaunch body false for $label")
+            remote1.clear()
+            remote2.clear()
+            http.shutdown()
+        }
+    }
+
+    @Test
+    fun `preloads networkPayloadCapture from cache on start`() {
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf("networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to false)),
+        )
+        val http = mockHttp(response = MockResponse().setBody(responseFlagsApi))
+
+        val first = getSut(host = http.url("/").toString())
+        assertTrue(first.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(first.isSessionRecordingNetworkBodyEnabled())
+
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf("networkPayloadCapture" to mapOf("recordHeaders" to false, "recordBody" to true)),
+        )
+        val second = getSut(host = http.url("/").toString())
+        assertFalse(second.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(second.isSessionRecordingNetworkBodyEnabled())
+
+        preferences.setValue(
+            SESSION_REPLAY,
+            mapOf("networkPayloadCapture" to mapOf("recordHeaders" to "true", "recordBody" to 1)),
+        )
+        val third = getSut(host = http.url("/").toString())
+        assertFalse(third.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(third.isSessionRecordingNetworkBodyEnabled())
+
+        first.clear()
+        second.clear()
+        third.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `networkPayloadCapture from a live config persists for next launch and sessionRecording false clears it`() {
+        val http =
+            servers.create().apply {
+                enqueue(
+                    MockResponse().setBody(
+                        remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": true}"""),
+                    ),
+                )
+                enqueue(
+                    MockResponse().setBody(
+                        """{"hasFeatureFlags":false,"sessionRecording":false,"surveys":false}""",
+                    ),
+                )
+                start()
+            }
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfigAndAwait()
+
+        val nextLaunch = getSut(host = http.url("/").toString())
+        assertTrue(nextLaunch.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(nextLaunch.isSessionRecordingNetworkBodyEnabled())
+
+        sut.loadRemoteConfigAndAwait()
+        assertFalse(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(sut.isSessionRecordingNetworkBodyEnabled())
+        assertNull(preferences.getValue(SESSION_REPLAY))
+
+        val afterDisableLaunch = getSut(host = http.url("/").toString())
+        assertFalse(afterDisableLaunch.isSessionRecordingNetworkHeadersEnabled())
+        assertFalse(afterDisableLaunch.isSessionRecordingNetworkBodyEnabled())
+
+        sut.clear()
+        nextLaunch.clear()
+        afterDisableLaunch.clear()
+        http.shutdown()
+    }
+
+    @Test
+    fun `networkPayloadCapture survives clear and a subsequent flags reload`() {
+        val bothEnabled = remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": true}""")
+        val flagsWithoutRecording = File("src/test/resources/json/basic-flags-no-session-recording.json").readText()
+        val http =
+            servers.create().apply {
+                enqueue(MockResponse().setBody(bothEnabled))
+                enqueue(MockResponse().setBody(flagsWithoutRecording))
+                start()
+            }
+        val sut = getSut(host = http.url("/").toString())
+
+        sut.loadRemoteConfigAndAwait()
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.clear()
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        val flagsLoaded = CountDownLatch(1)
+        sut.loadFeatureFlags(
+            "my_identify",
+            anonymousId = "anonId",
+            emptyMap(),
+            onFeatureFlags = PostHogFeatureFlagsCallback { flagsLoaded.countDown() },
+        )
+        assertTrue(flagsLoaded.await(5, TimeUnit.SECONDS), "flags reload should complete")
+
+        assertTrue(sut.isSessionRecordingNetworkHeadersEnabled())
+        assertTrue(sut.isSessionRecordingNetworkBodyEnabled())
+
+        sut.clear()
+        http.shutdown()
     }
 
     @Test

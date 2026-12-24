@@ -143,6 +143,42 @@ public final class com/posthog/PostHogBootstrapConfig {
 	public final fun isIdentifiedId ()Z
 }
 
+public final class com/posthog/PostHogCapturedNetworkRequest {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/util/Map;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/util/Map;Ljava/util/Map;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/util/Map;Ljava/util/Map;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/util/Map;Ljava/util/Map;Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/util/Map;Ljava/util/Map;Ljava/lang/String;Ljava/lang/String;J)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/util/Map;Ljava/util/Map;Ljava/lang/String;Ljava/lang/String;JJ)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/util/Map;Ljava/util/Map;Ljava/lang/String;Ljava/lang/String;JJLjava/lang/Long;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/util/Map;Ljava/util/Map;Ljava/lang/String;Ljava/lang/String;JJLjava/lang/Long;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDuration ()J
+	public final fun getMethod ()Ljava/lang/String;
+	public final fun getRequestBody ()Ljava/lang/String;
+	public final fun getRequestHeaders ()Ljava/util/Map;
+	public final fun getResponseBody ()Ljava/lang/String;
+	public final fun getResponseHeaders ()Ljava/util/Map;
+	public final fun getStatusCode ()Ljava/lang/Integer;
+	public final fun getTimestamp ()J
+	public final fun getTransferSize ()Ljava/lang/Long;
+	public final fun getUrl ()Ljava/lang/String;
+	public fun hashCode ()I
+	public final fun setDuration (J)V
+	public final fun setMethod (Ljava/lang/String;)V
+	public final fun setRequestBody (Ljava/lang/String;)V
+	public final fun setRequestHeaders (Ljava/util/Map;)V
+	public final fun setResponseBody (Ljava/lang/String;)V
+	public final fun setResponseHeaders (Ljava/util/Map;)V
+	public final fun setStatusCode (Ljava/lang/Integer;)V
+	public final fun setTimestamp (J)V
+	public final fun setTransferSize (Ljava/lang/Long;)V
+	public final fun setUrl (Ljava/lang/String;)V
+	public fun toString ()Ljava/lang/String;
+}
+
 public final class com/posthog/PostHogCompression : java/lang/Enum {
 	public static final field GZIP Lcom/posthog/PostHogCompression;
 	public static final field NONE Lcom/posthog/PostHogCompression;
@@ -152,6 +188,7 @@ public final class com/posthog/PostHogCompression : java/lang/Enum {
 }
 
 public class com/posthog/PostHogConfig {
+	public static final field CAPTURE_AI_STARTING_MAX_EVENT_BYTES I
 	public static final field Companion Lcom/posthog/PostHogConfig$Companion;
 	public static final field DEFAULT_CAPTURE_AI_MAX_EVENT_BYTES I
 	public static final field DEFAULT_CAPTURE_AI_MAX_QUEUE_SIZE I
@@ -450,6 +487,10 @@ public final class com/posthog/PostHogInterface$DefaultImpls {
 public abstract interface annotation class com/posthog/PostHogInternal : java/lang/annotation/Annotation {
 }
 
+public abstract interface class com/posthog/PostHogMaskCapturedNetworkRequest {
+	public abstract fun mask (Lcom/posthog/PostHogCapturedNetworkRequest;)Lcom/posthog/PostHogCapturedNetworkRequest;
+}
+
 public final class com/posthog/PostHogOkHttpInterceptor : okhttp3/Interceptor {
 	public fun <init> ()V
 	public fun <init> (Z)V
@@ -578,12 +619,14 @@ public final class com/posthog/errortracking/PostHogErrorTrackingConfig {
 	public fun <init> (ZLjava/util/List;Lcom/posthog/errortracking/PostHogExceptionStepsConfig;Ljava/util/List;)V
 	public synthetic fun <init> (ZLjava/util/List;Lcom/posthog/errortracking/PostHogExceptionStepsConfig;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun getAutoCapture ()Z
+	public final fun getCaptureLowMemoryKills ()Z
 	public final fun getCaptureNativeCrashes ()Z
 	public final fun getExceptionSteps ()Lcom/posthog/errortracking/PostHogExceptionStepsConfig;
 	public final fun getIgnoredExceptionTypes ()Ljava/util/List;
 	public final fun getInAppExcludes ()Ljava/util/List;
 	public final fun getInAppIncludes ()Ljava/util/List;
 	public final fun setAutoCapture (Z)V
+	public final fun setCaptureLowMemoryKills (Z)V
 	public final fun setCaptureNativeCrashes (Z)V
 }
 

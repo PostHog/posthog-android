@@ -246,7 +246,7 @@ internal class PostHogNativeCrashConsentTest {
         assertEquals(0, exceptionEventsSent(), "a failed close must not let the scan send the crash")
         assertEquals(watermarkBefore, NativeCrashWatermarkStore(context).get(), "the watermark must not advance")
         assertTrue(
-            logs.any { it.contains("Native crash scan skipped until the opt-in is recorded") },
+            logs.any { it.contains("Exit record scan skipped until the opt-in is recorded") },
             "the skipped scan must be logged: $logs",
         )
     }

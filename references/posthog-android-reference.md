@@ -203,6 +203,8 @@ val httpClient = OkHttpClient.Builder()
 
 Use exact hostnames, with no protocol, path, port or wildcard subdomain. Matching requests include `X-POSTHOG-DISTINCT-ID` and `X-POSTHOG-SESSION-ID` only when their values are available.
 
+With session replay, the interceptor also records network timing. The SDK's own ingestion requests and WebSocket upgrades are not recorded, and the user name and password are removed from the recorded URL. `duration` ends when the response body is fully read or closed (or at the response headers when there is no body to read), so a body the app never reads or closes is not recorded. `transferSize` is omitted on an early close or mid-body read failure.
+
 ### Permissions
 
 The SDK declares `android.permission.INTERNET` and `android.permission.ACCESS_NETWORK_STATE`, and Android's manifest merger adds them to your app. It doesn't declare or need an Android `Service`.
@@ -373,7 +375,7 @@ Captures an AI observability event, such as `$ai_generation`, `$ai_span`, `$ai_t
 
 Takes the same arguments as capture, merges properties in the same order and goes through the same `beforeSend` hooks. The event is queued on disk separately from other events and sent unchanged: the SDK doesn't redact or truncate prompts, outputs or media. PostHog drops an event sent here whose name doesn't start with `$ai_`, and the SDK logs a debug message when it's given one. capture never sends events here, even ones named `$ai_*`.
 
-AI events use PostHogConfig.flushAt, PostHogConfig.maxBatchSize and PostHogConfig.flushIntervalSeconds, like other events, and PostHogConfig.captureAiCompression, PostHogConfig.captureAiMaxQueueSize and PostHogConfig.captureAiTimeout instead of `compression`, `maxQueueSize` and the default timeouts. A serialized event over PostHogConfig.captureAiMaxEventBytes (8 MiB + 64 KiB by default) is dropped, with a log line naming the event and the limit. Requests carry up to about 5 MiB of events, and the SDK sends as soon as that much is queued. Up to 50 MiB of AI events are kept on disk; beyond that, the oldest are dropped.
+AI events use PostHogConfig.flushAt, PostHogConfig.maxBatchSize and PostHogConfig.flushIntervalSeconds, like other events, and PostHogConfig.captureAiCompression, PostHogConfig.captureAiMaxQueueSize and PostHogConfig.captureAiTimeout instead of `compression`, `maxQueueSize` and the default timeouts. A serialized event over the limit PostHog reports for the project, or PostHogConfig.captureAiMaxEventBytes when that is lower, is sent without its AI content, and dropped with a log line naming the event and the limit if it is still over. Requests carry up to about 5 MiB of events, and the SDK sends as soon as that much is queued. Up to 50 MiB of AI events are kept on disk; beyond that, the oldest are dropped.
 
 The size check serializes the event on the calling thread, so call this off the main thread for large payloads such as images.
 
@@ -1376,7 +1378,7 @@ The SDK Config
 - `val beforeSendList: List<PostHogBeforeSend>`: The beforeSend list
 - `var bootstrap: PostHogBootstrapConfig?`: Optional bootstrap configuration that seeds identity and feature-flag state before any network request completes. Identity is seeded only on the very first launch, when nothing has been persisted yet. The feature-flag snapshot is applied on every launch as the initial layer — served immediately and taking precedence over any persisted flag cache — until the first `/flags` response replaces it (a complete response drops bootstrapped-only keys; a partial or errored one keeps the keys it did not recompute) or `reset()` drops it. See PostHogBootstrapConfig for the precedence rules.
 - `var captureAiCompression: PostHogCompression`: How the SDK compresses PostHog.captureAi request bodies, separately from compression.
-- `var captureAiMaxEventBytes: Int`: Maximum size, in bytes, of a serialized PostHog.captureAi event, measured before encryption. The SDK drops a larger event; then `captureAi` returns null and logs only the event name and the limit.
+- `var captureAiMaxEventBytes: Int`: The largest PostHog.captureAi event that you want to send, as bytes of its serialized properties. PostHog may lower it: the SDK learns the project's limit from capture, keeps it for the next launch, and uses the smaller of the two. The SDK compares the whole serialized event, measured before encryption, with this limit plus 64 KiB for the fields around the properties. In earlier versions this value bounded the whole event, so the same value now lets up to 64 KiB more through.
 - `var captureAiMaxQueueSize: Int`: Maximum number of PostHog.captureAi events kept in their on-disk queue before the oldest are dropped.
 - `var captureAiTimeout: Int`: How long, in seconds, a PostHog.captureAi request can go without network activity before it times out: its HTTP client's read and write timeouts.
 - `var compression: PostHogCompression`: How the SDK compresses request bodies before sending them to the PostHog API.
@@ -1649,6 +1651,7 @@ Configuration for PostHog error tracking.
 #### Properties
 
 - `var autoCapture: Boolean`: Enable autocapture of exceptions This feature installs an uncaught exception handler (Thread.UncaughtExceptionHandler) that will capture exceptions
+- `var captureLowMemoryKills: Boolean`: Capture the system killing the app for low memory in previous runs.
 - `var captureNativeCrashes: Boolean`: Capture native (NDK) crashes from previous runs of the app.
 - `val exceptionSteps: PostHogExceptionStepsConfig`: Configuration for exception steps (breadcrumb-style context records attached to every captured `$exception` event as `$exception_steps`).
 - `val ignoredExceptionTypes: MutableList<Class<out Throwable>>`: Throwable classes to drop during capture. The throwable and every cause in its chain are matched via Class.isInstance. Also applies to `$exception` events sent through the generic capture path (matched by class name).
@@ -2068,6 +2071,8 @@ class PostHogOkHttpInterceptor(captureNetworkTelemetry: Boolean = true, postHog:
 Interceptor that captures network telemetry for session replay and, when PostHogConfig.tracingHeaders is configured, injects PostHog tracing headers into matching OkHttp requests.
 
 Install this interceptor on each okhttp3.OkHttpClient whose requests should be captured or annotated with tracing headers.
+
+Recorded requests exclude the SDK's own ingestion requests and WebSocket upgrades. The recorded URL has no user name or password. Recorded duration ends when the response body is fully read or closed (or at the response headers when there is no body to read), so a body that is never read or closed is not recorded.
 
 #### Parameters
 

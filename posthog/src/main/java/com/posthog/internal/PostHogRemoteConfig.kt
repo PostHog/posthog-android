@@ -160,6 +160,11 @@ public class PostHogRemoteConfig(
     @Volatile
     private var autoCaptureExceptions = false
 
+    // The project's setting, null until a cached or live config is applied. Unlike [autoCaptureExceptions], kept
+    // across clear(): it's project config, like the cached error tracking config it comes from.
+    @Volatile
+    private var autoCaptureExceptionsSetting: Boolean? = null
+
     // The app_ids this project accepts push registrations for, or null when we have never heard
     // from a server that sends the key. Null means "attempt the registration" — an SDK cannot tell an
     // unconfigured project from a server older than the key, so absent has to stay permissive.
@@ -177,7 +182,7 @@ public class PostHogRemoteConfig(
     private var consoleLogRecordingEnabled = true
 
     @Volatile
-    private var captureNetworkTiming = true
+    private var captureNetworkTiming = false
 
     /**
      * The sample rate for session recording, a value between 0 and 1.
@@ -191,6 +196,12 @@ public class PostHogRemoteConfig(
 
     @Volatile
     private var sessionRecordingMaskAllImages = false
+
+    @Volatile
+    private var sessionRecordingNetworkHeaders = false
+
+    @Volatile
+    private var sessionRecordingNetworkBody = false
 
     /**
      * Event triggers for session recording.
@@ -654,6 +665,26 @@ public class PostHogRemoteConfig(
         sessionRecordingMaskAllImages = mobile?.get("maskAllImages") == true
     }
 
+    private fun parseNetworkPayloadCapture(networkPayloadCapture: Any?) {
+        val payloadCapture = networkPayloadCapture as? Map<*, *>
+        sessionRecordingNetworkHeaders = payloadCapture?.get("recordHeaders") == true
+        sessionRecordingNetworkBody = payloadCapture?.get("recordBody") == true
+    }
+
+    private fun applySessionRecordingSettings(sessionRecording: Map<String, Any?>) {
+        // keeps the value from config.sessionReplay since having sessionRecording
+        // means its enabled on the project settings, but its only enabled
+        // when local config.sessionReplay is also enabled
+        config.snapshotEndpoint = sessionRecording["endpoint"] as? String
+            ?: config.snapshotEndpoint
+        consoleLogRecordingEnabled = sessionRecording["consoleLogRecordingEnabled"] as? Boolean ?: false
+        sessionRecordingSampleRate = parseSampleRate(sessionRecording["sampleRate"])
+        sessionRecordingEventTriggers = parseEventTriggers(sessionRecording["eventTriggers"])
+        sessionRecordingMinimumDurationMs = parseMinimumDurationMs(sessionRecording["minimumDurationMilliseconds"])
+        parseMobileMasking(sessionRecording["masking"])
+        parseNetworkPayloadCapture(sessionRecording["networkPayloadCapture"])
+    }
+
     private fun processSessionRecordingConfig(
         sessionRecording: Any?,
         // persist=true writes the config to the cache (the /config path); false only evaluates it
@@ -670,23 +701,16 @@ public class PostHogRemoteConfig(
                 }
                 consoleLogRecordingEnabled = false
                 sessionRecordingTriggerGroups = null
+                parseNetworkPayloadCapture(null)
 
-                if (!sessionRecording) {
+                if (persist) {
                     config.cachePreferences?.remove(SESSION_REPLAY)
-                } else {
-                    // do nothing
                 }
             }
 
             is Map<*, *> -> {
                 @Suppress("UNCHECKED_CAST")
                 (sessionRecording as? Map<String, Any?>)?.let {
-                    // keeps the value from config.sessionReplay since having sessionRecording
-                    // means its enabled on the project settings, but its only enabled
-                    // when local config.sessionReplay is also enabled
-                    config.snapshotEndpoint = it["endpoint"] as? String
-                        ?: config.snapshotEndpoint
-
                     val triggerGroups = applyTriggerGroupsConfig(it, groupsLoaded = persist)
                     val decisionConfig = linkedFlagFreeConfig(it, triggerGroups)
 
@@ -699,26 +723,18 @@ public class PostHogRemoteConfig(
                         sessionReplayFlagActive = isRecordingActive(this.featureFlags ?: mapOf(), decisionConfig)
                     }
 
-                    consoleLogRecordingEnabled = it["consoleLogRecordingEnabled"] as? Boolean ?: false
-
-                    sessionRecordingSampleRate = parseSampleRate(it["sampleRate"])
-
-                    sessionRecordingEventTriggers = parseEventTriggers(it["eventTriggers"])
-
-                    sessionRecordingMinimumDurationMs = parseMinimumDurationMs(it["minimumDurationMilliseconds"])
-
-                    parseMobileMasking(it["masking"])
+                    applySessionRecordingSettings(it)
 
                     if (persist) {
                         config.cachePreferences?.setValue(SESSION_REPLAY, normalizeTriggerGroupNullSampleRates(it))
                     }
-
-                    // TODO:
-                    // networkPayloadCapture -> Boolean or null, can also be networkPayloadCapture={recordBody=true, recordHeaders=true},
                 }
             }
             else -> {
-                // do nothing
+                parseNetworkPayloadCapture(null)
+                if (persist) {
+                    config.cachePreferences?.remove(SESSION_REPLAY)
+                }
             }
         }
     }
@@ -733,6 +749,7 @@ public class PostHogRemoteConfig(
                 // skips the default first-launch install before /config responds. Persisted only
                 // when actually disabled.
                 autoCaptureExceptions = false
+                autoCaptureExceptionsSetting = false
                 if (persist && !errorTracking) {
                     config.cachePreferences?.setValue(ERROR_TRACKING, mapOf("autocaptureExceptions" to false))
                 }
@@ -742,6 +759,7 @@ public class PostHogRemoteConfig(
                 (errorTracking as? Map<String, Any>)?.let {
                     val autocaptureExceptions = it["autocaptureExceptions"]
                     autoCaptureExceptions = autocaptureExceptions as? Boolean ?: false
+                    autoCaptureExceptionsSetting = autoCaptureExceptions
                     if (persist) {
                         config.cachePreferences?.setValue(ERROR_TRACKING, it)
                     }
@@ -762,6 +780,7 @@ public class PostHogRemoteConfig(
                     errorTrackingConfigCached = true
                     val autocaptureExceptions = errorTracking["autocaptureExceptions"]
                     autoCaptureExceptions = autocaptureExceptions as? Boolean ?: false
+                    autoCaptureExceptionsSetting = autoCaptureExceptions
                 }
             }
         }
@@ -778,58 +797,26 @@ public class PostHogRemoteConfig(
         processErrorTrackingConfig(errorTracking, persist = false)
     }
 
-    private fun clearCapturePerformance() {
-        captureNetworkTiming = false
-        config.cachePreferences?.remove(CAPTURE_PERFORMANCE)
-    }
-
-    private fun processCapturePerformanceConfig(
-        capturePerformance: Any?,
-        persist: Boolean = true,
-    ) {
+    private fun isNetworkTimingOn(capturePerformance: Any?): Boolean =
         when (capturePerformance) {
-            is Boolean -> {
-                // if capturePerformance is a Boolean, it's always false (disabled)
-                clearCapturePerformance()
-            }
-            is Map<*, *> -> {
-                @Suppress("UNCHECKED_CAST")
-                (capturePerformance as? Map<String, Any?>)?.let {
-                    val networkTiming = it["network_timing"]
-                    captureNetworkTiming = networkTiming as? Boolean ?: false
-                    if (persist) {
-                        config.cachePreferences?.setValue(CAPTURE_PERFORMANCE, it)
-                    }
-                }
-            }
-            else -> {
-                // do nothing
-            }
+            is Boolean -> capturePerformance
+            is Map<*, *> -> capturePerformance["network_timing"] == true
+            else -> false
+        }
+
+    private fun processCapturePerformanceConfig(capturePerformance: Any?) {
+        captureNetworkTiming = isNetworkTimingOn(capturePerformance)
+        // A missing cache entry reads as off, so dropping an invalid value keeps it off after a relaunch.
+        when (capturePerformance) {
+            is Boolean, is Map<*, *> -> config.cachePreferences?.setValue(CAPTURE_PERFORMANCE, capturePerformance)
+            else -> config.cachePreferences?.remove(CAPTURE_PERFORMANCE)
         }
     }
 
     private fun preloadCapturePerformanceConfig() {
         synchronized(remoteConfigLock) {
-            config.cachePreferences?.let { preferences ->
-                @Suppress("UNCHECKED_CAST")
-                val capturePerformance = preferences.getValue(CAPTURE_PERFORMANCE) as? Map<String, Any?>
-                if (capturePerformance != null) {
-                    val networkTiming = capturePerformance["network_timing"]
-                    captureNetworkTiming = networkTiming as? Boolean ?: false
-                }
-            }
+            captureNetworkTiming = isNetworkTimingOn(config.cachePreferences?.getValue(CAPTURE_PERFORMANCE))
         }
-    }
-
-    // Restores capture performance config from cache (survives reset); re-armed on a /flags reload.
-    // capturePerformance is read from the cache by the caller (off featureFlagsLock, since that read
-    // can hit disk); this only re-evaluates it in memory.
-    private fun reevaluateCapturePerformanceFromCachedConfig(capturePerformance: Any?) {
-        if (capturePerformance == null) {
-            config.logger.log("No cached capture performance config to re-evaluate; network timing stays disabled.")
-            return
-        }
-        processCapturePerformanceConfig(capturePerformance, persist = false)
     }
 
     /**
@@ -936,6 +923,12 @@ public class PostHogRemoteConfig(
     public fun isNativeCrashCaptureEnabled(): Boolean = autoCaptureExceptions && config.errorTrackingConfig.captureNativeCrashes
 
     /**
+     * The project's exception autocapture setting (errorTracking.autocaptureExceptions), regardless of local
+     * config: null until a cached or live config is applied. Project config, so `reset()` keeps it.
+     */
+    public fun autocaptureExceptionsSetting(): Boolean? = autoCaptureExceptionsSetting
+
+    /**
      * Whether a disk-cached error tracking config was present at SDK startup, before any live
      * `/config` fetch. Together with [hasRemoteConfigFetched] this tells the error-tracking
      * integration whether the server's autocapture stance is already known: when neither is true
@@ -955,11 +948,28 @@ public class PostHogRemoteConfig(
 
     /**
      * Returns whether network timing capture is enabled.
-     * Both remote config (capturePerformance.network_timing) AND local config must be enabled.
+     * Off until a remote config, cached or new, is loaded.
+     * Both remote config (capturePerformance: true or capturePerformance.network_timing: true) AND local config must be enabled.
      * The local config is on PostHogOkHttpInterceptor.captureNetworkTelemetry.
      * This method only checks the remote side; callers should AND with their local config.
      */
     public fun isCaptureNetworkTimingEnabled(): Boolean = captureNetworkTiming
+
+    /**
+     * Returns whether network header capture is enabled remotely for session replay.
+     * Off until a remote config, cached or new, enables `sessionRecording.networkPayloadCapture.recordHeaders`.
+     * Both remote config AND local `PostHogSessionReplayConfig.captureNetworkHeaders` must be enabled.
+     * This method only checks the remote side; callers should AND with their local config.
+     */
+    public fun isSessionRecordingNetworkHeadersEnabled(): Boolean = sessionRecordingNetworkHeaders
+
+    /**
+     * Returns whether network body capture is enabled remotely for session replay.
+     * Off until a remote config, cached or new, enables `sessionRecording.networkPayloadCapture.recordBody`.
+     * Both remote config AND local `PostHogSessionReplayConfig.captureNetworkBodies` must be enabled.
+     * This method only checks the remote side; callers should AND with their local config.
+     */
+    public fun isSessionRecordingNetworkBodyEnabled(): Boolean = sessionRecordingNetworkBody
 
     private fun executeFeatureFlags(
         distinctId: String,
@@ -1069,7 +1079,6 @@ public class PostHogRemoteConfig(
                 // under the lock, so its read of featureFlags stays consistent with the flag-map
                 // updates.
                 val cachedSessionReplay = config.cachePreferences?.getValue(SESSION_REPLAY)
-                val cachedCapturePerformance = config.cachePreferences?.getValue(CAPTURE_PERFORMANCE)
                 val cachedErrorTracking = config.cachePreferences?.getValue(ERROR_TRACKING)
                 synchronized(featureFlagsLock) {
                     if (requestGeneration != featureFlagsGeneration) {
@@ -1081,11 +1090,10 @@ public class PostHogRemoteConfig(
                             """Feature flags are quota limited, flags could not be updated.
                                     Learn more about billing limits at https://posthog.com/docs/billing/limits-alerts""",
                         )
-                        // Flags are quota limited, but session replay / error tracking / capture
-                        // performance config come from /config (not flags), so still re-arm them from
-                        // the cache against the flags we already have, instead of leaving them disabled.
+                        // Flags are quota limited, but session replay / error tracking config come
+                        // from /config (not flags), so still re-arm them from the cache against the
+                        // flags we already have, instead of leaving them disabled.
                         reevaluateSessionReplayFromCachedConfig(cachedSessionReplay)
-                        reevaluateCapturePerformanceFromCachedConfig(cachedCapturePerformance)
                         reevaluateErrorTrackingFromCachedConfig(cachedErrorTracking)
                         // The server responded and the cached config was re-armed, so this resolves the
                         // remote config for the current identity — mark fetched + notify (outside the
@@ -1166,9 +1174,8 @@ public class PostHogRemoteConfig(
                     // otherwise surveysHandler?.onSurveysLoaded will be called multiple times
                     // processSurveys(it.surveys)
 
-                    // error tracking & capture performance config come from /config, not /flags;
+                    // error tracking config comes from /config, not /flags;
                     // re-arm from the cached config like session replay above.
-                    reevaluateCapturePerformanceFromCachedConfig(cachedCapturePerformance)
                     reevaluateErrorTrackingFromCachedConfig(cachedErrorTracking)
 
                     // Under the same lock that wrote the flags, so a racing cache load (which
@@ -1389,18 +1396,7 @@ public class PostHogRemoteConfig(
                             true
                         }
 
-                    config.snapshotEndpoint = sessionRecording["endpoint"] as? String
-                        ?: config.snapshotEndpoint
-
-                    consoleLogRecordingEnabled = sessionRecording["consoleLogRecordingEnabled"] as? Boolean ?: false
-
-                    sessionRecordingSampleRate = parseSampleRate(sessionRecording["sampleRate"])
-
-                    sessionRecordingEventTriggers = parseEventTriggers(sessionRecording["eventTriggers"])
-
-                    sessionRecordingMinimumDurationMs = parseMinimumDurationMs(sessionRecording["minimumDurationMilliseconds"])
-
-                    parseMobileMasking(sessionRecording["masking"])
+                    applySessionRecordingSettings(sessionRecording)
                 }
             }
         }
@@ -2174,10 +2170,9 @@ public class PostHogRemoteConfig(
         remoteConfigHasFetched.set(false)
 
         synchronized(remoteConfigLock) {
-            // Zero error tracking / capture performance in memory (cache kept so a reload re-arms them).
-            // Surveys are kept entirely — they don't depend on flags, so no re-arm is needed.
+            // Zero error tracking in memory (cache kept so a reload re-arms it). Capture performance and
+            // surveys are kept entirely: they are project config and don't depend on flags.
             autoCaptureExceptions = false
-            captureNetworkTiming = false
         }
 
         // Clear person and group properties for flags

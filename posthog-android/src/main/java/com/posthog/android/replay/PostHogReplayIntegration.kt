@@ -193,6 +193,36 @@ public class PostHogReplayIntegration(
         val keyboardEvent: RRCustomEvent?,
     )
 
+    private class RotationDeferredBatch(
+        val events: List<RREvent>,
+        val epoch: Long?,
+        val sendNow: Boolean,
+        val expectedStopGeneration: Long?,
+        val dropOnNonExplicitStop: Boolean,
+        val capturedSessionId: String,
+        val onConsumed: (() -> Unit)?,
+        val countsTowardRecordCap: Boolean,
+    )
+
+    private class RotationEpochBridge(
+        val sessionId: String,
+        val preRestartEpochs: Set<Long>,
+        val postRestartEpoch: Long,
+    )
+
+    // Guarded by decorViews.
+    private val rotationDeferredBatches = ArrayDeque<RotationDeferredBatch>()
+    private var rotationDeferredPayloadCount: Int = 0
+    private var rotationDeferredTimingCount: Int = 0
+
+    // Guarded by decorViews.
+    private var rotationEpochBridge: RotationEpochBridge? = null
+
+    // Set when a permitting /config or /flags refresh arrives while an automatic session rotation
+    // is still in progress, so failSessionRotation() can re-evaluate against the refreshed config.
+    // Guarded by decorViews.
+    private var resumeRequestedDuringRotation: Boolean = false
+
     // Text variations that hold passwords or personal data, masked even with maskAllTextInputs off, as on iOS and Flutter.
     private val sensitiveTextVariations =
         setOf(
@@ -349,6 +379,11 @@ public class PostHogReplayIntegration(
     @Volatile
     private var hasPassedMinimumDuration: Boolean = false
     private var cachedMinimumDurationMs: Long? = null
+
+    // Guarded by [bufferingLock].
+    private var lastRotatedSessionId: String? = null
+    private var lastRotatedSessionPassedMinimumDuration: Boolean = false
+    private val bypassMinimumDurationForRotatedSession = ThreadLocal<Boolean>()
 
     // Set by a wrapper SDK that evaluates trigger groups itself; wins over the remote config minimum.
     @Volatile
@@ -1157,41 +1192,227 @@ public class PostHogReplayIntegration(
      * pending before them. Any thread.
      */
     @PostHogInternal
-    override fun captureReplayEvents(events: List<RREvent>): Boolean {
-        if (events.isEmpty()) return true
+    override fun captureReplayEvents(events: List<RREvent>): Boolean =
+        captureReplayEvents(
+            events,
+            sessionId = null,
+            dropOnNonExplicitStop = true,
+            onConsumed = null,
+            expectedStopGeneration = null,
+            countsTowardRecordCap = true,
+        )
+
+    @PostHogInternal
+    override fun captureReplayEvents(
+        events: List<RREvent>,
+        sessionId: String?,
+    ): Boolean =
+        captureReplayEvents(
+            events,
+            sessionId = sessionId,
+            dropOnNonExplicitStop = true,
+            onConsumed = null,
+            expectedStopGeneration = null,
+            countsTowardRecordCap = true,
+        )
+
+    @PostHogInternal
+    override fun captureReplayEvents(
+        events: List<RREvent>,
+        sessionId: String?,
+        dropOnNonExplicitStop: Boolean,
+        onConsumed: (() -> Unit)?,
+        expectedStopGeneration: Long?,
+        countsTowardRecordCap: Boolean,
+    ): Boolean {
+        if (events.isEmpty()) {
+            onConsumed?.invoke()
+            return true
+        }
+        val replayState = config.replayNetworkState
+        val currentStopGeneration =
+            if (dropOnNonExplicitStop) {
+                replayState.getStopGeneration()
+            } else {
+                replayState.getExplicitStopGeneration()
+            }
+        val resolvedExpectedStopGeneration = expectedStopGeneration ?: currentStopGeneration
+        if (expectedStopGeneration != null && currentStopGeneration != resolvedExpectedStopGeneration) {
+            onConsumed?.invoke()
+            return false
+        }
+        if (replayState.isExplicitlyStopped()) {
+            onConsumed?.invoke()
+            return true
+        }
         // Taken with the records, so a replay buffer cleared before they reach the batch drops them.
         val epoch = replayQueue?.bufferEpoch ?: 0
         try {
             executor.submit {
+                var deferred = false
                 try {
-                    bufferReplayEvents(events, epoch, sendNow = true)
+                    deferred =
+                        bufferReplayEvents(
+                            events,
+                            epoch,
+                            sendNow = true,
+                            expectedStopGeneration = resolvedExpectedStopGeneration,
+                            dropOnNonExplicitStop = dropOnNonExplicitStop,
+                            capturedSessionId = sessionId,
+                            onConsumed = onConsumed,
+                            countsTowardRecordCap = countsTowardRecordCap,
+                        )
                 } catch (e: Throwable) {
                     config.logger.log("Buffering replay events failed: $e.")
+                } finally {
+                    if (!deferred) {
+                        onConsumed?.invoke()
+                    }
                 }
             }
         } catch (e: Throwable) {
             config.logger.log("Scheduling replay events failed: $e.")
+            onConsumed?.invoke()
         }
         return true
     }
 
     // [epoch] null reads it now, after the session lookup, which can rotate the session and clear
     // the replay buffer. [sendNow] sends the batch with these records instead of waiting.
+    // Returns true iff ownership of [onConsumed] was transferred to [rotationDeferredBatches].
     private fun bufferReplayEvents(
         events: List<RREvent>,
         epoch: Long?,
         sendNow: Boolean,
-    ) {
+        expectedStopGeneration: Long? = null,
+        dropOnNonExplicitStop: Boolean = true,
+        capturedSessionId: String? = null,
+        onConsumed: (() -> Unit)? = null,
+        countsTowardRecordCap: Boolean = true,
+    ): Boolean {
         batchThread = Thread.currentThread()
         // The same lookup PostHog.capture made per event, so the batch keeps the records' session.
-        val sessionId = PostHogSessionManager.getActiveSessionId()?.toString() ?: return
+        val activeSessionId = PostHogSessionManager.getActiveSessionId()?.toString()
+        if (capturedSessionId == null && activeSessionId == null) return false
         // Null once uninstalled (close, opt-out): nothing could send a batch started now.
-        val client = postHog ?: return
-        val queue = replayQueue
-        val recordEpoch = epoch ?: queue?.bufferEpoch ?: 0
+        val client = postHog ?: return false
+        var queue = replayQueue
+        var recordEpoch = epoch ?: queue?.bufferEpoch ?: 0
+        var emitForRotatedSession = false
         synchronized(decorViews) {
-            if (!isActive() || replaySessionId != sessionId) return
+            val replayState = config.replayNetworkState
+            if (expectedStopGeneration != null) {
+                val currentStopGeneration =
+                    if (dropOnNonExplicitStop) {
+                        replayState.getStopGeneration()
+                    } else {
+                        replayState.getExplicitStopGeneration()
+                    }
+                if (replayState.isExplicitlyStopped() || currentStopGeneration != expectedStopGeneration) {
+                    return false
+                }
+            }
+            if (!isActive()) {
+                if (capturedSessionId != null &&
+                    !replayState.isExplicitlyStopped() &&
+                    replayState.isSessionRotationInProgress()
+                ) {
+                    val hasCapacity =
+                        if (countsTowardRecordCap) {
+                            rotationDeferredPayloadCount < MAX_ROTATION_DEFERRED_BATCHES
+                        } else {
+                            rotationDeferredTimingCount < MAX_ROTATION_DEFERRED_TIMING_BATCHES
+                        }
+                    if (hasCapacity) {
+                        rotationDeferredBatches.addLast(
+                            RotationDeferredBatch(
+                                events = events,
+                                epoch = epoch,
+                                sendNow = sendNow,
+                                expectedStopGeneration = expectedStopGeneration,
+                                dropOnNonExplicitStop = dropOnNonExplicitStop,
+                                capturedSessionId = capturedSessionId,
+                                onConsumed = onConsumed,
+                                countsTowardRecordCap = countsTowardRecordCap,
+                            ),
+                        )
+                        if (countsTowardRecordCap) {
+                            rotationDeferredPayloadCount++
+                        } else {
+                            rotationDeferredTimingCount++
+                        }
+                        return true
+                    }
+                }
+                return false
+            } else if (capturedSessionId != null && (replaySessionId != capturedSessionId || activeSessionId != capturedSessionId)) {
+                emitForRotatedSession = true
+            } else if (activeSessionId == null || replaySessionId != activeSessionId) {
+                return false
+            } else if (capturedSessionId != null && capturedSessionId == replaySessionId) {
+                val bridge = rotationEpochBridge
+                val currentQueue = replayQueue
+                if (bridge != null &&
+                    bridge.sessionId == capturedSessionId &&
+                    recordEpoch in bridge.preRestartEpochs &&
+                    currentQueue?.bufferEpoch == bridge.postRestartEpoch
+                ) {
+                    queue = currentQueue
+                    recordEpoch = bridge.postRestartEpoch
+                }
+            }
         }
+        if (emitForRotatedSession) {
+            val rotatedSessionId = capturedSessionId ?: return false
+            val (lastRotatedId, lastRotatedQualified) =
+                synchronized(bufferingLock) {
+                    lastRotatedSessionId to lastRotatedSessionPassedMinimumDuration
+                }
+            val shouldBypassBuffer =
+                if (rotatedSessionId == lastRotatedId) {
+                    if (!lastRotatedQualified) {
+                        return false
+                    }
+                    true
+                } else {
+                    if (recordEpoch != (queue?.bufferEpoch ?: 0)) {
+                        return false
+                    }
+                    false
+                }
+            val properties =
+                mutableMapOf<String, Any>(
+                    "\$snapshot_data" to events,
+                    "\$snapshot_source" to "mobile",
+                    "\$session_id" to rotatedSessionId,
+                    "\$window_id" to rotatedSessionId,
+                )
+            if (shouldBypassBuffer) {
+                val previous = bypassMinimumDurationForRotatedSession.get()
+                bypassMinimumDurationForRotatedSession.set(true)
+                try {
+                    client.capture(
+                        PostHogEventName.SNAPSHOT.event,
+                        properties = properties,
+                        timestamp = Date(events.first().timestamp),
+                    )
+                } finally {
+                    if (previous == null) {
+                        bypassMinimumDurationForRotatedSession.remove()
+                    } else {
+                        bypassMinimumDurationForRotatedSession.set(previous)
+                    }
+                }
+            } else {
+                client.capture(
+                    PostHogEventName.SNAPSHOT.event,
+                    properties = properties,
+                    timestamp = Date(events.first().timestamp),
+                )
+            }
+            return false
+        }
+        val sessionId = activeSessionId ?: return false
         if (pendingEvents.isNotEmpty() && (sessionId != pendingSessionId || recordEpoch != pendingEpoch)) {
             sendPendingEvents()
         }
@@ -1207,10 +1428,11 @@ public class PostHogReplayIntegration(
         // A full batch goes now too: a $snapshot over the upload size limit is rejected whole.
         if (sendNow || pendingEvents.size >= EVENT_BATCH_MAX_RECORDS) {
             sendPendingEvents()
-            return
+            return false
         }
         pendingDueUptimeMs = min(now + EVENT_BATCH_IDLE_DELAY_MS, pendingFirstUptimeMs + EVENT_BATCH_MAX_DELAY_MS)
         scheduleBatchCheck()
+        return false
     }
 
     // Replaces any scheduled check, so at most one is pending.
@@ -1488,7 +1710,14 @@ public class PostHogReplayIntegration(
 
             // clear to help GC
             clearSnapshotStates()
-            decorViews.clear()
+            val clearedDeferred =
+                synchronized(decorViews) {
+                    rotationEpochBridge = null
+                    resumeRequestedDuringRotation = false
+                    decorViews.clear()
+                    clearRotationDeferredBatchesLocked()
+                }
+            releaseDeferredBatches(clearedDeferred)
         } catch (e: Throwable) {
             config.logger.log("Session Replay uninstall failed: $e.")
         } finally {
@@ -1501,6 +1730,7 @@ public class PostHogReplayIntegration(
                         explicitlyStopped = false
                         replayRequested = false
                         isSessionReplayActive = false
+                        resumeRequestedDuringRotation = false
                         snapshotGeneration++
                         pixelCopyBitmapBuffer.close()
                     }
@@ -1508,6 +1738,9 @@ public class PostHogReplayIntegration(
             } catch (e: Throwable) {
                 config.logger.log("Session Replay screenshot buffer cleanup failed: $e.")
             }
+            config.replayNetworkState.onReplayDeactivated()
+            releaseStragglerRotationDeferredBatches()
+            clearLastRotatedSessionState()
         }
     }
 
@@ -3503,68 +3736,234 @@ public class PostHogReplayIntegration(
 
     private fun isTriggerGroupsEvaluationPermitted(): Boolean = !explicitlyStopped && (config.sessionReplay || replayRequested)
 
-    private fun startRecording(resumeCurrent: Boolean) {
-        // Event triggers may change while an automatic start is queued on main.
-        if (shouldWaitForEventTriggers()) {
-            val triggers = config.remoteConfigHolder?.getEventTriggers()
-            config.logger.log(
-                "[Session Replay] Event triggers configured. Integration will not start until any of these events are captured: $triggers",
-            )
-            return
+    private fun clearRotationDeferredBatchesLocked(): List<RotationDeferredBatch> {
+        if (rotationDeferredBatches.isEmpty()) {
+            return emptyList()
+        }
+        val copy = rotationDeferredBatches.toList()
+        rotationDeferredBatches.clear()
+        rotationDeferredPayloadCount = 0
+        rotationDeferredTimingCount = 0
+        return copy
+    }
+
+    private fun releaseDeferredBatches(batches: List<RotationDeferredBatch>) {
+        batches.forEach { batch ->
+            runCatching { batch.onConsumed?.invoke() }
+        }
+    }
+
+    /**
+     * Whether replay is logically running or handing off across an automatic session rotation.
+     * Use this for lifecycle stop/resume decisions; frame producers stay on [isSessionReplayActive] / [isActive].
+     */
+    private fun isRecordingOrRotating(): Boolean =
+        synchronized(decorViews) {
+            isSessionReplayActive || config.replayNetworkState.isSessionRotationInProgress()
         }
 
-        checkTriggerGroupsScreenOnNewSession(postHog?.getSessionId()?.toString())
-        if (shouldWaitForTriggerGroups()) {
-            config.logger.log(
-                "[Session Replay] Trigger groups configured. Integration will not start until one activates for the current session.",
-            )
+    private fun releaseStragglerRotationDeferredBatches() {
+        val stragglers =
+            synchronized(decorViews) {
+                if (!isRecordingOrRotating()) {
+                    rotationEpochBridge = null
+                    clearRotationDeferredBatchesLocked()
+                } else {
+                    emptyList()
+                }
+            }
+        releaseDeferredBatches(stragglers)
+    }
+
+    private fun failSessionRotation() {
+        val cleared =
+            synchronized(decorViews) {
+                rotationEpochBridge = null
+                clearRotationDeferredBatchesLocked()
+            }
+        releaseDeferredBatches(cleared)
+        config.replayNetworkState.completeSessionRotation(resumed = false)
+        releaseStragglerRotationDeferredBatches()
+        val shouldReevaluate =
+            synchronized(decorViews) {
+                val pending = resumeRequestedDuringRotation
+                resumeRequestedDuringRotation = false
+                pending && !isRecordingOrRotating() && postHog != null
+            }
+        if (shouldReevaluate) {
+            config.logger.log("[Session Replay] Remote config enabled recording during failed rotation. Resuming.")
+            postAutomaticResume()
+        }
+    }
+
+    private fun drainRotationDeferredBatches() {
+        val deferred =
+            synchronized(decorViews) {
+                clearRotationDeferredBatchesLocked()
+            }
+        if (deferred.isEmpty()) {
             return
         }
-
-        // Explicit starts land here too, so the group sampling decision must hold for them as well.
-        if (!isPermittedByTriggerGroups()) {
-            config.logger.log("[Session Replay] Trigger groups decided against the current session. Skipping start.")
-            return
+        deferred.forEach { batch ->
+            try {
+                executor.submit {
+                    var reDeferred = false
+                    try {
+                        reDeferred =
+                            bufferReplayEvents(
+                                batch.events,
+                                batch.epoch,
+                                batch.sendNow,
+                                expectedStopGeneration = batch.expectedStopGeneration,
+                                dropOnNonExplicitStop = batch.dropOnNonExplicitStop,
+                                capturedSessionId = batch.capturedSessionId,
+                                onConsumed = batch.onConsumed,
+                                countsTowardRecordCap = batch.countsTowardRecordCap,
+                            )
+                    } catch (e: Throwable) {
+                        config.logger.log("Buffering replay events failed: $e.")
+                    } finally {
+                        if (!reDeferred) {
+                            batch.onConsumed?.invoke()
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                config.logger.log("Scheduling replay events failed: $e.")
+                batch.onConsumed?.invoke()
+            }
         }
+    }
 
-        val currentSessionId = postHog?.getSessionId()?.toString()
+    private fun startRecording(
+        resumeCurrent: Boolean,
+        completingSessionRotation: Boolean = false,
+    ) {
+        var rotationHandedOff = !completingSessionRotation
+        try {
+            // Event triggers may change while an automatic start is queued on main.
+            if (shouldWaitForEventTriggers()) {
+                val triggers = config.remoteConfigHolder?.getEventTriggers()
+                config.logger.log(
+                    "[Session Replay] Event triggers configured. " +
+                        "Integration will not start until any of these events are captured: $triggers",
+                )
+                return
+            }
 
-        // Keep producer commits and the bitmap buffer lifecycle on the same recording run.
-        val claimed =
-            synchronized(pixelCopyBitmapBuffer) {
-                synchronized(decorViews) {
-                    // Re-check under the lock: callers gate outside it, and stop() can clear the
-                    // manual-start marker in between, which would otherwise leave this start live.
-                    // A start queued on main before uninstall (e.g. optOut) must not run after it.
-                    if (!isAutomaticStartPermitted() || postHog == null) {
-                        false
-                    } else {
-                        resetSessionStateIfNeeded(currentSessionId, force = !resumeCurrent)
-                        pixelCopyBitmapBuffer.open()
-                        isSessionReplayActive = true
-                        stoppedSessionId = null
-                        true
+            checkTriggerGroupsScreenOnNewSession(postHog?.getSessionId()?.toString())
+            if (shouldWaitForTriggerGroups()) {
+                config.logger.log(
+                    "[Session Replay] Trigger groups configured. Integration will not start until one activates for the current session.",
+                )
+                return
+            }
+
+            // Explicit starts land here too, so the group sampling decision must hold for them as well.
+            if (!isPermittedByTriggerGroups()) {
+                config.logger.log("[Session Replay] Trigger groups decided against the current session. Skipping start.")
+                return
+            }
+
+            val currentSessionId = postHog?.getSessionId()?.toString()
+
+            // Keep producer commits and the bitmap buffer lifecycle on the same recording run.
+            val claimed =
+                synchronized(pixelCopyBitmapBuffer) {
+                    synchronized(decorViews) {
+                        // Re-check under the lock: callers gate outside it, and stop() can clear the
+                        // manual-start marker in between, which would otherwise leave this start live.
+                        // A start queued on main before uninstall (e.g. optOut) must not run after it.
+                        if (!isAutomaticStartPermitted() ||
+                            postHog == null ||
+                            (
+                                completingSessionRotation &&
+                                    !isRecordingPermittedForSession(
+                                        currentSessionId ?: PostHogSessionManager.peekSessionId()?.toString(),
+                                    )
+                            )
+                        ) {
+                            false
+                        } else {
+                            val existingBridge = rotationEpochBridge
+                            val preRestartEpoch = replayQueue?.bufferEpoch
+                            val epochTransition = resetSessionStateIfNeeded(currentSessionId, force = !resumeCurrent)
+                            val postRestartEpoch = replayQueue?.bufferEpoch
+                            rotationEpochBridge =
+                                if (completingSessionRotation && currentSessionId != null) {
+                                    val bridgePreEpoch = epochTransition?.first ?: preRestartEpoch
+                                    val bridgePostEpoch = epochTransition?.second ?: postRestartEpoch
+                                    if (bridgePreEpoch != null &&
+                                        bridgePostEpoch != null &&
+                                        postRestartEpoch == bridgePostEpoch
+                                    ) {
+                                        val preRestartEpochs =
+                                            if (existingBridge != null &&
+                                                existingBridge.sessionId == currentSessionId &&
+                                                existingBridge.postRestartEpoch == bridgePreEpoch
+                                            ) {
+                                                existingBridge.preRestartEpochs + bridgePreEpoch
+                                            } else {
+                                                setOf(bridgePreEpoch)
+                                            }
+                                        RotationEpochBridge(
+                                            sessionId = currentSessionId,
+                                            preRestartEpochs = preRestartEpochs,
+                                            postRestartEpoch = bridgePostEpoch,
+                                        )
+                                    } else {
+                                        null
+                                    }
+                                } else if (existingBridge != null &&
+                                    currentSessionId != null &&
+                                    existingBridge.sessionId == currentSessionId &&
+                                    existingBridge.postRestartEpoch == postRestartEpoch
+                                ) {
+                                    existingBridge
+                                } else {
+                                    null
+                                }
+                            pixelCopyBitmapBuffer.open()
+                            isSessionReplayActive = true
+                            stoppedSessionId = null
+                            resumeRequestedDuringRotation = false
+                            true
+                        }
+                    }
+                }
+            if (!claimed) {
+                return
+            }
+
+            if (completingSessionRotation) {
+                config.replayNetworkState.completeSessionRotation(resumed = true)
+                rotationHandedOff = true
+            } else {
+                config.replayNetworkState.onReplayActivated()
+            }
+            drainRotationDeferredBatches()
+
+            // A stop can outlast a drop of the minimum duration, and pending trigger groups leave no
+            // minimum to compare against, so only the buffer itself can tell whether a window is still held.
+            releaseHeldBufferIfDue()
+
+            if (isNativeSdk) {
+                mainHandler.handler.post { requestSceneCapture() }
+            }
+
+            if (!resumeCurrent) {
+                // Without this, on a static UI the first user-driven onDraw can be tens of seconds
+                // away — and incremental events (type:3) would ship under the new session before
+                // the meta + full-snapshot keyframes (type:4 + type:2) needed to render them.
+                mainHandler.handler.post {
+                    synchronized(decorViews) {
+                        decorViews.keys.forEach { it.postInvalidate() }
                     }
                 }
             }
-        if (!claimed) return
-
-        // A stop can outlast a drop of the minimum duration, and pending trigger groups leave no
-        // minimum to compare against, so only the buffer itself can tell whether a window is still held.
-        releaseHeldBufferIfDue()
-
-        if (isNativeSdk) {
-            mainHandler.handler.post { requestSceneCapture() }
-        }
-
-        if (!resumeCurrent) {
-            // Without this, on a static UI the first user-driven onDraw can be tens of seconds
-            // away — and incremental events (type:3) would ship under the new session before
-            // the meta + full-snapshot keyframes (type:4 + type:2) needed to render them.
-            mainHandler.handler.post {
-                synchronized(decorViews) {
-                    decorViews.keys.forEach { it.postInvalidate() }
-                }
+        } finally {
+            if (!rotationHandedOff) {
+                failSessionRotation()
             }
         }
     }
@@ -3596,10 +3995,17 @@ public class PostHogReplayIntegration(
     private fun stopRecording(
         resetManualStart: Boolean = false,
         explicit: Boolean = false,
+        forSessionRotation: Boolean = false,
     ): Boolean {
         var finalizes = false
+        var wasActive = false
+        var clearedDeferred: List<RotationDeferredBatch> = emptyList()
         synchronized(pixelCopyBitmapBuffer) {
             synchronized(decorViews) {
+                wasActive = isSessionReplayActive
+                if (forSessionRotation && wasActive) {
+                    config.replayNetworkState.beginSessionRotation()
+                }
                 if (resetManualStart) {
                     startedWithAutomaticDisabled = false
                 }
@@ -3610,6 +4016,11 @@ public class PostHogReplayIntegration(
                     finalizes = stoppedSessionId != null
                 }
                 isSessionReplayActive = false
+                if (!forSessionRotation) {
+                    rotationEpochBridge = null
+                    resumeRequestedDuringRotation = false
+                    clearedDeferred = clearRotationDeferredBatchesLocked()
+                }
                 snapshotGeneration++
                 pixelCopyBitmapBuffer.close()
                 sceneImages.clear()
@@ -3618,6 +4029,16 @@ public class PostHogReplayIntegration(
                 sceneViewport = null
                 decorViews.values.forEach { it.drawState.invalidateMaskCapture() }
             }
+        }
+        releaseDeferredBatches(clearedDeferred)
+        if (explicit) {
+            clearLastRotatedSessionState()
+        }
+        if (!forSessionRotation && !explicit && (wasActive || config.replayNetworkState.isSessionRotationInProgress())) {
+            config.replayNetworkState.onReplayDeactivated()
+        }
+        if (!forSessionRotation) {
+            releaseStragglerRotationDeferredBatches()
         }
         return finalizes
     }
@@ -3809,78 +4230,87 @@ public class PostHogReplayIntegration(
         // Read-only: getActiveSessionId() can rotate the session and would re-fire this listener.
         val currentSessionId = PostHogSessionManager.peekSessionId()?.toString()
 
-        // Invalidate immediately; reinitialization may be queued behind UI work.
-        if (replaySessionId != currentSessionId) stopRecording()
-        resetSessionStateIfNeeded(currentSessionId)
+        var rotationHandedOff = false
+        try {
+            // Invalidate immediately; reinitialization may be queued behind UI work.
+            if (replaySessionId != currentSessionId) stopRecording(forSessionRotation = true)
+            resetSessionStateIfNeeded(currentSessionId)
 
-        val remoteConfig = config.remoteConfigHolder
-        // Before the minimum and the gates below: both read the activation of the new session.
-        // The $screen event that changed the session brings its own screen, the last seen one was left.
-        if (PostHogSessionManager.isScreenCaptureInFlight()) {
-            currentSessionId?.let { remoteConfig?.skipSessionRecordingScreenCheck(it) }
-        } else {
-            checkTriggerGroupsScreenOnNewSession(currentSessionId)
-        }
-        updateCachedMinimumDuration()
+            val remoteConfig = config.remoteConfigHolder
+            // Before the minimum and the gates below: both read the activation of the new session.
+            // The $screen event that changed the session brings its own screen, the last seen one was left.
+            if (PostHogSessionManager.isScreenCaptureInFlight()) {
+                currentSessionId?.let { remoteConfig?.skipSessionRecordingScreenCheck(it) }
+            } else {
+                checkTriggerGroupsScreenOnNewSession(currentSessionId)
+            }
+            updateCachedMinimumDuration()
 
-        val triggers = remoteConfig?.getEventTriggers()
+            val triggers = remoteConfig?.getEventTriggers()
+            val activatedSession = synchronized(eventTriggersLock) { triggerActivatedSessionId }
 
-        val activatedSession = synchronized(eventTriggersLock) { triggerActivatedSessionId }
-
-        if (remoteConfig?.hasSessionRecordingTriggerGroups() == true) {
-            if (currentSessionId != null && remoteConfig.hasPendingSessionRecordingTriggerGroups(currentSessionId)) {
+            if (remoteConfig?.hasSessionRecordingTriggerGroups() == true) {
+                if (currentSessionId != null && remoteConfig.hasPendingSessionRecordingTriggerGroups(currentSessionId)) {
+                    if (isSessionReplayActive) {
+                        config.logger.log("[Session Replay] Session changed. Stopping until a trigger group activates.")
+                        stopRecording()
+                    }
+                    return
+                }
+            }
+            if (!triggers.isNullOrEmpty() && activatedSession != currentSessionId) {
                 if (isSessionReplayActive) {
-                    config.logger.log("[Session Replay] Session changed. Stopping until a trigger group activates.")
+                    config.logger.log("[Session Replay] Session changed. Stopping until trigger is matched.")
                     stopRecording()
                 }
                 return
             }
-        }
-        if (!triggers.isNullOrEmpty() && activatedSession != currentSessionId) {
-            if (isSessionReplayActive) {
-                config.logger.log("[Session Replay] Session changed. Stopping until trigger is matched.")
-                stopRecording()
-            }
-            return
-        }
 
-        // The listener can fire from any thread that calls capture(); automatic restarts
-        // are scheduled on main, after the synchronous producer invalidation above.
-        if (currentSessionId == null) {
-            if (isSessionReplayActive) {
-                config.logger.log("[Session Replay] Session cleared. Stopping recording.")
-                mainHandler.handler.post { stopRecording() }
-            }
-            return
-        }
-
-        // Run regardless of isSessionReplayActive: the prior session may have been sampled out
-        // and the new one may now pass. Sampling is re-evaluated for the (already-current)
-        // session without rotating the id (the silent rotation that fired this already
-        // rotated; going through PostHog.startSessionReplay(false) would double-rotate).
-        config.logger.log("[Session Replay] Session changed. Re-initializing recording for new session.")
-        mainHandler.handler.post {
-            if (!isAutomaticStartPermitted()) {
-                if (isSessionReplayActive) stopRecording()
-                return@post
-            }
-            if (remoteConfig?.isSessionReplayFlagActive() != true) {
-                if (isSessionReplayActive) stopRecording()
-                return@post
-            }
-            if (remoteConfig.hasSessionRecordingTriggerGroups()) {
-                if (!remoteConfig.isSessionRecordingPermittedByTriggerGroups(currentSessionId)) {
-                    if (isSessionReplayActive) stopRecording()
-                    return@post
+            // The listener can fire from any thread that calls capture(); automatic restarts
+            // are scheduled on main, after the synchronous producer invalidation above.
+            if (currentSessionId == null) {
+                if (isSessionReplayActive) {
+                    config.logger.log("[Session Replay] Session cleared. Stopping recording.")
+                    mainHandler.handler.post { stopRecording() }
                 }
+                return
             }
-            if (remoteConfig.makeSamplingDecision(currentSessionId).not()) {
-                if (isSessionReplayActive) stopRecording()
-                return@post
+
+            // Run regardless of isSessionReplayActive: the prior session may have been sampled out
+            // and the new one may now pass. Sampling is re-evaluated for the (already-current)
+            // session without rotating the id (the silent rotation that fired this already
+            // rotated; going through PostHog.startSessionReplay(false) would double-rotate).
+            config.logger.log("[Session Replay] Session changed. Re-initializing recording for new session.")
+            rotationHandedOff =
+                mainHandler.handler.post {
+                    var postHandedOff = false
+                    try {
+                        val canRestartForNewSession =
+                            isAutomaticStartPermitted() &&
+                                remoteConfig?.isSessionReplayFlagActive() == true &&
+                                (
+                                    !remoteConfig.hasSessionRecordingTriggerGroups() ||
+                                        remoteConfig.isSessionRecordingPermittedByTriggerGroups(currentSessionId)
+                                ) &&
+                                remoteConfig.makeSamplingDecision(currentSessionId)
+                        if (!canRestartForNewSession) {
+                            if (isSessionReplayActive) stopRecording()
+                            return@post
+                        }
+                        if (isSessionReplayActive) stopRecording(forSessionRotation = true)
+                        // Do not call start(): session rotation is an automatic transition.
+                        postHandedOff = true
+                        startRecording(resumeCurrent = false, completingSessionRotation = true)
+                    } finally {
+                        if (!postHandedOff) {
+                            failSessionRotation()
+                        }
+                    }
+                }
+        } finally {
+            if (!rotationHandedOff) {
+                failSessionRotation()
             }
-            if (isSessionReplayActive) stopRecording()
-            // Do not call start(): session rotation is an automatic transition.
-            startRecording(resumeCurrent = false)
         }
     }
 
@@ -3938,16 +4368,39 @@ public class PostHogReplayIntegration(
     private fun resetSessionStateIfNeeded(
         currentSessionId: String?,
         force: Boolean = false,
-    ) {
-        if (!force && replaySessionId == currentSessionId) {
-            return
-        }
-
+    ): Pair<Long, Long>? {
+        val previousSessionId: String?
         synchronized(decorViews) {
+            if (!force && replaySessionId == currentSessionId) {
+                return null
+            }
+            previousSessionId = replaySessionId
             replaySessionId = currentSessionId
+            rotationEpochBridge = null
             clearSnapshotStates()
         }
-        resetBufferingState()
+        val rotatedFromSessionId = previousSessionId?.takeIf { it != currentSessionId }
+        val epochTransition = resetBufferingState(rotatedFromSessionId = rotatedFromSessionId)
+        if (rotatedFromSessionId != null &&
+            currentSessionId != null &&
+            epochTransition != null &&
+            epochTransition.first != epochTransition.second
+        ) {
+            synchronized(decorViews) {
+                if (replaySessionId == currentSessionId &&
+                    replayQueue?.bufferEpoch == epochTransition.second &&
+                    config.replayNetworkState.isSessionRotationInProgress()
+                ) {
+                    rotationEpochBridge =
+                        RotationEpochBridge(
+                            sessionId = currentSessionId,
+                            preRestartEpochs = setOf(epochTransition.first),
+                            postRestartEpoch = epochTransition.second,
+                        )
+                }
+            }
+        }
+        return epochTransition
     }
 
     // MARK: - PostHogReplayBufferDelegate
@@ -3970,14 +4423,18 @@ public class PostHogReplayIntegration(
 
     // Once a snapshot of the session persisted directly, the session is already sent, so a later
     // positive minimum must not hold snapshots again: a rotation would drop that held window.
-    private fun shouldBufferSnapshot(): Boolean =
-        synchronized(bufferingLock) {
+    private fun shouldBufferSnapshot(): Boolean {
+        if (bypassMinimumDurationForRotatedSession.get() == true) {
+            return false
+        }
+        return synchronized(bufferingLock) {
             val snapshot = bufferingSnapshot()
             if (!snapshot.buffering && snapshot.active) {
                 hasPassedMinimumDuration = true
             }
             snapshot.buffering
         }
+    }
 
     private data class BufferingSnapshot(val active: Boolean, val buffering: Boolean, val awaitingRemoteConfig: Boolean)
 
@@ -4189,22 +4646,27 @@ public class PostHogReplayIntegration(
      * opening window is migrated only when the session is genuinely recordable, never for one the
      * fresh config samples out.
      */
-    private fun isRecordingPermittedForCurrentSession(): Boolean {
+    private fun isRecordingPermittedForCurrentSession(): Boolean = isRecordingPermittedForSession(postHog?.getSessionId()?.toString())
+
+    private fun isRecordingPermittedForSession(sessionId: String?): Boolean {
         val remoteConfig = config.remoteConfigHolder ?: return false
         if (!isAutomaticStartPermitted() || !remoteConfig.isSessionReplayFlagActive()) {
             return false
         }
-        if (shouldWaitForEventTriggers()) {
+        if (sessionId == null) {
             return false
         }
-        val currentSessionId = postHog?.getSessionId()?.toString() ?: return false
+        val triggerState = eventTriggerState(sessionId)
+        if (triggerState.configured && !triggerState.activated) {
+            return false
+        }
         if (remoteConfig.hasSessionRecordingTriggerGroups()) {
             // The groups only gate activation; the local sample rate still caps them.
-            if (!remoteConfig.isSessionRecordingPermittedByTriggerGroups(currentSessionId)) {
+            if (!remoteConfig.isSessionRecordingPermittedByTriggerGroups(sessionId)) {
                 return false
             }
         }
-        return remoteConfig.makeSamplingDecision(currentSessionId)
+        return remoteConfig.makeSamplingDecision(sessionId)
     }
 
     /**
@@ -4250,29 +4712,44 @@ public class PostHogReplayIntegration(
             return
         }
 
-        if (!isSessionReplayActive) {
-            config.logger.log("[Session Replay] Remote config enabled recording. Resuming.")
-            mainHandler.handler.post {
-                // Re-check at the transition so a queued automatic resume cannot use stale gates.
-                if (!isSessionReplayActive && isRecordingPermittedForCurrentSession()) {
-                    // Force a fresh keyframe for the resumed segment. While stopped, per-view snapshot
-                    // state is frozen and can reference a full snapshot that was never delivered (e.g. a
-                    // first-config-off opening window that was dropped), so resuming against it would emit
-                    // orphaned incremental snapshots the player can't anchor. Clear the state and force a
-                    // redraw so the resumed segment starts with meta + full snapshot — without rotating the
-                    // session or touching the cold-start buffering state (unlike startRecording(false)).
-                    clearSnapshotStates()
-                    startRecording(resumeCurrent = true)
-                    synchronized(decorViews) {
-                        decorViews.keys.forEach { it.postInvalidate() }
+        val shouldScheduleResume =
+            synchronized(decorViews) {
+                when {
+                    isSessionReplayActive -> false
+                    config.replayNetworkState.isSessionRotationInProgress() -> {
+                        resumeRequestedDuringRotation = true
+                        false
                     }
+                    else -> true
+                }
+            }
+        if (shouldScheduleResume) {
+            config.logger.log("[Session Replay] Remote config enabled recording. Resuming.")
+            postAutomaticResume()
+        }
+    }
+
+    private fun postAutomaticResume() {
+        mainHandler.handler.post {
+            // Re-check at the transition so a queued automatic resume cannot use stale gates.
+            if (!isRecordingOrRotating() && isRecordingPermittedForCurrentSession()) {
+                // Force a fresh keyframe for the resumed segment. While stopped, per-view snapshot
+                // state is frozen and can reference a full snapshot that was never delivered (e.g. a
+                // first-config-off opening window that was dropped), so resuming against it would emit
+                // orphaned incremental snapshots the player can't anchor. Clear the state and force a
+                // redraw so the resumed segment starts with meta + full snapshot — without rotating the
+                // session or touching the cold-start buffering state (unlike startRecording(false)).
+                clearSnapshotStates()
+                startRecording(resumeCurrent = true)
+                synchronized(decorViews) {
+                    decorViews.keys.forEach { it.postInvalidate() }
                 }
             }
         }
     }
 
     private fun stopIfActive(reason: String) {
-        if (isSessionReplayActive) {
+        if (isRecordingOrRotating()) {
             config.logger.log("[Session Replay] $reason")
             // Invalidate both the producer lease and queue persistence synchronously.
             // Posting the stop would leave in-flight frames eligible until main runs it.
@@ -4318,19 +4795,35 @@ public class PostHogReplayIntegration(
         replayQueue?.recheckBuffer()
     }
 
-    private fun armFirstRemoteConfigGate(resetMinimumDuration: Boolean = false) {
+    private fun clearLastRotatedSessionState() {
+        synchronized(bufferingLock) {
+            lastRotatedSessionId = null
+            lastRotatedSessionPassedMinimumDuration = false
+        }
+    }
+
+    private fun armFirstRemoteConfigGate(
+        resetMinimumDuration: Boolean = false,
+        rotatedFromSessionId: String? = null,
+    ): Pair<Long, Long>? {
         val maskAllText = maskAllTextInputsInEffect
         val maskAllImages = maskAllImagesInEffect
-        synchronized(bufferingLock) {
+        return synchronized(bufferingLock) {
+            var epochTransition: Pair<Long, Long>? = null
             if (resetMinimumDuration) {
+                if (rotatedFromSessionId != null) {
+                    lastRotatedSessionId = rotatedFromSessionId
+                    lastRotatedSessionPassedMinimumDuration = !bufferingSnapshot().buffering
+                }
                 hasPassedMinimumDuration = false
                 // Under the same lock: a stop's batch that checks the epoch here can't pass the
                 // minimum duration for the new session after this reset.
-                replayQueue?.advanceBufferEpoch()
+                epochTransition = replayQueue?.advanceBufferEpoch()
             }
             awaitingFirstRemoteConfig = shouldAwaitFirstRemoteConfig()
             bufferingGeneration++
             rearmMaskingLocked(maskAllText, maskAllImages)
+            epochTransition
         }
     }
 
@@ -4412,14 +4905,15 @@ public class PostHogReplayIntegration(
      * Resets buffering state for a new session — clears the buffer and marks
      * as not yet passed minimum duration.
      */
-    private fun resetBufferingState() {
+    private fun resetBufferingState(rotatedFromSessionId: String? = null): Pair<Long, Long>? {
         // Re-arm after reset()/identity change (PostHogRemoteConfig.clear() cleared its fetched
         // flag); a plain session rotation keeps it disarmed since the config is still fetched.
         // Re-arming bumps the generation, which supersedes any in-flight resolveFirstRemoteConfig so
         // it can't migrate or clear this session's buffer after we've re-armed and cleared it below.
-        armFirstRemoteConfigGate(resetMinimumDuration = true)
+        val epochTransition = armFirstRemoteConfigGate(resetMinimumDuration = true, rotatedFromSessionId = rotatedFromSessionId)
         // Clear any buffered events from previous session. The gate already advanced the epoch.
         replayQueue?.clearBuffer(advanceEpoch = false)
+        return epochTransition
     }
 
     internal companion object {
@@ -4443,6 +4937,8 @@ public class PostHogReplayIntegration(
         private const val EVENT_BATCH_IDLE_DELAY_MS: Long = 500
         private const val EVENT_BATCH_MAX_DELAY_MS: Long = 2_000
         private const val EVENT_BATCH_MAX_RECORDS: Int = 100
+        private const val MAX_ROTATION_DEFERRED_BATCHES: Int = 64
+        private const val MAX_ROTATION_DEFERRED_TIMING_BATCHES: Int = 1_024
 
         // Compose internals, matched by name in textSemantics(). Kept by consumer-rules.pro.
         private const val NODE_COORDINATOR: String = "androidx.compose.ui.node.NodeCoordinator"

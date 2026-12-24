@@ -1,5 +1,31 @@
 ## Next
 
+## 7.6.0
+
+### Minor Changes
+
+- 6894856: Add `errorTrackingConfig.captureLowMemoryKills` (Android 11+, off by default). Like native crash capture, kills are only sent while exception autocapture is on in the project's error tracking settings, and it does not need `autoCapture`. Before a config says whether that setting is on, the run is still saved and its kill is sent once it is on. When the setting or the option is off, the saved runs are deleted, so earlier kills are never sent. It captures a fatal `OutOfMemory` `$exception` when the system killed the app because the device was low on memory, while the app was in the foreground, visible or perceptible. Background kills are ignored. The event carries the app's memory at the last memory warning (`$memory_footprint_bytes`, `$memory_available_bytes`, `$memory_pressure`, `$memory_pressure_events`, `$memory_pressure_at`, named like the iOS SDK's but measured the Android way: total PSS and device-wide available memory) and its memory when it was killed (`$app_exit_rss_bytes`, `$app_exit_pss_bytes`). While it is on, native crashes and low memory kills are linked to the user of the run that died, and to its session if one was active. A low memory kill is only sent when that run saved its user. Native crash and low memory kill events no longer carry the current run's `$exception_steps`. An event linked to a previous run, including the current user's own native crash, no longer carries the current run's registered properties, groups, feature flags, screen name or session, and keeps that run's person processing.
+- 6894856: An uncaught `OutOfMemoryError` now adds `$heap_used_bytes`, `$heap_max_bytes` and `$heap_total_bytes` to its `$exception` event, and the SDK keeps a small memory reserve that it frees when one arrives, so the event can still be built.
+
+## 7.5.0
+
+### Minor Changes
+
+- 0a710e3: `captureAi` now learns the largest AI event your project accepts from PostHog and applies it, instead of stopping events at 8 MiB. The SDK starts at 12 MB of properties, follows the `PostHog-Max-Event-Bytes` header on every response from the AI endpoint, keeps the value per project token for the next launch, and checks events already queued against it when a batch is built. An AI event over the limit is now sent without its content (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`) and marked with `$ai_content_removal_reason` and `$ai_event_bytes_before_removal`, where it was dropped before. An event PostHog refuses for its size, including a 413 for a request with one AI event, is sent once more without its content. `captureAiMaxEventBytes` now means the largest AI event you want to send, as bytes of serialized properties: it lowers the limit, or raises it above 12 MB until PostHog reports the project's cap, up to 48000000. It is unset by default. The SDK compares the whole serialized event with it plus 64 KiB for the fields around the properties, where the value used to bound the whole event, so the same value now lets up to 64 KiB more through. `DEFAULT_CAPTURE_AI_MAX_EVENT_BYTES` is deprecated; use `CAPTURE_AI_STARTING_MAX_EVENT_BYTES`.
+
+## 7.4.12
+
+### Patch Changes
+
+- 514df08: End session replay network item `duration` when the response body is fully read or closed (or at the response headers when there is no body to read), skip unread or unclosed bodies, and omit `transferSize` on early close or read failure.
+- f1257bd: Session replay network items: the SDK's own ingestion requests and WebSocket upgrades are no longer recorded; the URL no longer contains a user name or password; failed requests are recorded without a status; timing is taken around the request on the SDK clock; `transferSize` is omitted when unknown; requests that start while opted out are not recorded.
+
+## 7.4.11
+
+### Patch Changes
+
+- 038fefd: Session replay network timing now follows the remote `capturePerformance` value strictly: it is off until a remote config (cached or new) is loaded, `true` turns it on, a missing or invalid value turns it off, and `reset()` keeps it.
+
 ## 7.4.10
 
 ### Patch Changes
@@ -883,8 +909,6 @@
 ### Patch Changes
 
 - a22edb0: fix: failing posthog-core release
-
-## 6.10.0
 
 ### Minor Changes
 
