@@ -19,6 +19,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -215,6 +216,40 @@ internal class PostHogUncaughtExceptionTest {
         assertNotNull(mechanism)
         assertEquals(false, mechanism["handled"], "Escaping the thread still means handled=false")
         assertEquals("onuncaughtexception", mechanism["type"])
+
+        postHog.close()
+        mockServer.shutdown()
+    }
+
+    @Test
+    fun `an exception the app captured is not sent again when it ends a worker thread`() {
+        val mockServer = startServer()
+        repeat(2) { mockServer.enqueue(MockResponse().setResponseCode(200)) }
+        val postHog =
+            PostHog.with(
+                PostHogConfig.builder(TEST_PROJECT_TOKEN)
+                    .host(mockServer.url("/").toString())
+                    .flushAt(1)
+                    .captureUncaughtExceptions(true)
+                    .build(),
+            )
+        val exception = IllegalStateException("captured and rethrown")
+        val handler = Thread.getDefaultUncaughtExceptionHandler()
+
+        postHog.captureException(exception)
+        handler.uncaughtException(Thread("worker-7"), exception)
+        assertNotNull(mockServer.takeRequest(5, TimeUnit.SECONDS), "Expected the event of the app")
+        assertNull(mockServer.takeRequest(500, TimeUnit.MILLISECONDS), "Expected no second event")
+
+        // A crash of the process is another matter: only this event is fatal.
+        postHog.captureException(exception)
+        handler.uncaughtException(Thread("main"), exception)
+        val levels = mutableListOf<String>()
+        while (levels.size < 2) {
+            val request = mockServer.takeRequest(5, TimeUnit.SECONDS) ?: break
+            request.parseBatch().batch.mapTo(levels) { it.getAsJsonObject("properties").get("\$exception_level").asString }
+        }
+        assertEquals(listOf("error", "fatal"), levels)
 
         postHog.close()
         mockServer.shutdown()
