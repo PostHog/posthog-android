@@ -552,6 +552,16 @@ public open class PostHogStateless protected constructor(
             return
         }
 
+        if (distinctId.isBlank()) {
+            config?.logger?.log("alias call not allowed, distinctId is invalid: $distinctId.")
+            return
+        }
+
+        if (alias.isBlank()) {
+            config?.logger?.log("alias call not allowed, alias is invalid: $alias.")
+            return
+        }
+
         val props = mutableMapOf<String, Any>()
         props["alias"] = alias
 

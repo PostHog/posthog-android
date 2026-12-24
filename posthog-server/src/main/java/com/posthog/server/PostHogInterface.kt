@@ -670,6 +670,7 @@ public sealed interface PostHogInterface {
     /**
      * Creates an alias for the user
      * Docs https://posthog.com/docs/product-analytics/identify#alias-assigning-multiple-distinct-ids-to-the-same-user
+     * The call is dropped with a logged warning when either identity is blank.
      * @param distinctId the distinctId
      * @param alias the alias
      */
