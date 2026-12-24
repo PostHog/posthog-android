@@ -70,7 +70,21 @@ val httpClient = OkHttpClient.Builder()
 
 Use exact hostnames, with no protocol, path, port or wildcard subdomain. Matching requests include `X-POSTHOG-DISTINCT-ID` and `X-POSTHOG-SESSION-ID` only when their values are available.
 
-With session replay, the interceptor also records network timing. The SDK's own ingestion requests and WebSocket upgrades are not recorded, and the user name and password are removed from the recorded URL. `duration` ends when the response body is fully read or closed (or at the response headers when there is no body to read), so a body the app never reads or closes is not recorded. `transferSize` is omitted on an early close or mid-body read failure.
+With session replay, the interceptor also records network timing. The SDK's own ingestion requests and WebSocket upgrades are not recorded, and the user name, password and `#fragment` are removed from the recorded URL. `duration` ends when the response body is fully read or closed (or at the response headers when there is no body to read), so a body the app never reads or closes is not recorded. `transferSize` is omitted on an early close or mid-body read failure.
+
+To include request and response headers or bodies in session replay, turn on the matching options on `config.sessionReplayConfig` and enable header or payload capture in your PostHog project settings:
+
+```kotlin
+import com.posthog.PostHogMaskCapturedNetworkRequest
+
+config.sessionReplayConfig.captureNetworkHeaders = true
+config.sessionReplayConfig.captureNetworkBodies = true
+config.sessionReplayConfig.maskCapturedNetworkRequest = PostHogMaskCapturedNetworkRequest { request ->
+    if (request.url.contains("/login")) null else request
+}
+```
+
+Both options default to `false` and require network timing capture to be active and session replay to stay continuously active from request start until the record is batched. Sensitive headers (including `Authorization`, cookies, API keys, CSRF tokens, `Location`, AppCheck, and JWT headers) are replaced with `"redacted"`; binary, protobuf/gRPC, `text/event-stream`, undecoded compressed, invalid-text, and non-whitespace ASCII control-character bodies, as well as one-shot or duplex request bodies, are skipped; denied analytics hosts and bodies over 1,000,000 bytes are replaced with placeholder markers; and a default scrubber redacts common secret keywords, payment card numbers, and US Social Security numbers when `maskCapturedNetworkRequest` is not set. Post-copy redaction and `maskCapturedNetworkRequest` run off the HTTP thread on a bounded serial background queue (at most 32 pending records and 16,000,000 copied body bytes). Setting `maskCapturedNetworkRequest` replaces the default body scrubber; returning `null` drops the record. Because `PostHogOkHttpInterceptor` runs as an OkHttp application interceptor, headers added later by OkHttp internals (such as `Content-Length` from `RequestBody`, `Cookie` from a `CookieJar`, `Accept-Encoding`, `Host`, and the default `User-Agent`) and requests made outside the configured `OkHttpClient` are not captured; `Content-Type` from `RequestBody.contentType()` is captured when no explicit `Content-Type` header is set. When `captureNetworkBodies` is enabled, eligible streaming and multipart `RequestBody` instances are wrapped passively during `writeTo` (immutable `FormBody` instances are read without wrapping), so register `PostHogOkHttpInterceptor` as the last application interceptor (after any interceptor inspecting concrete `RequestBody` subclasses like `MultipartBody`). When no retry or redirect changes the request, `response.request` is restored to the original request for callers and upstream application interceptors; when an `Authenticator`, network interceptor, or body-preserving redirect rebuilds the request, `response.request.body` is unwrapped back to the original `RequestBody` while preserving the final URL, method, headers, and tags. OkHttp network interceptors (`addNetworkInterceptor`) and `Authenticator`s themselves still observe the wrapped `RequestBody` on non-`FormBody` requests while `captureNetworkBodies` is enabled.
 
 ## Permissions
 

@@ -19,6 +19,8 @@ import com.posthog.internal.PostHogQueue
 import com.posthog.internal.PostHogQueueInterface
 import com.posthog.internal.PostHogRemoteConfig
 import com.posthog.internal.PostHogSerializer
+import com.posthog.internal.replay.PostHogReplayNetworkCaptureProcessor
+import com.posthog.internal.replay.PostHogReplayNetworkState
 import com.posthog.logs.PostHogLogsConfig
 import com.posthog.surveys.PostHogSurveysConfig
 import okhttp3.OkHttpClient
@@ -532,7 +534,7 @@ public open class PostHogConfig(
             return "$sdkName/$sdkVersion"
         }
 
-    // Incremented on reset(), optOut(), effective optIn(), close(), and setup() so network timing
+    // Incremented on reset(), optOut(), effective optIn(), close(), and subsequent setup() so network timing
     // records started before an identity or SDK lifecycle change are discarded, including through
     // custom PostHogInterface wrappers.
     internal val networkLifecycleGeneration: AtomicLong = AtomicLong(0L)
@@ -568,6 +570,31 @@ public open class PostHogConfig(
      */
     @PostHogInternal
     public var sampleRateProvider: (() -> Double?)? = null
+
+    @PostHogInternal
+    @Volatile
+    public var captureNetworkHeadersProvider: (() -> Boolean)? = null
+
+    @PostHogInternal
+    @Volatile
+    public var captureNetworkBodiesProvider: (() -> Boolean)? = null
+
+    @PostHogInternal
+    @Volatile
+    public var maskCapturedNetworkRequestProvider: (() -> PostHogMaskCapturedNetworkRequest?)? = null
+
+    @PostHogInternal
+    public val replayNetworkState: PostHogReplayNetworkState = PostHogReplayNetworkState()
+
+    @PostHogInternal
+    public val replayNetworkCaptureProcessor: PostHogReplayNetworkCaptureProcessor =
+        PostHogReplayNetworkCaptureProcessor()
+
+    init {
+        replayNetworkState.bindStopCleanup { explicit ->
+            replayNetworkCaptureProcessor.clearPending(onlyNonExplicitStopScoped = !explicit)
+        }
+    }
 
     /**
      * Runs the [PostHog.onFeatureFlags] listeners. Set by platform-specific modules (e.g., Android)
