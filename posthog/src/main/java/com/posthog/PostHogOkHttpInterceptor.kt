@@ -844,10 +844,36 @@ private class PostHogNetworkCaptureRequestBody(
     }
 }
 
-private fun isUnsupportedStreamingRequestBody(body: RequestBody): Boolean =
+private const val MAX_MULTIPART_INSPECTION_DEPTH: Int = 8
+
+private fun isUnsupportedStreamingRequestBody(
+    body: RequestBody,
+    depth: Int = 0,
+): Boolean =
     body.isOneShot() ||
         body.isDuplex() ||
-        (body is MultipartBody && body.parts.any { isUnsupportedStreamingRequestBody(it.body) })
+        (
+            body is MultipartBody &&
+                (depth >= MAX_MULTIPART_INSPECTION_DEPTH || body.parts.any { isUnsupportedStreamingRequestBody(it.body, depth + 1) })
+        )
+
+private fun hasExcludedMultipartPart(
+    body: RequestBody,
+    depth: Int = 0,
+): Boolean =
+    body is MultipartBody &&
+        (
+            depth >= MAX_MULTIPART_INSPECTION_DEPTH ||
+                body.parts.any { part ->
+                    val partHeaders = part.headers
+                    hasNonIdentityContentEncoding(partHeaders?.values("Content-Encoding").orEmpty()) ||
+                        hasDisallowedBodyContentType(
+                            part.body.contentType(),
+                            partHeaders?.values("Content-Type").orEmpty(),
+                        ) ||
+                        hasExcludedMultipartPart(part.body, depth + 1)
+                }
+        )
 
 private fun planRequestBodyCapture(
     request: Request,
@@ -868,7 +894,7 @@ private fun planRequestBodyCapture(
         }
         val bodyContentType = body.contentType()
         val headerContentTypes = request.headers("Content-Type")
-        if (hasDisallowedBodyContentType(bodyContentType, headerContentTypes)) {
+        if (hasDisallowedBodyContentType(bodyContentType, headerContentTypes) || hasExcludedMultipartPart(body)) {
             return RequestBodyCapturePlan()
         }
         val headerContentType = headerContentTypes.lastOrNull()

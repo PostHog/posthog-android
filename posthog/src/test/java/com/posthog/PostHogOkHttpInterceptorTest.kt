@@ -15,6 +15,7 @@ import com.posthog.internal.replay.RREvent
 import okhttp3.Authenticator
 import okhttp3.Cache
 import okhttp3.Dns
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType
@@ -7165,6 +7166,103 @@ internal class PostHogOkHttpInterceptorTest {
                     assertEquals("redirect-tag", response.request.tag(String::class.java))
                     assertSame(multipart, response.request.body)
                 }
+            } finally {
+                client.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun `MultipartBody with excluded part skips wrapping and omits requestBody while text multipart captures`() {
+        withBodyRecording { r ->
+            val downstreamBodies = mutableListOf<RequestBody?>()
+            val client =
+                OkHttpClient.Builder()
+                    .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = r.postHog))
+                    .addInterceptor { chain ->
+                        downstreamBodies.add(chain.request().body)
+                        chain.proceed(chain.request())
+                    }
+                    .build()
+
+            try {
+                // 1. ASCII-only PDF part (would otherwise pass UTF-8 text decoding without control chars).
+                val pdfMultipart =
+                    MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("title", "Q4 report")
+                        .addFormDataPart(
+                            "file",
+                            "report.pdf",
+                            "%PDF-1.4\nConfidential document text\n%%EOF".toRequestBody("application/pdf".toMediaType()),
+                        )
+                        .build()
+
+                // 2. Excluded application/octet-stream file part with ASCII-only bytes.
+                val octetMultipart =
+                    MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart(
+                            "blob",
+                            "raw.bin",
+                            "plain-ascii-bytes".toRequestBody("application/octet-stream".toMediaType()),
+                        )
+                        .build()
+
+                // 3. Nested MultipartBody containing an excluded image/* part.
+                val nestedImageMultipart =
+                    MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addPart(
+                            MultipartBody.Builder()
+                                .setType(MultipartBody.MIXED)
+                                .addFormDataPart("avatar", "a.png", "ascii-png".toRequestBody("image/png".toMediaType()))
+                                .build(),
+                        )
+                        .build()
+
+                // 4. Part declaring non-identity Content-Encoding header.
+                val gzipPartMultipart =
+                    MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addPart(
+                            Headers.headersOf("Content-Encoding", "gzip"),
+                            "compressed-ascii".toRequestBody("text/plain".toMediaType()),
+                        )
+                        .build()
+
+                // 5. Pure text/JSON multipart still captures normally.
+                val textMultipart =
+                    MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("meta", "ok.json", """{"ok":true}""".toRequestBody("application/json".toMediaType()))
+                        .build()
+
+                val excludedBodies =
+                    listOf(
+                        "/mp-pdf" to pdfMultipart,
+                        "/mp-octet" to octetMultipart,
+                        "/mp-nested" to nestedImageMultipart,
+                        "/mp-gzip" to gzipPartMultipart,
+                    )
+                excludedBodies.forEach { (path, body) ->
+                    r.server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+                    assertEquals(200, client.fetch(Request.Builder().url(r.server.url(path)).post(body).build()))
+                }
+
+                r.server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+                assertEquals(200, client.fetch(Request.Builder().url(r.server.url("/mp-text")).post(textMultipart).build()))
+
+                val items = r.items()
+                assertEquals(5, items.size)
+                excludedBodies.forEachIndexed { index, (path, body) ->
+                    assertSame(body, downstreamBodies[index], "Excluded multipart $path must not be wrapped")
+                    assertFalse(items[index].containsKey("requestBody"), "Excluded multipart $path must omit requestBody")
+                }
+                assertTrue(
+                    (items[4]["requestBody"] as? String)?.contains("""{"ok":true}""") == true,
+                    "Pure text/JSON multipart must still capture requestBody, got ${items[4]["requestBody"]}",
+                )
             } finally {
                 client.shutdown()
             }
