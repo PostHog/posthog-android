@@ -22,7 +22,7 @@ Inject `PostHogInterface` to capture events or evaluate feature flags.
 | Spring MVC | exceptions of controllers, filters and views, and asynchronous results |
 | WebFlux | errors of handlers, functional routes and filters |
 | `@Async` | methods that don't return a `Future`, with the visitor of the request that started them |
-| `@Scheduled` | methods that throw or return a publisher with an error |
+| `@Scheduled` | methods that throw, and tasks you add with a `SchedulingConfigurer` |
 | Startup | the exception that stopped the application |
 | Other threads | exceptions that end a thread |
 
@@ -61,7 +61,7 @@ For any other option, declare a `PostHogConfigCustomizer` bean. To build the cli
 - When a bean stops the application from starting, the exception isn't captured if you have a client bean of your own, or a `PostHogConfigCustomizer` that hasn't run yet, because `beforeSend` hooks could be left out. A warning says so.
 - Exceptions of servlet filters ordered before `Ordered.HIGHEST_PRECEDENCE + 2` aren't captured. The starter runs there, inside the filter with which Spring Boot traces requests, so that exceptions carry the trace.
 - Tasks that your code hands to a `TaskScheduler` or an executor itself are only captured when their exception ends a thread. Call `captureException` in them.
-- `@Scheduled` methods that fail while the application shuts down aren't captured.
+- `@Scheduled` methods that fail while the application shuts down, or that return a publisher with an error, aren't captured. For the latter, call `captureException` in `doOnError`.
 - Errors that Reactor drops, such as those of a `subscribe()` without an error consumer, are only logged. Reactor has one hook for them in the whole JVM, so setting it is up to your application:
 
   ```java

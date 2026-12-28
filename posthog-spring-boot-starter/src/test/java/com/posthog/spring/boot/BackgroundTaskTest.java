@@ -14,6 +14,7 @@ import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationHandler;
 import io.micrometer.observation.ObservationRegistry;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -26,7 +27,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.springframework.aop.interceptor.AsyncUncaughtExceptionHandler;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -42,8 +42,8 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.annotation.SchedulingConfigurer;
 import org.springframework.scheduling.concurrent.SimpleAsyncTaskScheduler;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+import org.springframework.scheduling.config.OneTimeTask;
 import org.springframework.scheduling.config.ScheduledTaskRegistrar;
-import reactor.core.publisher.Mono;
 
 public class BackgroundTaskTest {
 
@@ -141,7 +141,6 @@ public class BackgroundTaskTest {
         try (TestApp app = TestApp.start(WebApplicationType.NONE, EveryKind.class)) {
             assertEquals("IOException", app.postHog.exceptions("fixed rate", 2).get(0).type());
             assertTrue(app.postHog.exceptions("by cron", 1).size() >= 1);
-            assertEquals("spring.scheduled", app.postHog.exceptions("reactive", 1).get(0).get("$exception_source"));
             app.postHog.exception("only once");
         }
     }
@@ -162,18 +161,22 @@ public class BackgroundTaskTest {
     }
 
     @Test
-    public void sharesTheObservationsOfTheApplication() throws Exception {
-        try (TestApp app = TestApp.start(WebApplicationType.NONE, Observing.class)) {
-            app.postHog.exception("observed");
-            assertEquals(List.of("observed"), app.context.getBean(Observing.class).observed);
+    public void capturesOnlyWhatItsOwnApplicationSchedules() throws Exception {
+        // They share the registry that observes scheduled methods, as child contexts do with Actuator in the parent.
+        try (TestApp idle = TestApp.start(WebApplicationType.NONE, Idle.class, "posthog.project-token=phc_other");
+                TestApp failing = TestApp.start(WebApplicationType.NONE, Failing.class)) {
+            failing.postHog.exception("of the failing application");
+
+            assertEquals(List.of(), idle.postHog.exceptions("", 0));
+            assertEquals(List.of("of the failing application"), Idle.observed);
         }
     }
 
     @Test
-    public void capturesAlsoWhenTheApplicationTurnedTheseObservationsOff() throws Exception {
-        try (TestApp app = TestApp.start(WebApplicationType.NONE, NotObserving.class)) {
-            app.postHog.exception("observed");
-            assertEquals(List.of(), app.context.getBean(NotObserving.class).observed);
+    public void capturesTasksOfASchedulingConfigurerOnTheChosenScheduler() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.NONE, OwnConfigurer.class)) {
+            assertEquals("spring.scheduled", app.postHog.exception("on configured-1").get("$exception_source"));
+            app.postHog.exception("on reports-1");
         }
     }
 
@@ -286,11 +289,6 @@ public class BackgroundTaskTest {
         void runOnce() {
             throw new IllegalStateException("only once");
         }
-
-        @Scheduled(fixedDelay = 200)
-        Mono<Void> runReactively() {
-            return Mono.error(new IllegalStateException("reactive"));
-        }
     }
 
     @Configuration
@@ -329,16 +327,15 @@ public class BackgroundTaskTest {
         }
     }
 
-    /** What Spring Boot does with Actuator: the scheduled methods get its registry, with every handler bean. */
     @Configuration
     @EnableAutoConfiguration
     @EnableScheduling
-    static class Observing implements SchedulingConfigurer {
+    static class Idle implements SchedulingConfigurer {
 
-        final List<String> observed = new CopyOnWriteArrayList<>();
-        final ObservationRegistry registry = ObservationRegistry.create();
+        static final List<String> observed = new CopyOnWriteArrayList<>();
+        private static final ObservationRegistry registry = ObservationRegistry.create();
 
-        Observing() {
+        static {
             registry.observationConfig().observationHandler(new ObservationHandler<>() {
                 @Override
                 public void onError(Observation.Context context) {
@@ -352,29 +349,62 @@ public class BackgroundTaskTest {
             });
         }
 
-        @Autowired
-        void addHandlers(ObjectProvider<ObservationHandler<?>> handlers) {
-            handlers.forEach(registry.observationConfig()::observationHandler);
-        }
-
         @Override
         public void configureTasks(ScheduledTaskRegistrar registrar) {
             registrar.setObservationRegistry(registry);
-        }
-
-        @Scheduled(initialDelay = 1)
-        void run() {
-            throw new IllegalStateException("observed");
         }
     }
 
     @Configuration
     @EnableAutoConfiguration
     @EnableScheduling
-    static class NotObserving extends Observing {
+    static class Failing extends Idle {
 
-        NotObserving() {
-            registry.observationConfig().observationPredicate((name, context) -> !name.startsWith("tasks.scheduled"));
+        @Scheduled(initialDelay = 1)
+        void run() {
+            throw new IllegalStateException("of the failing application");
+        }
+    }
+
+    @Configuration
+    @EnableAutoConfiguration
+    @EnableScheduling
+    static class OwnConfigurer implements SchedulingConfigurer {
+
+        @Bean
+        ThreadPoolTaskScheduler configured() {
+            return scheduler("configured-");
+        }
+
+        @Bean
+        ThreadPoolTaskScheduler reports() {
+            return scheduler("reports-");
+        }
+
+        private static ThreadPoolTaskScheduler scheduler(String threads) {
+            ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+            scheduler.setThreadNamePrefix(threads);
+            return scheduler;
+        }
+
+        @Override
+        public void configureTasks(ScheduledTaskRegistrar registrar) {
+            registrar.addOneTimeTask(new OneTimeTask(OwnConfigurer::fail, Duration.ofMillis(1)));
+        }
+
+        /** For what doesn't name a scheduler. */
+        @Bean
+        ThreadPoolTaskScheduler taskScheduler() {
+            return configured();
+        }
+
+        @Scheduled(initialDelay = 1, scheduler = "reports")
+        void run() {
+            fail();
+        }
+
+        private static void fail() {
+            throw new IllegalStateException("on " + Thread.currentThread().getName());
         }
     }
 
