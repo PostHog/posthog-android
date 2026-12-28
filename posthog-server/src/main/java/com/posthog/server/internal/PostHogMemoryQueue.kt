@@ -7,7 +7,6 @@ import com.posthog.internal.PostHogApiEndpoint
 import com.posthog.internal.PostHogApiError
 import com.posthog.internal.PostHogQueueInterface
 import com.posthog.internal.executeSafely
-import com.posthog.internal.isNetworkingError
 import com.posthog.internal.submitSyncSafely
 import java.io.IOException
 import java.util.Date
@@ -484,19 +483,43 @@ internal class PostHogMemoryQueue(
             // Events successfully sent, no need to put them back
         } catch (e: PostHogApiError) {
             // Put events back at the front of the queue if an intermittent error occurs
-            if (e.isNetworkingError() || e.statusCode >= 500) {
-                synchronized(eventsLock) {
-                    // Add events back to the front of the queue in reverse order
-                    eventsToProcess.asReversed().forEach { event ->
-                        events.addFirst(event)
-                    }
-                }
+            if (e.statusCode >= 500) {
+                requeueAtFront(eventsToProcess)
                 config.logger.log("Flushing failed because of a network error, let's try again soon.")
             } else {
                 // Don't put events back for non-network errors (they're likely bad data)
                 config.logger.log("Flushing failed: $e")
             }
             throw e
+        } catch (e: IOException) {
+            // Transport failures (timeout, reset, DNS) surface as IOException, not PostHogApiError.
+            // The batch was already dequeued, so put it back or it is lost despite the retry pause.
+            requeueAtFront(eventsToProcess)
+            config.logger.log("Flushing failed because of a network error, let's try again soon.")
+            throw e
+        }
+    }
+
+    private fun requeueAtFront(eventsToProcess: List<PostHogEvent>) {
+        var trimmed: Int? = null
+        synchronized(eventsLock) {
+            // Add events back to the front of the queue in reverse order
+            eventsToProcess.asReversed().forEach { event ->
+                events.addFirst(event)
+            }
+            val maxQueueSize = config.maxQueueSize.coerceAtLeast(0)
+            while (events.size > maxQueueSize) {
+                val victimIndex = nonFatalVictimIndexLocked()
+                if (victimIndex >= 0) {
+                    events.removeAt(victimIndex)
+                } else {
+                    events.removeLastOrNull() ?: break
+                }
+                trimmed = (trimmed ?: 0) + 1
+            }
+        }
+        trimmed?.let {
+            config.logger.log("Queue is full after requeue, $it oldest event(s) were discarded.")
         }
     }
 
