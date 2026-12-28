@@ -485,18 +485,28 @@ internal class PostHogMemoryQueue(
         } catch (e: PostHogApiError) {
             // Put events back at the front of the queue if an intermittent error occurs
             if (e.isNetworkingError() || e.statusCode >= 500) {
-                synchronized(eventsLock) {
-                    // Add events back to the front of the queue in reverse order
-                    eventsToProcess.asReversed().forEach { event ->
-                        events.addFirst(event)
-                    }
-                }
+                requeueAtFront(eventsToProcess)
                 config.logger.log("Flushing failed because of a network error, let's try again soon.")
             } else {
                 // Don't put events back for non-network errors (they're likely bad data)
                 config.logger.log("Flushing failed: $e")
             }
             throw e
+        } catch (e: IOException) {
+            // Transport failures (timeout, reset, DNS) surface as IOException, not PostHogApiError.
+            // The batch was already dequeued, so put it back or it is lost despite the retry pause.
+            requeueAtFront(eventsToProcess)
+            config.logger.log("Flushing failed because of a network error, let's try again soon.")
+            throw e
+        }
+    }
+
+    private fun requeueAtFront(eventsToProcess: List<PostHogEvent>) {
+        synchronized(eventsLock) {
+            // Add events back to the front of the queue in reverse order
+            eventsToProcess.asReversed().forEach { event ->
+                events.addFirst(event)
+            }
         }
     }
 

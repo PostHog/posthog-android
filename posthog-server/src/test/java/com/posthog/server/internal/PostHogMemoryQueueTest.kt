@@ -18,6 +18,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -427,6 +428,42 @@ internal class PostHogMemoryQueueTest {
         sut.stop()
         executor.awaitExecution()
         assertEquals("Retried events must leave the queue", 0, sut.size)
+    }
+
+    @Test
+    fun `requeues batch when the connection drops with an IOException`() {
+        val http =
+            createMockHttp(
+                MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST),
+                MockResponse().setBody("{}"),
+            )
+        val dateProvider = MutableDateProvider()
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                flushAt = 10,
+                dateProvider = dateProvider,
+                retryDelaySeconds = 5,
+            )
+
+        sut.add(generateEvent("io_event"))
+        executor.awaitExecution()
+
+        sut.flush()
+        executor.awaitExecution()
+        assertEquals("Batch must stay queued after a transport failure", 1, sut.size)
+
+        dateProvider.nowMillis += 5_000
+        sut.flush()
+        executor.awaitExecution()
+
+        assertEquals(0, sut.size)
+        kotlin.test.assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
+        val retry = kotlin.test.assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
+        assertTrue("Retried batch must contain the event", retry.body.unGzip().contains("io_event"))
+
+        http.shutdown()
+        executor.shutdownAndAwaitTermination()
     }
 
     @Test
