@@ -3963,19 +3963,24 @@ public class PostHog private constructor(
                     ),
                 )
             val expectedStopGeneration = mirror.stopGeneration
+            val processor = cfg.replayNetworkCaptureProcessor
             val requestBody = sanitizedItem["requestBody"]
             val responseBody = sanitizedItem["responseBody"]
-            val hasBody = requestBody != null || responseBody != null
-            val hasHeadersOrBody =
-                hasBody ||
-                    sanitizedItem["requestHeaders"] != null ||
-                    sanitizedItem["responseHeaders"] != null
-            val lease =
-                cfg.replayNetworkCaptureProcessor.tryReserve(
-                    bodyBytes = replayBodyByteCount(requestBody) + replayBodyByteCount(responseBody),
-                    // Header-only records hold no body, so they must not use up the 32 slots.
-                    countsTowardRecordCap = hasBody,
-                ) ?: return false
+            val bodyLease =
+                if (requestBody != null || responseBody != null) {
+                    processor.tryReserve(
+                        bodyBytes = replayBodyByteCount(requestBody) + replayBodyByteCount(responseBody),
+                        countsTowardRecordCap = true,
+                    )
+                } else {
+                    null
+                }
+            if (bodyLease == null) {
+                sanitizedItem.remove("requestBody")
+                sanitizedItem.remove("responseBody")
+            }
+            // Records without a body must not use up the 32 slots.
+            val lease = bodyLease ?: processor.tryReserve(bodyBytes = 0L, countsTowardRecordCap = false) ?: return false
             val release = { lease.releaseAfterReplayWrite() }
             var taken = false
             try {
@@ -3985,7 +3990,7 @@ public class PostHog private constructor(
                         sessionId = capturedSessionId,
                         onConsumed = release,
                         expectedStopGeneration = expectedStopGeneration,
-                        countsTowardRecordCap = hasHeadersOrBody,
+                        countsTowardRecordCap = bodyLease != null,
                     )
                 if (!taken) {
                     if (!isSessionReplayActive() ||

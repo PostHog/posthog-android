@@ -7906,6 +7906,39 @@ internal class PostHogOkHttpInterceptorTest {
     }
 
     @Test
+    fun `a request whose bodies do not fit never reaches a mask callback that filters by body`() {
+        val requestBodiesSeen = Collections.synchronizedList(mutableListOf<String?>())
+        val dropLogins =
+            PostHogMaskCapturedNetworkRequest { request ->
+                if (request.method == "POST") requestBodiesSeen.add(request.requestBody)
+                request.takeUnless { it.requestBody?.contains("mutation Login") == true }
+            }
+        withBodyRecording(maskCallback = dropLogins) { r ->
+            r.withClient { client ->
+                fun login() {
+                    r.server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("ok"))
+                    val body = "mutation Login { password }".toRequestBody("text/plain".toMediaType())
+                    assertEquals(200, client.fetch(post(r.server.url("/graphql"), body)))
+                    r.awaitIdle()
+                }
+
+                r.whileReplayQueueBlocked {
+                    repeat(16) { r.fetchText(client, "a".repeat(1_000_000)) }
+                    login()
+
+                    assertEquals(16, r.items().size)
+                    assertEquals(emptyList(), requestBodiesSeen)
+                    r.assertRetained(records = 0, bytes = 16_000_000L)
+                }
+
+                login()
+                assertEquals(listOf<String?>("mutation Login { password }"), requestBodiesSeen)
+                assertEquals(16, r.items().size)
+            }
+        }
+    }
+
+    @Test
     fun `bodies grown by the mask callback are counted and removed from the record when they do not fit`() {
         val replacement = AtomicReference("")
         val replaceBodies =

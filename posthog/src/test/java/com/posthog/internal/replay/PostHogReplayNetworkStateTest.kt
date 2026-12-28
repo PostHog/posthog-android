@@ -149,8 +149,19 @@ internal class PostHogReplayNetworkStateTest {
 
     private class HeldRecord(
         val countsTowardRecordCap: Boolean,
+        val events: List<RREvent>,
         val onConsumed: () -> Unit,
-    )
+    ) {
+        @Suppress("UNCHECKED_CAST")
+        val item: Map<String, Any?>
+            get() {
+                val payload = (events.single().data as Map<String, Any?>)["payload"] as Map<String, Any?>
+                return (payload["requests"] as List<Map<String, Any?>>).single()
+            }
+
+        val hasBody: Boolean
+            get() = "requestBody" in item || "responseBody" in item
+    }
 
     private class HoldingReplayHandler(
         private val fake: PostHogSessionReplayHandlerFake = PostHogSessionReplayHandlerFake(true),
@@ -166,7 +177,7 @@ internal class PostHogReplayNetworkStateTest {
             expectedStopGeneration: Long?,
             countsTowardRecordCap: Boolean,
         ): Boolean {
-            held.add(HeldRecord(countsTowardRecordCap, assertNotNull(onConsumed)))
+            held.add(HeldRecord(countsTowardRecordCap, events, assertNotNull(onConsumed)))
             return onCapture()
         }
     }
@@ -1864,19 +1875,20 @@ internal class PostHogReplayNetworkStateTest {
         assertTrue(sut.captureWrapperRecord("responseBody" to body(1)))
         assertRetained(processor, records = 3, bytes = 16_000_000L)
 
-        assertFalse(sut.captureWrapperRecord("requestBody" to body(1)))
-        assertEquals(3, handler.held.size)
-        assertRetained(processor, records = 3, bytes = 16_000_000L)
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(1)))
+        assertEquals(listOf(true, true, true, false), handler.held.map { it.hasBody })
+        assertRetained(processor, records = 4, bytes = 16_000_000L)
 
         // The second call must not free the bytes of the records still held.
         handler.held[1].onConsumed()
         handler.held[1].onConsumed()
         awaitReplayWrites()
-        assertRetained(processor, records = 2, bytes = 15_999_999L)
+        assertRetained(processor, records = 3, bytes = 15_999_999L)
 
         assertTrue(sut.captureWrapperRecord("requestBody" to body(1)))
-        assertFalse(sut.captureWrapperRecord("requestBody" to body(1)))
-        assertEquals(4, handler.held.size)
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(1)))
+        assertEquals(listOf(true, false), handler.held.takeLast(2).map { it.hasBody })
+        assertRetained(processor, records = 5, bytes = 16_000_000L)
 
         handler.held.forEach { it.onConsumed() }
         awaitReplayWrites()
@@ -1900,12 +1912,16 @@ internal class PostHogReplayNetworkStateTest {
         awaitReplayWrites()
 
         val halfCapInChars = (MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES / 2).toInt()
-        assertFalse(sut.captureWrapperRecord("requestBody" to "\u00e9".repeat(halfCapInChars + 1)))
+        assertTrue(sut.captureWrapperRecord("requestBody" to "\u00e9".repeat(halfCapInChars + 1)))
+        assertFalse(handler.held.last().hasBody)
+        assertRetained(processor, records = 1, bytes = 0L)
         assertTrue(sut.captureWrapperRecord("requestBody" to "\u00e9".repeat(halfCapInChars)))
+        assertTrue(handler.held.last().hasBody)
+        assertRetained(processor, records = 2, bytes = MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES)
     }
 
     @Test
-    fun `each wrapper header or body field alone counts as a payload record`() {
+    fun `only a wrapper record with a body counts as a payload record`() {
         val handler = HoldingReplayHandler()
         val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
 
@@ -1915,7 +1931,7 @@ internal class PostHogReplayNetworkStateTest {
         assertTrue(sut.captureWrapperRecord("responseBody" to "a"))
         assertTrue(sut.captureWrapperRecord())
 
-        assertEquals(listOf(true, true, true, true, false), handler.held.map { it.countsTowardRecordCap })
+        assertEquals(listOf(false, false, true, true, false), handler.held.map { it.countsTowardRecordCap })
         assertRetained(sut.networkProcessor, records = 5, bytes = 2L)
     }
 
@@ -1969,16 +1985,49 @@ internal class PostHogReplayNetworkStateTest {
         val responseHeaders = "responseHeaders" to mapOf("accept" to "*/*")
 
         repeat(33) { assertTrue(sut.captureWrapperRecord(requestHeaders, responseHeaders), "header-only record $it") }
-        assertTrue(handler.held.all { it.countsTowardRecordCap })
+        assertTrue(handler.held.none { it.countsTowardRecordCap })
         assertRetained(sut.networkProcessor, records = 33, bytes = 0L)
 
         repeat(32) { assertTrue(sut.captureWrapperRecord(requestHeaders, "requestBody" to "a"), "body record $it") }
-        assertFalse(sut.captureWrapperRecord(requestHeaders, "requestBody" to "a"))
-        assertFalse(sut.captureWrapperRecord(responseHeaders, "responseBody" to "a"))
+        assertTrue(sut.captureWrapperRecord(requestHeaders, "requestBody" to "a"))
+        assertTrue(sut.captureWrapperRecord(responseHeaders, "responseBody" to "a"))
+        assertRetained(sut.networkProcessor, records = 67, bytes = 32L)
+        assertEquals(32, handler.held.count { it.countsTowardRecordCap })
 
-        repeat(1_024 - 33) { assertTrue(sut.captureWrapperRecord()) }
+        repeat(1_024 - 35) { assertTrue(sut.captureWrapperRecord()) }
         assertFalse(sut.captureWrapperRecord(requestHeaders))
         assertFalse(sut.captureWrapperRecord())
+        assertFalse(sut.captureWrapperRecord(requestHeaders, "requestBody" to "a"))
+    }
+
+    @Test
+    fun `a wrapper record over the body slots keeps everything except its bodies`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        repeat(32) { assertTrue(sut.captureWrapperRecord("requestBody" to "a")) }
+
+        assertTrue(
+            sut.captureWrapperRecord(
+                "responseStatus" to 200,
+                "requestHeaders" to mapOf("accept" to "*/*"),
+                "responseHeaders" to mapOf("x-id" to "1"),
+                "requestBody" to "b",
+                "responseBody" to "c",
+            ),
+        )
+
+        val expected =
+            mapOf(
+                "name" to "https://api.example.com/wrapper",
+                "method" to "POST",
+                "timestamp" to 1_000L,
+                "duration" to 10L,
+                "responseStatus" to 200,
+                "requestHeaders" to mapOf("accept" to "*/*"),
+                "responseHeaders" to mapOf("x-id" to "1"),
+            )
+        assertEquals(expected, handler.held.last().item)
+        assertRetained(sut.networkProcessor, records = 33, bytes = 32L)
     }
 
     @Test
@@ -1988,24 +2037,23 @@ internal class PostHogReplayNetworkStateTest {
         val payload = "requestBody" to ""
 
         repeat(32) { assertTrue(sut.captureWrapperRecord(payload)) }
-        assertFalse(sut.captureWrapperRecord(payload))
-        assertEquals(32, handler.held.size)
-
         repeat(1_024) { assertTrue(sut.captureWrapperRecord()) }
+        assertFalse(sut.captureWrapperRecord(payload))
         assertFalse(sut.captureWrapperRecord())
         assertEquals(32 + 1_024, handler.held.size)
 
         handler.held.last().onConsumed()
-        assertFalse(sut.captureWrapperRecord(payload), "A timing-only release must not free a payload slot")
-        assertTrue(sut.captureWrapperRecord())
+        assertTrue(sut.captureWrapperRecord(payload))
+        assertFalse(handler.held.last().hasBody, "A timing-only release must not free a payload slot")
 
         handler.held.first().onConsumed()
         assertFalse(sut.captureWrapperRecord(), "A payload release must not free a timing-only slot")
         assertTrue(sut.captureWrapperRecord(payload))
+        assertTrue(handler.held.last().hasBody)
     }
 
     @Test
-    fun `wrapper records are refused while processor tasks hold the shared budget`() {
+    fun `wrapper records lose their bodies while processor tasks hold the shared budget`() {
         val handler = HoldingReplayHandler()
         val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
         val processor = sut.networkProcessor
@@ -2016,15 +2064,19 @@ internal class PostHogReplayNetworkStateTest {
         )
         assertTrue(processor.awaitIdle())
 
-        assertFalse(sut.captureWrapperRecord("requestBody" to body(11)))
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(11)))
         assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+        assertEquals(listOf(false, true), handler.held.map { it.hasBody })
+        assertRetained(processor, records = 3, bytes = MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES)
 
         assertNotNull(releaseTask.get())()
         awaitReplayWrites()
         assertTrue(sut.captureWrapperRecord("requestBody" to body(11)))
+        assertTrue(handler.held.last().hasBody)
         repeat(30) { assertTrue(processor.enqueueWithLease(0L) { it.deferRelease() }) }
         assertTrue(processor.awaitIdle())
-        assertFalse(sut.captureWrapperRecord("requestBody" to "a"), "Processor tasks must use the same 32 payload slots")
+        assertTrue(sut.captureWrapperRecord("requestBody" to "a"))
+        assertFalse(handler.held.last().hasBody, "Processor tasks must use the same 32 payload slots")
     }
 
     @Test
@@ -2204,7 +2256,8 @@ internal class PostHogReplayNetworkStateTest {
         whileReplayQueueBlocked {
             repeat(16) { assertTrue(sut.captureWrapperRecord("responseBody" to body(1_000_000))) }
             assertRetained(processor, records = 0, bytes = 16_000_000L)
-            assertFalse(sut.captureWrapperRecord("requestBody" to body(1)))
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(1)))
+            assertRetained(processor, records = 0, bytes = 16_000_000L)
 
             repeat(MAX_PENDING_NETWORK_CAPTURE_RECORDS + 1) {
                 assertTrue(sut.captureWrapperRecord("requestHeaders" to mapOf("accept" to "*/*")))
@@ -2214,7 +2267,7 @@ internal class PostHogReplayNetworkStateTest {
         }
 
         assertRetained(processor, records = 0, bytes = 0L)
-        assertEquals(16 + 2 * 33, snapshotFiles(sut))
+        assertEquals(17 + 2 * 33, snapshotFiles(sut))
         assertTrue(sut.captureWrapperRecord("requestBody" to body(1_000_000)))
     }
 
@@ -2251,6 +2304,25 @@ internal class PostHogReplayNetworkStateTest {
         }
         awaitReplayWrites()
         assertRetained(processor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `a wrapper record sent while written bodies fill the byte limit keeps its timing`() {
+        val http = httpServers.mockHttp(total = 17)
+        val sut = createSut(http, replayHandler = directCaptureHandler())
+
+        whileReplayQueueBlocked {
+            repeat(16) { assertTrue(sut.captureWrapperRecord("responseBody" to body(1_000_000))) }
+            assertTrue(sut.captureWrapperRecord("responseBody" to "small", "responseStatus" to 201))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 16_000_000L)
+        }
+
+        repeat(16) { assertEquals(1_000_000, takeSnapshotNetworkRequests(http).single()["responseBody"].toString().length) }
+        val item = takeSnapshotNetworkRequests(http).single()
+        assertEquals("https://api.example.com/wrapper", item["name"])
+        assertEquals(201.0, (item["responseStatus"] as Number).toDouble())
+        assertEquals(10.0, (item["duration"] as Number).toDouble())
+        assertFalse("responseBody" in item)
     }
 
     @Test
