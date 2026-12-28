@@ -39,9 +39,11 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.Ordered;
 import org.springframework.core.env.Environment;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.server.ResponseStatusException;
 
 public class ClientConfigurationTest {
 
@@ -249,6 +251,25 @@ public class ClientConfigurationTest {
     }
 
     @Test
+    public void anOptedOutVisitorDoesNotGetTheContextOfTheApplication() throws Exception {
+        String optedOut = "__ph_opt_in_out_" + TestApp.TOKEN + "=0";
+        try (TestApp app = TestApp.start(WebApplicationType.SERVLET, OwnRequestContext.class)) {
+            app.get("/event", "Cookie", optedOut);
+            assertFalse(app.postHog.event("event").toString().contains("signed-in"));
+
+            for (String path : List.of("/fail", "/unavailable")) {
+                app.get(path, "Cookie", optedOut);
+            }
+            for (String message : List.of("controller failed", "unavailable")) {
+                String exception = app.postHog.exception(message).event().toString();
+                assertFalse(exception, exception.contains("signed-in"));
+                assertFalse(exception, exception.contains("own-session"));
+                assertFalse(exception, exception.contains("acme"));
+            }
+        }
+    }
+
+    @Test
     public void aFailedStartOfAChildContextGoesThroughTheClientOfItsParent() throws Exception {
         assertChildFailure(List.of(ParentContext.class, Redaction.class), FailingBean.class, 1);
         assertChildFailure(List.of(ParentContext.class, DropAll.class), FailingBean.class, 0);
@@ -314,6 +335,12 @@ public class ClientConfigurationTest {
         String event() {
             postHog.capture("event");
             return "ok";
+        }
+
+        /** Spring answers this one itself, so it doesn't leave the filter chain. */
+        @GetMapping("/unavailable")
+        String unavailable() {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "unavailable");
         }
 
         @GetMapping("/callable-event")

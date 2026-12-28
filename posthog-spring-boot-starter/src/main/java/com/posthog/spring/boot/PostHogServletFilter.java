@@ -67,16 +67,19 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
+        // Also reports within the context, so that an exception doesn't get the visitor of one further out.
         try (PostHogRequestContext.Scope ignored = opensContext ? openContext(request) : null) {
-            chain.doFilter(request, response);
-        } catch (IOException | ServletException | RuntimeException | Error exception) {
-            report(exception, Boundary.SERVLET_FILTER, request, 500);
-            throw exception;
-        }
-        if (!isAsyncStarted(request)
-                && response.getStatus() >= 500
-                && request.getAttribute(EXCEPTION) instanceof Throwable exception) {
-            report(exception, Boundary.EXCEPTION_RESOLVER, request, response.getStatus());
+            try {
+                chain.doFilter(request, response);
+            } catch (IOException | ServletException | RuntimeException | Error exception) {
+                report(exception, Boundary.SERVLET_FILTER, request, 500);
+                throw exception;
+            }
+            if (!isAsyncStarted(request)
+                    && response.getStatus() >= 500
+                    && request.getAttribute(EXCEPTION) instanceof Throwable exception) {
+                report(exception, Boundary.EXCEPTION_RESOLVER, request, response.getStatus());
+            }
         }
     }
 

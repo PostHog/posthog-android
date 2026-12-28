@@ -23,6 +23,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
@@ -177,6 +178,13 @@ public class BackgroundTaskTest {
         try (TestApp app = TestApp.start(WebApplicationType.NONE, OwnConfigurer.class)) {
             assertEquals("spring.scheduled", app.postHog.exception("on configured-1").get("$exception_source"));
             app.postHog.exception("on reports-1");
+        }
+    }
+
+    @Test
+    public void capturesOnTheSchedulerThatAConfigurerSets() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.NONE, SetsScheduler.class)) {
+            assertEquals("spring.scheduled", app.postHog.exception("on own-executor").get("$exception_source"));
         }
     }
 
@@ -404,6 +412,28 @@ public class BackgroundTaskTest {
         }
 
         private static void fail() {
+            throw new IllegalStateException("on " + Thread.currentThread().getName());
+        }
+    }
+
+    /** Replaces the scheduler, so the starter has to come after it. */
+    @Configuration
+    @EnableAutoConfiguration
+    @EnableScheduling
+    static class SetsScheduler implements SchedulingConfigurer {
+
+        @Bean(destroyMethod = "shutdownNow")
+        ScheduledExecutorService executor() {
+            return Executors.newSingleThreadScheduledExecutor(task -> new Thread(task, "own-executor"));
+        }
+
+        @Override
+        public void configureTasks(ScheduledTaskRegistrar registrar) {
+            registrar.setScheduler(executor());
+        }
+
+        @Scheduled(initialDelay = 1)
+        void run() {
             throw new IllegalStateException("on " + Thread.currentThread().getName());
         }
     }
