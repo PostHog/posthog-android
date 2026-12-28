@@ -3,6 +3,7 @@ package com.posthog.internal.replay
 import com.posthog.PostHogInternal
 import com.posthog.PostHogVisibleForTesting
 import com.posthog.internal.PostHogThreadFactory
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -19,10 +20,13 @@ public class PostHogReplayNetworkCaptureProcessor {
     internal class BudgetLease(
         private val bytes: Long,
         private val countsTowardRecordCap: Boolean,
-        private val releaseCallback: (Long, Boolean) -> Unit,
+        private val recordReleaseCallback: (Boolean) -> Unit,
+        private val bytesReleaseCallback: (Long) -> Unit,
     ) {
         private val deferred = AtomicBoolean(false)
-        private val released = AtomicBoolean(false)
+        private val recordReleased = AtomicBoolean(false)
+        private val bytesReleased = AtomicBoolean(false)
+        private val bytesReleaseQueued = AtomicBoolean(false)
 
         internal fun deferRelease(): () -> Unit {
             deferred.set(true)
@@ -36,8 +40,41 @@ public class PostHogReplayNetworkCaptureProcessor {
         }
 
         internal fun release() {
-            if (released.compareAndSet(false, true)) {
-                releaseCallback(bytes, countsTowardRecordCap)
+            releaseRecord()
+            releaseBytes()
+        }
+
+        internal fun releaseAfterQueuedWrites(executor: Executor) {
+            releaseRecord()
+            if (bytes == 0L || !bytesReleaseQueued.compareAndSet(false, true)) {
+                return
+            }
+            // Two hops: a snapshot waiting to be buffered queues its write one task later when buffering has ended by then.
+            executeOrReleaseBytes(executor) {
+                executeOrReleaseBytes(executor) { releaseBytes() }
+            }
+        }
+
+        private fun executeOrReleaseBytes(
+            executor: Executor,
+            task: Runnable,
+        ) {
+            try {
+                executor.execute(task)
+            } catch (_: Throwable) {
+                releaseBytes()
+            }
+        }
+
+        private fun releaseRecord() {
+            if (recordReleased.compareAndSet(false, true)) {
+                recordReleaseCallback(countsTowardRecordCap)
+            }
+        }
+
+        private fun releaseBytes() {
+            if (bytesReleased.compareAndSet(false, true)) {
+                bytesReleaseCallback(bytes)
             }
         }
     }
@@ -122,7 +159,7 @@ public class PostHogReplayNetworkCaptureProcessor {
     ): BudgetLease? {
         val bytes = maxOf(0L, bodyBytes)
         val reserved = queueLock.withLock { reserveRetainedBudgetLocked(bytes, countsTowardRecordCap) }
-        return if (reserved) BudgetLease(bytes, countsTowardRecordCap, ::releaseRetainedBudget) else null
+        return if (reserved) newLease(bytes, countsTowardRecordCap) else null
     }
 
     private fun reserveRetainedBudgetLocked(
@@ -152,16 +189,23 @@ public class PostHogReplayNetworkCaptureProcessor {
         return true
     }
 
-    private fun releaseRetainedBudget(
+    private fun newLease(
         bytes: Long,
         countsTowardRecordCap: Boolean,
-    ) {
+    ): BudgetLease = BudgetLease(bytes, countsTowardRecordCap, ::releaseRetainedRecord, ::releaseRetainedBytes)
+
+    private fun releaseRetainedRecord(countsTowardRecordCap: Boolean) {
         queueLock.withLock {
             if (countsTowardRecordCap) {
                 retainedPayloadRecords = maxOf(0, retainedPayloadRecords - 1)
             } else {
                 retainedTimingRecords = maxOf(0, retainedTimingRecords - 1)
             }
+        }
+    }
+
+    private fun releaseRetainedBytes(bytes: Long) {
+        queueLock.withLock {
             retainedBodyBytes = maxOf(0L, retainedBodyBytes - bytes)
         }
     }
@@ -183,7 +227,7 @@ public class PostHogReplayNetworkCaptureProcessor {
                         }
                         item
                     }
-                val lease = BudgetLease(next.bytes, next.countsTowardRecordCap, ::releaseRetainedBudget)
+                val lease = newLease(next.bytes, next.countsTowardRecordCap)
                 try {
                     next.task(lease)
                 } catch (_: Throwable) {

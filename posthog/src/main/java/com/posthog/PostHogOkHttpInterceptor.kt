@@ -628,10 +628,12 @@ public class PostHogOkHttpInterceptor(
                 startSnapshot?.let {
                     if (dropOnNonExplicitStop) it.stopGenerationAtStart else it.explicitStopGenerationAtStart
                 }
-            val onConsumed = lease.deferRelease()
+            val client = lifecycleToken.instance as? PostHog
+            val releaseNow = lease.deferRelease()
+            val onConsumed = { if (client != null) client.releaseAfterReplayWrite(lease) else releaseNow() }
             val batched =
                 try {
-                    (lifecycleToken.instance as? PostHog)?.captureReplayEvents(
+                    client?.captureReplayEvents(
                         events = events,
                         sessionId = queued.capturedSessionId,
                         dropOnNonExplicitStop = dropOnNonExplicitStop,
@@ -653,7 +655,6 @@ public class PostHogOkHttpInterceptor(
                 }
             }
         } catch (e: Throwable) {
-            lease.release()
             runCatching {
                 if (isLifecycleCurrent(lifecycleToken)) {
                     lifecycleToken.config?.logger?.log("Failed to record a network request: $e")

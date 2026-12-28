@@ -45,6 +45,7 @@ import com.posthog.internal.logIntegrationFailure
 import com.posthog.internal.personPropertiesContext
 import com.posthog.internal.replay.INACTIVE_REPLAY_NETWORK_MIRROR_STATE
 import com.posthog.internal.replay.PostHogReplayCrashIntegration
+import com.posthog.internal.replay.PostHogReplayNetworkCaptureProcessor
 import com.posthog.internal.replay.PostHogReplayNetworkMirrorState
 import com.posthog.internal.replay.PostHogSessionReplayHandler
 import com.posthog.internal.replay.PostHogWrapperNetworkStartState
@@ -3972,7 +3973,7 @@ public class PostHog private constructor(
                     captureReplayEvents(
                         events = events,
                         sessionId = capturedSessionId,
-                        onConsumed = lease::release,
+                        onConsumed = { releaseAfterReplayWrite(lease) },
                         expectedStopGeneration = expectedStopGeneration,
                         countsTowardRecordCap = countsTowardRecordCap,
                     )
@@ -3987,7 +3988,7 @@ public class PostHog private constructor(
                 }
             } finally {
                 if (!taken) {
-                    lease.release()
+                    releaseAfterReplayWrite(lease)
                 }
             }
             true
@@ -3995,6 +3996,10 @@ public class PostHog private constructor(
             safeLog("captureWrapperNetworkReplayRecord failed: ${e.javaClass.simpleName}")
             false
         }
+    }
+
+    internal fun releaseAfterReplayWrite(lease: PostHogReplayNetworkCaptureProcessor.BudgetLease) {
+        lease.releaseAfterQueuedWrites(replayExecutor)
     }
 
     private fun replayBodyByteCount(body: Any?): Long = body?.toString()?.utf8Size() ?: 0L
