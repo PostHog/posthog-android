@@ -574,7 +574,6 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         entry?.evaluatedAt?.let { props["\$feature_flag_evaluated_at"] = it }
         featureFlagsImpl.getFeatureFlagError(key, entry)?.let { props["\$feature_flag_error"] = it }
         entry?.flags?.get(key)?.let { details ->
-            // Gson leaves absent metadata null.
             details.metadata?.let { metadata ->
                 props["\$feature_flag_id"] = metadata.id
                 props["\$feature_flag_version"] = metadata.version

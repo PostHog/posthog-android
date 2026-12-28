@@ -17,6 +17,7 @@ import com.posthog.server.createLocalEvaluationResponseFrom
 import com.posthog.server.createMockHttp
 import com.posthog.server.createMultipleFlagsResponse
 import com.posthog.server.createTestConfig
+import com.posthog.server.emailGatedFlagDefinition
 import com.posthog.server.errorResponse
 import com.posthog.server.jsonResponse
 import com.posthog.server.jsonResponseWithEtag
@@ -177,11 +178,8 @@ internal class PostHogFeatureFlagsTest {
         val definitions =
             createLocalEvaluationResponseFrom(
                 conclusiveFlagDefinition("local"),
-                *listOf("needs-server", "unreadable").map { key ->
-                    """{"id":2,"key":"$key","active":true,"filters":{"groups":[{
-                        "properties":[{"key":"email","value":"test","operator":"exact","type":"person"}],"rollout_percentage":100
-                    }]}}"""
-                }.toTypedArray(),
+                emailGatedFlagDefinition("needs-server"),
+                emailGatedFlagDefinition("unreadable"),
             )
         val dispatcher =
             CountingDispatcher(
@@ -195,30 +193,15 @@ internal class PostHogFeatureFlagsTest {
         val server = MockWebServer()
         server.dispatcher = dispatcher
         server.start()
-        val config = createTestConfig(host = server.url("/").toString())
-        val sut =
-            PostHogFeatureFlags(
-                config,
-                PostHogApi(config),
-                60000,
-                100,
-                localEvaluation = true,
-                personalApiKey = "personal-key",
-                pollerEnabled = false,
-            )
-        try {
-            repeat(2) {
-                val flags = sut.getFeatureFlags("user", null, null, null).orEmpty()
-                assertEquals(true, flags["local"]?.enabled)
-                assertEquals("remote", flags["needs-server"]?.variant)
-                assertEquals(true, sut.getFeatureFlag("local", distinctId = "user"))
-                // Inconclusive locally, so the cached record is read without another request.
-                assertEquals(false, sut.getFeatureFlag("unreadable", distinctId = "user"))
-                assertEquals(1, dispatcher.flagsCalls.get())
-            }
-        } finally {
-            sut.shutDown()
-            server.shutdown()
+        val sut = localFeatureFlags(server)
+        repeat(2) {
+            val flags = sut.getFeatureFlags("user", null, null, null).orEmpty()
+            assertEquals(true, flags["local"]?.enabled)
+            assertEquals("remote", flags["needs-server"]?.variant)
+            assertEquals(true, sut.getFeatureFlag("local", distinctId = "user"))
+            // Inconclusive locally, so the cached record is read without another request.
+            assertEquals(false, sut.getFeatureFlag("unreadable", distinctId = "user"))
+            assertEquals(1, dispatcher.flagsCalls.get())
         }
     }
 

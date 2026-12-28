@@ -1518,7 +1518,6 @@ public class PostHogRemoteConfig(
             val newResponse =
                 flagsResponse.copy(
                     featureFlags = successfulFlags.mapValues { (_, value) -> value.variant ?: value.enabled },
-                    // Gson leaves absent metadata null.
                     featureFlagPayloads = successfulFlags.mapValues { (_, value) -> value.metadata?.payload },
                 )
             synchronized(featureFlagsLock) {
@@ -1913,6 +1912,7 @@ public class PostHogRemoteConfig(
             if (featureFlags?.containsKey(key) != true && isFailedFlag(flags?.get(key))) {
                 errors.add("evaluation_failed")
             }
+            // An unreadable record is a plain disabled flag here, as in posthog-js, so it adds no error.
             return errors.takeIf { it.isNotEmpty() }?.joinToString(",")
         }
     }

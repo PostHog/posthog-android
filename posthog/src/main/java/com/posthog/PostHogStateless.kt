@@ -671,10 +671,12 @@ public open class PostHogStateless protected constructor(
         featureFlags?.getFeatureFlagError(key, distinctId, groups, personProperties, groupProperties)
             ?.let { props["\$feature_flag_error"] = it }
         featureFlags?.getFeatureFlagDetails(key, distinctId, groups, personProperties, groupProperties)?.let { details ->
-            props["\$feature_flag_id"] = details.metadata.id
-            props["\$feature_flag_version"] = details.metadata.version
+            details.metadata?.let { metadata ->
+                props["\$feature_flag_id"] = metadata.id
+                props["\$feature_flag_version"] = metadata.version
+                metadata.hasExperiment?.let { props["\$feature_flag_has_experiment"] = it }
+            }
             details.reason?.description?.let { props["\$feature_flag_reason"] = it }
-            details.metadata.hasExperiment?.let { props["\$feature_flag_has_experiment"] = it }
         }
 
         captureFeatureFlagCalledEvent(distinctId, key, value, props, groups)

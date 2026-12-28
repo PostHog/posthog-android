@@ -253,7 +253,6 @@ public class PostHogFeatureFlagEvaluations internal constructor(
         val value: Any = flag?.let { it.variant ?: it.enabled } ?: false
         val props = mutableMapOf<String, Any>()
         if (flag != null) {
-            // Gson leaves absent metadata null.
             flag.metadata?.let {
                 props["\$feature_flag_id"] = it.id
                 props["\$feature_flag_version"] = it.version

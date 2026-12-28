@@ -9,7 +9,8 @@ import org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
  * @property key the key of the feature flag
  * @property enabled whether the feature flag is enabled
  * @property variant the variant of the feature flag
- * @property metadata the metadata of the feature flag
+ * @property metadata the metadata of the feature flag. Gson leaves it null, despite its type, when the
+ * record has none or could not be read, so read it with `?.`
  * @property reason the reason the feature flag was evaluated
  */
 @IgnoreJRERequirement
@@ -25,7 +26,7 @@ public data class FeatureFlag(
     // Outside the constructor, so its JVM signature stays the same for modules compiled against older core.
     internal var record: FeatureFlagRecord? = null
 
-    /** Whether the server sent this flag with a typed `value`, as `/flags?v=4` does. */
+    /** Whether the server sent this flag with a typed `value`, as `/flags?v=4` does. Only set while reading a response. */
     @Transient
     internal var hasTypedValue: Boolean = false
 
@@ -37,12 +38,7 @@ public data class FeatureFlag(
 
     /** A copy with [evaluationRuntime] that, unlike `copy`, keeps the internal `/flags?v=4` details. */
     public fun withEvaluationRuntime(evaluationRuntime: String?): FeatureFlag {
-        // Gson leaves absent metadata null.
         val newMetadata = metadata?.copy(evaluationRuntime = evaluationRuntime) ?: return this
-        val source = this
-        return copy(metadata = newMetadata).apply {
-            record = source.record
-            hasTypedValue = source.hasTypedValue
-        }
+        return copy(metadata = newMetadata).also { it.record = record }
     }
 }

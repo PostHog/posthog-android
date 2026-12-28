@@ -9,12 +9,12 @@ import com.google.gson.JsonPrimitive
 import com.posthog.PROJECT_TOKEN
 import com.posthog.PostHogConfig
 import com.posthog.TestHttpServers
+import com.posthog.TestLogger
 import com.posthog.shutdownAndAwaitTermination
 import okhttp3.mockwebserver.MockResponse
 import org.junit.Rule
 import java.io.File
 import java.security.MessageDigest
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -376,18 +376,10 @@ internal class FeatureFlagsV4ResponseTest {
         val older = """{"flags":{"flag":{"key":"flag","enabled":true,"metadata":{"id":1,"version":1}}}}"""
         val legacy = """{"featureFlags":{"flag":true}}"""
         for ((body, expected) in listOf(older to 1, legacy to 1, """{"flags":{"flag":${typed("true")}}}""" to 0, """{"flags":{}}""" to 0)) {
-            val messages = CopyOnWriteArrayList<String>()
-            val logger =
-                object : PostHogLogger {
-                    override fun log(message: String) {
-                        messages.add(message)
-                    }
-
-                    override fun isEnabled(): Boolean = true
-                }
+            val logger = TestLogger()
             val sut = sut(PostHogMemoryPreferences(), body, body, logger = logger)
             repeat(2) { sut.load() }
-            assertEquals(expected, messages.count { "no typed flag values" in it }, body)
+            assertEquals(expected, logger.messages.count { "no typed flag values" in it }, body)
         }
     }
 

@@ -158,7 +158,6 @@ internal class PostHogFeatureFlags(
             ) ?: return null
 
         if (flag.failed == true) return null
-        // Gson leaves absent metadata null.
         return FeatureFlagResult(key, flag.enabled, flag.variant, flag.metadata?.payload)
     }
 
@@ -527,7 +526,7 @@ internal class PostHogFeatureFlags(
 
         val cached = getFeatureFlagsFromCache(distinctId, groups, personProperties, groupProperties)
         if (cached != null) {
-            val unevaluatedKeys = cached.filterValues { it.failed == true || it.isUnreadable() }.keys
+            val unevaluatedKeys = cached.filterValues { it.yieldsToLocal() }.keys
             if (unevaluatedKeys.isEmpty()) return cached
             // Cache hits may use loaded definitions, but leave missing-definition retries to refresh.
             val local =
@@ -548,8 +547,7 @@ internal class PostHogFeatureFlags(
         val successfulRemoteFlags = remoteFlags?.filterValues { it.failed != true }
         if (local == null || remoteFlags == null) return successfulRemoteFlags
         // Preserve local pairs only for failed and unreadable records; other remote precedence is unchanged.
-        val retainedLocalFlags =
-            local.flags.filterKeys { remoteFlags[it]?.failed == true || remoteFlags[it]?.isUnreadable() == true }
+        val retainedLocalFlags = local.flags.filterKeys { remoteFlags[it]?.yieldsToLocal() == true }
         return successfulRemoteFlags.orEmpty() + retainedLocalFlags
     }
 
@@ -1625,6 +1623,9 @@ internal class PostHogFeatureFlags(
     private fun PostHogFlagsResponse.isCleanForSuppression(): Boolean =
         !errorsWhileComputingFlags &&
             quotaLimited?.contains("feature_flags") != true
+
+    /** Whether a remote record says nothing about the flag, so a locally evaluated value wins over it. */
+    private fun FeatureFlag.yieldsToLocal(): Boolean = failed == true || isUnreadable()
 
     private fun isLocallyEvaluated(flag: FeatureFlag): Boolean {
         return flag.reason?.code == LOCAL_EVALUATION_REASON_CODE

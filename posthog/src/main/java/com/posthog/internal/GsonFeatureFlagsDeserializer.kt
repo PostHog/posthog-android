@@ -71,14 +71,14 @@ internal class GsonFeatureFlagsDeserializer : JsonDeserializer<Map<String, Featu
                 else -> throw UnreadableFieldException("value")
             }
         val legacy = readSharedFields(json)
-        val metadata = json.readObject("metadata", "metadata")
-        val configVersion = metadata?.readInt("config_version", "metadata.config_version")
-        val ruleType = metadata?.readString("rule_type", "metadata.rule_type")
-        val ruleId = metadata?.readString("rule_id", "metadata.rule_id")
-        val variantKey = metadata?.readString("variant_key", "metadata.variant_key")
-        val forcedVariant = metadata?.readBoolean("forced_variant", "metadata.forced_variant")
+        val metadata = json.readObject("metadata")
+        val configVersion = metadata?.readInt("metadata.config_version")
+        val ruleType = metadata?.readString("metadata.rule_type")
+        val ruleId = metadata?.readString("metadata.rule_id")
+        val variantKey = metadata?.readString("metadata.variant_key")
+        val forcedVariant = metadata?.readBoolean("metadata.forced_variant")
         // checked like every known field, but not kept
-        metadata?.readInt("experiment_id", "metadata.experiment_id")
+        metadata?.readInt("metadata.experiment_id")
 
         val failed = legacy.get("failed")?.asBoolean == true
         if (failed) {
@@ -115,34 +115,34 @@ internal class GsonFeatureFlagsDeserializer : JsonDeserializer<Map<String, Featu
 
     private fun readOlderRecord(json: JsonObject): JsonObject {
         val legacy = readSharedFields(json)
-        json.readBoolean("enabled", "enabled")?.let { legacy.addProperty("enabled", it) }
-        json.readString("variant", "variant")?.let { legacy.addProperty("variant", it) }
+        json.readBoolean("enabled")?.let { legacy.addProperty("enabled", it) }
+        json.readString("variant")?.let { legacy.addProperty("variant", it) }
         return legacy
     }
 
     /** The fields both records have, copied one by one so that nothing else on the wire reaches the model. */
     private fun readSharedFields(json: JsonObject): JsonObject {
         val legacy = JsonObject()
-        json.readString("key", "key")
-        json.readBoolean("failed", "failed")?.let { legacy.addProperty("failed", it) }
-        json.readObject("reason", "reason")?.let { reason ->
+        json.readString("key")
+        json.readBoolean("failed")?.let { legacy.addProperty("failed", it) }
+        json.readObject("reason")?.let { reason ->
             legacy.add(
                 "reason",
                 JsonObject().apply {
-                    addProperty("code", reason.readString("code", "reason.code"))
-                    addProperty("description", reason.readString("description", "reason.description"))
-                    addProperty("condition_index", reason.readInt("condition_index", "reason.condition_index"))
+                    addProperty("code", reason.readString("reason.code"))
+                    addProperty("description", reason.readString("reason.description"))
+                    addProperty("condition_index", reason.readInt("reason.condition_index"))
                 },
             )
         }
-        json.readObject("metadata", "metadata")?.let { metadata ->
-            metadata.readString("description", "metadata.description")
+        json.readObject("metadata")?.let { metadata ->
+            metadata.readString("metadata.description")
             legacy.add(
                 "metadata",
                 JsonObject().apply {
-                    metadata.readInt("id", "metadata.id")?.let { addProperty("id", it) }
-                    metadata.readInt("version", "metadata.version")?.let { addProperty("version", it) }
-                    addProperty("has_experiment", metadata.readBoolean("has_experiment", "metadata.has_experiment"))
+                    metadata.readInt("metadata.id")?.let { addProperty("id", it) }
+                    metadata.readInt("metadata.version")?.let { addProperty("version", it) }
+                    addProperty("has_experiment", metadata.readBoolean("metadata.has_experiment"))
                     addProperty("payload", metadata.known("payload")?.let { if (it.isString()) it.asString else it.toString() })
                 },
             )
@@ -152,30 +152,21 @@ internal class GsonFeatureFlagsDeserializer : JsonDeserializer<Map<String, Featu
 
     private class UnreadableFieldException(val field: String) : Exception(field)
 
-    // An absent or null field reads as null.
-    private fun JsonObject.known(name: String): JsonElement? = get(name)?.takeUnless { it.isJsonNull }
+    // Reads the last field of the path from this object. An absent or null field reads as null.
+    private fun JsonObject.known(path: String): JsonElement? = get(path.substringAfterLast('.'))?.takeUnless { it.isJsonNull }
 
-    private fun JsonObject.readObject(
-        name: String,
-        path: String,
-    ): JsonObject? = known(name)?.let { if (it.isJsonObject) it.asJsonObject else throw UnreadableFieldException(path) }
+    private fun JsonObject.readObject(path: String): JsonObject? =
+        known(path)?.let { if (it.isJsonObject) it.asJsonObject else throw UnreadableFieldException(path) }
 
-    private fun JsonObject.readString(
-        name: String,
-        path: String,
-    ): String? = known(name)?.let { if (it.isString()) it.asString else throw UnreadableFieldException(path) }
+    private fun JsonObject.readString(path: String): String? =
+        known(path)?.let { if (it.isString()) it.asString else throw UnreadableFieldException(path) }
 
-    private fun JsonObject.readBoolean(
-        name: String,
-        path: String,
-    ): Boolean? = known(name)?.let { if (it.isBoolean()) it.asBoolean else throw UnreadableFieldException(path) }
+    private fun JsonObject.readBoolean(path: String): Boolean? =
+        known(path)?.let { if (it.isBoolean()) it.asBoolean else throw UnreadableFieldException(path) }
 
     // JSON has one number type, so an integral number such as 2.0 is an integer.
-    private fun JsonObject.readInt(
-        name: String,
-        path: String,
-    ): Int? =
-        known(name)?.let {
+    private fun JsonObject.readInt(path: String): Int? =
+        known(path)?.let {
             val number = if (it.isNumber()) it.asDouble else Double.NaN
             if (number == number.toInt().toDouble()) number.toInt() else throw UnreadableFieldException(path)
         }
