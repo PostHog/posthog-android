@@ -4,7 +4,6 @@ import com.posthog.PROJECT_TOKEN
 import com.posthog.PostHogConfig
 import com.posthog.PostHogEvent
 import com.posthog.TestHttpServers
-import com.posthog.internal.replay.onLeftMemory
 import com.posthog.shutdownAndAwaitTermination
 import com.posthog.unGzip
 import okhttp3.mockwebserver.Dispatcher
@@ -329,7 +328,7 @@ internal class PostHogReplayQueueTest {
                 }
             }
         val event = snapshot("session")
-        event.onLeftMemory { filesAtReport.add(File(path, PROJECT_TOKEN).listFiles()?.count { it.length() > 0 } ?: 0) }
+        event.leftMemoryCallback = { filesAtReport.add(File(path, PROJECT_TOKEN).listFiles()?.count { it.length() > 0 } ?: 0) }
 
         queue(http, path = path, flushAt = 1).add(event)
         awaitQueue()
@@ -341,8 +340,8 @@ internal class PostHogReplayQueueTest {
     @Test
     fun `a snapshot reports that it left memory when its write fails or the executor refuses it`() {
         val reports = CopyOnWriteArrayList<String>()
-        val failed = snapshot("failed").apply { onLeftMemory { reports.add("failed") } }
-        val refused = snapshot("refused").apply { onLeftMemory { reports.add("refused") } }
+        val failed = snapshot("failed").apply { leftMemoryCallback = { reports.add("failed") } }
+        val refused = snapshot("refused").apply { leftMemoryCallback = { reports.add("refused") } }
         val sut = queue(httpServers.create(), path = tmpDir.newFile().absolutePath)
 
         sut.add(failed)

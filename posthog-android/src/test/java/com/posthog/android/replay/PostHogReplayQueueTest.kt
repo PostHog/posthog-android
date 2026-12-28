@@ -1,16 +1,22 @@
 package com.posthog.android.replay
 
+import com.posthog.PostHog
 import com.posthog.PostHogConfig
 import com.posthog.PostHogEvent
+import com.posthog.PostHogIntegration
 import com.posthog.android.PROJECT_TOKEN
 import com.posthog.android.PostHogAndroidConfig
 import com.posthog.internal.EndpointSpec
 import com.posthog.internal.PostHogApi
 import com.posthog.internal.PostHogApiEndpoint
 import com.posthog.internal.PostHogLogger
+import com.posthog.internal.PostHogMemoryPreferences
 import com.posthog.internal.PostHogQueue
 import com.posthog.internal.PostHogQueueInterface
-import com.posthog.internal.replay.onLeftMemory
+import com.posthog.internal.PostHogSessionManager
+import com.posthog.internal.replay.PostHogSessionReplayHandler
+import com.posthog.internal.replay.PostHogWrapperNetworkStartState
+import com.posthog.internal.replay.notifyLeftMemory
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.File
@@ -912,124 +918,199 @@ internal class PostHogReplayQueueTest {
         assertEquals(listOf("current", "unstamped"), innerQueue.events.map { it.event })
     }
 
-    private class LeftMemoryProbe {
-        val event = PostHogEvent("\$snapshot", "test-user")
-        var reports = 0
+    private class DirectReplayHandler : PostHogIntegration, PostHogSessionReplayHandler {
+        override fun start(resumeCurrent: Boolean) {}
 
-        init {
-            event.onLeftMemory { reports++ }
+        override fun stop() {}
+
+        override fun isActive(): Boolean = true
+
+        override fun debugProperties(): Map<String, Any> = emptyMap()
+
+        override fun onEvent(
+            event: String,
+            properties: Map<String, Any>?,
+        ) {}
+
+        override fun onSessionIdChanged() {}
+    }
+
+    /**
+     * Captures network bodies through a real client whose snapshots go to [queue]. The client's own
+     * replay executor stays blocked, so only [queue] and its inner queue can free the body bytes.
+     */
+    private class BodyCapture(
+        val queue: PostHogReplayQueue,
+        private val config: PostHogConfig,
+        private val postHog: PostHog,
+    ) {
+        val pendingBytes: Long
+            get() = config.replayNetworkCaptureProcessor.pendingBodyBytes
+
+        fun capture(bytes: Int) {
+            val start = postHog.getReplayNetworkMirrorState()
+            assertTrue(
+                postHog.captureWrapperNetworkReplayRecord(
+                    requestItem = mapOf("name" to "https://api.example.com", "responseBody" to "x".repeat(bytes)),
+                    eventTimestamp = 1L,
+                    startState = PostHogWrapperNetworkStartState.ACTIVE,
+                    replayActivationGenerationAtStart = start.replayActivationGeneration,
+                    stopGenerationAtStart = start.stopGeneration,
+                    networkLifecycleGenerationAtStart = start.networkLifecycleGeneration,
+                ),
+            )
+        }
+    }
+
+    private fun withBodyCapture(
+        innerQueue: FakeQueue,
+        executor: ExecutorService,
+        test: BodyCapture.() -> Unit,
+    ) {
+        lateinit var queue: PostHogReplayQueue
+        val unblock = CountDownLatch(1)
+        val config =
+            PostHogConfig(
+                PROJECT_TOKEN,
+                "http://127.0.0.1:1",
+                queueProvider = { config, _, endpoint, _, replayExecutor ->
+                    if (endpoint == PostHogApiEndpoint.SNAPSHOT) {
+                        replayExecutor.execute { unblock.await() }
+                        queue = PostHogReplayQueue(config, innerQueue, tmpDir.newFolder().absolutePath, executor)
+                        queue
+                    } else {
+                        FakeQueue()
+                    }
+                },
+            ).apply {
+                preloadFeatureFlags = false
+                sessionReplay = true
+                cachePreferences =
+                    PostHogMemoryPreferences().apply {
+                        setValue("capturePerformance", mapOf("network_timing" to true))
+                        setValue("sessionReplay", mapOf("networkPayloadCapture" to mapOf("recordBody" to true)))
+                    }
+                addIntegration(DirectReplayHandler())
+            }
+        val postHog = PostHog.with(config) as PostHog
+        try {
+            postHog.startSession()
+            BodyCapture(queue, config, postHog).test()
+        } finally {
+            unblock.countDown()
+            postHog.close()
+            PostHogSessionManager.endSession()
         }
     }
 
     @Test
-    fun `a buffered snapshot reports that it left memory only after its write ran`() {
+    fun `a buffered snapshot frees its body bytes only after its write ran`() {
         val executor = createPausedExecutor()
-        val queue = createReplayQueue(createFakeQueue(), executor = executor)
-        executor.runNext()
-        queue.bufferDelegate = MockReplayBufferDelegate().apply { isBuffering = true }
-        val probe = LeftMemoryProbe()
+        withBodyCapture(createFakeQueue(), executor) {
+            executor.runNext()
+            queue.bufferDelegate = MockReplayBufferDelegate().apply { isBuffering = true }
 
-        queue.add(probe.event)
-        assertEquals(0, probe.reports)
+            capture(bytes = 10)
+            assertEquals(10L, pendingBytes)
 
-        executor.runNext()
-        assertEquals(1, queue.bufferDepth)
-        assertEquals(1, probe.reports)
+            executor.runNext()
+            assertEquals(1, queue.bufferDepth)
+            assertEquals(0L, pendingBytes)
+        }
     }
 
     @Test
-    fun `a snapshot passed on to the inner queue is left for that queue to report`() {
+    fun `a snapshot passed on to the inner queue keeps its body bytes until that queue reports it`() {
         val innerQueue = createFakeQueue()
         val executor = createPausedExecutor()
-        val queue = createReplayQueue(innerQueue, executor = executor)
-        executor.runNext()
-        val delegate = MockReplayBufferDelegate()
-        queue.bufferDelegate = delegate
-        val direct = LeftMemoryProbe()
-        val waitedPastBuffering = LeftMemoryProbe()
+        withBodyCapture(innerQueue, executor) {
+            executor.runNext()
+            val delegate = MockReplayBufferDelegate()
+            queue.bufferDelegate = delegate
 
-        queue.add(direct.event)
-        delegate.isBuffering = true
-        queue.add(waitedPastBuffering.event)
-        delegate.isBuffering = false
-        executor.runNext()
+            capture(bytes = 1)
+            delegate.isBuffering = true
+            capture(bytes = 10)
+            delegate.isBuffering = false
+            executor.runNext()
 
-        assertEquals(listOf(direct.event, waitedPastBuffering.event), innerQueue.events)
-        assertEquals(listOf(0, 0), listOf(direct.reports, waitedPastBuffering.reports))
+            assertEquals(2, innerQueue.events.size)
+            assertEquals(11L, pendingBytes)
+            innerQueue.events.first().notifyLeftMemory()
+            assertEquals(10L, pendingBytes)
+            innerQueue.events.last().notifyLeftMemory()
+            assertEquals(0L, pendingBytes)
+        }
     }
 
     @Test
-    fun `a dropped snapshot reports that it left memory`() {
+    fun `a dropped snapshot frees its body bytes`() {
         val innerQueue = createFakeQueue()
         val executor = createPausedExecutor()
-        val queue = createReplayQueue(innerQueue, executor = executor)
-        executor.runNext()
+        withBodyCapture(innerQueue, executor) {
+            executor.runNext()
+            val delegate = MockReplayBufferDelegate().apply { isActive = false }
+            queue.bufferDelegate = delegate
+            capture(bytes = 10)
+            assertEquals(0L, pendingBytes)
 
-        val inactive = LeftMemoryProbe()
-        val delegate = MockReplayBufferDelegate().apply { isActive = false }
-        queue.bufferDelegate = delegate
-        queue.add(inactive.event)
-        assertEquals(1, inactive.reports)
+            delegate.isBuffering = true
+            capture(bytes = 10)
+            delegate.isBuffering = false
+            assertEquals(10L, pendingBytes)
+            executor.runNext()
+            assertEquals(0L, pendingBytes)
 
-        val inactiveOnExecutor = LeftMemoryProbe()
-        delegate.isBuffering = true
-        queue.add(inactiveOnExecutor.event)
-        delegate.isBuffering = false
-        assertEquals(0, inactiveOnExecutor.reports)
-        executor.runNext()
-        assertEquals(1, inactiveOnExecutor.reports)
+            val masking = MaskingDelegate(isBuffering = true).apply { captureGeneration = 0 }
+            queue.bufferDelegate = masking
+            capture(bytes = 10)
+            masking.generation = 1
+            assertEquals(10L, pendingBytes)
+            executor.runNext()
+            assertEquals(0L, pendingBytes)
 
-        val masking = MaskingDelegate(isBuffering = true).apply { captureGeneration = 0 }
-        queue.bufferDelegate = masking
-        val staleOnExecutor = LeftMemoryProbe()
-        queue.add(staleOnExecutor.event)
-        masking.generation = 1
-        assertEquals(0, staleOnExecutor.reports)
-        executor.runNext()
-        assertEquals(1, staleOnExecutor.reports)
-
-        assertEquals(0, queue.bufferDepth)
-        assertTrue(innerQueue.events.isEmpty())
+            assertEquals(0, queue.bufferDepth)
+            assertTrue(innerQueue.events.isEmpty())
+        }
     }
 
     @Test
-    fun `a stopped recording's snapshot reports that it left memory once it is dropped and not when it is persisted`() {
+    fun `a stopped recording's snapshot frees its body bytes once it is dropped and not when it is persisted`() {
         val innerQueue = createFakeQueue()
         val executor = createPausedExecutor()
-        val queue = createReplayQueue(innerQueue, executor = executor)
-        executor.runNext()
-        val delegate =
-            object : PostHogReplayBufferDelegate {
-                override var isBuffering = true
-                override val isActive = true
-                override var finalizingStopEpoch: Long? = queue.bufferEpoch
+        withBodyCapture(innerQueue, executor) {
+            executor.runNext()
+            val delegate =
+                object : PostHogReplayBufferDelegate {
+                    override var isBuffering = true
+                    override val isActive = true
+                    override var finalizingStopEpoch: Long? = queue.bufferEpoch
 
-                override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {}
-            }
-        queue.bufferDelegate = delegate
-        val persisted = LeftMemoryProbe()
-        val staleOnExecutor = LeftMemoryProbe()
-        val stale = LeftMemoryProbe()
+                    override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {}
+                }
+            queue.bufferDelegate = delegate
 
-        queue.add(persisted.event)
-        delegate.isBuffering = false
-        executor.runNext()
-        assertEquals(listOf(persisted.event), innerQueue.events)
-        assertEquals(0, persisted.reports)
+            capture(bytes = 1)
+            delegate.isBuffering = false
+            executor.runNext()
+            assertEquals(1, innerQueue.events.size)
+            assertEquals(1L, pendingBytes)
 
-        delegate.isBuffering = true
-        queue.add(staleOnExecutor.event)
-        queue.advanceBufferEpoch()
-        assertEquals(0, staleOnExecutor.reports)
-        executor.runNext()
-        assertEquals(1, staleOnExecutor.reports)
+            delegate.isBuffering = true
+            capture(bytes = 10)
+            queue.advanceBufferEpoch()
+            assertEquals(11L, pendingBytes)
+            executor.runNext()
+            assertEquals(1L, pendingBytes)
 
-        queue.add(stale.event)
-        assertEquals(1, stale.reports)
+            capture(bytes = 10)
+            assertEquals(1L, pendingBytes)
+            assertEquals(1, innerQueue.events.size)
+        }
     }
 
     @Test
-    fun `a snapshot reports that it left memory when the executor refuses it or the delegate throws`() {
+    fun `a snapshot frees its body bytes when the executor refuses it or the delegate throws`() {
         val executor = createPausedExecutor()
         var refuse = false
         val refusingExecutor =
@@ -1039,33 +1120,33 @@ internal class PostHogReplayQueueTest {
                     executor.execute(command)
                 }
             }
-        val queue = createReplayQueue(createFakeQueue(), executor = refusingExecutor)
-        executor.runNext()
-        var throwing = false
-        queue.bufferDelegate =
-            object : PostHogReplayBufferDelegate {
-                override val isBuffering: Boolean
-                    get() = if (throwing) throw IllegalStateException("delegate failed") else true
-                override val isActive = true
+        withBodyCapture(createFakeQueue(), refusingExecutor) {
+            executor.runNext()
+            var throwing = false
+            queue.bufferDelegate =
+                object : PostHogReplayBufferDelegate {
+                    override val isBuffering: Boolean
+                        get() = if (throwing) throw IllegalStateException("delegate failed") else true
+                    override val isActive = true
 
-                override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {}
-            }
+                    override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {}
+                }
 
-        val failedOnExecutor = LeftMemoryProbe()
-        queue.add(failedOnExecutor.event)
-        throwing = true
-        assertFailsWith<IllegalStateException> { executor.runNext() }
-        assertEquals(1, failedOnExecutor.reports)
+            capture(bytes = 10)
+            assertEquals(10L, pendingBytes)
+            throwing = true
+            assertFailsWith<IllegalStateException> { executor.runNext() }
+            assertEquals(0L, pendingBytes)
 
-        val failedOnCaller = LeftMemoryProbe()
-        assertFailsWith<IllegalStateException> { queue.add(failedOnCaller.event) }
-        assertEquals(1, failedOnCaller.reports)
+            assertFailsWith<IllegalStateException> { queue.add(createTestEvent()) }
+            capture(bytes = 10)
+            assertEquals(0L, pendingBytes)
 
-        throwing = false
-        refuse = true
-        val refused = LeftMemoryProbe()
-        queue.add(refused.event)
-        assertEquals(1, refused.reports)
+            throwing = false
+            refuse = true
+            capture(bytes = 10)
+            assertEquals(0L, pendingBytes)
+        }
     }
 
     @Test

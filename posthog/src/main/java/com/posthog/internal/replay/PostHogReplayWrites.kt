@@ -6,8 +6,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * The snapshots queued on one thread between two body byte releases. Runs a callback once all of
- * them have left memory. Holds no snapshot.
+ * The snapshots queued on one thread between two body byte releases. Runs a callback once each of
+ * them was written to disk, discarded or refused. Holds no snapshot.
  */
 internal class PostHogReplayWrites {
     // Starts at one for the callback that isn't set yet.
@@ -16,7 +16,7 @@ internal class PostHogReplayWrites {
     @Volatile
     private var callback: (() -> Unit)? = null
 
-    /** Counts one more snapshot. The returned function reports that it left memory. */
+    /** Counts one more snapshot. Call the returned function once it was written to disk, discarded or refused. */
     fun expect(): () -> Unit {
         waiting.incrementAndGet()
         val left = AtomicBoolean(false)
@@ -34,13 +34,10 @@ internal class PostHogReplayWrites {
     }
 }
 
-/** Sets what runs when a replay queue no longer holds this event in memory. */
-@PostHogInternal
-public fun PostHogEvent.onLeftMemory(callback: () -> Unit) {
-    leftMemoryCallback = callback
-}
-
-/** Reports that this event was written, discarded or refused by the queue it was added to. */
+/**
+ * Reports that this event was written to disk, discarded or refused by the queue it was added to.
+ * The task that wrote it still references it while it uploads.
+ */
 @PostHogInternal
 public fun PostHogEvent.notifyLeftMemory() {
     leftMemoryCallback?.invoke()

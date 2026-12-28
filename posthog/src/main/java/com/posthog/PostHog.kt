@@ -51,7 +51,6 @@ import com.posthog.internal.replay.PostHogWrapperNetworkStartState
 import com.posthog.internal.replay.RREvent
 import com.posthog.internal.replay.RRPluginEvent
 import com.posthog.internal.replay.capture
-import com.posthog.internal.replay.onLeftMemory
 import com.posthog.internal.replay.replayBodyByteCount
 import com.posthog.internal.sortMapRecursively
 import com.posthog.internal.surveys.PostHogSurveysHandler
@@ -1776,7 +1775,7 @@ public class PostHog private constructor(
             // A renamed snapshot skips the replay queue and is never reported, so only the executor
             // fallback in releaseAfterQueuedWrites frees its bytes.
             if (isSnapshotEvent && onLeftMemory != null) {
-                postHogEvent.onLeftMemory(onLeftMemory)
+                postHogEvent.leftMemoryCallback = onLeftMemory
             }
         }
         // Replay has its own queue

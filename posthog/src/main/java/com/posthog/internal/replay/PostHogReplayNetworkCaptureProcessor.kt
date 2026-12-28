@@ -63,8 +63,8 @@ public class PostHogReplayNetworkCaptureProcessor {
         }
 
         /**
-         * Frees the record slot now and the body bytes once the replay queue no longer holds the
-         * snapshots queued on this thread. Frees both now when no replay executor was ever set.
+         * Frees the record slot now and the body bytes once the snapshots queued on this thread were
+         * written to disk, discarded or refused. Frees both now when no replay executor was ever set.
          */
         internal fun releaseAfterReplayWrite() {
             val writes = queuedSnapshots.get()
