@@ -1985,10 +1985,30 @@ internal class PostHogReplayNetworkStateTest {
     }
 
     @Test
-    fun `wrapper payload and timing-only records have separate record caps`() {
+    fun `header-only wrapper records are kept past 32 waiting records and share the timing-only cap`() {
         val handler = HoldingReplayHandler()
         val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
-        val payload = "requestHeaders" to mapOf("accept" to "*/*")
+        val requestHeaders = "requestHeaders" to mapOf("accept" to "*/*")
+        val responseHeaders = "responseHeaders" to mapOf("accept" to "*/*")
+
+        repeat(33) { assertTrue(sut.captureWrapperRecord(requestHeaders, responseHeaders), "header-only record $it") }
+        assertTrue(handler.held.all { it.countsTowardRecordCap })
+        assertRetained(sut.networkProcessor, records = 33, bytes = 0L)
+
+        repeat(32) { assertTrue(sut.captureWrapperRecord(requestHeaders, "requestBody" to "a"), "body record $it") }
+        assertFalse(sut.captureWrapperRecord(requestHeaders, "requestBody" to "a"))
+        assertFalse(sut.captureWrapperRecord(responseHeaders, "responseBody" to "a"))
+
+        repeat(1_024 - 33) { assertTrue(sut.captureWrapperRecord()) }
+        assertFalse(sut.captureWrapperRecord(requestHeaders))
+        assertFalse(sut.captureWrapperRecord())
+    }
+
+    @Test
+    fun `wrapper body and timing-only records have separate record caps`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val payload = "requestBody" to ""
 
         repeat(32) { assertTrue(sut.captureWrapperRecord(payload)) }
         assertFalse(sut.captureWrapperRecord(payload))
@@ -2041,7 +2061,7 @@ internal class PostHogReplayNetworkStateTest {
         assertTrue(processor.enqueue(10L) {})
         assertTrue(processor.awaitIdle())
 
-        repeat(31) { assertTrue(sut.captureWrapperRecord("requestHeaders" to emptyMap<String, String>())) }
+        repeat(31) { assertTrue(sut.captureWrapperRecord("requestBody" to "")) }
         assertFalse(processor.enqueue(0L) {})
         assertTrue(processor.enqueue(0L, countsTowardRecordCap = false) {})
         assertTrue(processor.awaitIdle())

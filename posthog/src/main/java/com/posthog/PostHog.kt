@@ -3964,15 +3964,16 @@ public class PostHog private constructor(
             val expectedStopGeneration = mirror.stopGeneration
             val requestBody = sanitizedItem["requestBody"]
             val responseBody = sanitizedItem["responseBody"]
+            val hasBody = requestBody != null || responseBody != null
             val countsTowardRecordCap =
-                requestBody != null ||
-                    responseBody != null ||
+                hasBody ||
                     sanitizedItem["requestHeaders"] != null ||
                     sanitizedItem["responseHeaders"] != null
             val lease =
                 cfg.replayNetworkCaptureProcessor.tryReserve(
                     bodyBytes = replayBodyByteCount(requestBody) + replayBodyByteCount(responseBody),
-                    countsTowardRecordCap = countsTowardRecordCap,
+                    // Header-only records hold no body, so they must not use up the 32 slots.
+                    countsTowardRecordCap = hasBody,
                 ) ?: return false
             var taken = false
             try {
