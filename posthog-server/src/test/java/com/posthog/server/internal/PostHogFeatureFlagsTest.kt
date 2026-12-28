@@ -177,16 +177,18 @@ internal class PostHogFeatureFlagsTest {
         val definitions =
             createLocalEvaluationResponseFrom(
                 conclusiveFlagDefinition("local"),
-                """{"id":2,"key":"needs-server","active":true,"filters":{"groups":[{
-                    "properties":[{"key":"email","value":"test","operator":"exact","type":"person"}],"rollout_percentage":100
-                }]}}""",
+                *listOf("needs-server", "unreadable").map { key ->
+                    """{"id":2,"key":"$key","active":true,"filters":{"groups":[{
+                        "properties":[{"key":"email","value":"test","operator":"exact","type":"person"}],"rollout_percentage":100
+                    }]}}"""
+                }.toTypedArray(),
             )
         val dispatcher =
             CountingDispatcher(
                 { jsonResponse(definitions) },
                 {
                     jsonResponse(
-                        """{"flags":{"local":{"key":"local","value":[]},"needs-server":{"key":"needs-server","value":"remote"}}}""",
+                        """{"flags":{"local":{"value":[]},"unreadable":{"value":[]},"needs-server":{"value":"remote"}}}""",
                     )
                 },
             )
@@ -209,6 +211,9 @@ internal class PostHogFeatureFlagsTest {
                 val flags = sut.getFeatureFlags("user", null, null, null).orEmpty()
                 assertEquals(true, flags["local"]?.enabled)
                 assertEquals("remote", flags["needs-server"]?.variant)
+                assertEquals(true, sut.getFeatureFlag("local", distinctId = "user"))
+                // Inconclusive locally, so the cached record is read without another request.
+                assertEquals(false, sut.getFeatureFlag("unreadable", distinctId = "user"))
                 assertEquals(1, dispatcher.flagsCalls.get())
             }
         } finally {

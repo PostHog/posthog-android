@@ -216,7 +216,8 @@ internal class PostHogFeatureFlags(
         if (cachedFlags != null) {
             config.logger.log("Feature flags cache hit for distinctId: $distinctId")
             val flag = cachedFlags[key]
-            if (flag != null) {
+            // A local value wins over an unreadable record, as in getFeatureFlags.
+            if (flag != null && !(flag.isUnreadable() && localEvaluation)) {
                 return flag
             }
         }
