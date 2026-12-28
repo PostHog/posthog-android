@@ -18,8 +18,7 @@ final class ExceptionReporter {
         WEB_FILTER("spring.web_filter", "middleware", false),
         ASYNC("spring.async", "task", false),
         SCHEDULED("spring.scheduled", "task", false),
-        APPLICATION_FAILED("spring.application_failed", "onuncaughtexception", false),
-        ERROR_DROPPED("reactor.on_error_dropped", "onunhandledrejection", false);
+        APPLICATION_FAILED("spring.application_failed", "onuncaughtexception", false);
 
         private final String source;
         private final String mechanism;
@@ -46,15 +45,7 @@ final class ExceptionReporter {
         report(exception, boundary, null, Map.of());
     }
 
-    /** Reports an exception that goes on to the caller or ends the thread, where nothing should report it again. */
-    void reportAndPassOn(Throwable exception, Boundary boundary) {
-        report(exception, boundary);
-        if (client instanceof PostHog postHog) {
-            postHog.markReported(exception);
-        }
-    }
-
-    /** Whether the exception was sent before it got here. The answer is given once. */
+    /** Whether the application captured the exception itself. The answer is given once. */
     boolean consumeReported(Throwable exception) {
         return client instanceof PostHog postHog && postHog.consumeReported(exception);
     }

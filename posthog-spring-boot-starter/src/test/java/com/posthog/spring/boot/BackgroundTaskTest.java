@@ -1,18 +1,19 @@
 package com.posthog.spring.boot;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.posthog.server.PostHogInterface;
 import com.posthog.server.PostHogRequestContext;
 import com.posthog.server.PostHogRequestContextData;
 import com.posthog.spring.boot.FakePostHog.CapturedException;
-import java.lang.reflect.Proxy;
-import java.time.Duration;
-import java.time.Instant;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationHandler;
+import io.micrometer.observation.ObservationRegistry;
+import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -21,36 +22,28 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.aopalliance.intercept.MethodInterceptor;
-import org.aopalliance.intercept.MethodInvocation;
 import org.junit.Test;
-import org.springframework.aop.framework.autoproxy.DefaultAdvisorAutoProxyCreator;
 import org.springframework.aop.interceptor.AsyncUncaughtExceptionHandler;
-import org.springframework.aop.support.AopUtils;
-import org.springframework.aop.support.DefaultPointcutAdvisor;
-import org.springframework.aop.support.NameMatchMethodPointcut;
-import org.springframework.beans.DirectFieldAccessor;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
-import org.springframework.context.annotation.Scope;
-import org.springframework.context.annotation.ScopedProxyMode;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.scheduling.annotation.AsyncConfigurer;
 import org.springframework.scheduling.annotation.EnableAsync;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.scheduling.concurrent.ConcurrentTaskScheduler;
+import org.springframework.scheduling.annotation.SchedulingConfigurer;
 import org.springframework.scheduling.concurrent.SimpleAsyncTaskScheduler;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RestController;
+import org.springframework.scheduling.config.ScheduledTaskRegistrar;
+import reactor.core.publisher.Mono;
 
 public class BackgroundTaskTest {
 
@@ -134,161 +127,66 @@ public class BackgroundTaskTest {
         try (TestApp app = TestApp.start(WebApplicationType.NONE, Scheduling.class)) {
             CapturedException exception = app.postHog.exceptions("scheduled run", 2).get(0);
 
+            assertEquals("IllegalStateException", exception.type());
             assertEquals("task unhandled", exception.mechanism());
             assertEquals("spring.scheduled", exception.get("$exception_source"));
             assertTrue(app.context.getBean(Scheduling.class).runs.get() >= 2);
+            // The starter doesn't keep Spring Boot from creating its own.
+            assertNotNull(app.context.getBean(ThreadPoolTaskScheduler.class));
         }
     }
 
     @Test
-    public void keepsTheErrorHandlerOfAScheduler() throws Exception {
-        try (TestApp app = TestApp.start(WebApplicationType.NONE, OwnScheduler.class)) {
-            app.context.getBean(ThreadPoolTaskScheduler.class).schedule(() -> {
-                throw new IllegalStateException("own scheduler");
-            }, Instant.now()).get();
+    public void capturesEveryKindOfScheduledMethod() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.NONE, EveryKind.class)) {
+            assertEquals("IOException", app.postHog.exceptions("fixed rate", 2).get(0).type());
+            assertTrue(app.postHog.exceptions("by cron", 1).size() >= 1);
+            assertEquals("spring.scheduled", app.postHog.exceptions("reactive", 1).get(0).get("$exception_source"));
+            app.postHog.exception("only once");
+        }
+    }
 
+    @Test
+    public void keepsTheSchedulerAndItsErrorHandler() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.NONE, OwnScheduler.class)) {
             app.postHog.exception("own scheduler");
             assertEquals(List.of("own scheduler"), app.context.getBean(OwnScheduler.class).handled);
         }
     }
 
     @Test
-    public void keepsTheErrorHandlerOfAProxiedScheduler() throws Exception {
-        for (Class<?> application : List.of(ProxiedScheduler.class, ScopedScheduler.class)) {
-            try (TestApp app = TestApp.start(WebApplicationType.NONE, application)) {
-                ThreadPoolTaskScheduler scheduler = app.context.getBean(ThreadPoolTaskScheduler.class);
-                assertTrue(AopUtils.isCglibProxy(scheduler));
-                scheduler.schedule(() -> {
-                    throw new IllegalStateException("proxied scheduler");
-                }, Instant.now()).get();
-
-                app.postHog.exception("proxied scheduler");
-                assertEquals(List.of("proxied scheduler"), app.context.getBean(OwnScheduler.class).handled);
-            }
+    public void sendsOneEventWhenTheScheduledMethodCapturedItItself() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.NONE, CapturesItself.class)) {
+            assertNull(app.postHog.exception("captured by the method").get("$exception_source"));
         }
     }
 
     @Test
-    public void aTaskOnTheCallersThreadStillFailsItsCaller() throws Exception {
-        try (TestApp app = TestApp.start(WebApplicationType.NONE, CallersThread.class)) {
-            ConcurrentTaskScheduler scheduler = app.context.getBean(ConcurrentTaskScheduler.class);
-            assertThrows(IllegalStateException.class, () -> scheduler.execute(() -> {
-                throw new IllegalStateException("on the caller's thread");
-            }));
-            app.postHog.exception("on the caller's thread");
-
-            // Also when that caller is a repeating task itself, which can handle the exception.
-            CountDownLatch caught = new CountDownLatch(2);
-            scheduler.scheduleWithFixedDelay(() -> {
-                try {
-                    scheduler.execute(() -> {
-                        throw new IllegalStateException("inside a repeating task");
-                    });
-                } catch (IllegalStateException e) {
-                    caught.countDown();
-                }
-            }, Duration.ofMillis(20));
-            assertTrue(caught.await(5, TimeUnit.SECONDS));
-
-            scheduler.scheduleWithFixedDelay(() -> {
-                throw new IllegalStateException("repeating");
-            }, Duration.ofMillis(20));
-            assertTrue(app.postHog.exceptions("repeating", 2).size() >= 2);
+    public void sharesTheObservationsOfTheApplication() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.NONE, Observing.class)) {
+            app.postHog.exception("observed");
+            assertEquals(List.of("observed"), app.context.getBean(Observing.class).observed);
         }
     }
 
     @Test
-    public void aTaskOnTheThreadOfARequestIsReportedOnce() throws Exception {
-        try (TestApp app = TestApp.start(WebApplicationType.SERVLET, CallersThread.class)) {
-            assertEquals(500, app.get("/task").statusCode());
-
-            assertEquals("spring.scheduled", app.postHog.exception("task of a request").get("$exception_source"));
+    public void capturesAlsoWhenTheApplicationTurnedTheseObservationsOff() throws Exception {
+        try (TestApp app = TestApp.start(WebApplicationType.NONE, NotObserving.class)) {
+            app.postHog.exception("observed");
+            assertEquals(List.of(), app.context.getBean(NotObserving.class).observed);
         }
     }
 
     @Test
-    public void leavesASchedulerAloneWhoseTasksItCannotTellApart() throws Exception {
-        try (TestApp app = TestApp.start(WebApplicationType.NONE, ForeignExecutor.class)) {
-            Object scheduler = app.context.getBean(ConcurrentTaskScheduler.class);
+    public void ignoresWhatFailsBecauseTheApplicationShutsDown() throws Exception {
+        TestApp app = TestApp.start(WebApplicationType.NONE, FailsOnShutdown.class);
+        FailsOnShutdown job = app.context.getBean(FailsOnShutdown.class);
+        assertTrue(job.started.await(5, TimeUnit.SECONDS));
+        app.context.close();
 
-            assertNull(new DirectFieldAccessor(scheduler).getPropertyValue("errorHandler"));
-        }
-    }
-
-    @Test
-    public void ignoresWhatFailsBecauseTheSchedulerShutDown() throws Exception {
-        CountDownLatch started = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        try (TestApp app = TestApp.start(WebApplicationType.NONE, SimpleScheduler.class)) {
-            SimpleAsyncTaskScheduler scheduler = app.context.getBean(SimpleAsyncTaskScheduler.class);
-            scheduler.schedule(() -> {
-                started.countDown();
-                awaitUninterruptibly(release);
-                throw new IllegalStateException("after shutdown");
-            }, Instant.now());
-            assertTrue(started.await(5, TimeUnit.SECONDS));
-            scheduler.close();
-            release.countDown();
-
-            assertEquals(List.of(), app.postHog.exceptions("after shutdown", 0));
-        }
-    }
-
-    @Test
-    public void aOneTimeTaskStillFailsItsFuture() throws Exception {
-        try (TestApp app = TestApp.start(WebApplicationType.NONE, Scheduling.class)) {
-            ThreadPoolTaskScheduler scheduler = app.context.getBean(ThreadPoolTaskScheduler.class);
-            Future<?> once = scheduler.schedule(() -> {
-                throw new IllegalStateException("one-time task");
-            }, Instant.now());
-            Future<Object> submitted = scheduler.submit(() -> {
-                throw new IllegalStateException("submitted task");
-            });
-
-            assertThrows(ExecutionException.class, once::get);
-            assertThrows(ExecutionException.class, submitted::get);
-            app.postHog.exception("one-time task");
-            app.postHog.exception("submitted task");
-        }
-    }
-
-    @Test
-    public void capturesOnTheSchedulerOfVirtualThreads() throws Exception {
-        try (TestApp app = TestApp.start(WebApplicationType.NONE, SimpleScheduler.class)) {
-            assertTrue(app.postHog.exceptions("simple run", 2).size() >= 2);
-            assertTrue(app.postHog.exceptions("simple delayed run", 2).size() >= 2);
-            assertTrue(app.postHog.exceptions("simple cron run", 1).size() >= 1);
-        }
-    }
-
-    @Test
-    public void aTaskOnAThreadOfItsOwnStillEndsIt() throws Exception {
-        Thread.UncaughtExceptionHandler original = Thread.getDefaultUncaughtExceptionHandler();
-        List<String> ended = new CopyOnWriteArrayList<>();
-        Thread.setDefaultUncaughtExceptionHandler((thread, exception) -> ended.add(exception.getMessage()));
-        try (TestApp app = TestApp.start(WebApplicationType.NONE, SimpleScheduler.class)) {
-            app.context.getBean(SimpleAsyncTaskScheduler.class).execute(() -> {
-                throw new IllegalStateException("task on its own thread");
-            });
-
-            assertEquals("spring.scheduled", app.postHog.exception("task on its own thread").get("$exception_source"));
-            assertTrue(ended.contains("task on its own thread"));
-            assertFalse(ended.contains("simple run"));
-        } finally {
-            Thread.setDefaultUncaughtExceptionHandler(original);
-        }
-    }
-
-    @Test
-    public void capturesATaskOnAThreadOfItsOwnWithoutTheJvmsHandler() throws Exception {
-        try (TestApp app = TestApp.start(WebApplicationType.NONE, OwnThreadHandler.class)) {
-            app.context.getBean(SimpleAsyncTaskScheduler.class).execute(() -> {
-                throw new IllegalStateException("thread with a handler");
-            });
-
-            assertEquals("spring.scheduled", app.postHog.exception("thread with a handler").get("$exception_source"));
-            assertEquals(List.of("thread with a handler"), app.context.getBean(OwnThreadHandler.class).ended);
-        }
+        assertTrue(job.failedBeforeTheClientClosed);
+        assertEquals(List.of(), app.postHog.exceptions("shutting down", 0));
+        app.close();
     }
 
     @Test
@@ -363,8 +261,41 @@ public class BackgroundTaskTest {
         }
     }
 
+    /** On the scheduler that Spring Boot uses with virtual threads. */
     @Configuration
     @EnableAutoConfiguration
+    @EnableScheduling
+    static class EveryKind {
+
+        @Bean
+        SimpleAsyncTaskScheduler taskScheduler() {
+            return new SimpleAsyncTaskScheduler();
+        }
+
+        @Scheduled(fixedRate = 200)
+        void runAtAFixedRate() throws IOException {
+            throw new IOException("fixed rate");
+        }
+
+        @Scheduled(cron = "* * * * * *")
+        void runByCron() {
+            throw new IllegalStateException("by cron");
+        }
+
+        @Scheduled(initialDelay = 1)
+        void runOnce() {
+            throw new IllegalStateException("only once");
+        }
+
+        @Scheduled(fixedDelay = 200)
+        Mono<Void> runReactively() {
+            return Mono.error(new IllegalStateException("reactive"));
+        }
+    }
+
+    @Configuration
+    @EnableAutoConfiguration
+    @EnableScheduling
     static class OwnScheduler {
 
         final List<String> handled = new CopyOnWriteArrayList<>();
@@ -375,131 +306,115 @@ public class BackgroundTaskTest {
             scheduler.setErrorHandler(exception -> handled.add(exception.getMessage()));
             return scheduler;
         }
+
+        @Scheduled(initialDelay = 1)
+        void run() {
+            throw new IllegalStateException("own scheduler");
+        }
     }
 
     @Configuration
     @EnableAutoConfiguration
     @EnableScheduling
-    static class SimpleScheduler {
+    static class CapturesItself {
 
-        @Bean
-        SimpleAsyncTaskScheduler taskScheduler() {
-            return new SimpleAsyncTaskScheduler();
-        }
+        @Autowired
+        private PostHogInterface postHog;
 
-        @Scheduled(fixedRate = 200)
+        @Scheduled(initialDelay = 1)
         void run() {
-            throw new IllegalStateException("simple run");
-        }
-
-        @Scheduled(fixedDelay = 200)
-        void runDelayed() {
-            throw new IllegalStateException("simple delayed run");
-        }
-
-        @Scheduled(cron = "* * * * * *")
-        void runByCron() {
-            throw new IllegalStateException("simple cron run");
+            IllegalStateException exception = new IllegalStateException("captured by the method");
+            postHog.captureException(exception);
+            throw exception;
         }
     }
 
+    /** What Spring Boot does with Actuator: the scheduled methods get its registry, with every handler bean. */
     @Configuration
     @EnableAutoConfiguration
-    static class ProxiedScheduler extends OwnScheduler {
+    @EnableScheduling
+    static class Observing implements SchedulingConfigurer {
 
-        @Bean
-        static DefaultAdvisorAutoProxyCreator proxyCreator() {
-            DefaultAdvisorAutoProxyCreator creator = new DefaultAdvisorAutoProxyCreator();
-            creator.setProxyTargetClass(true);
-            return creator;
+        final List<String> observed = new CopyOnWriteArrayList<>();
+        final ObservationRegistry registry = ObservationRegistry.create();
+
+        Observing() {
+            registry.observationConfig().observationHandler(new ObservationHandler<>() {
+                @Override
+                public void onError(Observation.Context context) {
+                    observed.add(context.getError().getMessage());
+                }
+
+                @Override
+                public boolean supportsContext(Observation.Context context) {
+                    return true;
+                }
+            });
         }
 
-        @Bean
-        static DefaultPointcutAdvisor advisor() {
-            NameMatchMethodPointcut schedule = new NameMatchMethodPointcut();
-            schedule.setMappedName("schedule");
-            schedule.setClassFilter(ThreadPoolTaskScheduler.class::isAssignableFrom);
-            return new DefaultPointcutAdvisor(schedule, (MethodInterceptor) MethodInvocation::proceed);
+        @Autowired
+        void addHandlers(ObjectProvider<ObservationHandler<?>> handlers) {
+            handlers.forEach(registry.observationConfig()::observationHandler);
         }
-    }
 
-    @Configuration
-    @EnableAutoConfiguration
-    static class ScopedScheduler extends OwnScheduler {
-
-        @Bean
-        @Scope(scopeName = "prototype", proxyMode = ScopedProxyMode.TARGET_CLASS)
         @Override
-        ThreadPoolTaskScheduler taskScheduler() {
-            return super.taskScheduler();
+        public void configureTasks(ScheduledTaskRegistrar registrar) {
+            registrar.setObservationRegistry(registry);
+        }
+
+        @Scheduled(initialDelay = 1)
+        void run() {
+            throw new IllegalStateException("observed");
         }
     }
 
     @Configuration
     @EnableAutoConfiguration
-    static class OwnThreadHandler {
+    @EnableScheduling
+    static class NotObserving extends Observing {
 
-        final List<String> ended = new CopyOnWriteArrayList<>();
-
-        @Bean
-        PostHogConfigCustomizer withoutTheJvmsHandler() {
-            return config -> config.setCaptureUncaughtExceptions(false);
-        }
-
-        @Bean
-        SimpleAsyncTaskScheduler taskScheduler() {
-            SimpleAsyncTaskScheduler scheduler = new SimpleAsyncTaskScheduler();
-            scheduler.setThreadFactory(task -> {
-                Thread thread = new Thread(task);
-                thread.setUncaughtExceptionHandler((ignored, exception) -> ended.add(exception.getMessage()));
-                return thread;
-            });
-            return scheduler;
-        }
-    }
-
-    @RestController
-    static class TaskController {
-
-        private final ConcurrentTaskScheduler scheduler;
-
-        TaskController(ConcurrentTaskScheduler scheduler) {
-            this.scheduler = scheduler;
-        }
-
-        @GetMapping("/task")
-        String task() {
-            scheduler.execute(() -> {
-                throw new IllegalStateException("task of a request");
-            });
-            return "done";
+        NotObserving() {
+            registry.observationConfig().observationPredicate((name, context) -> !name.startsWith("tasks.scheduled"));
         }
     }
 
     @Configuration
     @EnableAutoConfiguration
-    @Import(TaskController.class)
-    static class CallersThread {
+    @EnableScheduling
+    static class FailsOnShutdown implements SmartLifecycle {
 
-        @Bean(destroyMethod = "shutdownNow")
-        ScheduledExecutorService timer() {
-            return Executors.newSingleThreadScheduledExecutor();
+        final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch stopping = new CountDownLatch(1);
+        private final CountDownLatch failed = new CountDownLatch(1);
+        volatile boolean failedBeforeTheClientClosed;
+
+        @Scheduled(initialDelay = 1)
+        void run() {
+            started.countDown();
+            awaitUninterruptibly(stopping);
+            failed.countDown();
+            throw new IllegalStateException("shutting down");
         }
 
-        @Bean
-        ConcurrentTaskScheduler taskScheduler() {
-            return new ConcurrentTaskScheduler(Runnable::run, timer());
+        @Override
+        public void start() {}
+
+        /** Runs before any bean is destroyed, so while the client could still send. */
+        @Override
+        public void stop() {
+            stopping.countDown();
+            awaitUninterruptibly(failed);
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            failedBeforeTheClientClosed = failed.getCount() == 0;
         }
-    }
 
-    @Configuration
-    @EnableAutoConfiguration
-    static class ForeignExecutor {
-
-        @Bean
-        ConcurrentTaskScheduler taskScheduler() {
-            return new ConcurrentTaskScheduler(Runnable::run, (ScheduledExecutorService) Proxy.newProxyInstance(
-                    getClass().getClassLoader(), new Class<?>[] {ScheduledExecutorService.class}, (proxy, method, arguments) -> null));
+        @Override
+        public boolean isRunning() {
+            return stopping.getCount() > 0;
         }
     }
 }

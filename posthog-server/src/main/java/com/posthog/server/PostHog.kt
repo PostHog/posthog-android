@@ -68,30 +68,20 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         get() = if (isEnabled()) getConfig<com.posthog.PostHogConfig>()?.projectToken else null
 
     /**
-     * Whether the app passed [exception] to [captureException] itself, or an integration called
-     * [markReported] with it, on any thread. An integration asks before it captures an exception that
-     * reached it, so an app that captures and rethrows sends one event. The answer is given once: an
-     * exception instance the app reuses is reported again the next time it is thrown.
+     * Whether the app passed [exception] to [captureException] itself, on any thread. A framework
+     * integration asks before it captures an exception that reached it, so an app that captures and
+     * rethrows sends one event. The answer is given once: an exception instance the app reuses is
+     * reported again the next time it is thrown.
      *
      * Not part of the public API; visible only because of the multi-module architecture.
      */
     @PostHogInternal
     public fun consumeReported(exception: Throwable): Boolean = reported.remove(exception)
 
-    /**
-     * For an integration that captured [exception] and passes it on, so that it can reach another one.
-     *
-     * Not part of the public API; visible only because of the multi-module architecture.
-     */
-    @PostHogInternal
-    public fun markReported(exception: Throwable) {
-        reported.add(exception)
-    }
-
     private fun markReportedByApp(exception: Throwable) {
-        // A PostHogThrowable comes from an SDK integration, and most of those keep the exception.
+        // A PostHogThrowable comes from an SDK integration, not from the app.
         if (exception !is PostHogThrowable) {
-            markReported(exception)
+            reported.add(exception)
         }
     }
 

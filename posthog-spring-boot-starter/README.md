@@ -20,9 +20,9 @@ Inject `PostHogInterface` to capture events or evaluate feature flags.
 | Where | Captured |
 | --- | --- |
 | Spring MVC | exceptions of controllers, filters and views, and asynchronous results |
-| WebFlux | errors of handlers, functional routes and filters, and errors Reactor drops |
+| WebFlux | errors of handlers, functional routes and filters |
 | `@Async` | methods that don't return a `Future`, with the visitor of the request that started them |
-| `@Scheduled` and `TaskScheduler` beans | tasks that throw |
+| `@Scheduled` | methods that throw or return a publisher with an error |
 | Startup | the exception that stopped the application |
 | Other threads | exceptions that end a thread |
 
@@ -60,5 +60,13 @@ For any other option, declare a `PostHogConfigCustomizer` bean. To build the cli
 - Kafka and RabbitMQ listeners aren't covered.
 - When a bean stops the application from starting, the exception isn't captured if you have a client bean of your own, or a `PostHogConfigCustomizer` that hasn't run yet, because `beforeSend` hooks could be left out. A warning says so.
 - Exceptions of servlet filters ordered before `Ordered.HIGHEST_PRECEDENCE + 2` aren't captured. The starter runs there, inside the filter with which Spring Boot traces requests, so that exceptions carry the trace.
-- Errors that Reactor drops aren't captured while two applications with a client each run in one JVM, because nothing tells which one they belong to. A hook you set with `Hooks.onErrorDropped` still runs and decides about logging.
-- A `ConcurrentTaskScheduler` with an executor from outside the JDK, such as one of an application server, is only covered when it has an error handler.
+- Tasks that your code hands to a `TaskScheduler` or an executor itself are only captured when their exception ends a thread. Call `captureException` in them.
+- `@Scheduled` methods that fail while the application shuts down aren't captured.
+- Errors that Reactor drops, such as those of a `subscribe()` without an error consumer, are only logged. Reactor has one hook for them in the whole JVM, so setting it is up to your application:
+
+  ```java
+  Hooks.onErrorDropped(error -> {
+      logger.error("Reactor dropped an error", error);
+      postHog.captureException(Exceptions.isErrorCallbackNotImplemented(error) ? error.getCause() : error);
+  });
+  ```

@@ -1666,7 +1666,7 @@ internal class PostHogTest {
     }
 
     @Test
-    fun `an exception an integration captures only counts as reported when it is marked`() {
+    fun `an exception an integration captures does not count as reported by the app`() {
         val postHog = PostHog()
         postHog.setup(PostHogConfig.builder(TEST_PROJECT_TOKEN).host("http://localhost:1").build())
         val exception = RuntimeException("boom")
@@ -1674,8 +1674,6 @@ internal class PostHogTest {
         postHog.captureException(PostHogThrowable(exception, handled = false, mechanism = "middleware"))
 
         assertFalse(postHog.consumeReported(exception))
-        postHog.markReported(exception)
-        assertTrue(postHog.consumeReported(exception))
         postHog.close()
     }
 

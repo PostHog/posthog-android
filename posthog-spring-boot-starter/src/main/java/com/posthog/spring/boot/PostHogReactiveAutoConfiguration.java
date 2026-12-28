@@ -10,7 +10,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.env.Environment;
 
-/** Captures the exceptions of WebFlux requests, and the errors Reactor drops. */
+/** Captures the exceptions of WebFlux requests. */
 @AutoConfiguration(after = {PostHogAutoConfiguration.class, PostHogErrorTrackingAutoConfiguration.class})
 @ConditionalOnWebApplication(type = Type.REACTIVE)
 @ConditionalOnBean(ExceptionReporter.class)
@@ -28,10 +28,5 @@ public class PostHogReactiveAutoConfiguration {
                 () -> PostHogClientFactory.projectToken(postHog, properties, environment),
                 Clock.systemUTC());
         return new PostHogWebFilter(visitors, reporter);
-    }
-
-    @Bean
-    DroppedErrors postHogDroppedErrors(ExceptionReporter reporter) {
-        return new DroppedErrors(reporter);
     }
 }

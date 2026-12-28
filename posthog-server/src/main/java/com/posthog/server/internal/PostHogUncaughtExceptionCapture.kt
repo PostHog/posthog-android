@@ -38,7 +38,7 @@ internal object PostHogUncaughtExceptionCapture {
                 override fun capture(throwable: Throwable) {
                     // A crash of the process is always sent: only this event is fatal, and it
                     // delivers the queue. The death of another thread adds nothing to an event the
-                    // app or an integration already sent for the same exception.
+                    // app already sent for the same exception.
                     val exception = (throwable as? PostHogThrowable)?.takeUnless { it.isFatal }?.cause
                     if (exception != null && client.consumeReported(exception)) return
                     // $exception_source names the concrete runtime hook per the sdk-specs

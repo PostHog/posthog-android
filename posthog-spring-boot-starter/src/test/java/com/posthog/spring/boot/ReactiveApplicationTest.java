@@ -88,15 +88,6 @@ public class ReactiveApplicationTest {
         assertEquals(List.of(), app.postHog.exceptions("no-such-page", 0));
     }
 
-    @Test
-    public void capturesAnErrorReactorDrops() throws Exception {
-        assertEquals(200, app.get("/book").statusCode());
-
-        CapturedException exception = app.postHog.exception("mail not sent");
-        assertEquals("IllegalStateException", exception.type());
-        assertEquals("reactor.on_error_dropped", exception.get("$exception_source"));
-    }
-
     @Configuration(proxyBeanMethods = false)
     @EnableAutoConfiguration
     @Import(FerryController.class)
@@ -151,14 +142,6 @@ public class ReactiveApplicationTest {
         @GetMapping("/status/{status}")
         Mono<String> status(@PathVariable("status") int status) {
             return Mono.error(new ResponseStatusException(HttpStatus.valueOf(status), "status " + status));
-        }
-
-        @GetMapping("/book")
-        Mono<String> book() {
-            Mono.delay(Duration.ofMillis(20)).map(tick -> {
-                throw new IllegalStateException("mail not sent");
-            }).subscribe();
-            return Mono.just("booked");
         }
     }
 }
