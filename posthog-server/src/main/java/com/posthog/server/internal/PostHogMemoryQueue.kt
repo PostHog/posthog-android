@@ -7,7 +7,6 @@ import com.posthog.internal.PostHogApiEndpoint
 import com.posthog.internal.PostHogApiError
 import com.posthog.internal.PostHogQueueInterface
 import com.posthog.internal.executeSafely
-import com.posthog.internal.isNetworkingError
 import com.posthog.internal.submitSyncSafely
 import java.io.IOException
 import java.util.Date
@@ -484,7 +483,7 @@ internal class PostHogMemoryQueue(
             // Events successfully sent, no need to put them back
         } catch (e: PostHogApiError) {
             // Put events back at the front of the queue if an intermittent error occurs
-            if (e.isNetworkingError() || e.statusCode >= 500) {
+            if (e.statusCode >= 500) {
                 requeueAtFront(eventsToProcess)
                 config.logger.log("Flushing failed because of a network error, let's try again soon.")
             } else {
@@ -502,11 +501,25 @@ internal class PostHogMemoryQueue(
     }
 
     private fun requeueAtFront(eventsToProcess: List<PostHogEvent>) {
+        var trimmed = 0
         synchronized(eventsLock) {
             // Add events back to the front of the queue in reverse order
             eventsToProcess.asReversed().forEach { event ->
                 events.addFirst(event)
             }
+            val maxQueueSize = config.maxQueueSize.coerceAtLeast(0)
+            while (events.size > maxQueueSize) {
+                val victimIndex = nonFatalVictimIndexLocked()
+                if (victimIndex >= 0) {
+                    events.removeAt(victimIndex)
+                } else {
+                    events.removeLastOrNull() ?: break
+                }
+                trimmed++
+            }
+        }
+        if (trimmed > 0) {
+            config.logger.log("Queue is full after requeue, $trimmed oldest event(s) were discarded.")
         }
     }
 

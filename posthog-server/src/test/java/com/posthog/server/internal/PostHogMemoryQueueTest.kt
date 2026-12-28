@@ -436,22 +436,32 @@ internal class PostHogMemoryQueueTest {
             createMockHttp(
                 MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST),
                 MockResponse().setBody("{}"),
+                MockResponse().setBody("{}"),
             )
         val dateProvider = MutableDateProvider()
         val sut =
             getSut(
                 http.url("/").toString(),
                 flushAt = 10,
+                maxBatchSize = 2,
                 dateProvider = dateProvider,
                 retryDelaySeconds = 5,
             )
 
-        sut.add(generateEvent("io_event"))
+        sut.add(generateEvent("io_event_1"))
+        sut.add(generateEvent("io_event_2"))
         executor.awaitExecution()
 
         sut.flush()
         executor.awaitExecution()
-        assertEquals("Batch must stay queued after a transport failure", 1, sut.size)
+        assertEquals("Batch must stay queued after a transport failure", 2, sut.size)
+        assertEquals(1, http.requestCount)
+
+        // Retry pause must hold before retryDelaySeconds elapses, and newer events queue behind the requeued batch.
+        sut.add(generateEvent("io_event_3"))
+        sut.flush()
+        executor.awaitExecution()
+        assertEquals(1, http.requestCount)
 
         dateProvider.nowMillis += 5_000
         sut.flush()
@@ -459,11 +469,92 @@ internal class PostHogMemoryQueueTest {
 
         assertEquals(0, sut.size)
         kotlin.test.assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
-        val retry = kotlin.test.assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
-        assertTrue("Retried batch must contain the event", retry.body.unGzip().contains("io_event"))
+        val retry1 = kotlin.test.assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
+        val retry1Events =
+            com.google.gson.JsonParser.parseString(retry1.body.unGzip())
+                .asJsonObject.getAsJsonArray("batch")
+                .map { it.asJsonObject["event"].asString }
+        assertEquals(listOf("io_event_1", "io_event_2"), retry1Events)
+
+        val retry2 = kotlin.test.assertNotNull(http.takeRequest(5, TimeUnit.SECONDS))
+        val retry2Events =
+            com.google.gson.JsonParser.parseString(retry2.body.unGzip())
+                .asJsonObject.getAsJsonArray("batch")
+                .map { it.asJsonObject["event"].asString }
+        assertEquals(listOf("io_event_3"), retry2Events)
 
         http.shutdown()
         executor.shutdownAndAwaitTermination()
+    }
+
+    @Test
+    fun `requeue on IOException during concurrent timer flush does not exceed maxQueueSize`() {
+        val requestStarted = CountDownLatch(1)
+        val releaseRequest = CountDownLatch(1).also { gates.add(it) }
+        val flushFinished = CountDownLatch(1)
+        val requests = AtomicInteger(0)
+        val http = MockWebServer().also { servers.add(it) }
+        http.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (requests.getAndIncrement() == 0) {
+                        requestStarted.countDown()
+                        releaseRequest.await(5, TimeUnit.SECONDS)
+                        return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                    }
+                    return MockResponse().setBody("{}")
+                }
+            }
+        http.start()
+
+        val logger =
+            object : PostHogLogger {
+                override fun log(message: String) {
+                    if (message.startsWith("Retrying in ")) {
+                        flushFinished.countDown()
+                    }
+                }
+
+                override fun isEnabled(): Boolean = true
+            }
+
+        val dateProvider = MutableDateProvider()
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                maxQueueSize = 2,
+                maxBatchSize = 2,
+                flushAt = 10,
+                flushIntervalSeconds = 1,
+                dateProvider = dateProvider,
+                retryDelaySeconds = 60,
+                logger = logger,
+            )
+
+        sut.add(generateEvent("old_1"))
+        sut.add(generateEvent("old_2"))
+        executor.awaitExecution()
+
+        sut.start()
+        assertTrue(
+            "Expected timer flush to reach the server",
+            requestStarted.await(5, TimeUnit.SECONDS),
+        )
+
+        sut.add(generateEvent("new_1"))
+        sut.add(generateEvent("new_2"))
+        executor.awaitExecution()
+        assertEquals(2, sut.size)
+
+        releaseRequest.countDown()
+        assertTrue(
+            "Expected failed timer flush to complete",
+            flushFinished.await(5, TimeUnit.SECONDS),
+        )
+        sut.stop()
+        executor.awaitExecution()
+
+        assertEquals("Queue size must stay bounded by maxQueueSize after requeue", 2, sut.size)
     }
 
     @Test
