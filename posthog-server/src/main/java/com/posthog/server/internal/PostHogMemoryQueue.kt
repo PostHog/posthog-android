@@ -501,7 +501,7 @@ internal class PostHogMemoryQueue(
     }
 
     private fun requeueAtFront(eventsToProcess: List<PostHogEvent>) {
-        var trimmed = 0
+        var trimmed: Int? = null
         synchronized(eventsLock) {
             // Add events back to the front of the queue in reverse order
             eventsToProcess.asReversed().forEach { event ->
@@ -515,11 +515,11 @@ internal class PostHogMemoryQueue(
                 } else {
                     events.removeLastOrNull() ?: break
                 }
-                trimmed++
+                trimmed = (trimmed ?: 0) + 1
             }
         }
-        if (trimmed > 0) {
-            config.logger.log("Queue is full after requeue, $trimmed oldest event(s) were discarded.")
+        trimmed?.let {
+            config.logger.log("Queue is full after requeue, $it oldest event(s) were discarded.")
         }
     }
 
