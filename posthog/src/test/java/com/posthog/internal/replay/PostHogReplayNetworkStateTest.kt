@@ -10,7 +10,9 @@ import com.posthog.PostHogInterface
 import com.posthog.PostHogSessionReplayHandlerFake
 import com.posthog.TestHttpServers
 import com.posthog.TestPostHogContext
+import com.posthog.assertRetained
 import com.posthog.awaitExecution
+import com.posthog.awaitReplayWrites
 import com.posthog.internal.PostHogMemoryPreferences
 import com.posthog.internal.PostHogNetworkStatus
 import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
@@ -20,6 +22,7 @@ import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.shutdownAndAwaitTermination
 import com.posthog.unGzip
+import com.posthog.whileReplayQueueBlocked
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -188,29 +191,12 @@ internal class PostHogReplayNetworkStateTest {
         }
     }
 
-    // The bytes are freed by a task that the first queued task adds, so one barrier is not enough.
-    private fun awaitReplayWrites() {
-        repeat(2) { replayQueueExecutor.awaitExecution() }
-    }
+    private fun awaitReplayWrites() = replayQueueExecutor.awaitReplayWrites()
 
     private fun whileReplayQueueBlocked(
         awaitWrites: Boolean = true,
         block: () -> Unit,
-    ) {
-        val started = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        replayQueueExecutor.execute {
-            started.countDown()
-            release.await()
-        }
-        try {
-            assertTrue(started.await(5, TimeUnit.SECONDS))
-            block()
-        } finally {
-            release.countDown()
-        }
-        if (awaitWrites) awaitReplayWrites()
-    }
+    ) = replayQueueExecutor.whileReplayQueueBlocked(awaitWrites, block)
 
     private fun snapshotFiles(sut: PostHog): Int {
         val config = assertNotNull(sut.getConfig<PostHogConfig>())
@@ -263,15 +249,6 @@ internal class PostHogReplayNetworkStateTest {
     }
 
     private fun body(bytes: Long): String = "a".repeat(bytes.toInt())
-
-    private fun assertRetained(
-        processor: PostHogReplayNetworkCaptureProcessor,
-        records: Int,
-        bytes: Long,
-    ) {
-        assertEquals(records, processor.pendingRecordCount)
-        assertEquals(bytes, processor.pendingBodyBytes)
-    }
 
     @Suppress("UNCHECKED_CAST")
     private fun takeSnapshotNetworkRequests(http: MockWebServer): List<Map<String, Any?>> {
@@ -2043,6 +2020,7 @@ internal class PostHogReplayNetworkStateTest {
         assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
 
         assertNotNull(releaseTask.get())()
+        awaitReplayWrites()
         assertTrue(sut.captureWrapperRecord("requestBody" to body(11)))
         repeat(30) { assertTrue(processor.enqueueWithLease(0L) { it.deferRelease() }) }
         assertTrue(processor.awaitIdle())
@@ -2362,9 +2340,9 @@ internal class PostHogReplayNetworkStateTest {
         whileReplayQueueBlocked {
             val earlier = processor.expectSnapshotWrite()
             val later = processor.expectSnapshotWrite()
-            processor.releaseAfterReplayWrite(first)
+            first.releaseAfterReplayWrite()
             val other = processor.expectSnapshotWrite()
-            processor.releaseAfterReplayWrite(second)
+            second.releaseAfterReplayWrite()
             assertRetained(processor, records = 0, bytes = 110L)
 
             repeat(2) { later() }
@@ -2445,10 +2423,10 @@ internal class PostHogReplayNetworkStateTest {
 
         whileReplayQueueBlocked {
             processor.expectSnapshotWrite()()
-            processor.releaseAfterReplayWrite(written)
+            written.releaseAfterReplayWrite()
             assertRetained(processor, records = 1, bytes = 100L)
 
-            processor.releaseAfterReplayWrite(withoutSnapshot)
+            withoutSnapshot.releaseAfterReplayWrite()
             assertRetained(processor, records = 0, bytes = 100L)
         }
     }
@@ -2456,14 +2434,14 @@ internal class PostHogReplayNetworkStateTest {
     @Test
     fun `a processor that was never set up frees the bytes at once and one that was shut down still waits`() {
         val processor = newProcessor()
-        processor.releaseAfterReplayWrite(assertNotNull(processor.tryReserve(10L, countsTowardRecordCap = true)))
+        assertNotNull(processor.tryReserve(10L, countsTowardRecordCap = true)).releaseAfterReplayWrite()
         assertRetained(processor, records = 0, bytes = 0L)
 
         processor.prepareForSetup(replayQueueExecutor)
         val lease = assertNotNull(processor.tryReserve(10L, countsTowardRecordCap = true))
         whileReplayQueueBlocked {
             processor.shutdown()
-            processor.releaseAfterReplayWrite(lease)
+            lease.releaseAfterReplayWrite()
             assertRetained(processor, records = 0, bytes = 10L)
         }
         assertRetained(processor, records = 0, bytes = 0L)

@@ -1773,7 +1773,8 @@ public class PostHog private constructor(
         }
         if (isSnapshotEvent || (!aiLane && event == PostHogEventName.SNAPSHOT.event)) {
             val onLeftMemory = config?.replayNetworkCaptureProcessor?.expectSnapshotWrite()
-            // Never reported for a renamed snapshot: the replay queue doesn't write it.
+            // A renamed snapshot skips the replay queue and is never reported, so only the executor
+            // fallback in releaseAfterQueuedWrites frees its bytes.
             if (isSnapshotEvent && onLeftMemory != null) {
                 postHogEvent.onLeftMemory(onLeftMemory)
             }
@@ -3965,7 +3966,7 @@ public class PostHog private constructor(
             val requestBody = sanitizedItem["requestBody"]
             val responseBody = sanitizedItem["responseBody"]
             val hasBody = requestBody != null || responseBody != null
-            val countsTowardRecordCap =
+            val hasHeadersOrBody =
                 hasBody ||
                     sanitizedItem["requestHeaders"] != null ||
                     sanitizedItem["responseHeaders"] != null
@@ -3975,15 +3976,16 @@ public class PostHog private constructor(
                     // Header-only records hold no body, so they must not use up the 32 slots.
                     countsTowardRecordCap = hasBody,
                 ) ?: return false
+            val release = { lease.releaseAfterReplayWrite() }
             var taken = false
             try {
                 taken =
                     captureReplayEvents(
                         events = events,
                         sessionId = capturedSessionId,
-                        onConsumed = { cfg.replayNetworkCaptureProcessor.releaseAfterReplayWrite(lease) },
+                        onConsumed = release,
                         expectedStopGeneration = expectedStopGeneration,
-                        countsTowardRecordCap = countsTowardRecordCap,
+                        countsTowardRecordCap = hasHeadersOrBody,
                     )
                 if (!taken) {
                     if (!isSessionReplayActive() ||
@@ -3996,7 +3998,7 @@ public class PostHog private constructor(
                 }
             } finally {
                 if (!taken) {
-                    cfg.replayNetworkCaptureProcessor.releaseAfterReplayWrite(lease)
+                    release()
                 }
             }
             true

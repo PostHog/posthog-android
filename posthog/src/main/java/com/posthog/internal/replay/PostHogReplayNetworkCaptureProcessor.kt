@@ -48,7 +48,7 @@ public class PostHogReplayNetworkCaptureProcessor {
 
         internal fun deferRelease(): () -> Unit {
             deferred.set(true)
-            return { release() }
+            return { releaseAfterReplayWrite() }
         }
 
         internal fun releaseIfNotDeferred() {
@@ -60,6 +60,21 @@ public class PostHogReplayNetworkCaptureProcessor {
         internal fun release() {
             releaseRecord()
             releaseBytes()
+        }
+
+        /**
+         * Frees the record slot now and the body bytes once the replay queue no longer holds the
+         * snapshots queued on this thread. Frees both now when no replay executor was ever set.
+         */
+        internal fun releaseAfterReplayWrite() {
+            val writes = queuedSnapshots.get()
+            queuedSnapshots.remove()
+            val executor = replayExecutor
+            if (executor == null) {
+                release()
+            } else {
+                releaseAfterQueuedWrites(executor, writes)
+            }
         }
 
         internal fun releaseAfterQueuedWrites(
@@ -170,14 +185,8 @@ public class PostHogReplayNetworkCaptureProcessor {
                         false
                     }
                 if (!scheduled) {
-                    queue.removeLast()
+                    undoReservationLocked(queue.removeLast())
                     processorActivePlusQueuedTasks = maxOf(0, processorActivePlusQueuedTasks - 1)
-                    if (countsTowardRecordCap) {
-                        retainedPayloadRecords = maxOf(0, retainedPayloadRecords - 1)
-                    } else {
-                        retainedTimingRecords = maxOf(0, retainedTimingRecords - 1)
-                    }
-                    retainedBodyBytes = maxOf(0L, retainedBodyBytes - bytes)
                     workerScheduled = false
                     idleCondition.signalAll()
                     return false
@@ -224,27 +233,18 @@ public class PostHogReplayNetworkCaptureProcessor {
     }
 
     /**
-     * Counts a snapshot that is about to be queued on this thread. The next [releaseAfterReplayWrite]
-     * on this thread waits until the returned function is called.
+     * Counts a snapshot that is about to be queued on this thread. The next
+     * [BudgetLease.releaseAfterReplayWrite] on this thread waits until the returned function is called.
      */
     internal fun expectSnapshotWrite(): () -> Unit {
         val writes = queuedSnapshots.get() ?: PostHogReplayWrites().also { queuedSnapshots.set(it) }
         return writes.expect()
     }
 
-    /**
-     * Frees the record slot now and the body bytes once the replay queue no longer holds the
-     * snapshots queued on this thread. Frees both now when no replay executor was ever set.
-     */
-    internal fun releaseAfterReplayWrite(lease: BudgetLease) {
-        val writes = queuedSnapshots.get()
-        queuedSnapshots.remove()
-        val executor = replayExecutor
-        if (executor == null) {
-            lease.release()
-        } else {
-            lease.releaseAfterQueuedWrites(executor, writes)
-        }
+    // Must hold queueLock.
+    private fun undoReservationLocked(task: PendingTask) {
+        releaseRetainedRecord(task.countsTowardRecordCap)
+        retainedBodyBytes = maxOf(0L, retainedBodyBytes - task.bytes)
     }
 
     private fun releaseRetainedRecord(countsTowardRecordCap: Boolean) {
@@ -297,14 +297,8 @@ public class PostHogReplayNetworkCaptureProcessor {
     private fun clearQueueLocked(onlyNonExplicitStopScoped: Boolean) {
         if (!onlyNonExplicitStopScoped) {
             while (queue.isNotEmpty()) {
-                val removed = queue.removeFirst()
+                undoReservationLocked(queue.removeFirst())
                 processorActivePlusQueuedTasks = maxOf(0, processorActivePlusQueuedTasks - 1)
-                if (removed.countsTowardRecordCap) {
-                    retainedPayloadRecords = maxOf(0, retainedPayloadRecords - 1)
-                } else {
-                    retainedTimingRecords = maxOf(0, retainedTimingRecords - 1)
-                }
-                retainedBodyBytes = maxOf(0L, retainedBodyBytes - removed.bytes)
             }
             return
         }
@@ -312,13 +306,8 @@ public class PostHogReplayNetworkCaptureProcessor {
         repeat(remainingCount) {
             val task = queue.removeFirst()
             if (task.dropOnNonExplicitStop) {
+                undoReservationLocked(task)
                 processorActivePlusQueuedTasks = maxOf(0, processorActivePlusQueuedTasks - 1)
-                if (task.countsTowardRecordCap) {
-                    retainedPayloadRecords = maxOf(0, retainedPayloadRecords - 1)
-                } else {
-                    retainedTimingRecords = maxOf(0, retainedTimingRecords - 1)
-                }
-                retainedBodyBytes = maxOf(0L, retainedBodyBytes - task.bytes)
             } else {
                 queue.addLast(task)
             }

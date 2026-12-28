@@ -526,13 +526,12 @@ public class PostHogOkHttpInterceptor(
             dropOnNonExplicitStop = dropOnNonExplicitStop,
             countsTowardRecordCap = countsTowardRecordCap,
         ) { lease ->
-            processQueuedNetworkEvent(queued, processor, lease)
+            processQueuedNetworkEvent(queued, lease)
         }
     }
 
     private fun processQueuedNetworkEvent(
         queued: QueuedNetworkCapture,
-        processor: PostHogReplayNetworkCaptureProcessor,
         lease: PostHogReplayNetworkCaptureProcessor.BudgetLease,
     ) {
         val lifecycleToken = queued.lifecycleToken
@@ -637,8 +636,7 @@ public class PostHogOkHttpInterceptor(
                     if (dropOnNonExplicitStop) it.stopGenerationAtStart else it.explicitStopGenerationAtStart
                 }
             val client = lifecycleToken.instance as? PostHog
-            lease.deferRelease()
-            val onConsumed = { processor.releaseAfterReplayWrite(lease) }
+            val onConsumed = lease.deferRelease()
             val batched =
                 try {
                     client?.captureReplayEvents(
