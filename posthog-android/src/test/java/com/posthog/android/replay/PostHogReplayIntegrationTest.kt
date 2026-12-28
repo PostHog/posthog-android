@@ -15089,8 +15089,9 @@ internal class PostHogReplayIntegrationTest {
             replayQueue.clearBuffer()
             assertPending(records = 0, bytes = 1_000L)
 
+            // Not drainReplayQueue: it clears the buffer itself.
             replayQueueBlocker.unblock()
-            drainReplayQueue(config)
+            awaitCondition { config.replayNetworkCaptureProcessor.pendingBodyBytes == 0L && !replayQueue.isBufferClearPending }
             assertEquals(listOf(1_000L), writes.bodyBytesAtWrite)
             assertEquals(0, replayQueue.bufferDepth)
             assertEquals(0, replayQueue.size)

@@ -2379,6 +2379,46 @@ internal class PostHogReplayNetworkStateTest {
     }
 
     @Test
+    fun `concurrent reservations stay inside the byte limit and concurrent releases free each lease once`() {
+        val processor = newProcessor()
+        val threads = 8
+        val pool = Executors.newFixedThreadPool(threads)
+        val barrier = CyclicBarrier(threads)
+
+        fun onAllThreads(block: () -> Unit) {
+            val awake = AtomicInteger(0)
+            List(threads) {
+                pool.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    // Threads leave the barrier one by one, so wait until all of them run.
+                    awake.incrementAndGet()
+                    while (awake.get() < threads) Thread.yield()
+                    block()
+                }
+            }.forEach { it.get(10, TimeUnit.SECONDS) }
+        }
+
+        try {
+            repeat(500) {
+                val leases = CopyOnWriteArrayList<PostHogReplayNetworkCaptureProcessor.BudgetLease>()
+                onAllThreads {
+                    repeat(4) { processor.tryReserve(1_000_000L, countsTowardRecordCap = true)?.let(leases::add) }
+                }
+                assertEquals(16, leases.size)
+                assertRetained(processor, records = 16, bytes = 16_000_000L)
+
+                val control = leases.removeAt(0)
+                onAllThreads { leases.forEach { it.release() } }
+                assertRetained(processor, records = 1, bytes = 1_000_000L)
+                control.release()
+                assertRetained(processor, records = 0, bytes = 0L)
+            }
+        } finally {
+            pool.shutdownAndAwaitTermination()
+        }
+    }
+
+    @Test
     fun `a resized lease keeps its record slot and frees its new size once`() {
         val processor = newProcessor()
         assertNotNull(processor.tryReserve(1_000L, countsTowardRecordCap = true))
