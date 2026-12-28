@@ -64,16 +64,24 @@ final class DroppedErrors implements DisposableBean {
     private static void onErrorDropped(Throwable error) {
         Throwable exception =
                 Exceptions.isErrorCallbackNotImplemented(error) && error.getCause() != null ? error.getCause() : error;
-        // Nothing tells which of two applications the error belongs to. Even with the same project, only the
-        // client of the right one runs the hooks that remove its sensitive data.
         List<ExceptionReporter> running = List.copyOf(reporters);
-        if (running.size() == 1 && !ClientDisconnect.caused(exception)) {
+        if (shareOneClient(running) && !ClientDisconnect.caused(exception)) {
             running.get(0).report(exception, Boundary.ERROR_DROPPED);
         }
         if (isOnlyHook()) {
             // What Reactor does itself when there is no hook. A hook of the application decides for itself.
             logger.error("Operator called default onErrorDropped", error);
         }
+    }
+
+    /**
+     * Nothing tells which of several applications the error belongs to. That doesn't matter for child contexts,
+     * which use the client of their parent. But two clients can have different hooks that remove sensitive data,
+     * even with the same project.
+     */
+    private static boolean shareOneClient(List<ExceptionReporter> running) {
+        return !running.isEmpty()
+                && running.stream().allMatch(reporter -> reporter.client() == running.get(0).client());
     }
 
     private static boolean isOnlyHook() {

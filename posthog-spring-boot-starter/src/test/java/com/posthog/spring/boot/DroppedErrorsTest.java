@@ -15,6 +15,7 @@ import org.junit.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.util.ReflectionUtils;
 import reactor.core.publisher.Hooks;
@@ -75,6 +76,24 @@ public class DroppedErrorsTest {
 
             first.postHog.exception("the other one closed");
         }
+    }
+
+    @Test
+    public void capturesOnceForApplicationsThatShareAClient() throws Exception {
+        try (FakePostHog postHog = new FakePostHog();
+                ConfigurableApplicationContext parent = TestApp.run(WebApplicationType.NONE, List.of(Reactive.class), postHog);
+                ConfigurableApplicationContext first = child(parent, postHog);
+                ConfigurableApplicationContext second = child(parent, postHog)) {
+            drop("shared client");
+
+            postHog.exception("shared client");
+        }
+    }
+
+    private static ConfigurableApplicationContext child(ConfigurableApplicationContext parent, FakePostHog postHog) {
+        return TestApp.builder(WebApplicationType.REACTIVE, List.of(Reactive.class))
+                .parent(parent)
+                .run(TestApp.arguments(postHog));
     }
 
     @Test

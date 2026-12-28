@@ -33,7 +33,8 @@ public class PostHogServletAutoConfiguration {
                 properties.getRequestContext(),
                 () -> PostHogClientFactory.projectToken(postHog, properties, environment),
                 Clock.systemUTC());
-        return new PostHogServletFilter(postHog, visitors, reporter.getIfAvailable());
+        return new PostHogServletFilter(
+                postHog, properties.getRequestContext().isEnabled(), visitors, reporter.getIfAvailable());
     }
 
     @Configuration(proxyBeanMethods = false)

@@ -30,12 +30,18 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
     private static final String ROUTE = "org.springframework.web.servlet.HandlerMapping.bestMatchingPattern";
 
     private final PostHogInterface postHog;
+    private final boolean opensContext;
     private final VisitorResolver visitors;
     private final ExceptionReporter reporter;
 
-    /** @param reporter null when error tracking is off, and then the filter only opens the request context */
-    PostHogServletFilter(PostHogInterface postHog, VisitorResolver visitors, ExceptionReporter reporter) {
+    /**
+     * @param opensContext false when the application turned the request context off, and may open its own
+     * @param reporter null when error tracking is off, and then the filter only opens the request context
+     */
+    PostHogServletFilter(
+            PostHogInterface postHog, boolean opensContext, VisitorResolver visitors, ExceptionReporter reporter) {
         this.postHog = postHog;
+        this.opensContext = opensContext;
         this.visitors = visitors;
         this.reporter = reporter;
     }
@@ -48,7 +54,8 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return postHog instanceof PostHog client && client.getProjectToken() == null;
+        return !opensContext && reporter == null
+                || postHog instanceof PostHog client && client.getProjectToken() == null;
     }
 
     /** The result of a Callable, a DeferredResult or a streamed body comes back in a dispatch of its own. */
@@ -60,22 +67,30 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
-        Visitor visitor = visitors.resolve(request::getHeader, name -> cookie(request, name));
-        WebAsyncManager async = WebAsyncUtils.getAsyncManager(request);
-        if (async.getCallableInterceptor(CallableContext.class) == null) {
-            async.registerCallableInterceptor(CallableContext.class, new CallableContext(visitor));
-        }
-        try (PostHogRequestContext.Scope ignored = PostHogRequestContext.beginScope(postHog, visitor.asContext(), true)) {
+        try (PostHogRequestContext.Scope ignored = opensContext ? openContext(request) : null) {
             chain.doFilter(request, response);
         } catch (IOException | ServletException | RuntimeException | Error exception) {
-            report(exception, Boundary.SERVLET_FILTER, visitor, request, 500);
+            report(exception, Boundary.SERVLET_FILTER, request, 500);
             throw exception;
         }
         if (!isAsyncStarted(request)
                 && response.getStatus() >= 500
                 && request.getAttribute(EXCEPTION) instanceof Throwable exception) {
-            report(exception, Boundary.EXCEPTION_RESOLVER, visitor, request, response.getStatus());
+            report(exception, Boundary.EXCEPTION_RESOLVER, request, response.getStatus());
         }
+    }
+
+    private PostHogRequestContext.Scope openContext(HttpServletRequest request) {
+        Visitor visitor = visitor(request);
+        WebAsyncManager async = WebAsyncUtils.getAsyncManager(request);
+        if (async.getCallableInterceptor(CallableContext.class) == null) {
+            async.registerCallableInterceptor(CallableContext.class, new CallableContext(visitor));
+        }
+        return PostHogRequestContext.beginScope(postHog, visitor.asContext(), true);
+    }
+
+    private Visitor visitor(HttpServletRequest request) {
+        return visitors.resolve(request::getHeader, name -> cookie(request, name));
     }
 
     /** Spring wraps what a controller or view throws in a ServletException. */
@@ -83,7 +98,7 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
         return exception instanceof ServletException && exception.getCause() != null ? exception.getCause() : exception;
     }
 
-    private void report(Throwable thrown, Boundary boundary, Visitor visitor, HttpServletRequest request, int status) {
+    private void report(Throwable thrown, Boundary boundary, HttpServletRequest request, int status) {
         Throwable exception = cause(thrown);
         if (reporter == null || ClientDisconnect.caused(exception)) {
             return;
@@ -92,6 +107,7 @@ final class PostHogServletFilter extends OncePerRequestFilter implements Ordered
         if (exception != thrown && reporter.consumeReported(thrown)) {
             return;
         }
+        Visitor visitor = visitor(request);
         Map<String, Object> properties = new HashMap<>();
         properties.put("$request_method", request.getMethod());
         properties.put("$response_status_code", status);

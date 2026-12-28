@@ -48,7 +48,7 @@ It is off by default, because posthog-js keeps an opt-out in localStorage, which
 | `posthog.personal-api-key` | | Only for local evaluation of feature flags. |
 | `posthog.error-tracking.enabled` | `true` | |
 | `posthog.error-tracking.in-app-includes` | the packages Spring Boot scans | Package prefixes of your code. |
-| `posthog.request-context.enabled` | `true` | Reads the visitor of a request. |
+| `posthog.request-context.enabled` | `true` | Reads the visitor of a request. Turn it off to open the `PostHogRequestContext` yourself. |
 | `posthog.request-context.read-posthog-cookie` | `false` | Uses the posthog-js cookie when a request has no tracing headers. |
 
 For any other option, declare a `PostHogConfigCustomizer` bean. To build the client yourself, declare a `PostHogInterface` bean: the starter then uses yours. Set `captureUncaughtExceptions(true)` on it to keep the last row of the first table. If the bean wraps the client, set `posthog.project-token` too: the starter needs the token to find the consent cookie, and sends nothing about visitors without it. With several such beans, mark one `@Primary`: the starter captures nothing otherwise.
@@ -60,5 +60,5 @@ For any other option, declare a `PostHogConfigCustomizer` bean. To build the cli
 - Kafka and RabbitMQ listeners aren't covered.
 - When a bean stops the application from starting, the exception isn't captured if you have a client bean of your own, or a `PostHogConfigCustomizer` that hasn't run yet, because `beforeSend` hooks could be left out. A warning says so.
 - Exceptions of servlet filters ordered before `Ordered.HIGHEST_PRECEDENCE + 2` aren't captured. The starter runs there, inside the filter with which Spring Boot traces requests, so that exceptions carry the trace.
-- Errors that Reactor drops aren't captured while two applications run in one JVM, because nothing tells which one they belong to. A hook you set with `Hooks.onErrorDropped` still runs and decides about logging.
+- Errors that Reactor drops aren't captured while two applications with a client each run in one JVM, because nothing tells which one they belong to. A hook you set with `Hooks.onErrorDropped` still runs and decides about logging.
 - A `ConcurrentTaskScheduler` with an executor from outside the JDK, such as one of an application server, is only covered when it has an error handler.

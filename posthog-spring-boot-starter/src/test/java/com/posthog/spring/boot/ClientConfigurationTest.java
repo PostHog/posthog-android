@@ -8,15 +8,24 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.example.shop.ShopApplication;
+import com.google.gson.JsonObject;
 import com.posthog.server.PostHog;
 import com.posthog.server.PostHogConfig;
 import com.posthog.server.PostHogFlagDefinitionCacheProvider;
 import com.posthog.server.PostHogInterface;
+import com.posthog.server.PostHogRequestContext;
+import com.posthog.server.PostHogRequestContextData;
 import com.posthog.spring.boot.FakePostHog.CapturedException;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -24,12 +33,15 @@ import org.junit.Test;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.core.Ordered;
 import org.springframework.core.env.Environment;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.filter.OncePerRequestFilter;
 
 public class ClientConfigurationTest {
 
@@ -212,6 +224,58 @@ public class ClientConfigurationTest {
     }
 
     @Test
+    public void leavesTheRequestContextToTheApplicationWhenItIsOff() throws Exception {
+        for (String errorTracking : new String[] {"true", "false"}) {
+            try (TestApp app = TestApp.start(
+                    WebApplicationType.SERVLET,
+                    OwnRequestContext.class,
+                    "posthog.request-context.enabled=false",
+                    "posthog.error-tracking.enabled=" + errorTracking)) {
+                app.get("/event", "X-POSTHOG-DISTINCT-ID", "from-header");
+                JsonObject event = app.postHog.event("event");
+                assertEquals("signed-in", event.get("distinct_id").getAsString());
+                assertEquals("own-session", event.getAsJsonObject("properties").get("$session_id").getAsString());
+                assertEquals("acme", event.getAsJsonObject("properties").get("tenant").getAsString());
+
+                app.get("/callable-event", "X-POSTHOG-DISTINCT-ID", "from-header");
+                assertFalse(app.postHog.event("callable-event").toString().contains("from-header"));
+
+                assertEquals(500, app.get("/fail").statusCode());
+                if (errorTracking.equals("true")) {
+                    assertEquals("signed-in", app.postHog.exception("controller failed").distinctId());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void aFailedStartOfAChildContextGoesThroughTheClientOfItsParent() throws Exception {
+        assertChildFailure(List.of(ParentContext.class, Redaction.class), FailingBean.class, 1);
+        assertChildFailure(List.of(ParentContext.class, DropAll.class), FailingBean.class, 0);
+        assertChildFailure(List.of(ParentContext.class, SilentClient.class), FailingBean.class, 0);
+        // This customizer never ran, because the parent has the client.
+        assertChildFailure(List.of(ParentContext.class), FailsBeforeClient.class, 0);
+        // An active context passes the event on to its parent, which has a listener too.
+        assertChildFailure(List.of(ParentContext.class, Redaction.class), FailingRunner.class, 1);
+    }
+
+    private static void assertChildFailure(List<Class<?>> parents, Class<?> child, int count) throws Exception {
+        try (FakePostHog postHog = new FakePostHog();
+                ConfigurableApplicationContext parent = TestApp.run(WebApplicationType.NONE, parents, postHog)) {
+            assertThrows(RuntimeException.class, () -> TestApp.builder(WebApplicationType.NONE, List.of(child))
+                    .parent(parent)
+                    .run(TestApp.arguments(postHog)));
+
+            List<CapturedException> found = postHog.exceptions("failed", count);
+            assertEquals(parents + " " + child, count, found.size());
+            for (CapturedException exception : found) {
+                assertEquals("spring.application_failed", exception.get("$exception_source"));
+                assertEquals("yes", exception.get("redacted"));
+            }
+        }
+    }
+
+    @Test
     public void aFailedStartIsNotCapturedWhenErrorTrackingIsOff() throws Exception {
         try (FakePostHog postHog = new FakePostHog()) {
             assertThrows(RuntimeException.class, () -> TestApp.run(WebApplicationType.NONE, List.of(FailingRunner.class), postHog, "posthog.error-tracking.enabled=false"));
@@ -251,6 +315,14 @@ public class ClientConfigurationTest {
             postHog.capture("event");
             return "ok";
         }
+
+        @GetMapping("/callable-event")
+        Callable<String> callableEvent() {
+            return () -> {
+                postHog.capture("callable-event");
+                return "ok";
+            };
+        }
     }
 
     @Configuration(proxyBeanMethods = false)
@@ -272,6 +344,54 @@ public class ClientConfigurationTest {
                     .host(environment.getRequiredProperty("posthog.host"))
                     .flushAt(1)
                     .build());
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    @Import(Failing.class)
+    static class OwnRequestContext {
+
+        @Bean
+        SignedInUser signedInUser(PostHogInterface postHog) {
+            return new SignedInUser(postHog);
+        }
+    }
+
+    /** An application that opens the context itself, further out than the starter. */
+    static class SignedInUser extends OncePerRequestFilter implements Ordered {
+
+        private final PostHogInterface postHog;
+
+        SignedInUser(PostHogInterface postHog) {
+            this.postHog = postHog;
+        }
+
+        @Override
+        public int getOrder() {
+            return HIGHEST_PRECEDENCE;
+        }
+
+        @Override
+        protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
+                throws ServletException, IOException {
+            try (var ignored = PostHogRequestContext.beginScope(
+                    postHog, new PostHogRequestContextData("signed-in", "own-session", Map.of("tenant", "acme")), true)) {
+                chain.doFilter(request, response);
+            }
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    static class ParentContext {}
+
+    @Configuration(proxyBeanMethods = false)
+    static class SilentClient {
+
+        @Bean
+        PostHogInterface silent() {
+            return new PostHog();
         }
     }
 

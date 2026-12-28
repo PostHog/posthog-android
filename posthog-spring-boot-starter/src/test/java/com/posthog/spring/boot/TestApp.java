@@ -41,6 +41,15 @@ final class TestApp implements AutoCloseable {
 
     static ConfigurableApplicationContext run(
             WebApplicationType type, List<Class<?>> sources, FakePostHog postHog, String... properties) {
+        return builder(type, sources).run(arguments(postHog, properties));
+    }
+
+    static SpringApplicationBuilder builder(WebApplicationType type, List<Class<?>> sources) {
+        return new SpringApplicationBuilder(sources.toArray(Class<?>[]::new)).web(type);
+    }
+
+    /** The properties as arguments, which win over the environment variables of the machine that runs the tests. */
+    static String[] arguments(FakePostHog postHog, String... properties) {
         Map<String, String> all = new LinkedHashMap<>(Map.of(
                 "server.port", "0",
                 "spring.main.banner-mode", "off",
@@ -51,10 +60,7 @@ final class TestApp implements AutoCloseable {
         for (String property : properties) {
             all.put(property.substring(0, property.indexOf('=')), property.substring(property.indexOf('=') + 1));
         }
-        // Arguments win over the environment variables of the machine that runs the tests.
-        return new SpringApplicationBuilder(sources.toArray(Class<?>[]::new))
-                .web(type)
-                .run(all.entrySet().stream().map(property -> "--" + property).toArray(String[]::new));
+        return all.entrySet().stream().map(property -> "--" + property).toArray(String[]::new);
     }
 
     HttpResponse<String> get(String path, String... headers) throws IOException, InterruptedException {
