@@ -18,6 +18,7 @@ import com.posthog.internal.replay.hostDenyListMarker
 import com.posthog.internal.replay.isBinaryContentType
 import com.posthog.internal.replay.isEventStreamContentType
 import com.posthog.internal.replay.isSensitiveHeader
+import com.posthog.internal.replay.replayBodyByteCount
 import com.posthog.internal.replay.stripUrlCredentialsAndFragment
 import okhttp3.FormBody
 import okhttp3.Headers
@@ -600,6 +601,12 @@ public class PostHogOkHttpInterceptor(
             if (!isBodyCaptureAllowed(lifecycleToken)) {
                 masked.requestBody = null
                 masked.responseBody = null
+            }
+            // The copied bytes no longer match once the scrubber or the callback changed a body.
+            if (!lease.resize(replayBodyByteCount(masked.requestBody) + replayBodyByteCount(masked.responseBody))) {
+                masked.requestBody = null
+                masked.responseBody = null
+                lease.resize(0L)
             }
 
             val requestMap =

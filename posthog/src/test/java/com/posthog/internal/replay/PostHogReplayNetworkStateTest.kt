@@ -2359,6 +2359,25 @@ internal class PostHogReplayNetworkStateTest {
     }
 
     @Test
+    fun `a resized lease keeps its record slot and frees its new size once`() {
+        val processor = newProcessor()
+        assertNotNull(processor.tryReserve(1_000L, countsTowardRecordCap = true))
+        val lease = assertNotNull(processor.tryReserve(100L, countsTowardRecordCap = true))
+
+        assertTrue(lease.resize(10L))
+        assertRetained(processor, records = 2, bytes = 1_010L)
+        assertTrue(lease.resize(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES - 1_000L))
+        assertRetained(processor, records = 2, bytes = MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES)
+        assertFalse(lease.resize(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES - 999L))
+        assertRetained(processor, records = 2, bytes = MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES)
+
+        repeat(2) { lease.release() }
+        assertRetained(processor, records = 1, bytes = 1_000L)
+        assertFalse(lease.resize(5L))
+        assertRetained(processor, records = 1, bytes = 1_000L)
+    }
+
+    @Test
     fun `a release runs at once when its snapshots already left memory`() {
         val processor = newProcessor().apply { prepareForSetup(replayQueueExecutor) }
         val written = assertNotNull(processor.tryReserve(10L, countsTowardRecordCap = true))

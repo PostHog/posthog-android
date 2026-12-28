@@ -3,6 +3,7 @@ package com.posthog.internal.replay
 import com.posthog.PostHogInternal
 import com.posthog.PostHogVisibleForTesting
 import com.posthog.internal.PostHogThreadFactory
+import okio.utf8Size
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -15,18 +16,35 @@ internal const val MAX_PENDING_NETWORK_CAPTURE_RECORDS: Int = 32
 internal const val MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS: Int = 1_024
 internal const val MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES: Long = 16_000_000L
 
+internal fun replayBodyByteCount(body: Any?): Long = body?.toString()?.utf8Size() ?: 0L
+
 @PostHogInternal
 public class PostHogReplayNetworkCaptureProcessor {
-    internal class BudgetLease(
-        private val bytes: Long,
+    internal inner class BudgetLease(
+        private var bytes: Long,
         private val countsTowardRecordCap: Boolean,
-        private val recordReleaseCallback: (Boolean) -> Unit,
-        private val bytesReleaseCallback: (Long) -> Unit,
     ) {
         private val deferred = AtomicBoolean(false)
         private val recordReleased = AtomicBoolean(false)
-        private val bytesReleased = AtomicBoolean(false)
         private val bytesReleaseQueued = AtomicBoolean(false)
+
+        // Guarded by queueLock, like bytes.
+        private var bytesReleased = false
+
+        /**
+         * Changes the reserved body bytes to [newBytes]. Returns false, with nothing changed, when
+         * they don't fit or the bytes were already freed.
+         */
+        internal fun resize(newBytes: Long): Boolean =
+            queueLock.withLock {
+                val resized = retainedBodyBytes - bytes + newBytes
+                if (bytesReleased || resized > MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES) {
+                    return false
+                }
+                retainedBodyBytes = resized
+                bytes = newBytes
+                true
+            }
 
         internal fun deferRelease(): () -> Unit {
             deferred.set(true)
@@ -49,7 +67,7 @@ public class PostHogReplayNetworkCaptureProcessor {
             writes: PostHogReplayWrites? = null,
         ) {
             releaseRecord()
-            if (bytes == 0L || !bytesReleaseQueued.compareAndSet(false, true)) {
+            if (queueLock.withLock { bytes } == 0L || !bytesReleaseQueued.compareAndSet(false, true)) {
                 return
             }
             writes?.whenAllLeft { releaseBytes() }
@@ -73,13 +91,16 @@ public class PostHogReplayNetworkCaptureProcessor {
 
         private fun releaseRecord() {
             if (recordReleased.compareAndSet(false, true)) {
-                recordReleaseCallback(countsTowardRecordCap)
+                releaseRetainedRecord(countsTowardRecordCap)
             }
         }
 
         private fun releaseBytes() {
-            if (bytesReleased.compareAndSet(false, true)) {
-                bytesReleaseCallback(bytes)
+            queueLock.withLock {
+                if (!bytesReleased) {
+                    bytesReleased = true
+                    retainedBodyBytes = maxOf(0L, retainedBodyBytes - bytes)
+                }
             }
         }
     }
@@ -172,7 +193,7 @@ public class PostHogReplayNetworkCaptureProcessor {
     ): BudgetLease? {
         val bytes = maxOf(0L, bodyBytes)
         val reserved = queueLock.withLock { reserveRetainedBudgetLocked(bytes, countsTowardRecordCap) }
-        return if (reserved) newLease(bytes, countsTowardRecordCap) else null
+        return if (reserved) BudgetLease(bytes, countsTowardRecordCap) else null
     }
 
     private fun reserveRetainedBudgetLocked(
@@ -201,11 +222,6 @@ public class PostHogReplayNetworkCaptureProcessor {
         retainedBodyBytes += bytes
         return true
     }
-
-    private fun newLease(
-        bytes: Long,
-        countsTowardRecordCap: Boolean,
-    ): BudgetLease = BudgetLease(bytes, countsTowardRecordCap, ::releaseRetainedRecord, ::releaseRetainedBytes)
 
     /**
      * Counts a snapshot that is about to be queued on this thread. The next [releaseAfterReplayWrite]
@@ -241,12 +257,6 @@ public class PostHogReplayNetworkCaptureProcessor {
         }
     }
 
-    private fun releaseRetainedBytes(bytes: Long) {
-        queueLock.withLock {
-            retainedBodyBytes = maxOf(0L, retainedBodyBytes - bytes)
-        }
-    }
-
     private fun drainLoop(ownerExecutor: ScheduledExecutorService) {
         workerThread = Thread.currentThread()
         try {
@@ -264,7 +274,7 @@ public class PostHogReplayNetworkCaptureProcessor {
                         }
                         item
                     }
-                val lease = newLease(next.bytes, next.countsTowardRecordCap)
+                val lease = BudgetLease(next.bytes, next.countsTowardRecordCap)
                 try {
                     next.task(lease)
                 } catch (_: Throwable) {

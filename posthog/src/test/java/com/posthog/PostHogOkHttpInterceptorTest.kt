@@ -47,6 +47,7 @@ import okio.Source
 import okio.Timeout
 import okio.buffer
 import okio.source
+import okio.utf8Size
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
@@ -7854,6 +7855,75 @@ internal class PostHogOkHttpInterceptorTest {
                     assertEquals(1, masked.get())
                     r.assertRetained(records = 0, bytes = 0L)
                 }
+            }
+        }
+    }
+
+    private fun Recording.heldBodies(): List<String> =
+        items().flatMap { listOfNotNull(it["requestBody"], it["responseBody"]) }.map { it.toString() }
+
+    @Test
+    fun `redacted bodies hold only the size of what replaced them`() {
+        withBodyRecording { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    repeat(17) { r.fetchText(client, "token=" + "a".repeat(999_994)) }
+
+                    val held = r.heldBodies()
+                    assertEquals(17, held.size)
+                    assertTrue(held.all { it.length < 100 }, held.first().take(100))
+                    r.assertRetained(records = 0, bytes = held.sumOf { it.utf8Size() })
+                }
+                r.assertRetained(records = 0, bytes = 0L)
+            }
+        }
+    }
+
+    @Test
+    fun `bodies removed by the mask callback hold no bytes`() {
+        val removeBodies = PostHogMaskCapturedNetworkRequest { it.apply { responseBody = null } }
+        withBodyRecording(maskCallback = removeBodies) { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    repeat(17) { r.fetchText(client, "a".repeat(1_000_000)) }
+
+                    assertEquals(17, r.items().size)
+                    r.assertRetained(records = 0, bytes = 0L)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `bodies grown by the mask callback are counted and removed from the record when they do not fit`() {
+        val replacement = AtomicReference("")
+        val replaceBodies =
+            PostHogMaskCapturedNetworkRequest {
+                it.apply {
+                    requestBody = "\u20ac"
+                    responseBody = replacement.get()
+                }
+            }
+        withBodyRecording(maskCallback = replaceBodies) { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    replacement.set("\u20ac".repeat(5_000_000))
+                    r.fetchText(client, "a")
+                    r.assertRetained(records = 0, bytes = 15_000_003L)
+
+                    replacement.set("a".repeat(999_995))
+                    r.fetchText(client, "a")
+                    r.assertRetained(records = 0, bytes = 15_000_003L)
+                    assertEquals(listOf(true, false), r.items().map { "requestBody" in it })
+                    assertEquals(listOf(true, false), r.items().map { "responseBody" in it })
+                    assertEquals(200, r.items().last()["responseStatus"])
+
+                    replacement.set("a".repeat(999_994))
+                    r.fetchText(client, "a")
+                    r.assertRetained(records = 0, bytes = 16_000_000L)
+                    assertEquals(listOf(true, false, true), r.items().map { "responseBody" in it })
+                }
+                r.assertRetained(records = 0, bytes = 0L)
             }
         }
     }
