@@ -215,7 +215,7 @@ public class PostHogFeatureFlagEvaluations internal constructor(
             }
             val runtimes = filter.evaluationRuntimes
             // Checked before the lookup: a JDK immutable collection throws on `contains(null)`.
-            val runtime = flag.metadata.evaluationRuntime
+            val runtime = flag.metadata?.evaluationRuntime
             if (runtimes != null && (runtime == null || runtime !in runtimes)) continue
             resolved.add(key)
         }
@@ -253,8 +253,11 @@ public class PostHogFeatureFlagEvaluations internal constructor(
         val value: Any = flag?.let { it.variant ?: it.enabled } ?: false
         val props = mutableMapOf<String, Any>()
         if (flag != null) {
-            props["\$feature_flag_id"] = flag.metadata.id
-            props["\$feature_flag_version"] = flag.metadata.version
+            // Gson leaves absent metadata null.
+            flag.metadata?.let {
+                props["\$feature_flag_id"] = it.id
+                props["\$feature_flag_version"] = it.version
+            }
             flag.reason?.description?.let { props["\$feature_flag_reason"] = it }
             if (locallyEvaluated[key] == true) {
                 props["locally_evaluated"] = true
@@ -276,6 +279,8 @@ public class PostHogFeatureFlagEvaluations internal constructor(
                             FeatureFlagError.FLAG_MISSING
                         },
                     )
+                } else if (flag.isUnreadable()) {
+                    add(FeatureFlagError.UNKNOWN_ERROR)
                 }
             }
         if (error.isNotEmpty()) {

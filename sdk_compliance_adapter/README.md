@@ -41,7 +41,7 @@ Events are tracked via:
 
 ### SDK Type
 
-The Android SDK advertises `capture_v1`, `capture_ai_v1`, `encoding_gzip`, `event_options`, `generated_payloads`, `log_capture`, `property_layers` and `fail_open`:
+The Android SDK advertises `capture_v1`, `capture_ai_v1`, `encoding_gzip`, `event_options`, `generated_payloads`, `log_capture`, `property_layers`, `fail_open`, `flags_response_v4` and `feature_flag_payloads`:
 - Endpoints: `POST /i/v1/analytics/events` (`/capture`) and `POST /i/v1/ai/events` (`/capture_ai`)
 - Format: `{created_at, batch}` with the project token in an `Authorization: Bearer` header
 

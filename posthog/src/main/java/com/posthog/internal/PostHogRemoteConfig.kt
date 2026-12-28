@@ -1518,7 +1518,8 @@ public class PostHogRemoteConfig(
             val newResponse =
                 flagsResponse.copy(
                     featureFlags = successfulFlags.mapValues { (_, value) -> value.variant ?: value.enabled },
-                    featureFlagPayloads = successfulFlags.mapValues { (_, value) -> value.metadata.payload },
+                    // Gson leaves absent metadata null.
+                    featureFlagPayloads = successfulFlags.mapValues { (_, value) -> value.metadata?.payload },
                 )
             synchronized(featureFlagsLock) {
                 // Store the requestId in the cache.

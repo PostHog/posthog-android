@@ -50,7 +50,7 @@ internal class PostHogTest {
 
     private fun assertFlagRequest(server: MockWebServer) {
         val request = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
-        assertEquals("/flags/?v=2", request.path)
+        assertEquals("/flags/?v=4", request.path)
         val body = com.google.gson.JsonParser.parseString(request.body.unGzip()).asJsonObject
         assertEquals("user123", body["distinct_id"].asString)
         assertEquals("org_123", body.getAsJsonObject("groups")["organization"].asString)
@@ -127,7 +127,7 @@ internal class PostHogTest {
                     assertTrue(server.takeRequest(5, TimeUnit.SECONDS)?.path?.contains("/local_evaluation") == true)
                     if (case.localMatch == null) {
                         val request = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
-                        assertEquals("/flags/?v=2", request.path)
+                        assertEquals("/flags/?v=4", request.path)
                         val body = com.google.gson.JsonParser.parseString(request.body.unGzip()).asJsonObject
                         assertEquals("user123", body["distinct_id"].asString)
                         if (case.input != null) {
@@ -1603,7 +1603,7 @@ internal class PostHogTest {
             client.captureException(RuntimeException("kept"), "user123", options)
             client.flush()
             val flagsRequest = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
-            assertEquals("/flags/?v=2", flagsRequest.path)
+            assertEquals("/flags/?v=4", flagsRequest.path)
             val batchRequest = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
             assertEquals("/batch", batchRequest.path)
             assertEquals(listOf("\$exception"), batchRequest.parseBatch().batch.map { it["event"].asString })

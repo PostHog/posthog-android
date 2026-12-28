@@ -23,6 +23,7 @@ public data class PostHogFlagsResponse(
     val errorsWhileComputingFlags: Boolean = false,
     val featureFlags: Map<String, Any>?,
     val featureFlagPayloads: Map<String, Any?>?,
+    @JsonAdapter(GsonFeatureFlagsDeserializer::class)
     val flags: Map<String, FeatureFlag>? = null,
     val requestId: String?,
     val evaluatedAt: Long?,

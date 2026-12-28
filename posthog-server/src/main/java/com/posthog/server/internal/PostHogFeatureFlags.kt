@@ -158,7 +158,8 @@ internal class PostHogFeatureFlags(
             ) ?: return null
 
         if (flag.failed == true) return null
-        return FeatureFlagResult(key, flag.enabled, flag.variant, flag.metadata.payload)
+        // Gson leaves absent metadata null.
+        return FeatureFlagResult(key, flag.enabled, flag.variant, flag.metadata?.payload)
     }
 
     internal fun getFeatureFlag(
@@ -525,16 +526,16 @@ internal class PostHogFeatureFlags(
 
         val cached = getFeatureFlagsFromCache(distinctId, groups, personProperties, groupProperties)
         if (cached != null) {
-            val failedKeys = cached.filterValues { it.failed == true }.keys
-            if (failedKeys.isEmpty()) return cached
+            val unevaluatedKeys = cached.filterValues { it.failed == true || it.isUnreadable() }.keys
+            if (unevaluatedKeys.isEmpty()) return cached
             // Cache hits may use loaded definitions, but leave missing-definition retries to refresh.
             val local =
                 if (flagDefinitions != null) {
-                    evaluateFlagsLocally(distinctId, groups, personProperties, groupProperties, flagKeys = failedKeys.toList())
+                    evaluateFlagsLocally(distinctId, groups, personProperties, groupProperties, flagKeys = unevaluatedKeys.toList())
                 } else {
                     null
                 }
-            return local?.flags.orEmpty() + cached.filterKeys { it !in failedKeys }
+            return cached.filterValues { it.failed != true } + local?.flags.orEmpty()
         }
 
         val local = evaluateFlagsLocally(distinctId, groups, personProperties, groupProperties, flagKeys = null)
@@ -545,9 +546,10 @@ internal class PostHogFeatureFlags(
         val remoteFlags = getFeatureFlagsFromRemote(distinctId, groups, personProperties, groupProperties).flags
         val successfulRemoteFlags = remoteFlags?.filterValues { it.failed != true }
         if (local == null || remoteFlags == null) return successfulRemoteFlags
-        // Preserve local pairs only for explicitly failed records; other remote precedence is unchanged.
-        val retainedLocalFlags = local.flags.filterKeys { remoteFlags[it]?.failed == true }
-        return retainedLocalFlags + successfulRemoteFlags.orEmpty()
+        // Preserve local pairs only for failed and unreadable records; other remote precedence is unchanged.
+        val retainedLocalFlags =
+            local.flags.filterKeys { remoteFlags[it]?.failed == true || remoteFlags[it]?.isUnreadable() == true }
+        return successfulRemoteFlags.orEmpty() + retainedLocalFlags
     }
 
     override fun clear() {
@@ -1462,8 +1464,8 @@ internal class PostHogFeatureFlags(
         for (slot in flags.entries) {
             val runtime = (definitions[slot.key] ?: continue).evaluationRuntime
             val flag = slot.value
-            if (flag.metadata.evaluationRuntime != runtime) {
-                slot.setValue(flag.copy(metadata = flag.metadata.copy(evaluationRuntime = runtime)))
+            if (flag.metadata?.evaluationRuntime != runtime) {
+                slot.setValue(flag.withEvaluationRuntime(runtime))
             }
         }
     }
@@ -1669,6 +1671,7 @@ internal class PostHogFeatureFlags(
             when {
                 entry.flags[key]?.failed == true -> FeatureFlagError.EVALUATION_FAILED
                 !entry.flags.containsKey(key) -> FeatureFlagError.FLAG_MISSING
+                entry.flags[key]?.isUnreadable() == true -> FeatureFlagError.UNKNOWN_ERROR
                 else -> null
             }
         return listOfNotNull(entry.error, flagError).takeIf { it.isNotEmpty() }?.joinToString(",")

@@ -72,6 +72,9 @@ public class PostHogApi(
     // A 401 drops every batch, so the warning is printed once instead of on every batch.
     private val warnedCaptureUnauthorized = AtomicBoolean(false)
 
+    // An older server answers every request without typed values, so this is logged once.
+    private val loggedUntypedFlags = AtomicBoolean(false)
+
     private val captureMediaType by lazy {
         try {
             APP_JSON.toMediaType()
@@ -651,7 +654,7 @@ public class PostHogApi(
                 groupPropertyKeysKnownAbsent = groupPropertyKeysKnownAbsent,
             )
 
-        val url = "$theHost/flags/?v=2"
+        val url = "$theHost/flags/?v=4"
         logRequest(flagsRequest, url)
 
         val request =
@@ -704,7 +707,7 @@ public class PostHogApi(
             if (!response.isSuccessful) throw PostHogApiError(response.code, response.message, response.body)
 
             response.body?.let { body ->
-                return deserializeFlagsResponse(body)
+                return deserializeFlagsResponse(body)?.also { flags -> logUntypedFlags(flags) }
             }
             return null
         }
@@ -865,6 +868,16 @@ public class PostHogApi(
                 throw PostHogApiError(it.code, it.message, it.body)
             }
             return it.body?.string()
+        }
+    }
+
+    private fun logUntypedFlags(response: PostHogFlagsResponse) {
+        val untyped = response.flags?.values?.any { !it.hasTypedValue } ?: !response.featureFlags.isNullOrEmpty()
+        if (untyped && loggedUntypedFlags.compareAndSet(false, true)) {
+            config.logger.log(
+                "The /flags response has no typed flag values, so the server may not support /flags?v=4. " +
+                    "Its flags are read as config version 1.",
+            )
         }
     }
 

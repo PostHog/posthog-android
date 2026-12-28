@@ -129,6 +129,95 @@ internal class PostHogFeatureFlagsTest {
     }
 
     @Test
+    fun `typed remote records read as their legacy values`() {
+        val server =
+            createMockHttp(
+                jsonResponse(
+                    """{"flags":{
+                    "string":{"key":"string","value":"blue","metadata":{"id":1,"version":1,"config_version":2}},
+                    "number":{"key":"number","value":5,"metadata":{"id":2,"version":1,"config_version":2}},
+                    "object":{"key":"object","value":{"a": 1},"metadata":{"id":3,"version":1,"config_version":2}},
+                    "none":{"key":"none","value":null,"metadata":{"id":4,"version":1,"config_version":2}},
+                    "bare":{"key":"bare","value":true},
+                    "failed":{"key":"failed","value":true,"failed":true,"metadata":{"id":5,"version":1,"config_version":2,"payload":"1"}},
+                    "unreadable":{"key":"unreadable","value":[],"metadata":{"id":6,"version":1,"config_version":2}}
+                }}""",
+                ),
+            )
+        val config = createTestConfig(host = server.url("/").toString())
+        val sut = PostHogFeatureFlags(config, PostHogApi(config), 60000, 100)
+        try {
+            val expected =
+                mapOf(
+                    "string" to ("blue" to null),
+                    "number" to (true to "5"),
+                    "object" to (true to """{"a":1}"""),
+                    "none" to (false to null),
+                    "bare" to (true to null),
+                    "unreadable" to (false to null),
+                )
+            for ((key, result) in expected) {
+                assertEquals<Any?>(result.first, sut.getFeatureFlag(key, distinctId = "user"), key)
+                assertEquals<Any?>(result.second, sut.getFeatureFlagPayload(key, distinctId = "user"), key)
+            }
+            assertNull(sut.getFeatureFlagResult("failed", "user", null, null, null))
+            assertEquals(expected.keys, sut.getFeatureFlags("user", null, null, null)?.keys)
+            assertEquals(expected.keys, sut.evaluateFlags("user", null, null, null, null, false, false).flags.keys)
+            assertEquals("unknown_error", sut.getFeatureFlagError("unreadable", "user", null, null, null))
+            assertNull(sut.getFeatureFlagError("none", "user", null, null, null))
+            assertEquals("/flags/?v=4", server.takeRequest().path)
+        } finally {
+            sut.shutDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `an unreadable remote record does not replace a locally evaluated value`() {
+        val definitions =
+            createLocalEvaluationResponseFrom(
+                conclusiveFlagDefinition("local"),
+                """{"id":2,"key":"needs-server","active":true,"filters":{"groups":[{
+                    "properties":[{"key":"email","value":"test","operator":"exact","type":"person"}],"rollout_percentage":100
+                }]}}""",
+            )
+        val dispatcher =
+            CountingDispatcher(
+                { jsonResponse(definitions) },
+                {
+                    jsonResponse(
+                        """{"flags":{"local":{"key":"local","value":[]},"needs-server":{"key":"needs-server","value":"remote"}}}""",
+                    )
+                },
+            )
+        val server = MockWebServer()
+        server.dispatcher = dispatcher
+        server.start()
+        val config = createTestConfig(host = server.url("/").toString())
+        val sut =
+            PostHogFeatureFlags(
+                config,
+                PostHogApi(config),
+                60000,
+                100,
+                localEvaluation = true,
+                personalApiKey = "personal-key",
+                pollerEnabled = false,
+            )
+        try {
+            repeat(2) {
+                val flags = sut.getFeatureFlags("user", null, null, null).orEmpty()
+                assertEquals(true, flags["local"]?.enabled)
+                assertEquals("remote", flags["needs-server"]?.variant)
+                assertEquals(1, dispatcher.flagsCalls.get())
+            }
+        } finally {
+            sut.shutDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun `all failed remote records yield empty server bulk and snapshot values`() {
         val server =
             createMockHttp(
