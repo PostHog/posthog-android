@@ -69,7 +69,7 @@ public interface PostHogSessionReplayHandler {
      * Variant of [captureReplayEvents] that also scopes non-explicit stop invalidation, validates
      * an optional [expectedStopGeneration] against the current stop generation, accepts an
      * [onConsumed] callback invoked once the handler consumes or drops the batch, and indicates
-     * whether the batch [countsTowardRecordCap] (payload/wrapper records vs timing-only records).
+     * whether the batch [countsTowardRecordCap] (payload records vs timing-only records).
      */
     public fun captureReplayEvents(
         events: List<RREvent>,

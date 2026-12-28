@@ -58,6 +58,7 @@ import com.posthog.logs.PostHogLogSeverity
 import com.posthog.logs.PostHogLogger
 import com.posthog.surveys.Survey
 import com.posthog.vendor.uuid.TimeBasedEpochGenerator
+import okio.utf8Size
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
@@ -3953,19 +3954,41 @@ public class PostHog private constructor(
                     ),
                 )
             val expectedStopGeneration = mirror.stopGeneration
-            if (!captureReplayEvents(
-                    events = events,
-                    sessionId = capturedSessionId,
-                    expectedStopGeneration = expectedStopGeneration,
-                )
-            ) {
-                if (!isSessionReplayActive() ||
-                    cfg.replayNetworkState.isExplicitlyStopped() ||
-                    cfg.replayNetworkState.getStopGeneration() != expectedStopGeneration
-                ) {
-                    return false
+            val requestBody = sanitizedItem["requestBody"]
+            val responseBody = sanitizedItem["responseBody"]
+            val countsTowardRecordCap =
+                requestBody != null ||
+                    responseBody != null ||
+                    sanitizedItem["requestHeaders"] != null ||
+                    sanitizedItem["responseHeaders"] != null
+            val lease =
+                cfg.replayNetworkCaptureProcessor.tryReserve(
+                    bodyBytes = replayBodyByteCount(requestBody) + replayBodyByteCount(responseBody),
+                    countsTowardRecordCap = countsTowardRecordCap,
+                ) ?: return false
+            var taken = false
+            try {
+                taken =
+                    captureReplayEvents(
+                        events = events,
+                        sessionId = capturedSessionId,
+                        onConsumed = lease::release,
+                        expectedStopGeneration = expectedStopGeneration,
+                        countsTowardRecordCap = countsTowardRecordCap,
+                    )
+                if (!taken) {
+                    if (!isSessionReplayActive() ||
+                        cfg.replayNetworkState.isExplicitlyStopped() ||
+                        cfg.replayNetworkState.getStopGeneration() != expectedStopGeneration
+                    ) {
+                        return false
+                    }
+                    events.capture(this, capturedSessionId)
                 }
-                events.capture(this, capturedSessionId)
+            } finally {
+                if (!taken) {
+                    lease.release()
+                }
             }
             true
         } catch (e: Throwable) {
@@ -3973,6 +3996,8 @@ public class PostHog private constructor(
             false
         }
     }
+
+    private fun replayBodyByteCount(body: Any?): Long = body?.toString()?.utf8Size() ?: 0L
 
     public companion object : PostHogInterface {
         /**

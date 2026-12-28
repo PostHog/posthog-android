@@ -77,29 +77,12 @@ public class PostHogReplayNetworkCaptureProcessor {
         task: (BudgetLease) -> Unit,
     ): Boolean {
         queueLock.withLock {
-            if (shutdown) {
-                return false
-            }
             val bytes = maxOf(0L, copiedBodyBytes)
-            val exceedsRecordCap =
-                if (countsTowardRecordCap) {
-                    retainedPayloadRecords + 1 > MAX_PENDING_NETWORK_CAPTURE_RECORDS
-                } else {
-                    retainedTimingRecords + 1 > MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS
-                }
-            if (exceedsRecordCap ||
-                retainedBodyBytes + bytes > MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES
-            ) {
+            if (!reserveRetainedBudgetLocked(bytes, countsTowardRecordCap)) {
                 return false
             }
             queue.addLast(PendingTask(bytes, dropOnNonExplicitStop, countsTowardRecordCap, task))
             processorActivePlusQueuedTasks++
-            if (countsTowardRecordCap) {
-                retainedPayloadRecords++
-            } else {
-                retainedTimingRecords++
-            }
-            retainedBodyBytes += bytes
 
             val exec =
                 executor ?: Executors.newSingleThreadScheduledExecutor(
@@ -131,6 +114,42 @@ public class PostHogReplayNetworkCaptureProcessor {
             }
             return true
         }
+    }
+
+    internal fun tryReserve(
+        bodyBytes: Long,
+        countsTowardRecordCap: Boolean,
+    ): BudgetLease? {
+        val bytes = maxOf(0L, bodyBytes)
+        val reserved = queueLock.withLock { reserveRetainedBudgetLocked(bytes, countsTowardRecordCap) }
+        return if (reserved) BudgetLease(bytes, countsTowardRecordCap, ::releaseRetainedBudget) else null
+    }
+
+    private fun reserveRetainedBudgetLocked(
+        bytes: Long,
+        countsTowardRecordCap: Boolean,
+    ): Boolean {
+        if (shutdown) {
+            return false
+        }
+        val exceedsRecordCap =
+            if (countsTowardRecordCap) {
+                retainedPayloadRecords + 1 > MAX_PENDING_NETWORK_CAPTURE_RECORDS
+            } else {
+                retainedTimingRecords + 1 > MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS
+            }
+        if (exceedsRecordCap ||
+            retainedBodyBytes + bytes > MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES
+        ) {
+            return false
+        }
+        if (countsTowardRecordCap) {
+            retainedPayloadRecords++
+        } else {
+            retainedTimingRecords++
+        }
+        retainedBodyBytes += bytes
+        return true
     }
 
     private fun releaseRetainedBudget(
