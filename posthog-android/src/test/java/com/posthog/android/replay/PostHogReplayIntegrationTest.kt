@@ -15016,6 +15016,50 @@ internal class PostHogReplayIntegrationTest {
             assertPending(records = 0, bytes = 0L)
         }
 
+    private fun assertEachWriteFreesItsOwnBytes(minimumDurationMs: Long?) =
+        withWrapperReplay(minimumDurationMs = minimumDurationMs) {
+            val writes = probeWrites()
+            if (minimumDurationMs != null) awaitMinimumDurationHold()
+            replayQueueBlocker.block(config)
+            repeat(3) { assertTrue(send(body = "x".repeat(1_000))) }
+            drainExecutor()
+
+            replayQueueBlocker.unblock()
+            drainReplayQueue(config)
+
+            assertEquals(listOf(3_000L, 2_000L, 1_000L), writes.bodyBytesAtWrite)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @Test
+    fun `each body frees its bytes when it is written and not after the other waiting writes`() =
+        assertEachWriteFreesItsOwnBytes(minimumDurationMs = null)
+
+    @Test
+    fun `each body frees its bytes when it is buffered and not after the other waiting writes`() =
+        assertEachWriteFreesItsOwnBytes(minimumDurationMs = 60_000L)
+
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `a body that waited past the end of buffering stays reserved when a later one is written first`() =
+        withWrapperReplay(minimumDurationMs = 60_000L) {
+            val writes = probeWrites()
+            awaitMinimumDurationHold()
+            replayQueueBlocker.block(config)
+            assertTrue(send(body = "x".repeat(1_000)))
+            drainExecutor()
+            integration.setSessionReplayMinimumDuration(0L)
+            assertTrue(send(body = "y".repeat(10)))
+            drainExecutor()
+
+            replayQueueBlocker.unblock()
+            drainReplayQueue(config)
+
+            assertEquals(listOf('y', 'x'), writes.written.map { if ("yyy" in it) 'y' else 'x' })
+            assertEquals(listOf(1_010L, 1_000L), writes.bodyBytesAtWrite)
+            assertPending(records = 0, bytes = 0L)
+        }
+
     @OptIn(PostHogInternalReplayApi::class)
     @Test
     fun `body bytes are released once a record is buffered and stay released when it migrates`() =

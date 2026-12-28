@@ -45,13 +45,13 @@ import com.posthog.internal.logIntegrationFailure
 import com.posthog.internal.personPropertiesContext
 import com.posthog.internal.replay.INACTIVE_REPLAY_NETWORK_MIRROR_STATE
 import com.posthog.internal.replay.PostHogReplayCrashIntegration
-import com.posthog.internal.replay.PostHogReplayNetworkCaptureProcessor
 import com.posthog.internal.replay.PostHogReplayNetworkMirrorState
 import com.posthog.internal.replay.PostHogSessionReplayHandler
 import com.posthog.internal.replay.PostHogWrapperNetworkStartState
 import com.posthog.internal.replay.RREvent
 import com.posthog.internal.replay.RRPluginEvent
 import com.posthog.internal.replay.capture
+import com.posthog.internal.replay.onLeftMemory
 import com.posthog.internal.sortMapRecursively
 import com.posthog.internal.surveys.PostHogSurveysHandler
 import com.posthog.logs.PostHogLogRecord
@@ -705,7 +705,7 @@ public class PostHog private constructor(
                 // manager reads config.optOut directly, and it is otherwise resolved lazily on
                 // first isOptedOut() call, which retryPending() here would race ahead of.
                 isOptedOut()
-                config.replayNetworkCaptureProcessor.prepareForSetup()
+                config.replayNetworkCaptureProcessor.prepareForSetup(replayExecutor)
                 config.replayNetworkState.bindMirrorChangeHook { notifyReplayNetworkMirrorListener() }
                 config.replayNetworkState.resetForSetup(
                     minReplayActivationGeneration = maxReplayActivationGeneration,
@@ -1770,6 +1770,13 @@ public class PostHog private constructor(
         if (isSnapshotEvent && postHogEvent.properties?.get("\$session_id") == null) {
             config?.logger?.log("${postHogEvent.event} event dropped, because the \$session_id property is missing")
             return null
+        }
+        if (isSnapshotEvent || (!aiLane && event == PostHogEventName.SNAPSHOT.event)) {
+            val onLeftMemory = config?.replayNetworkCaptureProcessor?.expectSnapshotWrite()
+            // Never reported for a renamed snapshot: the replay queue doesn't write it.
+            if (isSnapshotEvent && onLeftMemory != null) {
+                postHogEvent.onLeftMemory(onLeftMemory)
+            }
         }
         // Replay has its own queue
         if (isSnapshotEvent) {
@@ -3973,7 +3980,7 @@ public class PostHog private constructor(
                     captureReplayEvents(
                         events = events,
                         sessionId = capturedSessionId,
-                        onConsumed = { releaseAfterReplayWrite(lease) },
+                        onConsumed = { cfg.replayNetworkCaptureProcessor.releaseAfterReplayWrite(lease) },
                         expectedStopGeneration = expectedStopGeneration,
                         countsTowardRecordCap = countsTowardRecordCap,
                     )
@@ -3988,7 +3995,7 @@ public class PostHog private constructor(
                 }
             } finally {
                 if (!taken) {
-                    releaseAfterReplayWrite(lease)
+                    cfg.replayNetworkCaptureProcessor.releaseAfterReplayWrite(lease)
                 }
             }
             true
@@ -3996,10 +4003,6 @@ public class PostHog private constructor(
             safeLog("captureWrapperNetworkReplayRecord failed: ${e.javaClass.simpleName}")
             false
         }
-    }
-
-    internal fun releaseAfterReplayWrite(lease: PostHogReplayNetworkCaptureProcessor.BudgetLease) {
-        lease.releaseAfterQueuedWrites(replayExecutor)
     }
 
     private fun replayBodyByteCount(body: Any?): Long = body?.toString()?.utf8Size() ?: 0L

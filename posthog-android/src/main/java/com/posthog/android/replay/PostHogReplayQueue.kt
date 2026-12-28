@@ -4,6 +4,7 @@ import com.posthog.PostHogConfig
 import com.posthog.PostHogEvent
 import com.posthog.internal.PostHogQueueInterface
 import com.posthog.internal.executeSafely
+import com.posthog.internal.replay.notifyLeftMemory
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicInteger
@@ -92,31 +93,62 @@ internal class PostHogReplayQueue internal constructor(
     override val size: Int
         get() = innerQueue.size
 
-    override fun add(record: PostHogEvent) {
+    override fun add(record: PostHogEvent) = notifyLeftMemoryUnlessPassedOn(record) { route(record) }
+
+    // Runs [add], which returns whether it passed [record] on to a queue or task that reports it later.
+    private inline fun notifyLeftMemoryUnlessPassedOn(
+        record: PostHogEvent,
+        add: () -> Boolean,
+    ) {
+        var passedOn = false
+        try {
+            passedOn = add()
+        } finally {
+            if (!passedOn) record.notifyLeftMemory()
+        }
+    }
+
+    private fun route(record: PostHogEvent): Boolean {
         val maskingGeneration = bufferDelegate?.currentCaptureMaskingGeneration()
         // Read on the add() caller's thread: it is marked there only.
         val markingDelegate = bufferDelegate
         val finalizingStopEpoch = markingDelegate?.finalizingStopEpoch
-        if (isStaleStopBatch(finalizingStopEpoch, markingDelegate)) return
+        if (isStaleStopBatch(finalizingStopEpoch, markingDelegate)) return false
         if (bufferDelegate?.shouldBufferSnapshot() != true) {
-            if (shouldPersist() && !isMaskingStale(record, maskingGeneration)) {
-                innerQueue.add(record)
-            }
-            return
+            return persist(record, maskingGeneration)
         }
 
         bufferDelegate?.willBufferSnapshot()
-        executor.executeSafely {
-            // Checked again on the executor: a rotation's clear may have run first, and the batch
-            // would then sit in the next session's buffer; an opt-out may have uninstalled replay.
-            if (isStaleStopBatch(finalizingStopEpoch, markingDelegate)) return@executeSafely
-            val delegate = bufferDelegate
-            if (finalizingStopEpoch != null && delegate != null) {
-                delegate.finalizingStop(finalizingStopEpoch) { addOnExecutor(record, maskingGeneration) }
-            } else {
-                addOnExecutor(record, maskingGeneration)
+        return try {
+            executor.execute {
+                notifyLeftMemoryUnlessPassedOn(record) {
+                    // Checked again on the executor: a rotation's clear may have run first, and the batch
+                    // would then sit in the next session's buffer; an opt-out may have uninstalled replay.
+                    if (isStaleStopBatch(finalizingStopEpoch, markingDelegate)) return@notifyLeftMemoryUnlessPassedOn false
+                    val delegate = bufferDelegate
+                    if (finalizingStopEpoch != null && delegate != null) {
+                        var passedOn = false
+                        delegate.finalizingStop(finalizingStopEpoch) { passedOn = addOnExecutor(record, maskingGeneration) }
+                        passedOn
+                    } else {
+                        addOnExecutor(record, maskingGeneration)
+                    }
+                }
             }
+            true
+        } catch (_: Throwable) {
+            // RejectedExecutionException once the executor is shut down
+            false
         }
+    }
+
+    private fun persist(
+        record: PostHogEvent,
+        maskingGeneration: Int?,
+    ): Boolean {
+        if (!shouldPersist() || isMaskingStale(record, maskingGeneration)) return false
+        innerQueue.add(record)
+        return true
     }
 
     // A stop's batch whose buffer was discarded (a session rotation), or whose replay was uninstalled
@@ -134,11 +166,11 @@ internal class PostHogReplayQueue internal constructor(
     private fun addOnExecutor(
         record: PostHogEvent,
         maskingGeneration: Int?,
-    ) {
+    ): Boolean {
         if (bufferDelegate?.shouldBufferSnapshot() == true) {
             // Checked on the executor: a masking drop bumps the generation before scheduling
             // its clear here, so a stale frame lands before the clear or is discarded now.
-            if (isMaskingStale(record, maskingGeneration)) return
+            if (isMaskingStale(record, maskingGeneration)) return false
             val label = maskingGeneration ?: bufferDelegate?.currentMaskingGeneration()
             bufferQueue.add(record)
             // The frame's own stamp, not the live value: a flag turning on after the stale check
@@ -148,9 +180,9 @@ internal class PostHogReplayQueue internal constructor(
             }
             config.logger.log("Buffered replay event '${record.event}'. Buffer depth: ${bufferQueue.depth}")
             bufferDelegate?.onReplayBufferSnapshot(this)
-        } else if (shouldPersist() && !isMaskingStale(record, maskingGeneration)) {
-            innerQueue.add(record)
+            return false
         }
+        return persist(record, maskingGeneration)
     }
 
     private fun isMaskingStale(

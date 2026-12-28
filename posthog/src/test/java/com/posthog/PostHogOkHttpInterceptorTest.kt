@@ -7776,6 +7776,15 @@ internal class PostHogOkHttpInterceptorTest {
     }
 
     @Test
+    fun `bodies captured through a PostHogInterface wrapper stop at 16MB until the replay queue has written them`() {
+        withBodyRecording { r ->
+            val wrapped = Recording(DelegatingPostHog(r.postHog), r.replay, r.clock, r.server, r.replayExecutor)
+
+            assertBodiesStopAtTheCapWhileTheReplayQueueIsBlocked(wrapped)
+        }
+    }
+
+    @Test
     fun `requests without body bytes are recorded while bodies fill the 16MB cap`() {
         withBodyRecording { r ->
             r.withClient { client ->
@@ -7792,7 +7801,7 @@ internal class PostHogOkHttpInterceptorTest {
     }
 
     @Test
-    fun `body bytes are freed at once when the client is not a PostHog instance`() {
+    fun `body bytes are held until the replay queue ran when a wrapper does not pass the capture on`() {
         withBodyRecording { r ->
             val captured = AtomicInteger(0)
             val wrapper =
@@ -7820,8 +7829,9 @@ internal class PostHogOkHttpInterceptorTest {
                     r.fetchText(client, "body")
 
                     assertEquals(1, captured.get())
-                    r.assertRetained(records = 0, bytes = 0L)
+                    r.assertRetained(records = 0, bytes = 4L)
                 }
+                r.assertRetained(records = 0, bytes = 0L)
             } finally {
                 client.shutdown()
             }

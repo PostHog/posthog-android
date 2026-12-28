@@ -44,11 +44,16 @@ public class PostHogReplayNetworkCaptureProcessor {
             releaseBytes()
         }
 
-        internal fun releaseAfterQueuedWrites(executor: Executor) {
+        internal fun releaseAfterQueuedWrites(
+            executor: Executor,
+            writes: PostHogReplayWrites? = null,
+        ) {
             releaseRecord()
             if (bytes == 0L || !bytesReleaseQueued.compareAndSet(false, true)) {
                 return
             }
+            writes?.whenAllLeft { releaseBytes() }
+            // Fallback for a snapshot that beforeSend dropped or renamed, or that a custom queue holds.
             // Two hops: a snapshot waiting to be buffered queues its write one task later when buffering has ended by then.
             executeOrReleaseBytes(executor) {
                 executeOrReleaseBytes(executor) { releaseBytes() }
@@ -99,6 +104,14 @@ public class PostHogReplayNetworkCaptureProcessor {
 
     @Volatile
     private var workerThread: Thread? = null
+
+    // Kept after shutdown, so releases in flight still wait for their writes.
+    @Volatile
+    private var replayExecutor: Executor? = null
+
+    // The snapshots queued on this thread since its last release. A record's snapshot is queued and
+    // its lease released on the same thread.
+    private val queuedSnapshots = ThreadLocal<PostHogReplayWrites>()
 
     internal fun enqueue(
         copiedBodyBytes: Long,
@@ -194,6 +207,30 @@ public class PostHogReplayNetworkCaptureProcessor {
         countsTowardRecordCap: Boolean,
     ): BudgetLease = BudgetLease(bytes, countsTowardRecordCap, ::releaseRetainedRecord, ::releaseRetainedBytes)
 
+    /**
+     * Counts a snapshot that is about to be queued on this thread. The next [releaseAfterReplayWrite]
+     * on this thread waits until the returned function is called.
+     */
+    internal fun expectSnapshotWrite(): () -> Unit {
+        val writes = queuedSnapshots.get() ?: PostHogReplayWrites().also { queuedSnapshots.set(it) }
+        return writes.expect()
+    }
+
+    /**
+     * Frees the record slot now and the body bytes once the replay queue no longer holds the
+     * snapshots queued on this thread. Frees both now when no replay executor was ever set.
+     */
+    internal fun releaseAfterReplayWrite(lease: BudgetLease) {
+        val writes = queuedSnapshots.get()
+        queuedSnapshots.remove()
+        val executor = replayExecutor
+        if (executor == null) {
+            lease.release()
+        } else {
+            lease.releaseAfterQueuedWrites(executor, writes)
+        }
+    }
+
     private fun releaseRetainedRecord(countsTowardRecordCap: Boolean) {
         queueLock.withLock {
             if (countsTowardRecordCap) {
@@ -288,7 +325,10 @@ public class PostHogReplayNetworkCaptureProcessor {
         }
     }
 
-    internal fun prepareForSetup() {
+    internal fun prepareForSetup(replayExecutor: Executor? = null) {
+        if (replayExecutor != null) {
+            this.replayExecutor = replayExecutor
+        }
         queueLock.withLock {
             shutdown = false
         }
