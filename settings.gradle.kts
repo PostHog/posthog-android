@@ -20,6 +20,7 @@ include(":posthog-android")
 include(":posthog-android-surveys-compose")
 include(":posthog-server")
 include(":posthog-server-openfeature")
+include(":posthog-spring-boot-starter")
 include(":posthog-maven-plugin")
 
 // samples

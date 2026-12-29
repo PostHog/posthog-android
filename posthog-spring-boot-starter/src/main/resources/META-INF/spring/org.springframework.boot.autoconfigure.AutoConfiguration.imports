@@ -1,0 +1,4 @@
+com.posthog.spring.boot.PostHogAutoConfiguration
+com.posthog.spring.boot.PostHogErrorTrackingAutoConfiguration
+com.posthog.spring.boot.PostHogReactiveAutoConfiguration
+com.posthog.spring.boot.PostHogServletAutoConfiguration

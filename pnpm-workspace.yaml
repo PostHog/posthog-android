@@ -4,6 +4,7 @@ packages:
     - "posthog-android-surveys-compose"
     - "posthog-server"
     - "posthog-server-openfeature"
+    - "posthog-spring-boot-starter"
     - "posthog-maven-plugin"
     - "posthog-android-gradle-plugin"
 

@@ -25,6 +25,11 @@
     "dryReleaseTask": ":posthog-server-openfeature:publishToMavenLocal"
   },
   {
+    "name": "posthog-spring-boot-starter",
+    "tagPrefix": "springBootStarter",
+    "dryReleaseTask": ":posthog-spring-boot-starter:publishToMavenLocal"
+  },
+  {
     "name": "posthog-maven-plugin",
     "tagPrefix": "mavenPlugin",
     "dryReleaseTask": ":posthog-maven-plugin:publishToMavenLocal"

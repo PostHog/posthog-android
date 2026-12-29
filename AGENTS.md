@@ -12,6 +12,7 @@ PostHog Android SDK monorepo. Kotlin-first, targets JVM and Android.
 - `posthog-server/` — Server-side SDK (depends on `posthog/`)
 - `posthog-maven-plugin/` — Maven plugin that uploads JVM sources for error tracking source context (pure Java, runs hog)
 - `posthog-server-openfeature/` — OpenFeature provider for the server-side SDK (depends on `posthog-server/`, Java 11+)
+- `posthog-spring-boot-starter/` — Spring Boot starter for error tracking (pure Java, depends on `posthog-server/`, Java 17+). Compiled against the oldest supported Spring Boot; `check` runs its tests on Spring Boot 3 and 4
 - `posthog-android-gradle-plugin/` — Gradle plugins: `com.posthog.android` for Android integrations, and `com.posthog.jvm`, which uploads JVM sources for error tracking source context (runs `hog`)
 - `posthog-samples/` — Sample apps
 

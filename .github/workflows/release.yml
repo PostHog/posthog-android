@@ -154,6 +154,7 @@ jobs:
                   SURVEYS_COMPOSE_VERSION=$(node -p "require('./posthog-android-surveys-compose/package.json').version")
                   SERVER_VERSION=$(node -p "require('./posthog-server/package.json').version")
                   SERVER_OPENFEATURE_VERSION=$(node -p "require('./posthog-server-openfeature/package.json').version")
+                  SPRING_BOOT_STARTER_VERSION=$(node -p "require('./posthog-spring-boot-starter/package.json').version")
                   MAVEN_PLUGIN_VERSION=$(node -p "require('./posthog-maven-plugin/package.json').version")
                   PLUGIN_VERSION=$(node -p "require('./posthog-android-gradle-plugin/package.json').version")
 
@@ -162,6 +163,7 @@ jobs:
                   sed -i "s/^surveysComposeVersion=.*/surveysComposeVersion=$SURVEYS_COMPOSE_VERSION/" gradle.properties
                   sed -i "s/^serverVersion=.*/serverVersion=$SERVER_VERSION/" gradle.properties
                   sed -i "s/^serverOpenFeatureVersion=.*/serverOpenFeatureVersion=$SERVER_OPENFEATURE_VERSION/" gradle.properties
+                  sed -i "s/^springBootStarterVersion=.*/springBootStarterVersion=$SPRING_BOOT_STARTER_VERSION/" gradle.properties
                   sed -i "s/^mavenPluginVersion=.*/mavenPluginVersion=$MAVEN_PLUGIN_VERSION/" gradle.properties
                   sed -i "s/^androidPluginVersion=.*/androidPluginVersion=$PLUGIN_VERSION/" posthog-android-gradle-plugin/gradle.properties
 
@@ -528,7 +530,7 @@ jobs:
                   install: false
 
             # Order matters: posthog (core) must be released before posthog-android and posthog-server,
-            # and posthog-server must be released before posthog-server-openfeature.
+            # and posthog-server must be released before posthog-server-openfeature and posthog-spring-boot-starter.
             # A failure stops the remaining packages, so dependents never publish against a missing dependency.
             - name: Publish posthog
               uses: ./.github/actions/publish-package
@@ -594,6 +596,20 @@ jobs:
                   dry-target: dryReleaseServerOpenFeature
                   release-target: releaseServerOpenFeature
                   changelog: posthog-server-openfeature/CHANGELOG.md
+                  sonatype-username: ${{ secrets.SONATYPE_USERNAME }}
+                  sonatype-password: ${{ secrets.SONATYPE_PASSWORD }}
+                  gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+                  gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+                  github-token: ${{ github.token }}
+
+            - name: Publish posthog-spring-boot-starter
+              uses: ./.github/actions/publish-package
+              with:
+                  name: posthog-spring-boot-starter
+                  tag-prefix: springBootStarter
+                  dry-target: dryReleaseSpringBootStarter
+                  release-target: releaseSpringBootStarter
+                  changelog: posthog-spring-boot-starter/CHANGELOG.md
                   sonatype-username: ${{ secrets.SONATYPE_USERNAME }}
                   sonatype-password: ${{ secrets.SONATYPE_PASSWORD }}
                   gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
