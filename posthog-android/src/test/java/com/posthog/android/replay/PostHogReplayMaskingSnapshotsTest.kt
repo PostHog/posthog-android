@@ -117,6 +117,39 @@ internal class PostHogReplayMaskingSnapshotsTest {
             }
         }
 
+    @Test
+    fun `sensitive input types stay masked with global masks off and ph-no-mask wins`() =
+        snapshot("sensitive-input-types", "Global masks off; sensitive input types masked") {
+            config.sessionReplayConfig.maskAllTextInputs = false
+            config.sessionReplayConfig.maskAllImages = false
+            val text = InputType.TYPE_CLASS_TEXT
+            replaceWithFields(
+                field("Search notes", text),
+                field("555-0199", InputType.TYPE_CLASS_PHONE),
+                field("Ada Lovelace", text or InputType.TYPE_TEXT_VARIATION_PERSON_NAME),
+                field("123 Main St", text or InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS),
+                field("https://example.test", text or InputType.TYPE_TEXT_VARIATION_URI),
+                field("555-0100", InputType.TYPE_CLASS_PHONE) { tag = "ph-no-mask" },
+            )
+        }
+
+    @Test
+    fun `sensitive autofill hints and empty sensitive fields stay masked with global masks off`() =
+        snapshot("sensitive-autofill-hints", "Global masks off; sensitive autofill hints & empty fields masked") {
+            config.sessionReplayConfig.maskAllTextInputs = false
+            config.sessionReplayConfig.maskAllImages = false
+            val text = InputType.TYPE_CLASS_TEXT
+            val number = InputType.TYPE_CLASS_NUMBER
+            replaceWithFields(
+                field("SAVE20", text) { setAutofillHints("promoCode") },
+                field("4111 1111 1111", number) { setAutofillHints(View.AUTOFILL_HINT_CREDIT_CARD_NUMBER) },
+                field("123456", number) { setAutofillHints("emailOTPCode") },
+                field("987654", number) { setAutofillHints(null, "2faAppOTPCode") },
+                field("", InputType.TYPE_CLASS_PHONE),
+                field("", text),
+            )
+        }
+
     private class Fixture(val activity: Activity) {
         val config = PostHogAndroidConfig(PROJECT_TOKEN)
         val content = FrameLayout(activity).apply { setBackgroundColor(Color.rgb(230, 238, 248)) }
@@ -166,6 +199,38 @@ internal class PostHogReplayMaskingSnapshotsTest {
                     topMargin = 224
                 },
             )
+        }
+
+        fun field(
+            value: String,
+            type: Int,
+            configure: EditText.() -> Unit = {},
+        ): EditText =
+            EditText(activity).apply {
+                inputType = type
+                setText(value)
+                isCursorVisible = false
+                isFocusable = false
+                configure()
+            }
+
+        fun replaceWithFields(vararg fields: EditText) {
+            content.removeAllViews()
+            fields.forEachIndexed { index, view ->
+                view.setTextSize(TypedValue.COMPLEX_UNIT_PX, 18f)
+                view.typeface = Typeface.MONOSPACE
+                view.setTextColor(Color.rgb(25, 35, 50))
+                view.setBackgroundColor(Color.WHITE)
+                view.setPadding(8, 8, 8, 8)
+                view.includeFontPadding = false
+                content.addView(
+                    view,
+                    FrameLayout.LayoutParams(280, 44).apply {
+                        leftMargin = 20
+                        topMargin = 20 + index * 60
+                    },
+                )
+            }
         }
     }
 
