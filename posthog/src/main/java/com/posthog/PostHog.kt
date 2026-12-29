@@ -420,7 +420,6 @@ public class PostHog private constructor(
                 // an in-progress automatic session rotation already owns its main-thread restart,
                 // and a recording that onFeatureFlagsLoaded() just stopped must not be reactivated here
                 if (!wasReplayActive &&
-                    isSessionReplayConfigEnabled() &&
                     sessionReplayWanted &&
                     config?.replayNetworkState?.isSessionRotationInProgress() != true
                 ) {
