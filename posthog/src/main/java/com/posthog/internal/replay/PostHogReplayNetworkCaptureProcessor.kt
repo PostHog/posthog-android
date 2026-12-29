@@ -103,6 +103,7 @@ public class PostHogReplayNetworkCaptureProcessor {
             executor: Executor,
             task: Runnable,
         ) {
+            if (queueLock.withLock { bytesReleased }) return
             try {
                 executor.execute(task)
             } catch (_: Throwable) {
@@ -250,9 +251,9 @@ public class PostHogReplayNetworkCaptureProcessor {
 
     /**
      * Counts a snapshot that this thread's capture is about to queue. Call the returned function once
-     * it left memory. Returns null when there is no capture to count it for.
+     * it left memory. Returns null when no capture runs on this thread.
      */
-    internal fun expectSnapshotWrite(): (() -> Unit)? = lastCapture.get()?.expect()
+    internal fun expectSnapshotWrite(): (() -> Unit)? = lastCapture.get()?.takeIf { it.capturing }?.expect()
 
     // Null while a capture still runs: a hook inside it released another record.
     private fun takeEndedCapture(): PostHogReplayWrites? {

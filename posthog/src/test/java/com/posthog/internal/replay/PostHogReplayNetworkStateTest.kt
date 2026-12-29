@@ -2687,6 +2687,63 @@ internal class PostHogReplayNetworkStateTest {
     }
 
     @Test
+    fun `only records whose snapshot still waits queue release tasks`() {
+        val dropping = AtomicBoolean(true)
+        val executor = RecordingExecutor(replayQueueExecutor)
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler(), replayExecutor = executor) {
+                networkStatus = offline
+                addBeforeSend { event -> event.takeUnless { dropping.get() } }
+            }
+        val executedBefore = executor.executed.get()
+
+        whileReplayQueueBlocked {
+            repeat(100) { assertTrue(sut.captureWrapperRecord("requestBody" to body(10))) }
+            assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+            assertEquals(executedBefore, executor.executed.get())
+
+            dropping.set(false)
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 10L)
+        }
+
+        // The write and the first release task. The snapshot is written by then, so there is no second one.
+        assertEquals(executedBefore + 2, executor.executed.get())
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `snapshots queued outside a snapshot capture do not hold back the release of an earlier one`() {
+        val hook = AtomicReference<(PostHogEvent) -> PostHogEvent?> { null }
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { hook.get()(it) }
+            }
+        val processor = sut.networkProcessor
+        val session = mapOf("\$session_id" to sut.getSessionId().toString())
+
+        fun assertReleasedAtOnceAfter(queueSnapshot: () -> Unit) {
+            hook.set { null }
+            sut.captureFrame()
+            hook.set { it.copy(event = "\$snapshot") }
+            queueSnapshot()
+            assertNotNull(processor.tryReserve(10L, countsTowardRecordCap = true)).releaseAfterReplayWrite()
+            assertRetained(processor, records = 0, bytes = 0L)
+        }
+
+        whileReplayQueueBlocked {
+            assertReleasedAtOnceAfter { sut.capture("renamed", properties = session) }
+            assertReleasedAtOnceAfter {
+                val built = assertNotNull(sut.buildEventForWrapper("\$snapshot", properties = session))
+                assertNotNull(sut.sendBuiltEventForWrapper(built))
+            }
+        }
+
+        assertEquals(2, snapshotFiles(sut))
+    }
+
+    @Test
     fun `a plain snapshot dropped before does not free the bytes of a later record that still waits`() {
         val hook = AtomicReference<(PostHogEvent) -> PostHogEvent?> { null }
         val sut =
