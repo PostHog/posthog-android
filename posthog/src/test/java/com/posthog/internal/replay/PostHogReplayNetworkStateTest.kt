@@ -207,6 +207,7 @@ internal class PostHogReplayNetworkStateTest {
 
     private fun assertBodyBytesFreedAfterDirectCapture(
         expectedFiles: Int,
+        bytesWhileQueueBlocked: Long = 1_000L,
         configure: PostHogConfig.() -> Unit,
     ) {
         val sut =
@@ -217,7 +218,7 @@ internal class PostHogReplayNetworkStateTest {
 
         whileReplayQueueBlocked {
             assertTrue(sut.captureWrapperRecord("requestBody" to body(1_000)))
-            assertRetained(sut.networkProcessor, records = 0, bytes = 1_000L)
+            assertRetained(sut.networkProcessor, records = 0, bytes = bytesWhileQueueBlocked)
         }
 
         assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
@@ -2504,8 +2505,104 @@ internal class PostHogReplayNetworkStateTest {
     }
 
     @Test
-    fun `wrapper body bytes are freed when beforeSend drops the snapshot`() =
-        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0) { addBeforeSend { null } }
+    fun `wrapper body bytes are freed at once when beforeSend drops the snapshot`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0, bytesWhileQueueBlocked = 0L) { addBeforeSend { null } }
+
+    @Test
+    fun `wrapper body bytes are freed at once when beforeSend throws`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0, bytesWhileQueueBlocked = 0L) {
+            addBeforeSend { throw IllegalStateException("hook failed") }
+        }
+
+    @Test
+    fun `wrapper body bytes are freed at once when beforeSend empties the snapshot name`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0, bytesWhileQueueBlocked = 0L) {
+            addBeforeSend { it.copy(event = "") }
+        }
+
+    @Test
+    fun `wrapper body bytes are freed at once when beforeSend removes the snapshot session`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0, bytesWhileQueueBlocked = 0L) {
+            addBeforeSend { event -> event.also { it.properties?.remove("\$session_id") } }
+        }
+
+    @Test
+    fun `records that beforeSend filters do not use up the byte limit for wanted ones`() {
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { event -> event.takeUnless { it.networkItem()["responseStatus"] == 201 } }
+            }
+        val large = "responseBody" to body(1_000_000)
+
+        whileReplayQueueBlocked {
+            repeat(17) { assertTrue(sut.captureWrapperRecord(large, "responseStatus" to 201)) }
+            assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+
+            assertTrue(sut.captureWrapperRecord(large))
+            assertTrue(sut.captureWrapperRecord(large, "responseStatus" to 201))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 1_000_000L)
+        }
+
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(1, snapshotFiles(sut))
+    }
+
+    @Test
+    fun `a dropped snapshot does not free the bytes of a copy that its hook queued`() {
+        val hookRan = AtomicBoolean(false)
+        lateinit var sut: PostHog
+        sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { event ->
+                    if (hookRan.compareAndSet(false, true)) {
+                        sut.capture("\$snapshot", properties = event.properties)
+                        null
+                    } else {
+                        event
+                    }
+                }
+            }
+
+        whileReplayQueueBlocked {
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 10L)
+        }
+
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(1, snapshotFiles(sut))
+    }
+
+    @Test
+    fun `a plain snapshot dropped before does not free the bytes of a later record that still waits`() {
+        val hook = AtomicReference<(PostHogEvent) -> PostHogEvent?> { null }
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { hook.get()(it) }
+            }
+
+        fun dropPlainSnapshot() {
+            hook.set { null }
+            listOf(RRPluginEvent("rrweb/console@1", mapOf("payload" to listOf("log")), 1L)).capture(sut, sut.getSessionId().toString())
+        }
+
+        whileReplayQueueBlocked {
+            dropPlainSnapshot()
+            hook.set { it }
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 10L)
+
+            dropPlainSnapshot()
+            hook.set { it.copy(event = "renamed") }
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(100)))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 110L)
+        }
+
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(1, snapshotFiles(sut))
+    }
 
     @Test
     fun `wrapper body bytes are freed when beforeSend returns another snapshot`() =

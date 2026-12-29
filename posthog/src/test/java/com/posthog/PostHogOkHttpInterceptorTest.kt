@@ -7804,6 +7804,20 @@ internal class PostHogOkHttpInterceptorTest {
     }
 
     @Test
+    fun `bodies captured directly free their bytes at once when beforeSend drops them`() {
+        withBodyRecording { r ->
+            r.replay.batchesReplayEvents = false
+            r.postHog.getConfig<PostHogConfig>()!!.addBeforeSend { null }
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    r.fetchText(client, "body")
+                    r.assertRetained(records = 0, bytes = 0L)
+                }
+            }
+        }
+    }
+
+    @Test
     fun `requests without body bytes are recorded while bodies fill the 16MB cap`() {
         withBodyRecording { r ->
             r.withClient { client ->

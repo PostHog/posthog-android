@@ -1562,6 +1562,9 @@ public class PostHog private constructor(
             config?.logger?.log("Capture failed: $e.")
             return null
         } finally {
+            if (!aiLane && event == PostHogEventName.SNAPSHOT.event) {
+                config?.replayNetworkCaptureProcessor?.onSnapshotCaptured()
+            }
             if (claimedReplayDebugBundle) {
                 releaseReplayDebugPropertiesClaim()
             }

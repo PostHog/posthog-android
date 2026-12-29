@@ -86,7 +86,7 @@ public class PostHogReplayNetworkCaptureProcessor {
                 return
             }
             writes?.whenAllLeft { releaseBytes() }
-            // Fallback for a snapshot that beforeSend dropped or renamed, or that a custom queue holds.
+            // Fallback for a snapshot that beforeSend renamed, or that a custom queue or client holds.
             // Two hops: a snapshot waiting to be buffered queues its write one task later when buffering has ended by then.
             executeOrReleaseBytes(executor) {
                 executeOrReleaseBytes(executor) { releaseBytes() }
@@ -239,6 +239,15 @@ public class PostHogReplayNetworkCaptureProcessor {
     internal fun expectSnapshotWrite(): () -> Unit {
         val writes = queuedSnapshots.get() ?: PostHogReplayWrites().also { queuedSnapshots.set(it) }
         return writes.expect()
+    }
+
+    /**
+     * Call once a snapshot capture on this thread is over. A snapshot that was handed to a queue is
+     * already counted by [expectSnapshotWrite], so the next release waits only for that one and frees
+     * the bytes of a dropped snapshot at once.
+     */
+    internal fun onSnapshotCaptured() {
+        expectSnapshotWrite()()
     }
 
     // Must hold queueLock.
