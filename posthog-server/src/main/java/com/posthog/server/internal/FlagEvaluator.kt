@@ -983,10 +983,41 @@ internal class FlagEvaluator(
             "h" -> now.minus(number.toLong(), ChronoUnit.HOURS)
             "d" -> now.minus(number.toLong(), ChronoUnit.DAYS)
             "w" -> now.minus(number.toLong(), ChronoUnit.WEEKS)
-            "m" -> now.minus(number.toLong(), ChronoUnit.MONTHS)
-            "y" -> now.minus(number.toLong(), ChronoUnit.YEARS)
+            "m" -> subtractMonths(now, number)
+            "y" -> subtractYears(now, number)
             else -> null
         }
+    }
+
+    /**
+     * Subtracts months one at a time and clamps the day after every step, as the SDK spec requires:
+     * March 31 minus two months is January 28 (through February 28), not January 31.
+     */
+    private fun subtractMonths(
+        date: ZonedDateTime,
+        months: Int,
+    ): ZonedDateTime {
+        var result = date
+        var steps = 0
+        // Every month has at least 28 days, so once the day is 28 or less nothing clamps further.
+        while (steps < months && result.dayOfMonth > 28) {
+            result = result.minusMonths(1)
+            steps++
+        }
+        return result.minusMonths((months - steps).toLong())
+    }
+
+    /**
+     * Subtracts years per the SDK spec: February 29 always becomes February 28, even when the
+     * target year is a leap year too.
+     */
+    private fun subtractYears(
+        date: ZonedDateTime,
+        years: Int,
+    ): ZonedDateTime {
+        val isLeapDay = date.monthValue == 2 && date.dayOfMonth == 29
+        val base = if (years > 0 && isLeapDay) date.withDayOfMonth(28) else date
+        return base.minusYears(years.toLong())
     }
 
     /**
@@ -1131,7 +1162,8 @@ internal class FlagEvaluator(
 
     // Semver 2.0.0 §2: numeric identifiers MUST NOT include leading zeros.
     private fun parseSemverNumericIdentifier(part: String): Int? {
-        if (part.isEmpty() || !part.all { it.isDigit() }) return null
+        // Only ASCII digits: Char.isDigit() and toIntOrNull() also accept other scripts such as '١'.
+        if (part.isEmpty() || !part.all { it in '0'..'9' }) return null
         if (part.length > 1 && part[0] == '0') return null
         return part.toIntOrNull()
     }
