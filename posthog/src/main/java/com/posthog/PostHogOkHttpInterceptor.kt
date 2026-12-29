@@ -637,7 +637,8 @@ public class PostHogOkHttpInterceptor(
                     if (dropOnNonExplicitStop) it.stopGenerationAtStart else it.explicitStopGenerationAtStart
                 }
             val client = lifecycleToken.instance as? PostHog
-            val onConsumed = lease.deferRelease()
+            // A custom client can capture the record later or more than once.
+            val onConsumed = lease.deferRelease(waitsForCapture = client != null)
             val batched =
                 try {
                     client?.captureReplayEvents(

@@ -7916,6 +7916,38 @@ internal class PostHogOkHttpInterceptorTest {
     }
 
     @Test
+    fun `body bytes are held until the replay queue ran when a wrapper captures another snapshot after the record`() {
+        withBodyRecording { r ->
+            r.postHog.getConfig<PostHogConfig>()!!.addBeforeSend {
+                if (it.properties?.containsKey("dropped") == true) null else it
+            }
+            val wrapper =
+                object : PostHogInterface by r.postHog {
+                    override fun capture(
+                        event: String,
+                        distinctId: String?,
+                        properties: Map<String, Any>?,
+                        userProperties: Map<String, Any>?,
+                        userPropertiesSetOnce: Map<String, Any>?,
+                        groups: Map<String, String>?,
+                        timestamp: Date?,
+                        options: Map<String, Any?>?,
+                    ) {
+                        r.postHog.capture(event, properties = properties)
+                        r.postHog.capture(event, properties = properties.orEmpty() + ("dropped" to true))
+                    }
+                }
+            Recording(wrapper, r.replay, r.clock, r.server, r.replayExecutor).withClient { client ->
+                r.whileReplayQueueBlocked {
+                    r.fetchText(client, "body")
+                    r.assertRetained(records = 0, bytes = 4L)
+                }
+                r.assertRetained(records = 0, bytes = 0L)
+            }
+        }
+    }
+
+    @Test
     fun `body bytes are freed at once when the mask callback drops the request`() {
         val masked = AtomicInteger(0)
         val dropAll =

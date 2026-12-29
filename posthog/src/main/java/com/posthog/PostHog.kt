@@ -1532,6 +1532,12 @@ public class PostHog private constructor(
         // Tracked on this call rather than derived from the event, so it survives beforeSend renaming
         // or replacing the event.
         var claimedReplayDebugBundle = false
+        val replayWrites =
+            if (!aiLane && event == PostHogEventName.SNAPSHOT.event) {
+                config?.replayNetworkCaptureProcessor?.startSnapshotCapture()
+            } else {
+                null
+            }
         try {
             val prepared =
                 prepareEvent(
@@ -1565,9 +1571,7 @@ public class PostHog private constructor(
             config?.logger?.log("Capture failed: $e.")
             return null
         } finally {
-            if (!aiLane && event == PostHogEventName.SNAPSHOT.event) {
-                config?.replayNetworkCaptureProcessor?.onSnapshotCaptured()
-            }
+            replayWrites?.capturing = false
             if (claimedReplayDebugBundle) {
                 releaseReplayDebugPropertiesClaim()
             }

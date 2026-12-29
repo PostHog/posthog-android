@@ -50,9 +50,10 @@ public class PostHogReplayNetworkCaptureProcessor {
                 true
             }
 
-        internal fun deferRelease(): () -> Unit {
+        /** [waitsForCapture] as in [releaseAfterReplayWrite]. */
+        internal fun deferRelease(waitsForCapture: Boolean = true): () -> Unit {
             deferred.set(true)
-            return { releaseAfterReplayWrite() }
+            return { releaseAfterReplayWrite(waitsForCapture) }
         }
 
         internal fun releaseIfNotDeferred() {
@@ -67,12 +68,13 @@ public class PostHogReplayNetworkCaptureProcessor {
         }
 
         /**
-         * Frees the record slot now and the body bytes once the snapshots queued on this thread were
-         * written to disk, discarded or refused. Frees both now when no replay executor was ever set.
+         * Frees the record slot now and the body bytes once the snapshots of the last capture on this
+         * thread were written to disk, discarded or refused. Frees both now when no replay executor was
+         * ever set. Pass [waitsForCapture] false when that capture may not be the record's only one:
+         * the bytes then wait for the replay executor.
          */
-        internal fun releaseAfterReplayWrite() {
-            val writes = queuedSnapshots.get()
-            queuedSnapshots.remove()
+        internal fun releaseAfterReplayWrite(waitsForCapture: Boolean = true) {
+            val writes = takeEndedCapture().takeIf { waitsForCapture }
             val executor = replayExecutor
             if (executor == null) {
                 release()
@@ -149,9 +151,9 @@ public class PostHogReplayNetworkCaptureProcessor {
     @Volatile
     private var replayExecutor: Executor? = null
 
-    // The snapshots queued on this thread since its last release. A record's snapshot is queued and
-    // its lease released on the same thread.
-    private val queuedSnapshots = ThreadLocal<PostHogReplayWrites>()
+    // The last snapshot capture on this thread. A record is captured and its lease released on the
+    // same thread, with no other capture in between.
+    private val lastCapture = ThreadLocal<PostHogReplayWrites>()
 
     internal fun enqueue(
         copiedBodyBytes: Long,
@@ -237,21 +239,26 @@ public class PostHogReplayNetworkCaptureProcessor {
     }
 
     /**
-     * Counts a snapshot that is about to be queued on this thread. The next
-     * [BudgetLease.releaseAfterReplayWrite] on this thread waits until the returned function is called.
+     * Starts a snapshot capture on this thread. Set [PostHogReplayWrites.capturing] to false when it
+     * ends. Returns null inside another one, for example in a beforeSend hook: that one counts its
+     * snapshots too, as they can hold the same bodies.
      */
-    internal fun expectSnapshotWrite(): () -> Unit {
-        val writes = queuedSnapshots.get() ?: PostHogReplayWrites().also { queuedSnapshots.set(it) }
-        return writes.expect()
+    internal fun startSnapshotCapture(): PostHogReplayWrites? {
+        if (lastCapture.get()?.capturing == true) return null
+        return PostHogReplayWrites().also { lastCapture.set(it) }
     }
 
     /**
-     * Call once a snapshot capture on this thread is over. A snapshot that was handed to a queue is
-     * already counted by [expectSnapshotWrite], so the next release waits only for that one and frees
-     * the bytes of a dropped snapshot at once.
+     * Counts a snapshot that this thread's capture is about to queue. Call the returned function once
+     * it left memory. Returns null when there is no capture to count it for.
      */
-    internal fun onSnapshotCaptured() {
-        expectSnapshotWrite()()
+    internal fun expectSnapshotWrite(): (() -> Unit)? = lastCapture.get()?.expect()
+
+    // Null while a capture still runs: a hook inside it released another record.
+    private fun takeEndedCapture(): PostHogReplayWrites? {
+        val capture = lastCapture.get()?.takeUnless { it.capturing } ?: return null
+        lastCapture.remove()
+        return capture
     }
 
     // Must hold queueLock.

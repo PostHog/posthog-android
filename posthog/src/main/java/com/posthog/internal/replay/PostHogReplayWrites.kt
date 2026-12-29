@@ -6,10 +6,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * The snapshots queued on one thread between two body byte releases. Runs a callback once each of
- * them was written to disk, discarded or refused. Holds no snapshot.
+ * The snapshots queued during one snapshot capture, with those its hooks queue on the same thread.
+ * Runs a callback once each of them was written to disk, discarded or refused. Holds no snapshot.
  */
 internal class PostHogReplayWrites {
+    /** Whether the capture still runs. Used on its thread only. */
+    var capturing: Boolean = true
+
     // Starts at one for the callback that isn't set yet.
     private val waiting = AtomicInteger(1)
 

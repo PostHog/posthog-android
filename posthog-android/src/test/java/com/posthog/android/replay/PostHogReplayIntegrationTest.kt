@@ -104,6 +104,7 @@ import com.posthog.internal.replay.RRMetaEvent
 import com.posthog.internal.replay.RRMouseInteraction
 import com.posthog.internal.replay.RRPluginEvent
 import com.posthog.internal.replay.RRWireframe
+import com.posthog.internal.replay.capture
 import curtains.Curtains
 import curtains.DispatchState
 import curtains.OnRootViewsChangedListener
@@ -1694,6 +1695,98 @@ internal class PostHogReplayIntegrationTest {
 
             assertEquals(1, h.fake.captures)
             assertEquals(listOf(touch, touch + 20), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `network records that beforeSend drops free their bytes at once while older frames wait behind an upload`() {
+        val executor = createReplayExecutor()
+        val uploadStarted = CountDownLatch(1)
+        val releaseUpload = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path != "/s/") return MockResponse().setResponseCode(500)
+                    uploadStarted.countDown()
+                    releaseUpload.await(30, TimeUnit.SECONDS)
+                    return MockResponse()
+                }
+            }
+        server.start()
+        val storage = tmpDir.newFolder().absolutePath
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, server.url("/").toString()).apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                cachePreferences =
+                    PostHogMemoryPreferences().apply {
+                        setValue("capturePerformance", mapOf("network_timing" to true))
+                        setValue("sessionReplay", mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordBody" to true)))
+                    }
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                sessionReplay = true
+                addBeforeSend { event ->
+                    val records = event.properties?.get("\$snapshot_data") as? List<*>
+                    event.takeUnless { records.orEmpty().any { "unwanted" in (it as? RRPluginEvent)?.data.toString() } }
+                }
+            }
+        val sut = PostHogReplayIntegration(context, config, MainHandler(), executor)
+        config.addIntegration(sut)
+        // Replay buffers its snapshots until the first remote config response, here a failed one.
+        val remoteConfigHandled = CountDownLatch(1)
+        config.addIntegration(
+            object : PostHogIntegration {
+                override fun onRemoteConfig(loaded: Boolean) = remoteConfigHandled.countDown()
+            },
+        )
+        val core = PostHog.with(config) as PostHog
+        val processor = config.replayNetworkCaptureProcessor
+
+        fun captureFrame() {
+            val frame = RRFullSnapshotEvent(emptyList(), initialOffsetTop = 0, initialOffsetLeft = 0, timestamp = 1L)
+            executor.submit { listOf(frame).capture(core, core.getSessionId().toString()) }.get(5, TimeUnit.SECONDS)
+        }
+
+        fun captureNetwork(name: String): Boolean {
+            val start = core.getReplayNetworkMirrorState()
+            val taken =
+                core.captureWrapperNetworkReplayRecord(
+                    requestItem = mapOf("name" to "https://api.example.com/$name", "responseBody" to "a".repeat(1_000_000)),
+                    eventTimestamp = 1L,
+                    startState = PostHogWrapperNetworkStartState.ACTIVE,
+                    replayActivationGenerationAtStart = start.replayActivationGeneration,
+                    stopGenerationAtStart = start.stopGeneration,
+                    networkLifecycleGenerationAtStart = start.networkLifecycleGeneration,
+                )
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            return taken
+        }
+
+        try {
+            assertTrue(remoteConfigHandled.await(5, TimeUnit.SECONDS))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive())
+            captureFrame()
+            assertTrue(uploadStarted.await(5, TimeUnit.SECONDS))
+
+            repeat(17) {
+                captureFrame()
+                assertTrue(captureNetwork("unwanted"))
+                assertEquals(0L, processor.pendingBodyBytes)
+            }
+
+            assertTrue(captureNetwork("wanted"))
+            assertEquals(1_000_000L, processor.pendingBodyBytes)
+        } finally {
+            releaseUpload.countDown()
+            core.close()
+            server.shutdown()
+            PostHogSessionManager.endSession()
         }
     }
 
