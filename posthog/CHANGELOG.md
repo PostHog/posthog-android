@@ -1,5 +1,11 @@
 ## Next
 
+## 7.7.1
+
+### Patch Changes
+
+- f1ecc4d: Let SDK integrations set the mechanism and handled state of an exception, and skip one the app already captured itself. With `captureUncaughtExceptions`, the server SDK no longer sends an exception again that the app captured itself and that then ends a worker thread.
+
 ## 7.7.0
 
 ### Minor Changes
