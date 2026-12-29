@@ -1,5 +1,11 @@
 ## Next
 
+## 2.33.1
+
+### Patch Changes
+
+- 3ee635b: Requeue the dequeued batch in PostHogMemoryQueue when a flush fails with an IOException (timeout, connection reset, DNS), instead of dropping it while the queue pauses for retry.
+
 ## 2.33.0
 
 ### Minor Changes
