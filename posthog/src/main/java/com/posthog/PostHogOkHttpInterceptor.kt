@@ -601,11 +601,9 @@ public class PostHogOkHttpInterceptor(
                 masked.requestBody = null
                 masked.responseBody = null
             }
-            // The copied bytes no longer match once the scrubber or the callback changed a body.
+            // Dropped whole when it doesn't fit: without its bodies it would get past a beforeSend hook that filters by body.
             if (!lease.resize(replayBodyByteCount(masked.requestBody) + replayBodyByteCount(masked.responseBody))) {
-                masked.requestBody = null
-                masked.responseBody = null
-                lease.resize(0L)
+                return
             }
 
             val requestMap =

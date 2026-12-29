@@ -14680,9 +14680,6 @@ internal class PostHogReplayIntegrationTest {
         val deliveredRequests: List<Map<String, Any?>>
             get() = snapshots.flatMap { extractNetworkRequests(it) }
 
-        val deliveredBodies: Int
-            get() = deliveredRequests.count { "responseBody" in it }
-
         fun blockExecutor() {
             val blocked = CountDownLatch(1)
             executor.submit {
@@ -14824,38 +14821,32 @@ internal class PostHogReplayIntegrationTest {
             val body = "x".repeat(1_000_000)
             blockExecutor()
 
-            repeat(60) { assertTrue(send(body)) }
-            assertPending(records = 60, bytes = 16_000_000L)
+            assertEquals(16, (1..60).count { send(body) })
+            assertPending(records = 16, bytes = 16_000_000L)
             assertEquals(0, deliveredRequests.size)
 
             unblockExecutor()
             drainExecutor()
             drainReplayQueue(config)
-            assertEquals(60, deliveredRequests.size)
-            assertEquals(16, deliveredBodies)
+            assertEquals(16, deliveredRequests.size)
             assertPending(records = 0, bytes = 0L)
 
             assertTrue(send(body))
             drainExecutor()
             drainReplayQueue(config)
-            assertEquals(17, deliveredBodies)
+            assertEquals(17, deliveredRequests.size)
             assertPending(records = 0, bytes = 0L)
         }
 
     @Test
-    fun `wrapper records over the body record cap are kept without their bodies`() =
+    fun `wrapper payload records over the record cap are refused while timing-only records are accepted`() =
         withWrapperReplay {
             blockExecutor()
 
             repeat(32) { assertTrue(send(body = "x"), "payload record $it") }
-            assertTrue(send(body = "x"))
+            assertFalse(send(body = "x"))
             assertTrue(send())
-            assertPending(records = 34, bytes = 32L)
-
-            unblockExecutor()
-            drainExecutor()
-            assertEquals(34, deliveredRequests.size)
-            assertEquals(32, deliveredBodies)
+            assertPending(records = 33, bytes = 32L)
         }
 
     private fun WrapperReplay.withOkHttp(test: (request: (path: String, body: String) -> Unit) -> Unit) {
@@ -14912,10 +14903,9 @@ internal class PostHogReplayIntegrationTest {
             val body = "x".repeat(1_000_000)
             replayQueueBlocker.block(config)
 
-            repeat(60) { assertTrue(send(body)) }
+            assertEquals(16, (1..60).count { send(body) })
             drainExecutor()
-            assertEquals(60, deliveredRequests.size)
-            assertEquals(16, deliveredBodies)
+            assertEquals(16, deliveredRequests.size)
             assertPending(records = 0, bytes = 16_000_000L)
 
             replayQueueBlocker.unblock()
@@ -14924,7 +14914,7 @@ internal class PostHogReplayIntegrationTest {
 
             assertTrue(send(body))
             drainExecutor()
-            assertEquals(17, deliveredBodies)
+            assertEquals(17, deliveredRequests.size)
         }
 
     @Test
@@ -14976,15 +14966,14 @@ internal class PostHogReplayIntegrationTest {
             replayQueueBlocker.block(config)
             repeat(16) { assertTrue(send(body)) }
             drainExecutor()
-            assertTrue(send(body = "x"))
+            assertFalse(send(body = "x"))
 
             repeat(40) {
                 assertTrue(send(headers = mapOf("x-index" to "$it")), "header-only record $it")
                 assertTrue(send(), "timing-only record $it")
                 drainExecutor()
             }
-            assertEquals(97, deliveredRequests.size)
-            assertEquals(16, deliveredBodies)
+            assertEquals(96, deliveredRequests.size)
             assertPending(records = 0, bytes = 16_000_000L)
         }
 
@@ -15216,17 +15205,16 @@ internal class PostHogReplayIntegrationTest {
             val body = "x".repeat(1_000_000)
             beginRotation()
 
-            repeat(17) { assertTrue(send(body)) }
+            assertEquals(16, (1..17).count { send(body) })
             drainExecutor()
-            assertPending(records = 17, bytes = 16_000_000L)
+            assertPending(records = 16, bytes = 16_000_000L)
             assertEquals(0, deliveredRequests.size)
 
             shadowOf(Looper.getMainLooper()).idle()
             assertTrue(integration.isActive())
             drainExecutor()
             drainReplayQueue(config)
-            assertEquals(17, deliveredRequests.size)
-            assertEquals(16, deliveredBodies)
+            assertEquals(16, deliveredRequests.size)
             assertPending(records = 0, bytes = 0L)
         }
 

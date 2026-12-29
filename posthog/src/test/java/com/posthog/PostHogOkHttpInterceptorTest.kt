@@ -7939,7 +7939,7 @@ internal class PostHogOkHttpInterceptorTest {
     }
 
     @Test
-    fun `bodies grown by the mask callback are counted and removed from the record when they do not fit`() {
+    fun `a record whose bodies grow past the limit in the mask callback is dropped and frees its reservation`() {
         val replacement = AtomicReference("")
         val replaceBodies =
             PostHogMaskCapturedNetworkRequest {
@@ -7958,14 +7958,13 @@ internal class PostHogOkHttpInterceptorTest {
                     replacement.set("a".repeat(999_995))
                     r.fetchText(client, "a")
                     r.assertRetained(records = 0, bytes = 15_000_003L)
-                    assertEquals(listOf(true, false), r.items().map { "requestBody" in it })
-                    assertEquals(listOf(true, false), r.items().map { "responseBody" in it })
-                    assertEquals(200, r.items().last()["responseStatus"])
+                    assertEquals(1, r.items().size)
 
                     replacement.set("a".repeat(999_994))
                     r.fetchText(client, "a")
                     r.assertRetained(records = 0, bytes = 16_000_000L)
-                    assertEquals(listOf(true, false, true), r.items().map { "responseBody" in it })
+                    assertEquals(listOf(5_000_000, 999_994), r.items().map { it["responseBody"].toString().length })
+                    assertTrue(r.items().all { it["requestBody"] == "\u20ac" })
                 }
                 r.assertRetained(records = 0, bytes = 0L)
             }

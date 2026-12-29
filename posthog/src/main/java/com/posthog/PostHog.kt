@@ -3962,24 +3962,15 @@ public class PostHog private constructor(
                     ),
                 )
             val expectedStopGeneration = mirror.stopGeneration
-            val processor = cfg.replayNetworkCaptureProcessor
             val requestBody = sanitizedItem["requestBody"]
             val responseBody = sanitizedItem["responseBody"]
-            val bodyLease =
-                if (requestBody != null || responseBody != null) {
-                    processor.tryReserve(
-                        bodyBytes = replayBodyByteCount(requestBody) + replayBodyByteCount(responseBody),
-                        countsTowardRecordCap = true,
-                    )
-                } else {
-                    null
-                }
-            if (bodyLease == null) {
-                sanitizedItem.remove("requestBody")
-                sanitizedItem.remove("responseBody")
-            }
-            // Records without a body must not use up the 32 slots.
-            val lease = bodyLease ?: processor.tryReserve(bodyBytes = 0L, countsTowardRecordCap = false) ?: return false
+            val hasBody = requestBody != null || responseBody != null
+            // Dropped whole when it doesn't fit: without its bodies it would get past a beforeSend hook that filters by body.
+            val lease =
+                cfg.replayNetworkCaptureProcessor.tryReserve(
+                    bodyBytes = replayBodyByteCount(requestBody) + replayBodyByteCount(responseBody),
+                    countsTowardRecordCap = hasBody,
+                ) ?: return false
             val release = { lease.releaseAfterReplayWrite() }
             var taken = false
             try {
@@ -3989,7 +3980,7 @@ public class PostHog private constructor(
                         sessionId = capturedSessionId,
                         onConsumed = release,
                         expectedStopGeneration = expectedStopGeneration,
-                        countsTowardRecordCap = bodyLease != null,
+                        countsTowardRecordCap = hasBody,
                     )
                 if (!taken) {
                     if (!isSessionReplayActive() ||
