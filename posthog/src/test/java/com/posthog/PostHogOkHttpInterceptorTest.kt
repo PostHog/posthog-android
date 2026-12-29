@@ -7833,6 +7833,57 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    private fun Recording.fetchPlaceholders(client: OkHttpClient) {
+        fetchText(client, "a".repeat(1_000_001))
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("denied"))
+        val url = server.url("/denied").newBuilder().host(DENIED_HOST).build()
+        assertEquals(200, client.fetch(post(url, "denied".toRequestBody("text/plain".toMediaType()))))
+        awaitIdle()
+    }
+
+    @Test
+    fun `requests with only placeholder bodies are recorded while bodies fill the 16MB cap`() {
+        withBodyRecording { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    repeat(16) { r.fetchText(client, "a".repeat(1_000_000)) }
+
+                    r.fetchPlaceholders(client)
+
+                    val items = r.items()
+                    assertEquals(18, items.size)
+                    assertEquals("[SessionReplay] Body too large to record (> 1000000 bytes)", items[16]["responseBody"])
+                    assertEquals("$DENIED_HOST is in deny list", items[17]["requestBody"])
+                    assertEquals("$DENIED_HOST is in deny list", items[17]["responseBody"])
+                    r.assertRetained(records = 0, bytes = 16_000_000L)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a placeholder body that the mask callback changed counts in full`() {
+        val prefixBodies =
+            PostHogMaskCapturedNetworkRequest { request ->
+                request.apply { responseBody = responseBody?.let { if (it.length < 1_000_000) "x$it" else it } }
+            }
+        withBodyRecording(maskCallback = prefixBodies) { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    repeat(16) { r.fetchText(client, "a".repeat(1_000_000)) }
+
+                    r.fetchPlaceholders(client)
+
+                    assertEquals(16, r.items().size)
+                    r.assertRetained(records = 0, bytes = 16_000_000L)
+                }
+
+                r.fetchPlaceholders(client)
+                assertEquals(18, r.items().size)
+            }
+        }
+    }
+
     @Test
     fun `body bytes are held until the replay queue ran when a wrapper does not pass the capture on`() {
         withBodyRecording { r ->

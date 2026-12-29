@@ -2289,6 +2289,30 @@ internal class PostHogReplayNetworkStateTest {
     }
 
     @Test
+    fun `only exact wrapper placeholder bodies count as zero bytes`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val deniedUrl = "name" to "https://API.segment.io/v1/batch"
+        val hostMarker = "api.segment.io is in deny list"
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES)))
+
+        listOf(
+            arrayOf<Pair<String, Any>>("responseBody" to "a$BODY_TOO_LARGE_MARKER"),
+            arrayOf<Pair<String, Any>>("responseBody" to "${BODY_TOO_LARGE_MARKER}a"),
+            arrayOf<Pair<String, Any>>("responseBody" to BODY_TOO_LARGE_MARKER, "requestBody" to "a"),
+            arrayOf<Pair<String, Any>>("responseBody" to hostMarker),
+            arrayOf("responseBody" to "a$hostMarker", deniedUrl),
+        ).forEach { assertFalse(sut.captureWrapperRecord(*it), it.contentToString()) }
+
+        assertTrue(sut.captureWrapperRecord("responseBody" to BODY_TOO_LARGE_MARKER, "requestBody" to BODY_TOO_LARGE_MARKER))
+        assertTrue(sut.captureWrapperRecord("responseBody" to hostMarker, "requestBody" to hostMarker, deniedUrl))
+        assertRetained(sut.networkProcessor, records = 3, bytes = MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES)
+
+        repeat(29) { assertTrue(sut.captureWrapperRecord("responseBody" to BODY_TOO_LARGE_MARKER)) }
+        assertFalse(sut.captureWrapperRecord("responseBody" to BODY_TOO_LARGE_MARKER), "Placeholder records must use the 32 body slots")
+    }
+
+    @Test
     fun `consumed wrapper records free their slot at once and their bytes after the replay queue`() {
         val handler = HoldingReplayHandler()
         handler.onCapture = {

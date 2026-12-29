@@ -16,7 +16,11 @@ internal const val MAX_PENDING_NETWORK_CAPTURE_RECORDS: Int = 32
 internal const val MAX_PENDING_TIMING_NETWORK_CAPTURE_RECORDS: Int = 1_024
 internal const val MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES: Long = 16_000_000L
 
-internal fun replayBodyByteCount(body: Any?): Long = body?.toString()?.utf8Size() ?: 0L
+/** The UTF-8 size of [body], or 0 when it is exactly one of the SDK's own [placeholders], which hold no copied body. */
+internal fun replayBodyByteCount(
+    body: Any?,
+    vararg placeholders: String?,
+): Long = if (body == null || placeholders.any { it == body }) 0L else body.toString().utf8Size()
 
 @PostHogInternal
 public class PostHogReplayNetworkCaptureProcessor {

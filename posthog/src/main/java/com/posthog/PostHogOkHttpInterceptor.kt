@@ -602,7 +602,10 @@ public class PostHogOkHttpInterceptor(
                 masked.responseBody = null
             }
             // Dropped whole when it doesn't fit: without its bodies it would get past a beforeSend hook that filters by body.
-            if (!lease.resize(replayBodyByteCount(masked.requestBody) + replayBodyByteCount(masked.responseBody))) {
+            val bodyBytes =
+                replayBodyByteCount(masked.requestBody, decodedRequestBody?.placeholderMarker) +
+                    replayBodyByteCount(masked.responseBody, decodedResponseBody?.placeholderMarker)
+            if (!lease.resize(bodyBytes)) {
                 return
             }
 
@@ -690,7 +693,10 @@ private sealed class CapturedRawBody {
 private class DecodedBody(
     val value: String,
     val isPlaceholderMarker: Boolean,
-)
+) {
+    val placeholderMarker: String?
+        get() = value.takeIf { isPlaceholderMarker }
+}
 
 private class NetworkCaptureOutcome(
     val incomplete: Boolean = false,

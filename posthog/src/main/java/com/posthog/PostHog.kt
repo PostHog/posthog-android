@@ -43,6 +43,7 @@ import com.posthog.internal.fillLibraryIdentity
 import com.posthog.internal.fitAiEvent
 import com.posthog.internal.logIntegrationFailure
 import com.posthog.internal.personPropertiesContext
+import com.posthog.internal.replay.BODY_TOO_LARGE_MARKER
 import com.posthog.internal.replay.INACTIVE_REPLAY_NETWORK_MIRROR_STATE
 import com.posthog.internal.replay.PostHogReplayCrashIntegration
 import com.posthog.internal.replay.PostHogReplayNetworkMirrorState
@@ -51,6 +52,7 @@ import com.posthog.internal.replay.PostHogWrapperNetworkStartState
 import com.posthog.internal.replay.RREvent
 import com.posthog.internal.replay.RRPluginEvent
 import com.posthog.internal.replay.capture
+import com.posthog.internal.replay.hostDenyListMarker
 import com.posthog.internal.replay.replayBodyByteCount
 import com.posthog.internal.sortMapRecursively
 import com.posthog.internal.surveys.PostHogSurveysHandler
@@ -59,6 +61,7 @@ import com.posthog.logs.PostHogLogSeverity
 import com.posthog.logs.PostHogLogger
 import com.posthog.surveys.Survey
 import com.posthog.vendor.uuid.TimeBasedEpochGenerator
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
@@ -3968,10 +3971,13 @@ public class PostHog private constructor(
             val requestBody = sanitizedItem["requestBody"]
             val responseBody = sanitizedItem["responseBody"]
             val hasBody = requestBody != null || responseBody != null
+            val hostMarker = hostDenyListMarker(sanitizedItem["name"]?.toString()?.toHttpUrlOrNull()?.host)
             // Dropped whole when it doesn't fit: without its bodies it would get past a beforeSend hook that filters by body.
             val lease =
                 cfg.replayNetworkCaptureProcessor.tryReserve(
-                    bodyBytes = replayBodyByteCount(requestBody) + replayBodyByteCount(responseBody),
+                    bodyBytes =
+                        replayBodyByteCount(requestBody, BODY_TOO_LARGE_MARKER, hostMarker) +
+                            replayBodyByteCount(responseBody, BODY_TOO_LARGE_MARKER, hostMarker),
                     countsTowardRecordCap = hasBody,
                 ) ?: return false
             val release = { lease.releaseAfterReplayWrite() }
