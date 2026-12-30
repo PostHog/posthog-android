@@ -1,5 +1,11 @@
 ## Next
 
+## 7.7.2
+
+### Patch Changes
+
+- e175b46: Limit session replay network bodies waiting to be written to disk to 16 MB: past it, new network records with bodies are dropped whole.
+
 ## 7.7.1
 
 ### Patch Changes

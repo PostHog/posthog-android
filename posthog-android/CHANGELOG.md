@@ -1,5 +1,12 @@
 ## Next
 
+## 4.7.1
+
+### Patch Changes
+
+- a4a68d9: Session replay now masks more fields when `maskAllTextInputs` is off, matching iOS and Flutter: email, phone, person name, postal address and URI input types, and fields whose `autofillHints` (API 26+) mark a password, card detail, one-time code, username, email, phone, name, address or birth date. An explicit `ph-no-mask` still unmasks them. Jetpack Compose text fields are unchanged; only password fields are detected there.
+- e175b46: Limit session replay network bodies waiting to be written to disk to 16 MB: past it, new network records with bodies are dropped whole.
+
 ## 4.7.0
 
 ### Minor Changes
