@@ -11,6 +11,7 @@ import com.posthog.internal.PostHogPreferences.Companion.SESSION_REPLAY
 import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.internal.gzip
+import com.posthog.internal.replay.PostHogSessionReplayHandler
 import com.posthog.internal.replay.RREvent
 import okhttp3.Authenticator
 import okhttp3.Cache
@@ -46,6 +47,7 @@ import okio.Source
 import okio.Timeout
 import okio.buffer
 import okio.source
+import okio.utf8Size
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
@@ -57,6 +59,7 @@ import java.util.Collections
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.ScheduledExecutorService
@@ -5218,7 +5221,7 @@ internal class PostHogOkHttpInterceptorTest {
                         .setBody("""{"activated":"mid-flight"}"""),
                 )
 
-                val r = Recording(postHog, replay, clock, server)
+                val r = Recording(postHog, replay, clock, server, executors.replay)
                 val reqBody = CountingRequestBody("""{"before":"activation"}""", "application/json".toMediaType())
                 val copierCalls = AtomicInteger(0)
                 val activateDuringProceed =
@@ -7726,6 +7729,385 @@ internal class PostHogOkHttpInterceptorTest {
         }
     }
 
+    private fun Recording.fetchText(
+        client: OkHttpClient,
+        body: String,
+    ) {
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody(body))
+        assertEquals(200, client.fetch(get("/body")))
+        awaitIdle()
+    }
+
+    private fun assertBodiesStopAtTheCapWhileTheReplayQueueIsBlocked(r: Recording) {
+        r.withClient { client ->
+            r.whileReplayQueueBlocked {
+                repeat(40) { r.fetchText(client, "a".repeat(100)) }
+                repeat(15) { r.fetchText(client, "a".repeat(1_000_000)) }
+                r.fetchText(client, "a".repeat(996_000))
+                r.assertRetained(records = 0, bytes = 16_000_000L)
+
+                r.fetchText(client, "a")
+                r.assertRetained(records = 0, bytes = 16_000_000L)
+            }
+
+            r.assertRetained(records = 0, bytes = 0L)
+            r.whileReplayQueueBlocked {
+                r.fetchText(client, "a")
+                r.assertRetained(records = 0, bytes = 1L)
+            }
+        }
+    }
+
+    @Test
+    fun `bodies taken by the replay handler stop at 16MB while the replay queue is blocked`() {
+        withBodyRecording { r ->
+            assertBodiesStopAtTheCapWhileTheReplayQueueIsBlocked(r)
+
+            assertEquals(57, r.items().size)
+        }
+    }
+
+    @Test
+    fun `bodies captured directly stop at 16MB until the blocked replay queue has written them`() {
+        withBodyRecording { r ->
+            r.replay.batchesReplayEvents = false
+
+            assertBodiesStopAtTheCapWhileTheReplayQueueIsBlocked(r)
+        }
+    }
+
+    @Test
+    fun `bodies captured through a PostHogInterface wrapper stop at 16MB until the replay queue has written them`() {
+        withBodyRecording { r ->
+            val wrapped = Recording(DelegatingPostHog(r.postHog), r.replay, r.clock, r.server, r.replayExecutor)
+
+            assertBodiesStopAtTheCapWhileTheReplayQueueIsBlocked(wrapped)
+        }
+    }
+
+    @Test
+    fun `a body captured directly frees its bytes when it is written and not after the tasks behind it`() {
+        withBodyRecording { r ->
+            r.replay.batchesReplayEvents = false
+            val processor = r.postHog.getConfig<PostHogConfig>()!!.replayNetworkCaptureProcessor
+            val bytesBehindWrite = AtomicLong(-1L)
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    r.fetchText(client, "body")
+                    r.assertRetained(records = 0, bytes = 4L)
+                    r.replayExecutor.execute { bytesBehindWrite.set(processor.pendingBodyBytes) }
+                }
+            }
+
+            assertEquals(0L, bytesBehindWrite.get())
+        }
+    }
+
+    @Test
+    fun `bodies captured directly free their bytes at once when beforeSend drops them`() {
+        withBodyRecording { r ->
+            r.replay.batchesReplayEvents = false
+            r.postHog.getConfig<PostHogConfig>()!!.addBeforeSend { null }
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    r.fetchText(client, "body")
+                    r.assertRetained(records = 0, bytes = 0L)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `requests without body bytes are recorded while bodies fill the 16MB cap`() {
+        withBodyRecording { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    repeat(16) { r.fetchText(client, "a".repeat(1_000_000)) }
+
+                    repeat(40) { r.fetchText(client, "") }
+
+                    assertEquals(16 + 40, r.items().size)
+                    r.assertRetained(records = 0, bytes = 16_000_000L)
+                }
+            }
+        }
+    }
+
+    private fun Recording.fetchPlaceholders(client: OkHttpClient) {
+        fetchText(client, "a".repeat(1_000_001))
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("denied"))
+        val url = server.url("/denied").newBuilder().host(DENIED_HOST).build()
+        assertEquals(200, client.fetch(post(url, "denied".toRequestBody("text/plain".toMediaType()))))
+        awaitIdle()
+    }
+
+    @Test
+    fun `requests with only placeholder bodies are recorded while bodies fill the 16MB cap`() {
+        withBodyRecording { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    repeat(16) { r.fetchText(client, "a".repeat(1_000_000)) }
+
+                    r.fetchPlaceholders(client)
+
+                    val items = r.items()
+                    assertEquals(18, items.size)
+                    assertEquals("[SessionReplay] Body too large to record (> 1000000 bytes)", items[16]["responseBody"])
+                    assertEquals("$DENIED_HOST is in deny list", items[17]["requestBody"])
+                    assertEquals("$DENIED_HOST is in deny list", items[17]["responseBody"])
+                    r.assertRetained(records = 0, bytes = 16_000_000L)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a placeholder body that the mask callback changed counts in full`() {
+        val prefixBodies =
+            PostHogMaskCapturedNetworkRequest { request ->
+                request.apply { responseBody = responseBody?.let { if (it.length < 1_000_000) "x$it" else it } }
+            }
+        withBodyRecording(maskCallback = prefixBodies) { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    repeat(16) { r.fetchText(client, "a".repeat(1_000_000)) }
+
+                    r.fetchPlaceholders(client)
+
+                    assertEquals(16, r.items().size)
+                    r.assertRetained(records = 0, bytes = 16_000_000L)
+                }
+
+                r.fetchPlaceholders(client)
+                assertEquals(18, r.items().size)
+            }
+        }
+    }
+
+    @Test
+    fun `body bytes are held until the replay queue ran when a wrapper does not pass the capture on`() {
+        withBodyRecording { r ->
+            val captured = AtomicInteger(0)
+            val wrapper =
+                object : PostHogInterface by r.postHog {
+                    override fun capture(
+                        event: String,
+                        distinctId: String?,
+                        properties: Map<String, Any>?,
+                        userProperties: Map<String, Any>?,
+                        userPropertiesSetOnce: Map<String, Any>?,
+                        groups: Map<String, String>?,
+                        timestamp: Date?,
+                        options: Map<String, Any?>?,
+                    ) {
+                        captured.incrementAndGet()
+                    }
+                }
+            Recording(wrapper, r.replay, r.clock, r.server, r.replayExecutor).withClient { client ->
+                r.whileReplayQueueBlocked {
+                    r.fetchText(client, "body")
+
+                    assertEquals(1, captured.get())
+                    r.assertRetained(records = 0, bytes = 4L)
+                }
+                r.assertRetained(records = 0, bytes = 0L)
+            }
+        }
+    }
+
+    @Test
+    fun `body bytes are held until the replay queue ran when a wrapper captures another snapshot after the record`() {
+        withBodyRecording { r ->
+            r.postHog.getConfig<PostHogConfig>()!!.addBeforeSend {
+                if (it.properties?.containsKey("dropped") == true) null else it
+            }
+            val wrapper =
+                object : PostHogInterface by r.postHog {
+                    override fun capture(
+                        event: String,
+                        distinctId: String?,
+                        properties: Map<String, Any>?,
+                        userProperties: Map<String, Any>?,
+                        userPropertiesSetOnce: Map<String, Any>?,
+                        groups: Map<String, String>?,
+                        timestamp: Date?,
+                        options: Map<String, Any?>?,
+                    ) {
+                        r.postHog.capture(event, properties = properties)
+                        r.postHog.capture(event, properties = properties.orEmpty() + ("dropped" to true))
+                    }
+                }
+            Recording(wrapper, r.replay, r.clock, r.server, r.replayExecutor).withClient { client ->
+                r.whileReplayQueueBlocked {
+                    r.fetchText(client, "body")
+                    r.assertRetained(records = 0, bytes = 4L)
+                }
+                r.assertRetained(records = 0, bytes = 0L)
+            }
+        }
+    }
+
+    @Test
+    fun `body bytes are freed at once when the mask callback drops the request`() {
+        val masked = AtomicInteger(0)
+        val dropAll =
+            PostHogMaskCapturedNetworkRequest {
+                masked.incrementAndGet()
+                null
+            }
+        withBodyRecording(maskCallback = dropAll) { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    r.fetchText(client, "body")
+
+                    assertEquals(1, masked.get())
+                    r.assertRetained(records = 0, bytes = 0L)
+                }
+            }
+        }
+    }
+
+    private fun Recording.heldBodies(): List<String> =
+        items().flatMap { listOfNotNull(it["requestBody"], it["responseBody"]) }.map { it.toString() }
+
+    @Test
+    fun `redacted bodies hold only the size of what replaced them`() {
+        withBodyRecording { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    repeat(17) { r.fetchText(client, "token=" + "a".repeat(999_994)) }
+
+                    val held = r.heldBodies()
+                    assertEquals(17, held.size)
+                    assertTrue(held.all { it.length < 100 }, held.first().take(100))
+                    r.assertRetained(records = 0, bytes = held.sumOf { it.utf8Size() })
+                }
+                r.assertRetained(records = 0, bytes = 0L)
+            }
+        }
+    }
+
+    @Test
+    fun `bodies removed by the mask callback hold no bytes`() {
+        val removeBodies = PostHogMaskCapturedNetworkRequest { it.apply { responseBody = null } }
+        withBodyRecording(maskCallback = removeBodies) { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    repeat(17) { r.fetchText(client, "a".repeat(1_000_000)) }
+
+                    assertEquals(17, r.items().size)
+                    r.assertRetained(records = 0, bytes = 0L)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a request whose bodies do not fit never reaches a mask callback that filters by body`() {
+        val requestBodiesSeen = Collections.synchronizedList(mutableListOf<String?>())
+        val dropLogins =
+            PostHogMaskCapturedNetworkRequest { request ->
+                if (request.method == "POST") requestBodiesSeen.add(request.requestBody)
+                request.takeUnless { it.requestBody?.contains("mutation Login") == true }
+            }
+        withBodyRecording(maskCallback = dropLogins) { r ->
+            r.withClient { client ->
+                fun login() {
+                    r.server.enqueue(MockResponse().setHeader("Content-Type", "text/plain").setBody("ok"))
+                    val body = "mutation Login { password }".toRequestBody("text/plain".toMediaType())
+                    assertEquals(200, client.fetch(post(r.server.url("/graphql"), body)))
+                    r.awaitIdle()
+                }
+
+                r.whileReplayQueueBlocked {
+                    repeat(16) { r.fetchText(client, "a".repeat(1_000_000)) }
+                    login()
+
+                    assertEquals(16, r.items().size)
+                    assertEquals(emptyList(), requestBodiesSeen)
+                    r.assertRetained(records = 0, bytes = 16_000_000L)
+                }
+
+                login()
+                assertEquals(listOf<String?>("mutation Login { password }"), requestBodiesSeen)
+                assertEquals(16, r.items().size)
+            }
+        }
+    }
+
+    @Test
+    fun `a record whose bodies grow past the limit in the mask callback is dropped and frees its reservation`() {
+        val replacement = AtomicReference("")
+        val replaceBodies =
+            PostHogMaskCapturedNetworkRequest {
+                it.apply {
+                    requestBody = "\u20ac"
+                    responseBody = replacement.get()
+                }
+            }
+        withBodyRecording(maskCallback = replaceBodies) { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    replacement.set("\u20ac".repeat(5_000_000))
+                    r.fetchText(client, "a")
+                    r.assertRetained(records = 0, bytes = 15_000_003L)
+
+                    replacement.set("a".repeat(999_995))
+                    r.fetchText(client, "a")
+                    r.assertRetained(records = 0, bytes = 15_000_003L)
+                    assertEquals(1, r.items().size)
+
+                    replacement.set("a".repeat(999_994))
+                    r.fetchText(client, "a")
+                    r.assertRetained(records = 0, bytes = 16_000_000L)
+                    assertEquals(listOf(5_000_000, 999_994), r.items().map { it["responseBody"].toString().length })
+                    assertTrue(r.items().all { it["requestBody"] == "\u20ac" })
+                }
+                r.assertRetained(records = 0, bytes = 0L)
+            }
+        }
+    }
+
+    @Test
+    fun `body bytes are held until the replay queue ran when the replay handler throws`() {
+        val calls = AtomicInteger(0)
+        val fake = PostHogSessionReplayHandlerFake(true)
+        val throwing =
+            object : PostHogIntegration by fake, PostHogSessionReplayHandler by fake {
+                override fun captureReplayEvents(
+                    events: List<RREvent>,
+                    sessionId: String?,
+                    dropOnNonExplicitStop: Boolean,
+                    onConsumed: (() -> Unit)?,
+                    expectedStopGeneration: Long?,
+                    countsTowardRecordCap: Boolean,
+                ): Boolean {
+                    calls.incrementAndGet()
+                    throw IllegalStateException("handler failed")
+                }
+            }
+        withRecording(
+            configure = {
+                cachePreferences?.setValue(
+                    SESSION_REPLAY,
+                    mapOf("networkPayloadCapture" to mapOf("recordBody" to true)),
+                )
+                captureNetworkBodiesProvider = { true }
+                addIntegration(throwing)
+            },
+        ) { r ->
+            r.withClient { client ->
+                r.whileReplayQueueBlocked {
+                    r.fetchText(client, "body")
+
+                    assertEquals(1, calls.get())
+                    r.assertRetained(records = 0, bytes = 4L)
+                }
+                r.assertRetained(records = 0, bytes = 0L)
+            }
+        }
+    }
+
     @Test
     fun `headers-only requests count toward 32-record pending cap when processor is backed up`() {
         withRecording(
@@ -8193,7 +8575,7 @@ internal class PostHogOkHttpInterceptorTest {
 
             try {
                 postHog.startSession()
-                block(Recording(postHog, replay, clock, server))
+                block(Recording(postHog, replay, clock, server, executors.replay))
             } finally {
                 postHog.close()
                 executors.shutdown()
@@ -8463,7 +8845,18 @@ private class Recording(
     val replay: PostHogSessionReplayHandlerFake,
     val clock: SettableDateProvider,
     val server: MockWebServer,
+    val replayExecutor: ExecutorService,
 ) {
+    fun whileReplayQueueBlocked(block: () -> Unit) = replayExecutor.whileReplayQueueBlocked(block = block)
+
+    fun assertRetained(
+        records: Int,
+        bytes: Long,
+    ) {
+        awaitIdle()
+        assertRetained(postHog.getConfig<PostHogConfig>()!!.replayNetworkCaptureProcessor, records, bytes)
+    }
+
     fun awaitIdle() {
         postHog.awaitNetworkProcessorIdle()
     }

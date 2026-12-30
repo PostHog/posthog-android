@@ -57,6 +57,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.posthog.PostHog
 import com.posthog.PostHogBeforeSend
+import com.posthog.PostHogEncryption
 import com.posthog.PostHogEvent
 import com.posthog.PostHogEventName
 import com.posthog.PostHogFake
@@ -103,6 +104,7 @@ import com.posthog.internal.replay.RRMetaEvent
 import com.posthog.internal.replay.RRMouseInteraction
 import com.posthog.internal.replay.RRPluginEvent
 import com.posthog.internal.replay.RRWireframe
+import com.posthog.internal.replay.capture
 import curtains.Curtains
 import curtains.DispatchState
 import curtains.OnRootViewsChangedListener
@@ -141,7 +143,11 @@ import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowLegacyBitmap
 import org.robolectric.shadows.ShadowPixelCopy
 import org.robolectric.util.ReflectionHelpers
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FilterOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.lang.ref.Reference
 import java.lang.ref.WeakReference
 import java.net.InetAddress
@@ -1825,6 +1831,98 @@ internal class PostHogReplayIntegrationTest {
 
             assertEquals(1, h.fake.captures)
             assertEquals(listOf(touch, touch + 20), h.sentTimestamps())
+        }
+    }
+
+    @Test
+    fun `network records that beforeSend drops free their bytes at once while older frames wait behind an upload`() {
+        val executor = createReplayExecutor()
+        val uploadStarted = CountDownLatch(1)
+        val releaseUpload = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path != "/s/") return MockResponse().setResponseCode(500)
+                    uploadStarted.countDown()
+                    releaseUpload.await(30, TimeUnit.SECONDS)
+                    return MockResponse()
+                }
+            }
+        server.start()
+        val storage = tmpDir.newFolder().absolutePath
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, server.url("/").toString()).apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                cachePreferences =
+                    PostHogMemoryPreferences().apply {
+                        setValue("capturePerformance", mapOf("network_timing" to true))
+                        setValue("sessionReplay", mapOf("endpoint" to "/s/", "networkPayloadCapture" to mapOf("recordBody" to true)))
+                    }
+                flushAt = 1
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                sessionReplay = true
+                addBeforeSend { event ->
+                    val records = event.properties?.get("\$snapshot_data") as? List<*>
+                    event.takeUnless { records.orEmpty().any { "unwanted" in (it as? RRPluginEvent)?.data.toString() } }
+                }
+            }
+        val sut = PostHogReplayIntegration(context, config, MainHandler(), executor)
+        config.addIntegration(sut)
+        // Replay buffers its snapshots until the first remote config response, here a failed one.
+        val remoteConfigHandled = CountDownLatch(1)
+        config.addIntegration(
+            object : PostHogIntegration {
+                override fun onRemoteConfig(loaded: Boolean) = remoteConfigHandled.countDown()
+            },
+        )
+        val core = PostHog.with(config) as PostHog
+        val processor = config.replayNetworkCaptureProcessor
+
+        fun captureFrame() {
+            val frame = RRFullSnapshotEvent(emptyList(), initialOffsetTop = 0, initialOffsetLeft = 0, timestamp = 1L)
+            executor.submit { listOf(frame).capture(core, core.getSessionId().toString()) }.get(5, TimeUnit.SECONDS)
+        }
+
+        fun captureNetwork(name: String): Boolean {
+            val start = core.getReplayNetworkMirrorState()
+            val taken =
+                core.captureWrapperNetworkReplayRecord(
+                    requestItem = mapOf("name" to "https://api.example.com/$name", "responseBody" to "a".repeat(1_000_000)),
+                    eventTimestamp = 1L,
+                    startState = PostHogWrapperNetworkStartState.ACTIVE,
+                    replayActivationGenerationAtStart = start.replayActivationGeneration,
+                    stopGenerationAtStart = start.stopGeneration,
+                    networkLifecycleGenerationAtStart = start.networkLifecycleGeneration,
+                )
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            return taken
+        }
+
+        try {
+            assertTrue(remoteConfigHandled.await(5, TimeUnit.SECONDS))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(sut.isActive())
+            captureFrame()
+            assertTrue(uploadStarted.await(5, TimeUnit.SECONDS))
+
+            repeat(17) {
+                captureFrame()
+                assertTrue(captureNetwork("unwanted"))
+                assertEquals(0L, processor.pendingBodyBytes)
+            }
+
+            assertTrue(captureNetwork("wanted"))
+            assertEquals(1_000_000L, processor.pendingBodyBytes)
+        } finally {
+            releaseUpload.countDown()
+            core.close()
+            server.shutdown()
+            PostHogSessionManager.endSession()
         }
     }
 
@@ -12284,6 +12382,7 @@ internal class PostHogReplayIntegrationTest {
                 capturedSnapshots.size <= 16,
                 "Expected >16MB overflow records to be dropped while replay executor was blocked, but delivered ${capturedSnapshots.size}",
             )
+            drainReplayQueue(config)
             assertEquals(0L, config.replayNetworkCaptureProcessor.pendingBodyBytes)
             assertEquals(0, config.replayNetworkCaptureProcessor.pendingRecordCount)
         } finally {
@@ -12369,6 +12468,7 @@ internal class PostHogReplayIntegrationTest {
             shadowOf(Looper.getMainLooper()).idle()
             integrationExecutor.submit {}.get(5, TimeUnit.SECONDS)
 
+            drainReplayQueue(config)
             assertEquals(0L, config.replayNetworkCaptureProcessor.pendingBodyBytes)
             assertEquals(0, config.replayNetworkCaptureProcessor.pendingRecordCount)
         } finally {
@@ -14110,6 +14210,7 @@ internal class PostHogReplayIntegrationTest {
             assertEquals(1L, config.replayNetworkState.getStopGeneration())
             assertEquals(0, capturedSnapshots.size, "Stale record must be dropped when stopGeneration advances before captureReplayEvents")
             assertEquals(0, config.replayNetworkCaptureProcessor.pendingRecordCount)
+            drainReplayQueue(config)
             assertEquals(0L, config.replayNetworkCaptureProcessor.pendingBodyBytes)
         } finally {
             client.dispatcher.executorService.shutdown()
@@ -14707,6 +14808,721 @@ internal class PostHogReplayIntegrationTest {
             integrationExecutor.shutdownNow()
             appServer.shutdown()
             PostHogSessionManager.endSession()
+        }
+    }
+
+    private class SubmitProbeExecutor(private val delegate: ExecutorService) : ExecutorService by delegate {
+        @Volatile
+        var onSubmit: () -> Unit = {}
+
+        override fun submit(task: Runnable): Future<*> {
+            onSubmit()
+            return delegate.submit(task)
+        }
+    }
+
+    // PostHog owns the replay queue thread, so tests block it in the connectivity check of a flush.
+    private class ReplayQueueBlocker : PostHogNetworkStatus {
+        private val blocked = CountDownLatch(1)
+        private val gate = CountDownLatch(1)
+
+        private var flush: () -> Unit = {}
+
+        @Volatile
+        private var armed = false
+
+        override fun register(callback: () -> Unit) {
+            flush = callback
+        }
+
+        override fun isConnected(): Boolean {
+            if (armed && Thread.currentThread().name == "PostHogReplayQueueThread") {
+                blocked.countDown()
+                gate.await()
+            }
+            return false
+        }
+
+        // Starting the queue registers its own flush, which runs even while replay is buffering. A flush is
+        // ignored while another one is pending.
+        fun block(config: PostHogAndroidConfig) {
+            assertNotNull(config.replayQueueHolder).start()
+            armed = true
+            assertTrue(
+                (1..3_000).any {
+                    flush()
+                    blocked.await(10, TimeUnit.MILLISECONDS)
+                },
+            )
+        }
+
+        fun unblock() = gate.countDown()
+    }
+
+    // Encryption runs on the replay queue thread right as an event is written to disk.
+    private class ReplayWriteProbe(private val config: PostHogAndroidConfig) : PostHogEncryption {
+        val bodyBytesAtWrite = CopyOnWriteArrayList<Long>()
+        val written = CopyOnWriteArrayList<String>()
+
+        override fun decrypt(inputStream: InputStream): InputStream = inputStream
+
+        override fun encrypt(outputStream: OutputStream): OutputStream {
+            if (Thread.currentThread().name != "PostHogReplayQueueThread") return outputStream
+            bodyBytesAtWrite.add(config.replayNetworkCaptureProcessor.pendingBodyBytes)
+            val copy = ByteArrayOutputStream()
+            return object : FilterOutputStream(outputStream) {
+                override fun write(b: Int) {
+                    super.write(b)
+                    copy.write(b)
+                }
+
+                override fun close() {
+                    super.close()
+                    written.add(copy.toString("UTF-8"))
+                }
+            }
+        }
+    }
+
+    // A buffer clear runs behind the tasks already queued on the replay queue thread. The second one also
+    // covers a task that one of those queued.
+    private fun drainReplayQueue(config: PostHogAndroidConfig) {
+        val queue = assertNotNull(config.replayQueueHolder)
+        repeat(2) {
+            queue.clearBuffer(advanceEpoch = false)
+            awaitCondition(timeoutMs = 30_000) { !queue.isBufferClearPending }
+        }
+    }
+
+    private inner class WrapperReplay(
+        val config: PostHogAndroidConfig,
+        val postHog: PostHog,
+        val integration: PostHogReplayIntegration,
+        val replayQueueBlocker: ReplayQueueBlocker,
+        private val executor: ExecutorService,
+        private val snapshots: List<PostHogEvent>,
+    ) {
+        val replayQueue = assertNotNull(config.replayQueueHolder)
+        private val gate = CountDownLatch(1)
+        private val start = postHog.getReplayNetworkMirrorState()
+
+        val deliveredRequests: List<Map<String, Any?>>
+            get() = snapshots.flatMap { extractNetworkRequests(it) }
+
+        fun blockExecutor() {
+            val blocked = CountDownLatch(1)
+            executor.submit {
+                blocked.countDown()
+                gate.await()
+            }
+            assertTrue(blocked.await(5, TimeUnit.SECONDS))
+        }
+
+        fun unblockExecutor() = gate.countDown()
+
+        fun drainExecutor() {
+            executor.submit {}.get(30, TimeUnit.SECONDS)
+        }
+
+        fun beginRotation() {
+            PostHogSessionManager.setSessionId(UUID.randomUUID())
+            assertFalse(integration.isActive())
+            assertTrue(config.replayNetworkState.isSessionRotationInProgress())
+        }
+
+        fun probeWrites() = ReplayWriteProbe(config).also { config.encryption = it }
+
+        fun awaitMinimumDurationHold() =
+            awaitCondition {
+                integration.debugProperties()["\$sdk_debug_replay_flush_hold_reason"] == "below_minimum_duration"
+            }
+
+        fun send(
+            body: String? = null,
+            headers: Map<String, String>? = null,
+        ): Boolean =
+            postHog.captureWrapperNetworkReplayRecord(
+                requestItem =
+                    buildMap {
+                        put("name", "https://api.example.com/wrapper")
+                        put("method", "GET")
+                        put("timestamp", 1_000L)
+                        put("duration", 5L)
+                        body?.let { put("responseBody", it) }
+                        headers?.let { put("responseHeaders", it) }
+                    },
+                eventTimestamp = 1_005L,
+                startState = PostHogWrapperNetworkStartState.ACTIVE,
+                replayActivationGenerationAtStart = start.replayActivationGeneration,
+                stopGenerationAtStart = start.stopGeneration,
+                networkLifecycleGenerationAtStart = start.networkLifecycleGeneration,
+            )
+
+        fun assertPending(
+            records: Int,
+            bytes: Long,
+        ) {
+            assertEquals(records, config.replayNetworkCaptureProcessor.pendingRecordCount)
+            assertEquals(bytes, config.replayNetworkCaptureProcessor.pendingBodyBytes)
+        }
+    }
+
+    @OptIn(PostHogInternalReplayApi::class)
+    private fun withWrapperReplay(
+        executor: ExecutorService = createReplayExecutor(),
+        minimumDurationMs: Long? = null,
+        configure: PostHogAndroidConfig.() -> Unit = {},
+        test: WrapperReplay.() -> Unit,
+    ) {
+        val snapshots = CopyOnWriteArrayList<PostHogEvent>()
+        val storage = tmpDir.newFolder().absolutePath
+        val replayQueueBlocker = ReplayQueueBlocker()
+        val config =
+            PostHogAndroidConfig(PROJECT_TOKEN, "http://127.0.0.1:1").apply {
+                storagePrefix = File(storage, "events").absolutePath
+                replayStoragePrefix = File(storage, "snapshots").absolutePath
+                logsStoragePrefix = File(storage, "logs").absolutePath
+                aiStoragePrefix = File(storage, "ai").absolutePath
+                flushAt = 100
+                preloadFeatureFlags = false
+                sendFeatureFlagEvent = false
+                networkStatus = replayQueueBlocker
+                cachePreferences =
+                    PostHogMemoryPreferences().apply {
+                        setValue("capturePerformance", mapOf("network_timing" to true))
+                        setValue(
+                            "sessionReplay",
+                            mapOf(
+                                "endpoint" to "/s/",
+                                "networkPayloadCapture" to mapOf("recordHeaders" to true, "recordBody" to true),
+                            ),
+                        )
+                    }
+                sessionReplay = true
+                sessionReplayConfig.captureNetworkBodies = true
+                captureNetworkBodiesProvider = { sessionReplayConfig.captureNetworkBodies }
+                addBeforeSend(
+                    PostHogBeforeSend { event ->
+                        if (isNetworkSnapshotEvent(event)) snapshots.add(event)
+                        event
+                    },
+                )
+                configure()
+            }
+        val integration = PostHogReplayIntegration(context, config, MainHandler(), executor)
+        integration.setSessionReplayMinimumDuration(minimumDurationMs)
+        config.addIntegration(integration)
+        val postHog = PostHog.with(config) as PostHog
+        var replay: WrapperReplay? = null
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            replay = WrapperReplay(config, postHog, integration, replayQueueBlocker, executor, snapshots)
+            replay.test()
+        } finally {
+            replay?.unblockExecutor()
+            replayQueueBlocker.unblock()
+            postHog.close()
+            executor.shutdownNow()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    private fun assertWaitingWrapperRecordsReleasedAfter(teardown: WrapperReplay.() -> Unit) =
+        withWrapperReplay {
+            blockExecutor()
+            assertTrue(send(body = "x".repeat(1_000)))
+            assertTrue(send())
+
+            teardown()
+            assertPending(records = 2, bytes = 1_000L)
+
+            unblockExecutor()
+            drainExecutor()
+            drainReplayQueue(config)
+            assertPending(records = 0, bytes = 0L)
+            assertEquals(0, deliveredRequests.size)
+        }
+
+    @Test
+    fun `wrapper records waiting for a blocked replay executor stay inside the body byte limit`() =
+        withWrapperReplay {
+            val body = "x".repeat(1_000_000)
+            blockExecutor()
+
+            assertEquals(16, (1..60).count { send(body) })
+            assertPending(records = 16, bytes = 16_000_000L)
+            assertEquals(0, deliveredRequests.size)
+
+            unblockExecutor()
+            drainExecutor()
+            drainReplayQueue(config)
+            assertEquals(16, deliveredRequests.size)
+            assertPending(records = 0, bytes = 0L)
+
+            assertTrue(send(body))
+            drainExecutor()
+            drainReplayQueue(config)
+            assertEquals(17, deliveredRequests.size)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @Test
+    fun `wrapper payload records over the record cap are refused while timing-only records are accepted`() =
+        withWrapperReplay {
+            blockExecutor()
+
+            repeat(32) { assertTrue(send(body = "x"), "payload record $it") }
+            assertFalse(send(body = "x"))
+            assertTrue(send())
+            assertPending(records = 33, bytes = 32L)
+        }
+
+    private fun WrapperReplay.withOkHttp(test: (request: (path: String, body: String) -> Unit) -> Unit) {
+        val appServer = MockWebServer().apply { start() }
+        val loopbackDns =
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            }
+        val client =
+            OkHttpClient.Builder()
+                .dns(loopbackDns)
+                .addInterceptor(PostHogOkHttpInterceptor(captureNetworkTelemetry = true, postHog = postHog))
+                .build()
+        try {
+            test { path, body ->
+                appServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody(body))
+                val url = appServer.url(path).newBuilder().host("api.example.com").build()
+                client.newCall(Request.Builder().url(url).build()).execute().use { it.body?.string() }
+                assertTrue(config.replayNetworkCaptureProcessor.awaitIdle(5_000L))
+            }
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+            appServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `wrapper records share the body byte limit with the OkHttp interceptor`() =
+        withWrapperReplay {
+            withOkHttp { request ->
+                val body = "x".repeat(1_000_000)
+                blockExecutor()
+                repeat(16) { assertTrue(send(body)) }
+                request("/while-full", """{"ok":true}""")
+                assertPending(records = 16, bytes = 16_000_000L)
+
+                unblockExecutor()
+                drainExecutor()
+                drainReplayQueue(config)
+                request("/after-drain", """{"ok":true}""")
+                drainExecutor()
+                drainReplayQueue(config)
+
+                val okHttpNames = deliveredRequests.map { it["name"].toString() }.filterNot { it.endsWith("/wrapper") }
+                assertEquals(listOf("/after-drain"), okHttpNames.map { "/" + it.substringAfterLast("/") })
+                assertPending(records = 0, bytes = 0L)
+            }
+        }
+
+    @Test
+    fun `wrapper record bodies stay inside the byte limit until the replay queue has written them`() =
+        withWrapperReplay {
+            val body = "x".repeat(1_000_000)
+            replayQueueBlocker.block(config)
+
+            assertEquals(16, (1..60).count { send(body) })
+            drainExecutor()
+            assertEquals(16, deliveredRequests.size)
+            assertPending(records = 0, bytes = 16_000_000L)
+
+            replayQueueBlocker.unblock()
+            drainReplayQueue(config)
+            assertPending(records = 0, bytes = 0L)
+
+            assertTrue(send(body))
+            drainExecutor()
+            assertEquals(17, deliveredRequests.size)
+        }
+
+    @Test
+    fun `OkHttp record bodies stay inside the byte limit until the replay queue has written them`() =
+        withWrapperReplay {
+            withOkHttp { request ->
+                val body = "{\"d\":\"" + "x".repeat(1_000_000 - 8) + "\"}"
+                replayQueueBlocker.block(config)
+
+                repeat(60) { request("/large-$it", body) }
+                drainExecutor()
+                assertEquals(16, deliveredRequests.size)
+                assertPending(records = 0, bytes = 16_000_000L)
+
+                replayQueueBlocker.unblock()
+                drainReplayQueue(config)
+                assertPending(records = 0, bytes = 0L)
+
+                request("/after-drain", body)
+                drainExecutor()
+                assertEquals(17, deliveredRequests.size)
+            }
+        }
+
+    @Test
+    fun `records over the payload record cap still go through while the replay queue is blocked`() =
+        withWrapperReplay {
+            withOkHttp { request ->
+                replayQueueBlocker.block(config)
+
+                repeat(40) {
+                    assertTrue(send(body = "x"), "wrapper record $it")
+                    request("/small-$it", "x")
+                    drainExecutor()
+                }
+                assertEquals(80, deliveredRequests.size)
+                assertPending(records = 0, bytes = 80L)
+
+                replayQueueBlocker.unblock()
+                drainReplayQueue(config)
+                assertPending(records = 0, bytes = 0L)
+            }
+        }
+
+    @Test
+    fun `records without a body go through while the replay queue holds the whole body byte limit`() =
+        withWrapperReplay {
+            val body = "x".repeat(1_000_000)
+            replayQueueBlocker.block(config)
+            repeat(16) { assertTrue(send(body)) }
+            drainExecutor()
+            assertFalse(send(body = "x"))
+
+            repeat(40) {
+                assertTrue(send(headers = mapOf("x-index" to "$it")), "header-only record $it")
+                assertTrue(send(), "timing-only record $it")
+                drainExecutor()
+            }
+            assertEquals(96, deliveredRequests.size)
+            assertPending(records = 0, bytes = 16_000_000L)
+        }
+
+    @Test
+    fun `body bytes do not change the order of other replay events written behind a blocked replay queue`() =
+        withWrapperReplay {
+            val writes = probeWrites()
+            replayQueueBlocker.block(config)
+            repeat(5) {
+                assertTrue(send(body = "body-$it"))
+                val log = RRPluginEvent("rrweb/console@1", mapOf("payload" to listOf("log-$it")), 1_005L)
+                assertTrue(integration.captureReplayEvents(listOf(log)))
+            }
+            drainExecutor()
+
+            replayQueueBlocker.unblock()
+            drainReplayQueue(config)
+
+            val order = writes.written.map { assertNotNull(Regex("(body|log)-\\d").find(it)).value }
+            assertEquals((0 until 5).flatMap { listOf("body-$it", "log-$it") }, order)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `body bytes stay reserved until the write of a record whose buffering ended while it waited`() =
+        withWrapperReplay(minimumDurationMs = 60_000L) {
+            val writes = probeWrites()
+            awaitMinimumDurationHold()
+            replayQueueBlocker.block(config)
+            assertTrue(send(body = "x".repeat(1_000)))
+            drainExecutor()
+
+            integration.setSessionReplayMinimumDuration(0L)
+            assertEquals("active", integration.debugProperties()["\$recording_status"])
+            replayQueueBlocker.unblock()
+            drainReplayQueue(config)
+
+            assertEquals(listOf(1_000L), writes.bodyBytesAtWrite)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    private fun assertEachWriteFreesItsOwnBytes(minimumDurationMs: Long?) =
+        withWrapperReplay(minimumDurationMs = minimumDurationMs) {
+            val writes = probeWrites()
+            if (minimumDurationMs != null) awaitMinimumDurationHold()
+            replayQueueBlocker.block(config)
+            repeat(3) { assertTrue(send(body = "x".repeat(1_000))) }
+            drainExecutor()
+
+            replayQueueBlocker.unblock()
+            drainReplayQueue(config)
+
+            assertEquals(listOf(3_000L, 2_000L, 1_000L), writes.bodyBytesAtWrite)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @Test
+    fun `each body frees its bytes when it is written and not after the other waiting writes`() =
+        assertEachWriteFreesItsOwnBytes(minimumDurationMs = null)
+
+    @Test
+    fun `each body frees its bytes when it is buffered and not after the other waiting writes`() =
+        assertEachWriteFreesItsOwnBytes(minimumDurationMs = 60_000L)
+
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `a body that waited past the end of buffering stays reserved when a later one is written first`() =
+        withWrapperReplay(minimumDurationMs = 60_000L) {
+            val writes = probeWrites()
+            awaitMinimumDurationHold()
+            replayQueueBlocker.block(config)
+            assertTrue(send(body = "x".repeat(1_000)))
+            drainExecutor()
+            integration.setSessionReplayMinimumDuration(0L)
+            assertTrue(send(body = "y".repeat(10)))
+            drainExecutor()
+
+            replayQueueBlocker.unblock()
+            drainReplayQueue(config)
+
+            assertEquals(listOf('y', 'x'), writes.written.map { if ("yyy" in it) 'y' else 'x' })
+            assertEquals(listOf(1_010L, 1_000L), writes.bodyBytesAtWrite)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `body bytes are released once a record is buffered and stay released when it migrates`() =
+        withWrapperReplay(minimumDurationMs = 60_000L) {
+            val writes = probeWrites()
+            awaitMinimumDurationHold()
+            assertTrue(send(body = "x".repeat(1_000)))
+            drainExecutor()
+            awaitCondition { config.replayNetworkCaptureProcessor.pendingBodyBytes == 0L }
+            assertEquals(1, replayQueue.bufferDepth)
+            assertEquals(listOf(1_000L), writes.bodyBytesAtWrite)
+
+            integration.setSessionReplayMinimumDuration(0L)
+            awaitCondition { replayQueue.size == 1 }
+            assertEquals(0, replayQueue.bufferDepth)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @Test
+    fun `body bytes are released when the replay buffer is cleared behind a waiting record`() =
+        withWrapperReplay(minimumDurationMs = 60_000L) {
+            val writes = probeWrites()
+            awaitMinimumDurationHold()
+            replayQueueBlocker.block(config)
+            assertTrue(send(body = "x".repeat(1_000)))
+            drainExecutor()
+            replayQueue.clearBuffer()
+            assertPending(records = 0, bytes = 1_000L)
+
+            // Not drainReplayQueue: it clears the buffer itself.
+            replayQueueBlocker.unblock()
+            awaitCondition { config.replayNetworkCaptureProcessor.pendingBodyBytes == 0L && !replayQueue.isBufferClearPending }
+            assertEquals(listOf(1_000L), writes.bodyBytesAtWrite)
+            assertEquals(0, replayQueue.bufferDepth)
+            assertEquals(0, replayQueue.size)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @Test
+    fun `body bytes are released when stricter masking discards a waiting record`() =
+        withWrapperReplay(
+            minimumDurationMs = 60_000L,
+            configure = {
+                sessionReplayConfig.maskAllTextInputs = false
+                sessionReplayConfig.maskAllImages = false
+            },
+        ) {
+            awaitMinimumDurationHold()
+            replayQueueBlocker.block(config)
+            assertTrue(send(body = "x".repeat(1_000)))
+            drainExecutor()
+            val epoch = replayQueue.bufferEpoch
+            config.sessionReplayConfig.maskAllTextInputs = true
+
+            replayQueueBlocker.unblock()
+            awaitCondition { config.replayNetworkCaptureProcessor.pendingBodyBytes == 0L && !replayQueue.isBufferClearPending }
+            assertNotEquals(epoch, replayQueue.bufferEpoch)
+            assertEquals(0, replayQueue.bufferDepth)
+            assertEquals(0, replayQueue.size)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @OptIn(PostHogInternalReplayApi::class)
+    @Test
+    fun `body bytes are released when the replay queue drops a waiting record of a stopped recording`() =
+        withWrapperReplay(minimumDurationMs = 60_000L) {
+            val writes = probeWrites()
+            awaitMinimumDurationHold()
+            replayQueueBlocker.block(config)
+            assertTrue(send(body = "x".repeat(1_000)))
+            drainExecutor()
+            integration.setSessionReplayMinimumDuration(0L)
+            postHog.stopSessionReplay()
+            assertPending(records = 0, bytes = 1_000L)
+
+            replayQueueBlocker.unblock()
+            drainReplayQueue(config)
+            assertEquals(emptyList(), writes.written)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @Test
+    fun `body bytes are released when a record waited past a replay buffer discard`() =
+        withWrapperReplay {
+            blockExecutor()
+            assertTrue(send(body = "x".repeat(1_000)))
+            replayQueue.clearBuffer()
+            assertPending(records = 1, bytes = 1_000L)
+
+            unblockExecutor()
+            drainExecutor()
+            drainReplayQueue(config)
+            assertEquals(0, deliveredRequests.size)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    private fun assertQueuedBodyBytesReleasedAfter(teardown: WrapperReplay.() -> Unit) =
+        withWrapperReplay {
+            replayQueueBlocker.block(config)
+            assertTrue(send(body = "x".repeat(1_000)))
+            drainExecutor()
+
+            teardown()
+            assertPending(records = 0, bytes = 1_000L)
+
+            replayQueueBlocker.unblock()
+            drainReplayQueue(config)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @Test
+    fun `body bytes queued behind a blocked replay queue are released after an explicit stop`() =
+        assertQueuedBodyBytesReleasedAfter { postHog.stopSessionReplay() }
+
+    @Test
+    fun `body bytes queued behind a blocked replay queue are released after opt out`() =
+        assertQueuedBodyBytesReleasedAfter { postHog.optOut() }
+
+    @Test
+    fun `body bytes queued behind a blocked replay queue are released after close`() =
+        assertQueuedBodyBytesReleasedAfter { postHog.close() }
+
+    @Test
+    fun `waiting wrapper records release their reservation after an explicit stop`() =
+        assertWaitingWrapperRecordsReleasedAfter { postHog.stopSessionReplay() }
+
+    @Test
+    fun `waiting wrapper records release their reservation after opt out`() = assertWaitingWrapperRecordsReleasedAfter { postHog.optOut() }
+
+    @Test
+    fun `waiting wrapper records release their reservation after reset`() = assertWaitingWrapperRecordsReleasedAfter { postHog.reset() }
+
+    @Test
+    fun `waiting wrapper records release their reservation after close`() = assertWaitingWrapperRecordsReleasedAfter { postHog.close() }
+
+    @Test
+    fun `waiting wrapper records release their reservation after the replay integration is uninstalled`() =
+        assertWaitingWrapperRecordsReleasedAfter { integration.uninstall() }
+
+    @Test
+    fun `wrapper records deferred by a session rotation stay inside the body byte limit until delivered`() =
+        withWrapperReplay {
+            val body = "x".repeat(1_000_000)
+            beginRotation()
+
+            assertEquals(16, (1..17).count { send(body) })
+            drainExecutor()
+            assertPending(records = 16, bytes = 16_000_000L)
+            assertEquals(0, deliveredRequests.size)
+
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(integration.isActive())
+            drainExecutor()
+            drainReplayQueue(config)
+            assertEquals(16, deliveredRequests.size)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @Test
+    fun `timing-only wrapper records deferred by a session rotation are not limited by the payload batch cap`() =
+        withWrapperReplay {
+            beginRotation()
+            repeat(65) { assertTrue(send(), "timing-only record $it") }
+            drainExecutor()
+            assertPending(records = 65, bytes = 0L)
+
+            shadowOf(Looper.getMainLooper()).idle()
+            drainExecutor()
+            assertEquals(65, deliveredRequests.size)
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    @Test
+    fun `header-only wrapper records deferred by a session rotation are not limited by the payload batch cap`() =
+        withWrapperReplay {
+            beginRotation()
+            repeat(65) { assertTrue(send(headers = mapOf("accept" to "*/*")), "header-only record $it") }
+            drainExecutor()
+            assertPending(records = 65, bytes = 0L)
+
+            shadowOf(Looper.getMainLooper()).idle()
+            drainExecutor()
+            assertEquals(65, deliveredRequests.count { "responseHeaders" in it })
+            assertPending(records = 0, bytes = 0L)
+        }
+
+    private fun assertDeferredWrapperRecordsReleasedAfter(endRotation: WrapperReplay.() -> Unit) =
+        withWrapperReplay {
+            beginRotation()
+            assertTrue(send(body = "x".repeat(1_000)))
+            assertTrue(send())
+            drainExecutor()
+            assertPending(records = 2, bytes = 1_000L)
+
+            endRotation()
+            drainReplayQueue(config)
+            assertPending(records = 0, bytes = 0L)
+            assertEquals(0, deliveredRequests.size)
+        }
+
+    @Test
+    fun `wrapper records deferred by a session rotation release their reservation when the rotation fails`() =
+        assertDeferredWrapperRecordsReleasedAfter {
+            config.sessionReplay = false
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(integration.isActive())
+        }
+
+    @Test
+    fun `wrapper records deferred by a session rotation release their reservation on stop`() =
+        assertDeferredWrapperRecordsReleasedAfter { postHog.stopSessionReplay() }
+
+    @Test
+    fun `wrapper records deferred by a session rotation release their reservation on close`() =
+        assertDeferredWrapperRecordsReleasedAfter { postHog.close() }
+
+    @Test
+    fun `wrapper record releases its reservation when the replay executor rejects it`() {
+        val delegate = createReplayExecutor()
+        val executor = SubmitProbeExecutor(delegate)
+        withWrapperReplay(executor) {
+            val heldAtSubmit = mutableListOf<Long>()
+            val sender = Thread.currentThread()
+            // The first remote config result can submit a buffer migration from another thread.
+            executor.onSubmit = {
+                if (Thread.currentThread() === sender) heldAtSubmit.add(config.replayNetworkCaptureProcessor.pendingBodyBytes)
+            }
+            delegate.shutdown()
+
+            send(body = "x".repeat(1_000))
+
+            assertEquals(listOf(1_000L), heldAtSubmit)
+            drainReplayQueue(config)
+            assertPending(records = 0, bytes = 0L)
         }
     }
 }

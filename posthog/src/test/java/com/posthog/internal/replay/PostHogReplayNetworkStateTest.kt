@@ -3,12 +3,16 @@ package com.posthog.internal.replay
 import com.posthog.PROJECT_TOKEN
 import com.posthog.PostHog
 import com.posthog.PostHogConfig
+import com.posthog.PostHogEncryption
+import com.posthog.PostHogEvent
 import com.posthog.PostHogIntegration
 import com.posthog.PostHogInterface
 import com.posthog.PostHogSessionReplayHandlerFake
 import com.posthog.TestHttpServers
 import com.posthog.TestPostHogContext
+import com.posthog.assertRetained
 import com.posthog.awaitExecution
+import com.posthog.awaitReplayWrites
 import com.posthog.internal.PostHogMemoryPreferences
 import com.posthog.internal.PostHogNetworkStatus
 import com.posthog.internal.PostHogPreferences.Companion.CAPTURE_PERFORMANCE
@@ -18,15 +22,23 @@ import com.posthog.internal.PostHogSessionManager
 import com.posthog.internal.PostHogThreadFactory
 import com.posthog.shutdownAndAwaitTermination
 import com.posthog.unGzip
+import com.posthog.whileReplayQueueBlocked
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -38,6 +50,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 internal class PostHogReplayNetworkStateTest {
@@ -84,6 +97,9 @@ internal class PostHogReplayNetworkStateTest {
         networkTimingEnabled: Boolean = true,
         recordHeaders: Boolean = true,
         recordBody: Boolean = true,
+        replayHandler: PostHogIntegration = PostHogSessionReplayHandlerFake(replayInitiallyActive),
+        replayExecutor: ExecutorService = replayQueueExecutor,
+        configure: PostHogConfig.() -> Unit = {},
     ): PostHog {
         val storage = tmpDir.newFolder().absolutePath
         val prefs =
@@ -101,7 +117,6 @@ internal class PostHogReplayNetworkStateTest {
                     ),
                 )
             }
-        val replayFake = PostHogSessionReplayHandlerFake(replayInitiallyActive)
         val config =
             PostHogConfig(PROJECT_TOKEN, http.url("/").toString()).apply {
                 storagePrefix = File(storage, "events").absolutePath
@@ -114,13 +129,14 @@ internal class PostHogReplayNetworkStateTest {
                 cachePreferences = prefs
                 context = TestPostHogContext()
                 sessionReplay = replayInitiallyActive
-                addIntegration(replayFake)
+                addIntegration(replayHandler)
+                configure()
             }
         val sut =
             PostHog.withInternal(
                 config,
                 queueExecutor,
-                replayQueueExecutor,
+                replayExecutor,
                 remoteConfigExecutor,
                 cachedEventsExecutor,
                 reloadFeatureFlags = false,
@@ -130,6 +146,110 @@ internal class PostHogReplayNetworkStateTest {
         clients.add(sut)
         return sut
     }
+
+    private class HeldRecord(
+        val countsTowardRecordCap: Boolean,
+        val onConsumed: () -> Unit,
+    )
+
+    private class HoldingReplayHandler(
+        private val fake: PostHogSessionReplayHandlerFake = PostHogSessionReplayHandlerFake(true),
+    ) : PostHogIntegration by fake, PostHogSessionReplayHandler by fake {
+        val held = CopyOnWriteArrayList<HeldRecord>()
+        var onCapture: () -> Boolean = { true }
+
+        override fun captureReplayEvents(
+            events: List<RREvent>,
+            sessionId: String?,
+            dropOnNonExplicitStop: Boolean,
+            onConsumed: (() -> Unit)?,
+            expectedStopGeneration: Long?,
+            countsTowardRecordCap: Boolean,
+        ): Boolean {
+            held.add(HeldRecord(countsTowardRecordCap, assertNotNull(onConsumed)))
+            return onCapture()
+        }
+    }
+
+    private val offline =
+        object : PostHogNetworkStatus {
+            override fun isConnected(): Boolean = false
+        }
+
+    private class RecordingExecutor(
+        private val delegate: ExecutorService,
+    ) : ExecutorService by delegate {
+        val executed = AtomicInteger(0)
+        val acceptedBeforeRejecting = AtomicInteger(Int.MAX_VALUE)
+
+        override fun execute(command: Runnable) {
+            if (acceptedBeforeRejecting.getAndDecrement() <= 0) {
+                throw RejectedExecutionException("rejected")
+            }
+            executed.incrementAndGet()
+            delegate.execute(command)
+        }
+    }
+
+    private fun awaitReplayWrites() = replayQueueExecutor.awaitReplayWrites()
+
+    private fun whileReplayQueueBlocked(
+        awaitWrites: Boolean = true,
+        block: () -> Unit,
+    ) = replayQueueExecutor.whileReplayQueueBlocked(awaitWrites, block)
+
+    private fun snapshotFiles(sut: PostHog): Int {
+        val config = assertNotNull(sut.getConfig<PostHogConfig>())
+        return File(assertNotNull(config.replayStoragePrefix), config.projectToken).listFiles()?.size ?: 0
+    }
+
+    private fun directCaptureHandler() = HoldingReplayHandler().apply { onCapture = { false } }
+
+    private fun assertBodyBytesFreedAfterDirectCapture(
+        expectedFiles: Int,
+        bytesWhileQueueBlocked: Long = 1_000L,
+        configure: PostHogConfig.() -> Unit,
+    ) {
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                configure()
+            }
+
+        whileReplayQueueBlocked {
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(1_000)))
+            assertRetained(sut.networkProcessor, records = 0, bytes = bytesWhileQueueBlocked)
+        }
+
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(expectedFiles, snapshotFiles(sut))
+    }
+
+    private val PostHog.networkProcessor: PostHogReplayNetworkCaptureProcessor
+        get() = assertNotNull(getConfig<PostHogConfig>()).replayNetworkCaptureProcessor
+
+    private fun PostHog.captureWrapperRecord(
+        vararg payload: Pair<String, Any>,
+        startState: PostHogWrapperNetworkStartState = PostHogWrapperNetworkStartState.ACTIVE,
+    ): Boolean {
+        val mirror = getReplayNetworkMirrorState()
+        return captureWrapperNetworkReplayRecord(
+            requestItem =
+                mapOf(
+                    "name" to "https://api.example.com/wrapper",
+                    "method" to "POST",
+                    "timestamp" to 1_000L,
+                    "duration" to 10L,
+                ) + payload,
+            eventTimestamp = 1_010L,
+            startState = startState,
+            replayActivationGenerationAtStart = mirror.replayActivationGeneration,
+            stopGenerationAtStart = mirror.stopGeneration,
+            networkLifecycleGenerationAtStart = mirror.networkLifecycleGeneration,
+        )
+    }
+
+    private fun body(bytes: Long): String = "a".repeat(bytes.toInt())
 
     @Suppress("UNCHECKED_CAST")
     private fun takeSnapshotNetworkRequests(http: MockWebServer): List<Map<String, Any?>> {
@@ -1732,6 +1852,1021 @@ internal class PostHogReplayNetworkStateTest {
         assertFalse(rejected, "Stale wrapper record must be rejected when stopGeneration advances before captureReplayEvents")
         assertEquals(listOf<Long?>(0L, 1L, 1L), forwardedExpectedGenerations.toList())
         assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `wrapper bodies stop at the 16MB cap until a held record is consumed`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val processor = sut.networkProcessor
+
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES - 2)))
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(1)))
+        assertTrue(sut.captureWrapperRecord("responseBody" to body(1)))
+        assertRetained(processor, records = 3, bytes = 16_000_000L)
+
+        assertFalse(sut.captureWrapperRecord("requestBody" to body(1)))
+        assertEquals(3, handler.held.size)
+        assertRetained(processor, records = 3, bytes = 16_000_000L)
+
+        // The second call must not free the bytes of the records still held.
+        handler.held[1].onConsumed()
+        handler.held[1].onConsumed()
+        awaitReplayWrites()
+        assertRetained(processor, records = 2, bytes = 15_999_999L)
+
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(1)))
+        assertFalse(sut.captureWrapperRecord("requestBody" to body(1)))
+        assertEquals(4, handler.held.size)
+
+        handler.held.forEach { it.onConsumed() }
+        awaitReplayWrites()
+        assertRetained(processor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `wrapper body size is the UTF-8 size of both bodies`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val processor = sut.networkProcessor
+
+        assertTrue(sut.captureWrapperRecord("requestBody" to "\u00e9\u20ac", "responseBody" to "\uD83D\uDE00"))
+        assertRetained(processor, records = 1, bytes = 9L)
+        handler.held.single().onConsumed()
+        awaitReplayWrites()
+
+        assertTrue(sut.captureWrapperRecord("requestBody" to mapOf("a" to 1), "responseBody" to ""))
+        assertRetained(processor, records = 1, bytes = "{a=1}".length.toLong())
+        handler.held.last().onConsumed()
+        awaitReplayWrites()
+
+        val halfCapInChars = (MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES / 2).toInt()
+        assertFalse(sut.captureWrapperRecord("requestBody" to "\u00e9".repeat(halfCapInChars + 1)))
+        assertTrue(sut.captureWrapperRecord("requestBody" to "\u00e9".repeat(halfCapInChars)))
+    }
+
+    @Test
+    fun `only a wrapper record with a body counts as a payload record`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+
+        assertTrue(sut.captureWrapperRecord("requestHeaders" to mapOf("accept" to "*/*")))
+        assertTrue(sut.captureWrapperRecord("responseHeaders" to mapOf("accept" to "*/*")))
+        assertTrue(sut.captureWrapperRecord("requestBody" to "a"))
+        assertTrue(sut.captureWrapperRecord("responseBody" to "a"))
+        assertTrue(sut.captureWrapperRecord())
+
+        assertEquals(listOf(false, false, true, true, false), handler.held.map { it.countsTowardRecordCap })
+        assertRetained(sut.networkProcessor, records = 5, bytes = 2L)
+    }
+
+    @Test
+    fun `wrapper payload removed for a KNOWN_INACTIVE start reserves no bytes and no payload slot`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        repeat(MAX_PENDING_NETWORK_CAPTURE_RECORDS) {
+            assertTrue(sut.captureWrapperRecord("requestBody" to "a"))
+        }
+
+        assertTrue(
+            sut.captureWrapperRecord(
+                "requestHeaders" to mapOf("accept" to "*/*"),
+                "responseHeaders" to mapOf("accept" to "*/*"),
+                "requestBody" to body(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES),
+                "responseBody" to "a",
+                startState = PostHogWrapperNetworkStartState.KNOWN_INACTIVE,
+            ),
+        )
+
+        assertFalse(handler.held.last().countsTowardRecordCap)
+        assertRetained(sut.networkProcessor, records = 33, bytes = 32L)
+    }
+
+    @Test
+    fun `wrapper payload removed by remote config reserves no bytes and no payload slot`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), recordHeaders = false, recordBody = false, replayHandler = handler)
+
+        repeat(MAX_PENDING_NETWORK_CAPTURE_RECORDS + 1) {
+            assertTrue(
+                sut.captureWrapperRecord(
+                    "requestHeaders" to mapOf("accept" to "*/*"),
+                    "responseHeaders" to mapOf("accept" to "*/*"),
+                    "requestBody" to "a",
+                    "responseBody" to "a",
+                ),
+            )
+        }
+
+        assertTrue(handler.held.none { it.countsTowardRecordCap })
+        assertRetained(sut.networkProcessor, records = 33, bytes = 0L)
+    }
+
+    @Test
+    fun `header-only wrapper records are kept past 32 waiting records and share the timing-only cap`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val requestHeaders = "requestHeaders" to mapOf("accept" to "*/*")
+        val responseHeaders = "responseHeaders" to mapOf("accept" to "*/*")
+
+        repeat(33) { assertTrue(sut.captureWrapperRecord(requestHeaders, responseHeaders), "header-only record $it") }
+        assertTrue(handler.held.none { it.countsTowardRecordCap })
+        assertRetained(sut.networkProcessor, records = 33, bytes = 0L)
+
+        repeat(32) { assertTrue(sut.captureWrapperRecord(requestHeaders, "requestBody" to "a"), "body record $it") }
+        assertFalse(sut.captureWrapperRecord(requestHeaders, "requestBody" to "a"))
+        assertFalse(sut.captureWrapperRecord(responseHeaders, "responseBody" to "a"))
+
+        repeat(1_024 - 33) { assertTrue(sut.captureWrapperRecord()) }
+        assertFalse(sut.captureWrapperRecord(requestHeaders))
+        assertFalse(sut.captureWrapperRecord())
+    }
+
+    @Test
+    fun `wrapper body and timing-only records have separate record caps`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val payload = "requestBody" to ""
+
+        repeat(32) { assertTrue(sut.captureWrapperRecord(payload)) }
+        assertFalse(sut.captureWrapperRecord(payload))
+        assertEquals(32, handler.held.size)
+
+        repeat(1_024) { assertTrue(sut.captureWrapperRecord()) }
+        assertFalse(sut.captureWrapperRecord())
+        assertEquals(32 + 1_024, handler.held.size)
+
+        handler.held.last().onConsumed()
+        assertFalse(sut.captureWrapperRecord(payload), "A timing-only release must not free a payload slot")
+        assertTrue(sut.captureWrapperRecord())
+
+        handler.held.first().onConsumed()
+        assertFalse(sut.captureWrapperRecord(), "A payload release must not free a timing-only slot")
+        assertTrue(sut.captureWrapperRecord(payload))
+    }
+
+    @Test
+    fun `wrapper records are refused while processor tasks hold the shared budget`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val processor = sut.networkProcessor
+        val releaseTask = AtomicReference<(() -> Unit)?>(null)
+
+        assertTrue(
+            processor.enqueueWithLease(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES - 10) { releaseTask.set(it.deferRelease()) },
+        )
+        assertTrue(processor.awaitIdle())
+
+        assertFalse(sut.captureWrapperRecord("requestBody" to body(11)))
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+
+        assertNotNull(releaseTask.get())()
+        awaitReplayWrites()
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(11)))
+        repeat(30) { assertTrue(processor.enqueueWithLease(0L) { it.deferRelease() }) }
+        assertTrue(processor.awaitIdle())
+        assertFalse(sut.captureWrapperRecord("requestBody" to "a"), "Processor tasks must use the same 32 payload slots")
+    }
+
+    @Test
+    fun `processor tasks are refused while wrapper records hold the shared budget`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val processor = sut.networkProcessor
+
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES - 10)))
+        assertFalse(processor.enqueue(11L) {})
+        assertFalse(processor.enqueueWithLease(11L) {})
+        assertTrue(processor.enqueue(10L) {})
+        assertTrue(processor.awaitIdle())
+
+        repeat(31) { assertTrue(sut.captureWrapperRecord("requestBody" to "")) }
+        assertFalse(processor.enqueue(0L) {})
+        assertTrue(processor.enqueue(0L, countsTowardRecordCap = false) {})
+        assertTrue(processor.awaitIdle())
+
+        handler.held.first().onConsumed()
+        awaitReplayWrites()
+        assertTrue(processor.enqueue(11L) {})
+        assertTrue(processor.awaitIdle())
+    }
+
+    @Test
+    fun `wrapper reservation is released when the handler refuses after the stop generation moved`() {
+        val http = httpServers.mockHttp()
+        val handler = HoldingReplayHandler()
+        val sut = createSut(http, replayHandler = handler)
+        val replayState = assertNotNull(sut.getConfig<PostHogConfig>()).replayNetworkState
+        handler.onCapture = {
+            replayState.onReplayDeactivated()
+            replayState.onReplayActivated()
+            false
+        }
+
+        assertFalse(sut.captureWrapperRecord("requestBody" to "a"))
+
+        assertEquals(1, handler.held.size)
+        awaitReplayWrites()
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(0, http.requestCount)
+    }
+
+    @Test
+    fun `wrapper reservation is released when the handler refuses and the record is captured directly`() {
+        val http = httpServers.mockHttp()
+        val handler = HoldingReplayHandler().apply { onCapture = { false } }
+        val sut = createSut(http, replayHandler = handler)
+
+        assertTrue(sut.captureWrapperRecord("requestBody" to "direct"))
+
+        assertEquals(1, handler.held.size)
+        awaitReplayWrites()
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals("direct", takeSnapshotNetworkRequests(http).single()["requestBody"])
+    }
+
+    @Test
+    fun `wrapper reservation is released when the handler throws`() {
+        val handler = HoldingReplayHandler().apply { onCapture = { throw IllegalStateException("handler failed") } }
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+
+        assertFalse(sut.captureWrapperRecord("requestBody" to "a"))
+
+        assertEquals(1, handler.held.size)
+        awaitReplayWrites()
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `wrapper reservation is released by a handler without the onConsumed variant`() {
+        val http = httpServers.mockHttp()
+        val handler = PostHogSessionReplayHandlerFake(true).apply { batchesReplayEvents = true }
+        val sut = createSut(http, replayHandler = handler)
+
+        assertTrue(sut.captureWrapperRecord("requestBody" to "taken"))
+        assertEquals(1, handler.replayEvents.size)
+        awaitReplayWrites()
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+
+        handler.batchesReplayEvents = false
+        assertTrue(sut.captureWrapperRecord("requestBody" to "not taken"))
+        assertEquals(1, handler.replayEvents.size)
+        awaitReplayWrites()
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals("not taken", takeSnapshotNetworkRequests(http).single()["requestBody"])
+    }
+
+    @Test
+    fun `wrapper reservation is released when no replay handler is installed`() {
+        val sut = createSut(httpServers.mockHttp(), replayHandler = object : PostHogIntegration {})
+        val replayState = assertNotNull(sut.getConfig<PostHogConfig>()).replayNetworkState
+        replayState.onReplayActivated()
+        replayState.beginSessionRotation()
+        assertTrue(sut.getReplayNetworkMirrorState().replayActive)
+
+        assertFalse(sut.captureWrapperRecord("requestBody" to "a"))
+
+        awaitReplayWrites()
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `wrapper reservation outlives clearPending and its late release frees only its own bytes`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val processor = sut.networkProcessor
+        val blockerStarted = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+
+        try {
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(100)))
+            assertTrue(
+                processor.enqueue(1_000L) {
+                    blockerStarted.countDown()
+                    assertTrue(releaseBlocker.await(5, TimeUnit.SECONDS))
+                },
+            )
+            assertTrue(blockerStarted.await(5, TimeUnit.SECONDS))
+            assertTrue(processor.enqueue(10_000L) {})
+
+            processor.clearPending()
+            assertRetained(processor, records = 2, bytes = 1_100L)
+
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(20)))
+            handler.held.first().onConsumed()
+            awaitReplayWrites()
+            assertRetained(processor, records = 2, bytes = 1_020L)
+        } finally {
+            releaseBlocker.countDown()
+        }
+        assertTrue(processor.awaitIdle())
+        assertRetained(processor, records = 1, bytes = 20L)
+    }
+
+    @Test
+    fun `wrapper reservation outlives shutdown and setup and its late release frees only its own bytes`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val processor = sut.networkProcessor
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(100)))
+
+        processor.shutdown()
+        assertNull(processor.tryReserve(0L, countsTowardRecordCap = false))
+        assertFalse(sut.captureWrapperRecord("requestBody" to "a"))
+        assertEquals(1, handler.held.size)
+        assertRetained(processor, records = 1, bytes = 100L)
+
+        processor.prepareForSetup()
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(20)))
+        assertRetained(processor, records = 2, bytes = 120L)
+
+        handler.held.first().onConsumed()
+        awaitReplayWrites()
+        assertRetained(processor, records = 1, bytes = 20L)
+    }
+
+    @Test
+    fun `awaitIdle does not wait for a held wrapper reservation`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val processor = sut.networkProcessor
+
+        assertTrue(sut.captureWrapperRecord("requestBody" to "a"))
+
+        assertTrue(processor.awaitIdle(0L))
+        assertRetained(processor, records = 1, bytes = 1L)
+    }
+
+    @Test
+    fun `wrapper bodies count toward the 16MB cap until a blocked replay queue has written them`() {
+        val sut = createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) { networkStatus = offline }
+        val processor = sut.networkProcessor
+
+        whileReplayQueueBlocked {
+            repeat(16) { assertTrue(sut.captureWrapperRecord("responseBody" to body(1_000_000))) }
+            assertRetained(processor, records = 0, bytes = 16_000_000L)
+            assertFalse(sut.captureWrapperRecord("requestBody" to body(1)))
+
+            repeat(MAX_PENDING_NETWORK_CAPTURE_RECORDS + 1) {
+                assertTrue(sut.captureWrapperRecord("requestHeaders" to mapOf("accept" to "*/*")))
+                assertTrue(sut.captureWrapperRecord())
+            }
+            assertEquals(0, snapshotFiles(sut))
+        }
+
+        assertRetained(processor, records = 0, bytes = 0L)
+        assertEquals(16 + 2 * 33, snapshotFiles(sut))
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(1_000_000)))
+    }
+
+    @Test
+    fun `written wrapper bodies free their bytes while later bodies wait behind a slow upload`() {
+        val uploads = AtomicInteger(0)
+        val secondUploadStarted = CountDownLatch(1)
+        val releaseUpload = CountDownLatch(1)
+        val http = httpServers.create()
+        http.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path == "/s/" && uploads.incrementAndGet() == 2) {
+                        secondUploadStarted.countDown()
+                        releaseUpload.await()
+                    }
+                    return MockResponse().setBody("")
+                }
+            }
+        val sut = createSut(http, replayHandler = directCaptureHandler()) { flushAt = 100 }
+        val processor = sut.networkProcessor
+
+        try {
+            whileReplayQueueBlocked(awaitWrites = false) {
+                repeat(16) { assertTrue(sut.captureWrapperRecord("responseBody" to body(1_000_000))) }
+                assertRetained(processor, records = 0, bytes = 16_000_000L)
+            }
+
+            assertTrue(secondUploadStarted.await(10, TimeUnit.SECONDS))
+            assertRetained(processor, records = 0, bytes = 14_000_000L)
+            assertTrue(sut.captureWrapperRecord("responseBody" to body(1_000_000)))
+        } finally {
+            releaseUpload.countDown()
+        }
+        awaitReplayWrites()
+        assertRetained(processor, records = 0, bytes = 0L)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun PostHogEvent.networkItem(): Map<String, Any?> {
+        val event = (properties?.get("\$snapshot_data") as List<RREvent>).single()
+        val payload = (event.data as Map<String, Any?>)["payload"] as Map<String, Any?>
+        return (payload["requests"] as List<Map<String, Any?>>).single()
+    }
+
+    @Test
+    fun `a wrapper record whose bodies do not fit never reaches a beforeSend hook that filters by body`() {
+        val loginBodiesSeen = CopyOnWriteArrayList<Any?>()
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { event ->
+                    val item = event.networkItem()
+                    if (item["responseStatus"] == 201) loginBodiesSeen.add(item["requestBody"])
+                    event.takeUnless { "mutation Login" in item["requestBody"].toString() }
+                }
+            }
+        val login = arrayOf<Pair<String, Any>>("requestBody" to "mutation Login { password }", "responseStatus" to 201)
+
+        whileReplayQueueBlocked {
+            repeat(16) { assertTrue(sut.captureWrapperRecord("responseBody" to body(1_000_000))) }
+            assertFalse(sut.captureWrapperRecord(*login))
+            assertEquals(emptyList(), loginBodiesSeen)
+            assertRetained(sut.networkProcessor, records = 0, bytes = 16_000_000L)
+        }
+
+        assertTrue(sut.captureWrapperRecord(*login))
+        assertEquals(listOf<Any?>("mutation Login { password }"), loginBodiesSeen)
+        awaitReplayWrites()
+        assertEquals(16, snapshotFiles(sut))
+    }
+
+    @Test
+    fun `only exact wrapper placeholder bodies count as zero bytes`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+        val deniedUrl = "name" to "https://API.segment.io/v1/batch"
+        val hostMarker = "api.segment.io is in deny list"
+        assertTrue(sut.captureWrapperRecord("requestBody" to body(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES)))
+
+        listOf(
+            arrayOf<Pair<String, Any>>("responseBody" to "a$BODY_TOO_LARGE_MARKER"),
+            arrayOf<Pair<String, Any>>("responseBody" to "${BODY_TOO_LARGE_MARKER}a"),
+            arrayOf<Pair<String, Any>>("responseBody" to BODY_TOO_LARGE_MARKER, "requestBody" to "a"),
+            arrayOf<Pair<String, Any>>("responseBody" to hostMarker),
+            arrayOf("responseBody" to "a$hostMarker", deniedUrl),
+        ).forEach { assertFalse(sut.captureWrapperRecord(*it), it.contentToString()) }
+
+        assertTrue(sut.captureWrapperRecord("responseBody" to BODY_TOO_LARGE_MARKER, "requestBody" to BODY_TOO_LARGE_MARKER))
+        assertTrue(sut.captureWrapperRecord("responseBody" to hostMarker, "requestBody" to hostMarker, deniedUrl))
+        assertRetained(sut.networkProcessor, records = 3, bytes = MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES)
+
+        repeat(29) { assertTrue(sut.captureWrapperRecord("responseBody" to BODY_TOO_LARGE_MARKER)) }
+        assertFalse(sut.captureWrapperRecord("responseBody" to BODY_TOO_LARGE_MARKER), "Placeholder records must use the 32 body slots")
+    }
+
+    @Test
+    fun `consumed wrapper records free their slot at once and their bytes after the replay queue`() {
+        val handler = HoldingReplayHandler()
+        handler.onCapture = {
+            handler.held.last().onConsumed()
+            true
+        }
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler)
+
+        whileReplayQueueBlocked {
+            repeat(MAX_PENDING_NETWORK_CAPTURE_RECORDS + 1) { assertTrue(sut.captureWrapperRecord("requestBody" to "a")) }
+            assertRetained(sut.networkProcessor, records = 0, bytes = 33L)
+        }
+
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `only wrapper records with body bytes queue release tasks and only once`() {
+        val handler = HoldingReplayHandler()
+        val executor = RecordingExecutor(replayQueueExecutor)
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler, replayExecutor = executor)
+        assertTrue(sut.captureWrapperRecord())
+        assertTrue(sut.captureWrapperRecord("requestHeaders" to mapOf("accept" to "*/*")))
+        assertTrue(sut.captureWrapperRecord("requestBody" to ""))
+        val executedBefore = executor.executed.get()
+
+        handler.held.forEach { it.onConsumed() }
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(executedBefore, executor.executed.get())
+
+        assertTrue(sut.captureWrapperRecord("requestBody" to "a"))
+        repeat(3) { handler.held.last().onConsumed() }
+        awaitReplayWrites()
+        assertEquals(executedBefore + 2, executor.executed.get())
+    }
+
+    @Test
+    fun `wrapper body bytes are freed when the replay executor rejects either release task`() {
+        val handler = HoldingReplayHandler()
+        val executor = RecordingExecutor(replayQueueExecutor)
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler, replayExecutor = executor)
+
+        assertTrue(sut.captureWrapperRecord("requestBody" to "a"))
+        executor.acceptedBeforeRejecting.set(0)
+        handler.held.last().onConsumed()
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+
+        assertTrue(sut.captureWrapperRecord("requestBody" to "a"))
+        executor.acceptedBeforeRejecting.set(1)
+        whileReplayQueueBlocked {
+            handler.held.last().onConsumed()
+            assertRetained(sut.networkProcessor, records = 0, bytes = 1L)
+        }
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `plain and queued releases of one lease free it once in any order`() {
+        val processor = newProcessor()
+        assertNotNull(processor.tryReserve(10L, countsTowardRecordCap = true))
+        val plainFirst = assertNotNull(processor.tryReserve(100L, countsTowardRecordCap = true))
+        val queuedFirst = assertNotNull(processor.tryReserve(1_000L, countsTowardRecordCap = true))
+
+        whileReplayQueueBlocked {
+            plainFirst.release()
+            plainFirst.releaseAfterQueuedWrites(replayQueueExecutor)
+            assertRetained(processor, records = 2, bytes = 1_010L)
+
+            queuedFirst.releaseAfterQueuedWrites(replayQueueExecutor)
+            assertRetained(processor, records = 1, bytes = 1_010L)
+            queuedFirst.release()
+            assertRetained(processor, records = 1, bytes = 10L)
+        }
+
+        assertRetained(processor, records = 1, bytes = 10L)
+    }
+
+    @Test
+    fun `a release waits for every snapshot of the last capture on its thread and for no other`() {
+        val processor = newProcessor().apply { prepareForSetup(replayQueueExecutor) }
+        val first = assertNotNull(processor.tryReserve(10L, countsTowardRecordCap = true))
+        val second = assertNotNull(processor.tryReserve(100L, countsTowardRecordCap = true))
+
+        fun expectSnapshotWrites(count: Int): List<() -> Unit> {
+            val capture = assertNotNull(processor.startSnapshotCapture())
+            val written = List(count) { assertNotNull(processor.expectSnapshotWrite()) }
+            capture.capturing = false
+            return written
+        }
+
+        whileReplayQueueBlocked {
+            expectSnapshotWrites(1)
+            val (earlier, later) = expectSnapshotWrites(2)
+            first.releaseAfterReplayWrite()
+            val (other) = expectSnapshotWrites(1)
+            second.releaseAfterReplayWrite()
+            assertRetained(processor, records = 0, bytes = 110L)
+
+            repeat(2) { later() }
+            assertRetained(processor, records = 0, bytes = 110L)
+            earlier()
+            assertRetained(processor, records = 0, bytes = 100L)
+            other()
+            assertRetained(processor, records = 0, bytes = 0L)
+        }
+
+        assertRetained(processor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `concurrent reservations stay inside the byte limit and concurrent releases free each lease once`() {
+        val processor = newProcessor()
+        val threads = 8
+        val pool = Executors.newFixedThreadPool(threads)
+        val barrier = CyclicBarrier(threads)
+
+        fun onAllThreads(block: () -> Unit) {
+            val awake = AtomicInteger(0)
+            List(threads) {
+                pool.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    // Threads leave the barrier one by one, so wait until all of them run.
+                    awake.incrementAndGet()
+                    while (awake.get() < threads) Thread.yield()
+                    block()
+                }
+            }.forEach { it.get(10, TimeUnit.SECONDS) }
+        }
+
+        try {
+            repeat(500) {
+                val leases = CopyOnWriteArrayList<PostHogReplayNetworkCaptureProcessor.BudgetLease>()
+                onAllThreads {
+                    repeat(4) { processor.tryReserve(1_000_000L, countsTowardRecordCap = true)?.let(leases::add) }
+                }
+                assertEquals(16, leases.size)
+                assertRetained(processor, records = 16, bytes = 16_000_000L)
+
+                val control = leases.removeAt(0)
+                onAllThreads { leases.forEach { it.release() } }
+                assertRetained(processor, records = 1, bytes = 1_000_000L)
+                control.release()
+                assertRetained(processor, records = 0, bytes = 0L)
+            }
+        } finally {
+            pool.shutdownAndAwaitTermination()
+        }
+    }
+
+    @Test
+    fun `a resized lease keeps its record slot and frees its new size once`() {
+        val processor = newProcessor()
+        assertNotNull(processor.tryReserve(1_000L, countsTowardRecordCap = true))
+        val lease = assertNotNull(processor.tryReserve(100L, countsTowardRecordCap = true))
+
+        assertTrue(lease.resize(10L))
+        assertRetained(processor, records = 2, bytes = 1_010L)
+        assertTrue(lease.resize(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES - 1_000L))
+        assertRetained(processor, records = 2, bytes = MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES)
+        assertFalse(lease.resize(MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES - 999L))
+        assertRetained(processor, records = 2, bytes = MAX_PENDING_NETWORK_CAPTURE_BODY_BYTES)
+
+        repeat(2) { lease.release() }
+        assertRetained(processor, records = 1, bytes = 1_000L)
+        assertFalse(lease.resize(5L))
+        assertRetained(processor, records = 1, bytes = 1_000L)
+    }
+
+    @Test
+    fun `a release runs at once when its snapshots already left memory`() {
+        val processor = newProcessor().apply { prepareForSetup(replayQueueExecutor) }
+        val written = assertNotNull(processor.tryReserve(10L, countsTowardRecordCap = true))
+        val withoutSnapshot = assertNotNull(processor.tryReserve(100L, countsTowardRecordCap = true))
+
+        whileReplayQueueBlocked {
+            val capture = assertNotNull(processor.startSnapshotCapture())
+            assertNotNull(processor.expectSnapshotWrite()).invoke()
+            capture.capturing = false
+            written.releaseAfterReplayWrite()
+            assertRetained(processor, records = 1, bytes = 100L)
+
+            withoutSnapshot.releaseAfterReplayWrite()
+            assertRetained(processor, records = 0, bytes = 100L)
+        }
+    }
+
+    @Test
+    fun `a processor that was never set up frees the bytes at once and one that was shut down still waits`() {
+        val processor = newProcessor()
+        assertNotNull(processor.tryReserve(10L, countsTowardRecordCap = true)).releaseAfterReplayWrite()
+        assertRetained(processor, records = 0, bytes = 0L)
+
+        processor.prepareForSetup(replayQueueExecutor)
+        val lease = assertNotNull(processor.tryReserve(10L, countsTowardRecordCap = true))
+        whileReplayQueueBlocked {
+            processor.shutdown()
+            lease.releaseAfterReplayWrite()
+            assertRetained(processor, records = 0, bytes = 10L)
+        }
+        assertRetained(processor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `a snapshot written before does not free the bytes of a renamed one`() {
+        val rename = AtomicBoolean(false)
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { if (rename.get()) it.copy(event = "renamed") else it }
+            }
+        listOf(RRPluginEvent("rrweb/console@1", mapOf("payload" to listOf("log")), 1L)).capture(sut, sut.getSessionId().toString())
+        awaitReplayWrites()
+        assertEquals(1, snapshotFiles(sut))
+
+        rename.set(true)
+        whileReplayQueueBlocked {
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 10L)
+        }
+
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(1, snapshotFiles(sut))
+    }
+
+    @Test
+    fun `wrapper body bytes are freed at once when beforeSend drops the snapshot`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0, bytesWhileQueueBlocked = 0L) { addBeforeSend { null } }
+
+    @Test
+    fun `wrapper body bytes are freed at once when beforeSend throws`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0, bytesWhileQueueBlocked = 0L) {
+            addBeforeSend { throw IllegalStateException("hook failed") }
+        }
+
+    @Test
+    fun `wrapper body bytes are freed at once when beforeSend empties the snapshot name`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0, bytesWhileQueueBlocked = 0L) {
+            addBeforeSend { it.copy(event = "") }
+        }
+
+    @Test
+    fun `wrapper body bytes are freed at once when beforeSend removes the snapshot session`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0, bytesWhileQueueBlocked = 0L) {
+            addBeforeSend { event -> event.also { it.properties?.remove("\$session_id") } }
+        }
+
+    @Test
+    fun `records that beforeSend filters do not use up the byte limit for wanted ones`() {
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { event -> event.takeUnless { it.networkItem()["responseStatus"] == 201 } }
+            }
+        val large = "responseBody" to body(1_000_000)
+
+        whileReplayQueueBlocked {
+            repeat(17) { assertTrue(sut.captureWrapperRecord(large, "responseStatus" to 201)) }
+            assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+
+            assertTrue(sut.captureWrapperRecord(large))
+            assertTrue(sut.captureWrapperRecord(large, "responseStatus" to 201))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 1_000_000L)
+        }
+
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(1, snapshotFiles(sut))
+    }
+
+    @Test
+    fun `a dropped snapshot does not free the bytes of a copy that its hook queued`() {
+        val hookRan = AtomicBoolean(false)
+        lateinit var sut: PostHog
+        sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { event ->
+                    if (hookRan.compareAndSet(false, true)) {
+                        sut.capture("\$snapshot", properties = event.properties)
+                        null
+                    } else {
+                        event
+                    }
+                }
+            }
+
+        whileReplayQueueBlocked {
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 10L)
+        }
+
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(1, snapshotFiles(sut))
+    }
+
+    private fun PostHog.captureFrame() =
+        listOf(RRFullSnapshotEvent(emptyList(), initialOffsetTop = 0, initialOffsetLeft = 0, timestamp = 1L))
+            .capture(this, getSessionId().toString())
+
+    @Test
+    fun `dropped records free their bytes at once while older frames of the same thread still wait`() {
+        val dropping = AtomicBoolean(false)
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { event -> event.takeUnless { dropping.get() } }
+            }
+        val large = "responseBody" to body(1_000_000)
+
+        whileReplayQueueBlocked {
+            repeat(17) {
+                sut.captureFrame()
+                dropping.set(true)
+                assertTrue(sut.captureWrapperRecord(large))
+                dropping.set(false)
+                assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+            }
+
+            assertTrue(sut.captureWrapperRecord(large))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 1_000_000L)
+        }
+
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(18, snapshotFiles(sut))
+    }
+
+    @Test
+    fun `a kept record frees its bytes when its own snapshot is written and not when an older frame is`() {
+        val sut = createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) { networkStatus = offline }
+        val processor = sut.networkProcessor
+        val bytesAfterFrame = AtomicLong(-1L)
+        val bytesAfterRecord = AtomicLong(-1L)
+
+        whileReplayQueueBlocked {
+            sut.captureFrame()
+            replayQueueExecutor.execute { bytesAfterFrame.set(processor.pendingBodyBytes) }
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+            replayQueueExecutor.execute { bytesAfterRecord.set(processor.pendingBodyBytes) }
+            assertRetained(processor, records = 0, bytes = 10L)
+        }
+
+        assertEquals(10L, bytesAfterFrame.get())
+        assertEquals(0L, bytesAfterRecord.get())
+        assertEquals(2, snapshotFiles(sut))
+    }
+
+    @Test
+    fun `a record captured inside a hook does not free the bytes of the outer record's queued copy`() {
+        val outerSeen = AtomicBoolean(false)
+        val dropping = AtomicBoolean(false)
+        lateinit var sut: PostHog
+        sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { event ->
+                    if (outerSeen.compareAndSet(false, true)) {
+                        sut.capture("\$snapshot", properties = event.properties)
+                        dropping.set(true)
+                        sut.captureWrapperRecord("requestBody" to body(100))
+                        sut.captureFrame()
+                    }
+                    event.takeUnless { dropping.get() }
+                }
+            }
+
+        whileReplayQueueBlocked {
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 110L)
+        }
+
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(1, snapshotFiles(sut))
+    }
+
+    @Test
+    fun `only records whose snapshot still waits queue release tasks`() {
+        val dropping = AtomicBoolean(true)
+        val executor = RecordingExecutor(replayQueueExecutor)
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler(), replayExecutor = executor) {
+                networkStatus = offline
+                addBeforeSend { event -> event.takeUnless { dropping.get() } }
+            }
+        val executedBefore = executor.executed.get()
+
+        whileReplayQueueBlocked {
+            repeat(100) { assertTrue(sut.captureWrapperRecord("requestBody" to body(10))) }
+            assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+            assertEquals(executedBefore, executor.executed.get())
+
+            dropping.set(false)
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 10L)
+        }
+
+        // The write and the first release task. The snapshot is written by then, so there is no second one.
+        assertEquals(executedBefore + 2, executor.executed.get())
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `snapshots queued outside a snapshot capture do not hold back the release of an earlier one`() {
+        val hook = AtomicReference<(PostHogEvent) -> PostHogEvent?> { null }
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { hook.get()(it) }
+            }
+        val processor = sut.networkProcessor
+        val session = mapOf("\$session_id" to sut.getSessionId().toString())
+
+        fun assertReleasedAtOnceAfter(queueSnapshot: () -> Unit) {
+            hook.set { null }
+            sut.captureFrame()
+            hook.set { it.copy(event = "\$snapshot") }
+            queueSnapshot()
+            assertNotNull(processor.tryReserve(10L, countsTowardRecordCap = true)).releaseAfterReplayWrite()
+            assertRetained(processor, records = 0, bytes = 0L)
+        }
+
+        whileReplayQueueBlocked {
+            assertReleasedAtOnceAfter { sut.capture("renamed", properties = session) }
+            assertReleasedAtOnceAfter {
+                val built = assertNotNull(sut.buildEventForWrapper("\$snapshot", properties = session))
+                assertNotNull(sut.sendBuiltEventForWrapper(built))
+            }
+        }
+
+        assertEquals(2, snapshotFiles(sut))
+    }
+
+    @Test
+    fun `a plain snapshot dropped before does not free the bytes of a later record that still waits`() {
+        val hook = AtomicReference<(PostHogEvent) -> PostHogEvent?> { null }
+        val sut =
+            createSut(httpServers.mockHttp(), replayHandler = directCaptureHandler()) {
+                networkStatus = offline
+                addBeforeSend { hook.get()(it) }
+            }
+
+        fun dropPlainSnapshot() {
+            hook.set { null }
+            listOf(RRPluginEvent("rrweb/console@1", mapOf("payload" to listOf("log")), 1L)).capture(sut, sut.getSessionId().toString())
+        }
+
+        whileReplayQueueBlocked {
+            dropPlainSnapshot()
+            hook.set { it }
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 10L)
+
+            dropPlainSnapshot()
+            hook.set { it.copy(event = "renamed") }
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(100)))
+            assertRetained(sut.networkProcessor, records = 0, bytes = 110L)
+        }
+
+        assertRetained(sut.networkProcessor, records = 0, bytes = 0L)
+        assertEquals(1, snapshotFiles(sut))
+    }
+
+    @Test
+    fun `wrapper body bytes are freed when beforeSend returns another snapshot`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 1) {
+            addBeforeSend { PostHogEvent(it.event, it.distinctId, properties = it.properties) }
+        }
+
+    @Test
+    fun `wrapper body bytes are freed when beforeSend renames the snapshot`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0) {
+            addBeforeSend { PostHogEvent("renamed", it.distinctId, properties = it.properties) }
+        }
+
+    @Test
+    fun `wrapper body bytes are freed when encoding the snapshot fails`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0) {
+            encryption =
+                object : PostHogEncryption {
+                    override fun decrypt(inputStream: InputStream): InputStream = inputStream
+
+                    override fun encrypt(outputStream: OutputStream): OutputStream {
+                        outputStream.close()
+                        throw IOException("encoding failed")
+                    }
+                }
+        }
+
+    @Test
+    fun `wrapper body bytes are freed when the snapshot directory is not writable`() =
+        assertBodyBytesFreedAfterDirectCapture(expectedFiles = 0) {
+            replayStoragePrefix = tmpDir.newFile().absolutePath
+        }
+
+    @Test
+    fun `wrapper body bytes are freed after opt out`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler) { networkStatus = offline }
+        val processor = sut.networkProcessor
+
+        whileReplayQueueBlocked {
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(10)))
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(100)))
+            handler.held.first().onConsumed()
+
+            sut.optOut()
+            handler.held.last().onConsumed()
+            assertRetained(processor, records = 0, bytes = 110L)
+        }
+
+        assertRetained(processor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `wrapper body bytes held across close and setup free only their own bytes`() {
+        val handler = HoldingReplayHandler()
+        val sut = createSut(httpServers.mockHttp(), replayHandler = handler) { networkStatus = offline }
+        val config = assertNotNull(sut.getConfig<PostHogConfig>())
+        val processor = sut.networkProcessor
+
+        whileReplayQueueBlocked {
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(100)))
+            handler.held.single().onConsumed()
+
+            sut.close()
+            assertRetained(processor, records = 0, bytes = 100L)
+
+            sut.setup(config)
+            assertTrue(sut.captureWrapperRecord("requestBody" to body(20)))
+            assertRetained(processor, records = 1, bytes = 120L)
+        }
+
+        assertRetained(processor, records = 1, bytes = 20L)
+        handler.held.last().onConsumed()
+        awaitReplayWrites()
+        assertRetained(processor, records = 0, bytes = 0L)
+    }
+
+    @Test
+    fun `release tasks keep the order of the other replay events`() {
+        val http = httpServers.mockHttp(total = 5)
+        val sut = createSut(http, replayHandler = directCaptureHandler())
+        val sessionId = assertNotNull(sut.getSessionId()).toString()
+
+        whileReplayQueueBlocked {
+            listOf("first", "second").forEach { body ->
+                listOf(RRPluginEvent("rrweb/network@1", mapOf("requests" to listOf(mapOf("requestBody" to "before $body"))), 1L))
+                    .capture(sut, sessionId)
+                assertTrue(sut.captureWrapperRecord("requestBody" to body))
+            }
+        }
+
+        assertEquals(
+            listOf("before first", "first", "before second", "second"),
+            List(4) { takeSnapshotNetworkRequests(http).single()["requestBody"] },
+        )
     }
 
     @Test

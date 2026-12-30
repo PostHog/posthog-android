@@ -3,6 +3,7 @@ package com.posthog
 import com.posthog.internal.PostHogContext
 import com.posthog.internal.PostHogSerializer
 import com.posthog.internal.parseISO8601Date
+import com.posthog.internal.replay.PostHogReplayNetworkCaptureProcessor
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
@@ -11,8 +12,11 @@ import okio.buffer
 import java.lang.RuntimeException
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 public const val PROJECT_TOKEN: String = "_6SG-F7I1vCuZ-HdJL3VZQqjBlaSb1_20hDPwqMNnGI"
 
@@ -43,6 +47,40 @@ public fun ExecutorService.awaitExecution() {
     // instead of using shutdownAndAwaitTermination which shutdown the executor
     // we schedule a task to be run and await for it to be completed
     submit {}.get()
+}
+
+/** A body byte release takes two tasks, the second queued by the first, so one barrier is not enough. */
+internal fun ExecutorService.awaitReplayWrites() {
+    repeat(2) { awaitExecution() }
+}
+
+/** Runs [block] while a task holds this single-threaded replay executor. */
+internal fun ExecutorService.whileReplayQueueBlocked(
+    awaitWrites: Boolean = true,
+    block: () -> Unit,
+) {
+    val started = CountDownLatch(1)
+    val release = CountDownLatch(1)
+    execute {
+        started.countDown()
+        release.await()
+    }
+    try {
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        block()
+    } finally {
+        release.countDown()
+    }
+    if (awaitWrites) awaitReplayWrites()
+}
+
+internal fun assertRetained(
+    processor: PostHogReplayNetworkCaptureProcessor,
+    records: Int,
+    bytes: Long,
+) {
+    assertEquals(records, processor.pendingRecordCount)
+    assertEquals(bytes, processor.pendingBodyBytes)
 }
 
 public val date: Date = parseISO8601Date("2023-09-20T11:58:49.000Z")!!

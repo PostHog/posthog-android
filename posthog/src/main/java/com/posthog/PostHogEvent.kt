@@ -53,6 +53,9 @@ public data class PostHogEvent(
      */
     var options: MutableMap<String, Any?>? = null
 
+    @Transient
+    internal var leftMemoryCallback: (() -> Unit)? = null
+
     /**
      * Checks if the event is an exception event ($exception)
      */

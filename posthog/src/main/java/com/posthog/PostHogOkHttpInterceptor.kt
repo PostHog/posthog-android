@@ -18,6 +18,7 @@ import com.posthog.internal.replay.hostDenyListMarker
 import com.posthog.internal.replay.isBinaryContentType
 import com.posthog.internal.replay.isEventStreamContentType
 import com.posthog.internal.replay.isSensitiveHeader
+import com.posthog.internal.replay.replayBodyByteCount
 import com.posthog.internal.replay.stripUrlCredentialsAndFragment
 import okhttp3.FormBody
 import okhttp3.Headers
@@ -600,6 +601,13 @@ public class PostHogOkHttpInterceptor(
                 masked.requestBody = null
                 masked.responseBody = null
             }
+            // Dropped whole when it doesn't fit: without its bodies it would get past a beforeSend hook that filters by body.
+            val bodyBytes =
+                replayBodyByteCount(masked.requestBody, decodedRequestBody?.placeholderMarker) +
+                    replayBodyByteCount(masked.responseBody, decodedResponseBody?.placeholderMarker)
+            if (!lease.resize(bodyBytes)) {
+                return
+            }
 
             val requestMap =
                 mutableMapOf<String, Any>(
@@ -628,10 +636,12 @@ public class PostHogOkHttpInterceptor(
                 startSnapshot?.let {
                     if (dropOnNonExplicitStop) it.stopGenerationAtStart else it.explicitStopGenerationAtStart
                 }
-            val onConsumed = lease.deferRelease()
+            val client = lifecycleToken.instance as? PostHog
+            // A custom client can capture the record later or more than once.
+            val onConsumed = lease.deferRelease(waitsForCapture = client != null)
             val batched =
                 try {
-                    (lifecycleToken.instance as? PostHog)?.captureReplayEvents(
+                    client?.captureReplayEvents(
                         events = events,
                         sessionId = queued.capturedSessionId,
                         dropOnNonExplicitStop = dropOnNonExplicitStop,
@@ -653,7 +663,6 @@ public class PostHogOkHttpInterceptor(
                 }
             }
         } catch (e: Throwable) {
-            lease.release()
             runCatching {
                 if (isLifecycleCurrent(lifecycleToken)) {
                     lifecycleToken.config?.logger?.log("Failed to record a network request: $e")
@@ -685,7 +694,10 @@ private sealed class CapturedRawBody {
 private class DecodedBody(
     val value: String,
     val isPlaceholderMarker: Boolean,
-)
+) {
+    val placeholderMarker: String?
+        get() = value.takeIf { isPlaceholderMarker }
+}
 
 private class NetworkCaptureOutcome(
     val incomplete: Boolean = false,

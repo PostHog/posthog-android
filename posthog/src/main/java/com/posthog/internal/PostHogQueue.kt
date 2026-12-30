@@ -1,8 +1,10 @@
 package com.posthog.internal
 
 import com.posthog.PostHogConfig
+import com.posthog.PostHogEvent
 import com.posthog.PostHogInternal
 import com.posthog.PostHogVisibleForTesting
+import com.posthog.internal.replay.notifyLeftMemory
 import java.io.File
 import java.io.IOException
 import java.util.Date
@@ -220,8 +222,14 @@ public class PostHogQueue<Record>(
         record: Record,
         isFatal: Boolean = false,
     ) {
-        ensureCachedRecordsLoaded()
-        if (addRecordSync(record)) {
+        val added =
+            try {
+                ensureCachedRecordsLoaded()
+                addRecordSync(record)
+            } finally {
+                notifyLeftMemory(record)
+            }
+        if (added) {
             removeRecordSync()
             // this is best effort since we dont know if theres
             // enough time to flush records to the wire
@@ -235,10 +243,19 @@ public class PostHogQueue<Record>(
                 flushRecordSync(record, true)
             }
         } else {
-            executor.executeSafely {
-                flushRecordSync(record)
+            try {
+                executor.execute {
+                    flushRecordSync(record)
+                }
+            } catch (_: Throwable) {
+                // RejectedExecutionException once the queue is shut down
+                notifyLeftMemory(record)
             }
         }
+    }
+
+    private fun notifyLeftMemory(record: Record) {
+        (record as? PostHogEvent)?.notifyLeftMemory()
     }
 
     /**

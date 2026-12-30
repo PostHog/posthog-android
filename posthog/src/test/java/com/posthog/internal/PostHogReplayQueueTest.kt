@@ -6,11 +6,15 @@ import com.posthog.PostHogEvent
 import com.posthog.TestHttpServers
 import com.posthog.shutdownAndAwaitTermination
 import com.posthog.unGzip
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.util.Date
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
@@ -308,5 +312,45 @@ internal class PostHogReplayQueueTest {
         val payload = PostHogSerializer(PostHogConfig(PROJECT_TOKEN)).deserialize<Map<String, Any>>(request.body.unGzip().reader())
         assertEquals(2, (payload["batch"] as List<*>).size)
         assertEquals(0, sut.size)
+    }
+
+    @Test
+    fun `a snapshot reports that it left memory after its write and before the upload`() {
+        val path = tmpDir.newFolder().absolutePath
+        val filesAtReport = CopyOnWriteArrayList<Int>()
+        val reportsAtUpload = CopyOnWriteArrayList<Int>()
+        val http = httpServers.create()
+        http.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    reportsAtUpload.add(filesAtReport.size)
+                    return MockResponse().setBody("")
+                }
+            }
+        val event = snapshot("session")
+        event.leftMemoryCallback = { filesAtReport.add(File(path, PROJECT_TOKEN).listFiles()?.count { it.length() > 0 } ?: 0) }
+
+        queue(http, path = path, flushAt = 1).add(event)
+        awaitQueue()
+
+        assertEquals(listOf(1), filesAtReport)
+        assertEquals(listOf(1), reportsAtUpload)
+    }
+
+    @Test
+    fun `a snapshot reports that it left memory when its write fails or the executor refuses it`() {
+        val reports = CopyOnWriteArrayList<String>()
+        val failed = snapshot("failed").apply { leftMemoryCallback = { reports.add("failed") } }
+        val refused = snapshot("refused").apply { leftMemoryCallback = { reports.add("refused") } }
+        val sut = queue(httpServers.create(), path = tmpDir.newFile().absolutePath)
+
+        sut.add(failed)
+        awaitQueue()
+        assertEquals(listOf("failed"), reports)
+        assertEquals(0, sut.size)
+
+        executor.shutdownAndAwaitTermination()
+        sut.add(refused)
+        assertEquals(listOf("failed", "refused"), reports)
     }
 }

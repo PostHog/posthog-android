@@ -1,15 +1,22 @@
 package com.posthog.android.replay
 
+import com.posthog.PostHog
 import com.posthog.PostHogConfig
 import com.posthog.PostHogEvent
+import com.posthog.PostHogIntegration
 import com.posthog.android.PROJECT_TOKEN
 import com.posthog.android.PostHogAndroidConfig
 import com.posthog.internal.EndpointSpec
 import com.posthog.internal.PostHogApi
 import com.posthog.internal.PostHogApiEndpoint
 import com.posthog.internal.PostHogLogger
+import com.posthog.internal.PostHogMemoryPreferences
 import com.posthog.internal.PostHogQueue
 import com.posthog.internal.PostHogQueueInterface
+import com.posthog.internal.PostHogSessionManager
+import com.posthog.internal.replay.PostHogSessionReplayHandler
+import com.posthog.internal.replay.PostHogWrapperNetworkStartState
+import com.posthog.internal.replay.notifyLeftMemory
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.File
@@ -19,6 +26,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -908,6 +916,237 @@ internal class PostHogReplayQueueTest {
         awaitReplayExecutors()
 
         assertEquals(listOf("current", "unstamped"), innerQueue.events.map { it.event })
+    }
+
+    private class DirectReplayHandler : PostHogIntegration, PostHogSessionReplayHandler {
+        override fun start(resumeCurrent: Boolean) {}
+
+        override fun stop() {}
+
+        override fun isActive(): Boolean = true
+
+        override fun debugProperties(): Map<String, Any> = emptyMap()
+
+        override fun onEvent(
+            event: String,
+            properties: Map<String, Any>?,
+        ) {}
+
+        override fun onSessionIdChanged() {}
+    }
+
+    /**
+     * Captures network bodies through a real client whose snapshots go to [queue]. The client's own
+     * replay executor stays blocked, so only [queue] and its inner queue can free the body bytes.
+     */
+    private class BodyCapture(
+        val queue: PostHogReplayQueue,
+        private val config: PostHogConfig,
+        private val postHog: PostHog,
+    ) {
+        val pendingBytes: Long
+            get() = config.replayNetworkCaptureProcessor.pendingBodyBytes
+
+        fun capture(bytes: Int) {
+            val start = postHog.getReplayNetworkMirrorState()
+            assertTrue(
+                postHog.captureWrapperNetworkReplayRecord(
+                    requestItem = mapOf("name" to "https://api.example.com", "responseBody" to "x".repeat(bytes)),
+                    eventTimestamp = 1L,
+                    startState = PostHogWrapperNetworkStartState.ACTIVE,
+                    replayActivationGenerationAtStart = start.replayActivationGeneration,
+                    stopGenerationAtStart = start.stopGeneration,
+                    networkLifecycleGenerationAtStart = start.networkLifecycleGeneration,
+                ),
+            )
+        }
+    }
+
+    private fun withBodyCapture(
+        innerQueue: FakeQueue,
+        executor: ExecutorService,
+        test: BodyCapture.() -> Unit,
+    ) {
+        lateinit var queue: PostHogReplayQueue
+        val unblock = CountDownLatch(1)
+        val config =
+            PostHogConfig(
+                PROJECT_TOKEN,
+                "http://127.0.0.1:1",
+                queueProvider = { config, _, endpoint, _, replayExecutor ->
+                    if (endpoint == PostHogApiEndpoint.SNAPSHOT) {
+                        replayExecutor.execute { unblock.await() }
+                        queue = PostHogReplayQueue(config, innerQueue, tmpDir.newFolder().absolutePath, executor)
+                        queue
+                    } else {
+                        FakeQueue()
+                    }
+                },
+            ).apply {
+                preloadFeatureFlags = false
+                sessionReplay = true
+                cachePreferences =
+                    PostHogMemoryPreferences().apply {
+                        setValue("capturePerformance", mapOf("network_timing" to true))
+                        setValue("sessionReplay", mapOf("networkPayloadCapture" to mapOf("recordBody" to true)))
+                    }
+                addIntegration(DirectReplayHandler())
+            }
+        val postHog = PostHog.with(config) as PostHog
+        try {
+            postHog.startSession()
+            BodyCapture(queue, config, postHog).test()
+        } finally {
+            unblock.countDown()
+            postHog.close()
+            PostHogSessionManager.endSession()
+        }
+    }
+
+    @Test
+    fun `a buffered snapshot frees its body bytes only after its write ran`() {
+        val executor = createPausedExecutor()
+        withBodyCapture(createFakeQueue(), executor) {
+            executor.runNext()
+            queue.bufferDelegate = MockReplayBufferDelegate().apply { isBuffering = true }
+
+            capture(bytes = 10)
+            assertEquals(10L, pendingBytes)
+
+            executor.runNext()
+            assertEquals(1, queue.bufferDepth)
+            assertEquals(0L, pendingBytes)
+        }
+    }
+
+    @Test
+    fun `a snapshot passed on to the inner queue keeps its body bytes until that queue reports it`() {
+        val innerQueue = createFakeQueue()
+        val executor = createPausedExecutor()
+        withBodyCapture(innerQueue, executor) {
+            executor.runNext()
+            val delegate = MockReplayBufferDelegate()
+            queue.bufferDelegate = delegate
+
+            capture(bytes = 1)
+            delegate.isBuffering = true
+            capture(bytes = 10)
+            delegate.isBuffering = false
+            executor.runNext()
+
+            assertEquals(2, innerQueue.events.size)
+            assertEquals(11L, pendingBytes)
+            innerQueue.events.first().notifyLeftMemory()
+            assertEquals(10L, pendingBytes)
+            innerQueue.events.last().notifyLeftMemory()
+            assertEquals(0L, pendingBytes)
+        }
+    }
+
+    @Test
+    fun `a dropped snapshot frees its body bytes`() {
+        val innerQueue = createFakeQueue()
+        val executor = createPausedExecutor()
+        withBodyCapture(innerQueue, executor) {
+            executor.runNext()
+            val delegate = MockReplayBufferDelegate().apply { isActive = false }
+            queue.bufferDelegate = delegate
+            capture(bytes = 10)
+            assertEquals(0L, pendingBytes)
+
+            delegate.isBuffering = true
+            capture(bytes = 10)
+            delegate.isBuffering = false
+            assertEquals(10L, pendingBytes)
+            executor.runNext()
+            assertEquals(0L, pendingBytes)
+
+            val masking = MaskingDelegate(isBuffering = true).apply { captureGeneration = 0 }
+            queue.bufferDelegate = masking
+            capture(bytes = 10)
+            masking.generation = 1
+            assertEquals(10L, pendingBytes)
+            executor.runNext()
+            assertEquals(0L, pendingBytes)
+
+            assertEquals(0, queue.bufferDepth)
+            assertTrue(innerQueue.events.isEmpty())
+        }
+    }
+
+    @Test
+    fun `a stopped recording's snapshot frees its body bytes once it is dropped and not when it is persisted`() {
+        val innerQueue = createFakeQueue()
+        val executor = createPausedExecutor()
+        withBodyCapture(innerQueue, executor) {
+            executor.runNext()
+            val delegate =
+                object : PostHogReplayBufferDelegate {
+                    override var isBuffering = true
+                    override val isActive = true
+                    override var finalizingStopEpoch: Long? = queue.bufferEpoch
+
+                    override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {}
+                }
+            queue.bufferDelegate = delegate
+
+            capture(bytes = 1)
+            delegate.isBuffering = false
+            executor.runNext()
+            assertEquals(1, innerQueue.events.size)
+            assertEquals(1L, pendingBytes)
+
+            delegate.isBuffering = true
+            capture(bytes = 10)
+            queue.advanceBufferEpoch()
+            assertEquals(11L, pendingBytes)
+            executor.runNext()
+            assertEquals(1L, pendingBytes)
+
+            capture(bytes = 10)
+            assertEquals(1L, pendingBytes)
+            assertEquals(1, innerQueue.events.size)
+        }
+    }
+
+    @Test
+    fun `a snapshot frees its body bytes when the executor refuses it or the delegate throws`() {
+        val executor = createPausedExecutor()
+        var refuse = false
+        val refusingExecutor =
+            object : ExecutorService by executor {
+                override fun execute(command: Runnable) {
+                    if (refuse) throw RejectedExecutionException("refused")
+                    executor.execute(command)
+                }
+            }
+        withBodyCapture(createFakeQueue(), refusingExecutor) {
+            executor.runNext()
+            var throwing = false
+            queue.bufferDelegate =
+                object : PostHogReplayBufferDelegate {
+                    override val isBuffering: Boolean
+                        get() = if (throwing) throw IllegalStateException("delegate failed") else true
+                    override val isActive = true
+
+                    override fun onReplayBufferSnapshot(replayQueue: PostHogReplayQueue) {}
+                }
+
+            capture(bytes = 10)
+            assertEquals(10L, pendingBytes)
+            throwing = true
+            assertFailsWith<IllegalStateException> { executor.runNext() }
+            assertEquals(0L, pendingBytes)
+
+            assertFailsWith<IllegalStateException> { queue.add(createTestEvent()) }
+            capture(bytes = 10)
+            assertEquals(0L, pendingBytes)
+
+            throwing = false
+            refuse = true
+            capture(bytes = 10)
+            assertEquals(0L, pendingBytes)
+        }
     }
 
     @Test
