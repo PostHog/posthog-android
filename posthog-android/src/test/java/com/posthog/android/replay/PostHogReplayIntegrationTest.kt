@@ -463,6 +463,7 @@ internal class PostHogReplayIntegrationTest {
         val expiryYear = View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_YEAR
         assertEquals(PostHogReplayIntegration.MaskRule.MASK_VIEW, ruleFor(expiryYear), "card expiry spinner")
         assertEquals(PostHogReplayIntegration.MaskRule.NONE, ruleFor(), "plain spinner")
+        assertEquals(PostHogReplayIntegration.MaskRule.NONE, ruleFor("promoCode"), "non-sensitive hint spinner")
         assertEquals(
             PostHogReplayIntegration.MaskRule.NONE,
             ruleFor(expiryYear) { tag = "ph-no-mask" },
