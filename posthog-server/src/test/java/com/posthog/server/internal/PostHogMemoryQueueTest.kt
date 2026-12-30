@@ -431,6 +431,71 @@ internal class PostHogMemoryQueueTest {
     }
 
     @Test
+    fun `requeues batch when rate limited with a 429`() {
+        assertBatchSurvivesStatus(429, failingRequests = 1)
+    }
+
+    @Test
+    fun `requeues batch when the request times out with a 408`() {
+        // OkHttp resends a 408 once by itself, so only a repeated 408 reaches the queue.
+        assertBatchSurvivesStatus(408, failingRequests = 2)
+    }
+
+    @Test
+    fun `drops batch rejected with a 400`() {
+        val http = createMockHttp(MockResponse().setResponseCode(400))
+        val sut = getSut(http.url("/").toString(), flushAt = 10)
+
+        sut.add(generateEvent())
+        executor.awaitExecution()
+        sut.flush()
+        executor.awaitExecution()
+
+        assertEquals("A rejected batch must not be retried", 0, sut.size)
+        assertEquals(1, http.requestCount)
+    }
+
+    private fun assertBatchSurvivesStatus(
+        statusCode: Int,
+        failingRequests: Int,
+    ) {
+        val failures = Array(failingRequests) { MockResponse().setResponseCode(statusCode) }
+        val http = createMockHttp(*failures, MockResponse().setBody("{}"))
+        val dateProvider = MutableDateProvider()
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                flushAt = 10,
+                dateProvider = dateProvider,
+                retryDelaySeconds = 5,
+            )
+
+        sut.add(generateEvent("event_1"))
+        sut.add(generateEvent("event_2"))
+        executor.awaitExecution()
+
+        sut.flush()
+        executor.awaitExecution()
+        assertEquals("Batch must stay queued after a $statusCode", 2, sut.size)
+        assertEquals(failingRequests, http.requestCount)
+
+        // Retry pause must hold before retryDelaySeconds elapses.
+        sut.flush()
+        executor.awaitExecution()
+        assertEquals(failingRequests, http.requestCount)
+
+        dateProvider.nowMillis += 5_000
+        sut.flush()
+        executor.awaitExecution()
+
+        assertEquals(0, sut.size)
+        assertEquals(failingRequests + 1, http.requestCount)
+        val requests = List(failingRequests + 1) { kotlin.test.assertNotNull(http.takeRequest(5, TimeUnit.SECONDS)) }
+        val batches = requests.map { com.google.gson.JsonParser.parseString(it.body.unGzip()).asJsonObject["batch"] }
+        assertEquals(batches.first(), batches.last())
+    }
+
+    @Test
     fun `requeues batch when the connection drops with an IOException`() {
         val http =
             createMockHttp(
