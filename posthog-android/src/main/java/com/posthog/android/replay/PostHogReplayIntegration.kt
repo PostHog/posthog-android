@@ -278,10 +278,11 @@ public class PostHogReplayIntegration(
             "birthdateday",
             "birthdatemonth",
             "birthdateyear",
+            "upivirtualpaymentaddress",
         )
 
-    // creditCardNumber, creditCardSecurityCode, ..., and smsOTPCode plus its per-digit smsOTPCode1-8
-    private val sensitiveAutofillHintPrefixes = listOf("creditcard", "smsotpcode")
+    // creditCardNumber and the rest of its family, giftCardNumber, giftCardPIN, and smsOTPCode1-8
+    private val sensitiveAutofillHintPrefixes = listOf("creditcard", "giftcard", "smsotpcode")
 
     internal constructor(
         context: Context,
@@ -3663,7 +3664,8 @@ public class PostHogReplayIntegration(
     }
 
     private fun Spinner.shouldMaskSpinner(ancestorUnmasked: Boolean = false): Boolean {
-        return this.isTextInputSensitive(ancestorUnmasked)
+        if (ancestorUnmasked || isUnmasked()) return false
+        return isTextInputSensitive(ancestorUnmasked) || hasSensitiveAutofillHint()
     }
 
     private fun MotionEvent.getRawXCompat(index: Int): Float {

@@ -39,6 +39,7 @@ import android.view.animation.Animation
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -385,6 +386,9 @@ internal class PostHogReplayIntegrationTest {
             "wifiPassword",
             "aptNumber",
             "dependentLocality",
+            "giftCardNumber",
+            "giftCardPIN",
+            "upiVirtualPaymentAddress",
         ).forEach {
             assertEquals(PostHogReplayIntegration.MaskRule.MASK_TEXT, ruleFor(number, it), "autofill hint $it")
         }
@@ -437,6 +441,32 @@ internal class PostHogReplayIntegrationTest {
                 setText("")
             },
             "empty unmasked phone field",
+        )
+    }
+
+    @Test
+    fun `spinners tagged as personal data stay masked with text masking off`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val config = PostHogAndroidConfig(PROJECT_TOKEN).apply { sessionReplayConfig.maskAllTextInputs = false }
+        val sut = PostHogReplayIntegration(activity, config, MainHandler())
+
+        fun ruleFor(
+            vararg hints: String,
+            setUp: Spinner.() -> Unit = {},
+        ) = with(sut) {
+            Spinner(activity).apply {
+                if (hints.isNotEmpty()) setAutofillHints(*hints)
+                setUp()
+            }.maskRule()
+        }
+
+        val expiryYear = View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_YEAR
+        assertEquals(PostHogReplayIntegration.MaskRule.MASK_VIEW, ruleFor(expiryYear), "card expiry spinner")
+        assertEquals(PostHogReplayIntegration.MaskRule.NONE, ruleFor(), "plain spinner")
+        assertEquals(
+            PostHogReplayIntegration.MaskRule.NONE,
+            ruleFor(expiryYear) { tag = "ph-no-mask" },
+            "unmasked card expiry spinner",
         )
     }
 
