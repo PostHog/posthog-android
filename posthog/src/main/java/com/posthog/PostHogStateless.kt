@@ -607,6 +607,11 @@ public open class PostHogStateless protected constructor(
             return
         }
 
+        if (type.isBlank() || key.isBlank()) {
+            config?.logger?.log("group call not allowed, type or key is invalid: $type, $key.")
+            return
+        }
+
         val props = mutableMapOf<String, Any>()
         props["\$group_type"] = type
         props["\$group_key"] = key

@@ -4131,6 +4131,26 @@ internal class PostHogTest {
     }
 
     @Test
+    fun `group is a no-op when type or key is blank`() {
+        val http = mockHttp()
+        val url = http.url("/")
+
+        val myPrefs = PostHogMemoryPreferences()
+        myPrefs.setValue(GROUPS, mutableMapOf("theType" to "theKey"))
+        val sut = getSut(url.toString(), preloadFeatureFlags = false, cachePreferences = myPrefs, reloadFeatureFlags = false)
+
+        sut.group("", "theKey", groupProps)
+        sut.group("theType", "   ", groupProps)
+
+        queueExecutor.awaitExecution()
+
+        assertEquals(0, http.requestCount)
+        assertEquals(mapOf("theType" to "theKey"), myPrefs.getValue(GROUPS))
+
+        sut.close()
+    }
+
+    @Test
     fun `group identify carries session and identity properties but not groups`() {
         val http = mockHttp()
         val url = http.url("/")
