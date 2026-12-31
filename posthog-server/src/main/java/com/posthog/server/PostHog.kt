@@ -607,10 +607,12 @@ public class PostHog : PostHogStateless(), PostHogInterface {
         entry?.evaluatedAt?.let { props["\$feature_flag_evaluated_at"] = it }
         featureFlagsImpl.getFeatureFlagError(key, entry)?.let { props["\$feature_flag_error"] = it }
         entry?.flags?.get(key)?.let { details ->
-            props["\$feature_flag_id"] = details.metadata.id
-            props["\$feature_flag_version"] = details.metadata.version
+            details.metadata?.let { metadata ->
+                props["\$feature_flag_id"] = metadata.id
+                props["\$feature_flag_version"] = metadata.version
+                metadata.hasExperiment?.let { props["\$feature_flag_has_experiment"] = it }
+            }
             details.reason?.description?.let { props["\$feature_flag_reason"] = it }
-            details.metadata.hasExperiment?.let { props["\$feature_flag_has_experiment"] = it }
         }
         captureFeatureFlagCalledEvent(distinctId, key, value, props, groups, entry?.minimalFlagCalledEvents == true)
     }

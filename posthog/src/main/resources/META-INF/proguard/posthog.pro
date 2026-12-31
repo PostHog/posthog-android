@@ -32,6 +32,9 @@
 -keep class com.posthog.internal.EvaluationReason { *; }
 -keep class com.posthog.internal.EvaluationReason { <init>(); }
 
+-keep class com.posthog.internal.FeatureFlagRecord { *; }
+-keep class com.posthog.internal.FeatureFlagRecord { <init>(); }
+
 -keep class com.posthog.internal.PostHogRemoteConfigResponse { *; }
 -keep class com.posthog.internal.PostHogRemoteConfigResponse { <init>(); }
 

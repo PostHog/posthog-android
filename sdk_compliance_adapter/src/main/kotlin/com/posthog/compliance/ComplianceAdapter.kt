@@ -6,9 +6,11 @@ import com.posthog.PersonProfiles
 import com.posthog.PostHog
 import com.posthog.PostHogCompression
 import com.posthog.PostHogConfig
+import com.posthog.PostHogInterface
 import com.posthog.internal.GzipRequestInterceptor
 import com.posthog.internal.PostHogApi
 import com.posthog.internal.PostHogContext
+import com.posthog.internal.PostHogFlagsResponse
 import com.posthog.internal.PostHogLogger
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.gson.gson
@@ -302,6 +304,22 @@ private fun padProperties(
     return padded
 }
 
+private fun loadFlags(
+    api: PostHogApi,
+    postHog: PostHogInterface,
+    req: FlagRequest,
+): PostHogFlagsResponse? =
+    api.flags(
+        distinctId = req.distinct_id ?: postHog.distinctId(),
+        anonymousId = postHog.distinctId(),
+        deviceId = postHog.distinctId(),
+        groups = req.groups ?: emptyMap(),
+        personProperties = req.person_properties,
+        groupProperties = req.group_properties,
+        flagKeys = listOf(req.key),
+        disableGeoip = req.disable_geoip ?: false,
+    )
+
 // Block until [predicate] holds (signalled as each capture response lands) or [timeoutMs] elapses.
 private fun awaitBatch(
     timeoutMs: Long,
@@ -342,6 +360,8 @@ fun main() {
                                 "log_capture",
                                 "property_layers",
                                 "fail_open",
+                                "flags_response_v4",
+                                "feature_flag_payloads",
                             ),
                     ),
                 )
@@ -543,17 +563,7 @@ fun main() {
                 }
 
                 val distinctId = req.distinct_id ?: ph.distinctId()
-                val response =
-                    api.flags(
-                        distinctId = distinctId,
-                        anonymousId = ph.distinctId(),
-                        deviceId = ph.distinctId(),
-                        groups = req.groups ?: emptyMap(),
-                        personProperties = req.person_properties,
-                        groupProperties = req.group_properties,
-                        flagKeys = listOf(req.key),
-                        disableGeoip = req.disable_geoip ?: false,
-                    )
+                val response = loadFlags(api, ph, req)
                 val flagDetails = response?.flags?.get(req.key)
                 val value =
                     response?.featureFlags?.get(req.key)
@@ -579,7 +589,20 @@ fun main() {
                 ph.flush()
                 awaitBatch(FLUSH_SETTLE_MS) { AdapterContext.state.requestsMade.size > requestsBefore }
 
-                call.respond(FlagResponse(success = true, value = value ?: false))
+                // A missing flag has no value; Gson leaves it out of the JSON.
+                call.respond(FlagResponse(success = true, value = value))
+            }
+
+            post("/get_feature_flag_payload") {
+                val req = call.receive<FlagRequest>()
+                val (ph, api) = AdapterContext.lock.withLock { AdapterContext.postHog to AdapterContext.api }
+                if (ph == null || api == null) {
+                    call.respond(HttpStatusCode.BadRequest, mapOf("error" to "SDK not initialized"))
+                    return@post
+                }
+
+                val payload = loadFlags(api, ph, req)?.flags?.get(req.key)?.metadata?.payload
+                call.respond(FlagResponse(success = true, value = payload?.let { JsonParser.parseString(it) }))
             }
 
             post("/flush") {

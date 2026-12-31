@@ -281,7 +281,7 @@ internal class PostHogTest {
             assertTrue(loaded.await(10, TimeUnit.SECONDS))
 
             val request = http.takeRequest()
-            assertEquals("/flags/?v=2", request.path)
+            assertEquals("/flags/?v=4", request.path)
             val body = serializer.deserialize<Map<String, Any>>(request.body.unGzip().reader())
             assertEquals(disabled, body["geoip_disable"])
             sut.close()
@@ -712,7 +712,7 @@ internal class PostHogTest {
         assertEquals("/array/${PROJECT_TOKEN}/config", remoteConfigRequest.path)
 
         val flagsApiRequest = http.takeRequest()
-        assertEquals("/flags/?v=2", flagsApiRequest.path)
+        assertEquals("/flags/?v=4", flagsApiRequest.path)
 
         sut.close()
     }
@@ -4827,7 +4827,7 @@ internal class PostHogTest {
         assertEquals("/array/${PROJECT_TOKEN}/config", http.takeRequest().path)
         val request = http.takeRequest()
         assertEquals(2, http.requestCount)
-        assertEquals("/flags/?v=2", request.path)
+        assertEquals("/flags/?v=4", request.path)
 
         sut.close()
     }

@@ -1,6 +1,6 @@
 {
   "method": "POST",
-  "path": "/flags/?v=2",
+  "path": "/flags/?v=4",
   "headers": {
     "Content-Encoding": "gzip",
     "Content-Type": "application/json; charset=utf-8",

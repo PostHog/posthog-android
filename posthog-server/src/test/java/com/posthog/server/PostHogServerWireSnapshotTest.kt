@@ -132,7 +132,7 @@ internal class PostHogServerWireSnapshotTest {
                         postHog.evaluateFlags("minimal-user")
 
                         val request = server.takeRequiredRequest()
-                        assertEquals("/flags/?v=2", request.path)
+                        assertEquals("/flags/?v=4", request.path)
                         assertJsonSnapshot(request.decodedJsonBody(), "server-flags-minimal.json")
                     }
                 }
@@ -163,7 +163,7 @@ internal class PostHogServerWireSnapshotTest {
                         )
 
                         val request = server.takeRequiredRequest()
-                        assertEquals("/flags/?v=2", request.path)
+                        assertEquals("/flags/?v=4", request.path)
                         assertJsonSnapshot(request.decodedJsonBody(), "server-flags-maximal.json")
                     }
                 }

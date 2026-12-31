@@ -101,7 +101,7 @@ internal class PostHogAndroidEventSnapshotsTest {
         sut.flush()
 
         val request =
-            fixture.server.takeRequests(CONFIG_PATH, "/flags/?v=2", "/i/v1/analytics/events").single {
+            fixture.server.takeRequests(CONFIG_PATH, "/flags/?v=4", "/i/v1/analytics/events").single {
                 it.path == "/i/v1/analytics/events"
             }
         val snapshot = requestSnapshot(request, fixture.config)
@@ -127,7 +127,7 @@ internal class PostHogAndroidEventSnapshotsTest {
         fixture.client.reloadFeatureFlags(PostHogFeatureFlagsCallback { loaded.countDown() })
 
         assertTrue(loaded.await(10, TimeUnit.SECONDS), "Feature flags request did not finish")
-        val request = fixture.server.takeRequests(CONFIG_PATH, "/flags/?v=2").single { it.path == "/flags/?v=2" }
+        val request = fixture.server.takeRequests(CONFIG_PATH, "/flags/?v=4").single { it.path == "/flags/?v=4" }
 
         assertSnapshot("flags-request.json", requestSnapshot(request, fixture.config), fixture.config)
     }
