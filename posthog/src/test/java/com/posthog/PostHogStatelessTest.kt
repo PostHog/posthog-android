@@ -973,6 +973,34 @@ internal class PostHogStatelessTest {
         assertEquals("alias456", event.properties!!["alias"])
     }
 
+    @Test
+    fun `aliasStateless does nothing with blank distinctId`() {
+        val mockQueue = MockQueue()
+        sut = createStatelessInstance()
+        config = createConfig()
+
+        sut.setup(config)
+        sut.setMockQueue(mockQueue)
+
+        sut.aliasStateless("   ", "alias456")
+
+        assertEquals(0, mockQueue.events.size)
+    }
+
+    @Test
+    fun `aliasStateless does nothing with blank alias`() {
+        val mockQueue = MockQueue()
+        sut = createStatelessInstance()
+        config = createConfig()
+
+        sut.setup(config)
+        sut.setMockQueue(mockQueue)
+
+        sut.aliasStateless("user123", "   ")
+
+        assertEquals(0, mockQueue.events.size)
+    }
+
     // Group Management Tests
     @Test
     fun `groupStateless creates group identify event`() {
