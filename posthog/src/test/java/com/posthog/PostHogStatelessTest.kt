@@ -999,6 +999,21 @@ internal class PostHogStatelessTest {
         assertEquals(mapOf("industry" to "tech"), event.properties!!["\$group_set"])
     }
 
+    @Test
+    fun `groupStateless does nothing with blank type or key`() {
+        val mockQueue = MockQueue()
+        sut = createStatelessInstance()
+        config = createConfig()
+
+        sut.setup(config)
+        sut.setMockQueue(mockQueue)
+
+        sut.groupStateless(distinctId = "user123", type = "", key = "acme")
+        sut.groupStateless(distinctId = "user123", type = "company", key = "   ")
+
+        assertEquals(0, mockQueue.events.size)
+    }
+
     // Error Handling Tests
     @Test
     fun `operations handle errors gracefully when not enabled`() {
