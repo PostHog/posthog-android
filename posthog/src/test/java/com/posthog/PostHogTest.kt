@@ -5657,6 +5657,67 @@ internal class PostHogTest {
         sut.close()
     }
 
+    // sessionReplay is false and the first /config is held until beforeConfig has run
+    private fun replayAfterFirstRemoteConfig(beforeConfig: (PostHogInterface) -> Unit): PostHogInterface {
+        val release = CountDownLatch(1)
+        val http = replayRemoteConfigServer("""{"sessionRecording": {"endpoint": "/s/"}}""", release)
+        val sut =
+            getSut(
+                http.url("/").toString(),
+                preloadFeatureFlags = false,
+                integration = PostHogSessionReplayHandlerFake(false),
+                reloadFeatureFlags = true,
+            )
+        beforeConfig(sut)
+        release.countDown()
+        remoteConfigExecutor.shutdownAndAwaitTermination()
+        return sut
+    }
+
+    @Test
+    fun `startSessionReplay before the first remote config starts once it arrives`() {
+        val sut = replayAfterFirstRemoteConfig { it.startSessionReplay() }
+
+        assertTrue(sut.isSessionReplayActive())
+
+        sut.close()
+    }
+
+    @Test
+    fun `first remote config does not start replay that was never requested`() {
+        val sut = replayAfterFirstRemoteConfig { }
+
+        assertFalse(sut.isSessionReplayActive())
+
+        sut.close()
+    }
+
+    @Test
+    fun `stopSessionReplay before the first remote config cancels the pending start`() {
+        val sut =
+            replayAfterFirstRemoteConfig {
+                it.startSessionReplay()
+                it.stopSessionReplay()
+            }
+
+        assertFalse(sut.isSessionReplayActive())
+
+        sut.close()
+    }
+
+    @Test
+    fun `optOut before the first remote config cancels the pending start`() {
+        val sut =
+            replayAfterFirstRemoteConfig {
+                it.startSessionReplay()
+                it.optOut()
+            }
+
+        assertFalse(sut.isSessionReplayActive())
+
+        sut.close()
+    }
+
     @Test
     fun `awaiting first remote config keeps replay debug keys`() {
         val release = CountDownLatch(1)
