@@ -483,7 +483,7 @@ internal class PostHogMemoryQueue(
             // Events successfully sent, no need to put them back
         } catch (e: PostHogApiError) {
             // Put events back at the front of the queue if an intermittent error occurs
-            if (e.statusCode >= 500) {
+            if (e.statusCode >= 500 || e.statusCode == 408 || e.statusCode == 429) {
                 requeueAtFront(eventsToProcess)
                 config.logger.log("Flushing failed because of a network error, let's try again soon.")
             } else {
