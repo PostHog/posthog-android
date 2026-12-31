@@ -114,8 +114,7 @@ public sealed interface PostHogInterface {
      * @param timestamp the event timestamp override. UTC is preferred; the equivalent instant is serialized in UTC
      * @param appendFeatureFlags when true, enriches the event with feature flag properties
      * @param flags optional pre-resolved snapshot from [evaluateFlags]; when supplied, attaches
-     *   `$feature/<key>` and `$active_feature_flags` from the snapshot without making another
-     *   `/flags` request. Takes precedence over [appendFeatureFlags] when both are set.
+     *   `$feature/<key>` from the snapshot without making another `/flags` request. Takes precedence over [appendFeatureFlags] when both are set.
      */
     @JvmSynthetic
     public fun capture(

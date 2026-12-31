@@ -1990,7 +1990,7 @@ public class PostHogRemoteConfig(
     // Applies the configured bootstrap as the served snapshot, replacing whatever is there. Bootstrap
     // is an initial snapshot served before the first /flags response and wins over persisted flags; a
     // complete /flags response replaces it (see executeFeatureFlags). The bootstrappedFlags/Payloads
-    // copies are kept separately for $feature_flag_called reporting. Caller must hold featureFlagsLock.
+    // copies are kept separately for $feature_flag_called reporting and cache filtering. Caller must hold featureFlagsLock.
     private fun applyBootstrapSnapshotLocked() {
         if (bootstrappedFlags.isEmpty()) return
         this.featureFlags = bootstrappedFlags
@@ -2019,12 +2019,6 @@ public class PostHogRemoteConfig(
     internal fun getBootstrappedFeatureFlag(key: String): Any? = bootstrappedFlags[key]
 
     /**
-     * The originally-bootstrapped payload for [key], if one was provided.
-     * Used to enrich `$feature_flag_called` with `$feature_flag_bootstrapped_payload`.
-     */
-    internal fun getBootstrappedFeatureFlagPayload(key: String): Any? = bootstrappedPayloads[key]
-
-    /**
      * Whether a `/flags` response has been received this session (in-memory, reset each launch).
      * Drives `$used_bootstrap_value`: bootstrapped values are "used" until this becomes true.
      */
@@ -2033,20 +2027,19 @@ public class PostHogRemoteConfig(
     // The bootstrap reporting state for one flag, snapshotted atomically for $feature_flag_called.
     internal data class BootstrapCalledValues(
         val response: Any,
-        val payload: Any?,
         val usedBootstrapValue: Boolean,
     )
 
     /**
      * Atomically snapshots the bootstrap reporting state for [key] under featureFlagsLock, so a
-     * concurrent clear() can't tear a `$feature_flag_called` event across the three bootstrap fields.
+     * concurrent clear() can't tear a `$feature_flag_called` event across the bootstrap fields.
      * Returns null when [key] had no bootstrap value, preserving the per-key gating of the
-     * `$feature_flag_bootstrapped_*` / `$used_bootstrap_value` properties.
+     * `$feature_flag_bootstrapped_response` / `$used_bootstrap_value` properties.
      */
     internal fun getBootstrapCalledValues(key: String): BootstrapCalledValues? {
         synchronized(featureFlagsLock) {
             val response = bootstrappedFlags[key] ?: return null
-            return BootstrapCalledValues(response, bootstrappedPayloads[key], !flagsLoadedFromRemote)
+            return BootstrapCalledValues(response, !flagsLoadedFromRemote)
         }
     }
 

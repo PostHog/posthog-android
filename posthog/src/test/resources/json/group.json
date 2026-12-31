@@ -22,9 +22,6 @@
     "$app_namespace": "com.posthog.myapplication",
     "$app_build": "1",
     "$feature/4535-funnel-bar-viz": true,
-    "$active_feature_flags": [
-      "4535-funnel-bar-viz"
-    ],
     "$group_type": "the_type",
     "$group_key": "the_key",
     "$group_set": {
