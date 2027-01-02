@@ -22,6 +22,8 @@ public class PostHogReplayNetworkMirrorState
         public val captureNetworkHeadersRemotely: Boolean,
         public val captureNetworkBodyRemotely: Boolean,
         public val optedOut: Boolean = false,
+        public val headersDisableGeneration: Long = 0L,
+        public val bodyDisableGeneration: Long = 0L,
     ) {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -34,7 +36,9 @@ public class PostHogReplayNetworkMirrorState
                 captureNetworkTimingRemotely == other.captureNetworkTimingRemotely &&
                 captureNetworkHeadersRemotely == other.captureNetworkHeadersRemotely &&
                 captureNetworkBodyRemotely == other.captureNetworkBodyRemotely &&
-                optedOut == other.optedOut
+                optedOut == other.optedOut &&
+                headersDisableGeneration == other.headersDisableGeneration &&
+                bodyDisableGeneration == other.bodyDisableGeneration
         }
 
         override fun hashCode(): Int {
@@ -47,6 +51,8 @@ public class PostHogReplayNetworkMirrorState
             result = 31 * result + (if (captureNetworkHeadersRemotely) 1 else 0)
             result = 31 * result + (if (captureNetworkBodyRemotely) 1 else 0)
             result = 31 * result + (if (optedOut) 1 else 0)
+            result = 31 * result + longHash(headersDisableGeneration)
+            result = 31 * result + longHash(bodyDisableGeneration)
             return result
         }
 
@@ -60,7 +66,9 @@ public class PostHogReplayNetworkMirrorState
                 "captureNetworkTimingRemotely=$captureNetworkTimingRemotely, " +
                 "captureNetworkHeadersRemotely=$captureNetworkHeadersRemotely, " +
                 "captureNetworkBodyRemotely=$captureNetworkBodyRemotely, " +
-                "optedOut=$optedOut)"
+                "optedOut=$optedOut, " +
+                "headersDisableGeneration=$headersDisableGeneration, " +
+                "bodyDisableGeneration=$bodyDisableGeneration)"
     }
 
 private fun longHash(value: Long): Int = (value xor (value ushr 32)).toInt()
@@ -435,6 +443,8 @@ public class PostHogReplayNetworkState {
         reconcile: Boolean = true,
         optedOut: Boolean = !enabledAndOptedIn,
         observedTransitionEpoch: Long? = null,
+        headersDisableGeneration: Long = 0L,
+        bodyDisableGeneration: Long = 0L,
     ): PostHogReplayNetworkMirrorState {
         var reconciled = false
         var stopped = false
@@ -457,6 +467,8 @@ public class PostHogReplayNetworkState {
                     captureNetworkHeadersRemotely = captureNetworkHeadersRemotely,
                     captureNetworkBodyRemotely = captureNetworkBodyRemotely,
                     optedOut = optedOut,
+                    headersDisableGeneration = headersDisableGeneration,
+                    bodyDisableGeneration = bodyDisableGeneration,
                 )
             }
         postReconcile(reconciled, stopped)

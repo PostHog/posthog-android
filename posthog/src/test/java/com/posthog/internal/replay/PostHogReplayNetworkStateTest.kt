@@ -231,6 +231,8 @@ internal class PostHogReplayNetworkStateTest {
     private fun PostHog.captureWrapperRecord(
         vararg payload: Pair<String, Any>,
         startState: PostHogWrapperNetworkStartState = PostHogWrapperNetworkStartState.ACTIVE,
+        headersDisableGenerationAtStart: Long? = null,
+        bodyDisableGenerationAtStart: Long? = null,
     ): Boolean {
         val mirror = getReplayNetworkMirrorState()
         return captureWrapperNetworkReplayRecord(
@@ -246,7 +248,30 @@ internal class PostHogReplayNetworkStateTest {
             replayActivationGenerationAtStart = mirror.replayActivationGeneration,
             stopGenerationAtStart = mirror.stopGeneration,
             networkLifecycleGenerationAtStart = mirror.networkLifecycleGeneration,
+            headersDisableGenerationAtStart = headersDisableGenerationAtStart,
+            bodyDisableGenerationAtStart = bodyDisableGenerationAtStart,
         )
+    }
+
+    private fun PostHog.loadNetworkPayloadCapture(
+        http: MockWebServer,
+        recordHeaders: Boolean,
+        recordBody: Boolean,
+    ) {
+        http.enqueue(
+            MockResponse().setBody(
+                """{"capturePerformance":{"network_timing":true},"sessionRecording":{"endpoint":"/s/",""" +
+                    """"networkPayloadCapture":{"recordHeaders":$recordHeaders,"recordBody":$recordBody}}}""",
+            ),
+        )
+        val loaded = CountDownLatch(1)
+        assertNotNull(getConfig<PostHogConfig>()?.remoteConfigHolder).loadRemoteConfig(
+            distinctId = distinctId(),
+            anonymousId = null,
+            groups = null,
+            internalOnFeatureFlags = { loaded.countDown() },
+        )
+        assertTrue(loaded.await(5, TimeUnit.SECONDS))
     }
 
     private fun body(bytes: Long): String = "a".repeat(bytes.toInt())
@@ -440,6 +465,23 @@ internal class PostHogReplayNetworkStateTest {
                 optedOut = true,
             ),
         )
+        listOf(1L to 0L, 0L to 1L).forEach { (headersDisableGeneration, bodyDisableGeneration) ->
+            assertNotEquals(
+                a,
+                PostHogReplayNetworkMirrorState(
+                    replayActive = true,
+                    explicitlyStopped = false,
+                    replayActivationGeneration = 3L,
+                    stopGeneration = 1L,
+                    networkLifecycleGeneration = 9L,
+                    captureNetworkTimingRemotely = true,
+                    captureNetworkHeadersRemotely = true,
+                    captureNetworkBodyRemotely = false,
+                    headersDisableGeneration = headersDisableGeneration,
+                    bodyDisableGeneration = bodyDisableGeneration,
+                ),
+            )
+        }
         assertTrue(a.toString().contains("replayActivationGeneration=3"))
         assertTrue(a.toString().contains("optedOut=false"))
     }
@@ -1960,6 +2002,46 @@ internal class PostHogReplayNetworkStateTest {
 
         assertTrue(handler.held.none { it.countsTowardRecordCap })
         assertRetained(sut.networkProcessor, records = 33, bytes = 0L)
+    }
+
+    @Test
+    fun `wrapper payload is removed when capture was turned off and on again during the request`() {
+        val http = httpServers.create().apply { start() }
+        val sut = createSut(http)
+        val start = sut.getReplayNetworkMirrorState()
+        val payload = arrayOf("requestHeaders" to mapOf("accept" to "*/*"), "responseBody" to "a")
+
+        fun captured(
+            headersDisableGeneration: Long?,
+            bodyDisableGeneration: Long?,
+        ): Set<String> {
+            http.enqueue(MockResponse())
+            assertTrue(
+                sut.captureWrapperRecord(
+                    *payload,
+                    headersDisableGenerationAtStart = headersDisableGeneration,
+                    bodyDisableGenerationAtStart = bodyDisableGeneration,
+                ),
+            )
+            replayQueueExecutor.awaitExecution()
+            return takeSnapshotNetworkRequests(http).single().keys intersect payload.map { it.first }.toSet()
+        }
+
+        sut.loadNetworkPayloadCapture(http, recordHeaders = false, recordBody = true)
+        sut.loadNetworkPayloadCapture(http, recordHeaders = true, recordBody = true)
+        repeat(2) { http.takeRequest() }
+
+        assertEquals(setOf("responseBody"), captured(start.headersDisableGeneration, start.bodyDisableGeneration))
+
+        sut.loadNetworkPayloadCapture(http, recordHeaders = true, recordBody = false)
+        sut.loadNetworkPayloadCapture(http, recordHeaders = true, recordBody = true)
+        repeat(2) { http.takeRequest() }
+
+        assertEquals(emptySet(), captured(start.headersDisableGeneration, start.bodyDisableGeneration))
+        val now = sut.getReplayNetworkMirrorState()
+        assertEquals(setOf("requestHeaders", "responseBody"), captured(now.headersDisableGeneration, now.bodyDisableGeneration))
+        // A wrapper that doesn't pass the generations
+        assertEquals(setOf("requestHeaders", "responseBody"), captured(null, null))
     }
 
     @Test
