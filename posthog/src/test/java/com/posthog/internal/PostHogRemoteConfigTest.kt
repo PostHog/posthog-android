@@ -2824,6 +2824,40 @@ internal class PostHogRemoteConfigTest {
     }
 
     @Test
+    fun `network disable generations go up only when capture is turned off`() {
+        fun remoteConfig(
+            timing: Boolean,
+            headers: Boolean,
+            body: Boolean,
+        ) = MockResponse().setBody(
+            """{"hasFeatureFlags":false,"capturePerformance":{"network_timing":$timing},""" +
+                """"sessionRecording":{"networkPayloadCapture":{"recordHeaders":$headers,"recordBody":$body}}}""",
+        )
+        val http = servers.create().apply { start() }
+        val sut = getSut(host = http.url("/").toString())
+
+        fun assertGenerations(
+            response: MockResponse,
+            headers: Long,
+            body: Long,
+        ) {
+            http.enqueue(response)
+            sut.loadRemoteConfigAndAwait()
+            assertEquals(headers, sut.networkHeadersDisableGeneration)
+            assertEquals(body, sut.networkBodyDisableGeneration)
+        }
+
+        assertGenerations(remoteConfig(timing = true, headers = true, body = true), headers = 0L, body = 0L)
+        assertGenerations(remoteConfig(timing = true, headers = false, body = true), headers = 1L, body = 0L)
+        assertGenerations(remoteConfig(timing = true, headers = false, body = false), headers = 1L, body = 1L)
+        assertGenerations(remoteConfig(timing = true, headers = true, body = true), headers = 1L, body = 1L)
+        assertGenerations(remoteConfig(timing = false, headers = true, body = true), headers = 2L, body = 2L)
+        assertGenerations(remoteConfig(timing = false, headers = false, body = false), headers = 2L, body = 2L)
+
+        sut.clear()
+    }
+
+    @Test
     fun `networkPayloadCapture false, missing, null, non-boolean or non-map resets getters to false`() {
         val bothEnabled = remoteConfigWithNetworkPayloadCapture("""{"recordHeaders": true, "recordBody": true}""")
         val variants =

@@ -203,6 +203,22 @@ public class PostHogRemoteConfig(
     @Volatile
     private var sessionRecordingNetworkBody = false
 
+    private val networkCaptureLock = Any()
+
+    /**
+     * Goes up each time header capture is turned off remotely, including by turning off network timing.
+     */
+    @Volatile
+    internal var networkHeadersDisableGeneration = 0L
+        private set
+
+    /**
+     * Goes up each time body capture is turned off remotely, including by turning off network timing.
+     */
+    @Volatile
+    internal var networkBodyDisableGeneration = 0L
+        private set
+
     /**
      * Event triggers for session recording.
      * When configured, session recording only starts after one of these events is captured.
@@ -667,8 +683,30 @@ public class PostHogRemoteConfig(
 
     private fun parseNetworkPayloadCapture(networkPayloadCapture: Any?) {
         val payloadCapture = networkPayloadCapture as? Map<*, *>
-        sessionRecordingNetworkHeaders = payloadCapture?.get("recordHeaders") == true
-        sessionRecordingNetworkBody = payloadCapture?.get("recordBody") == true
+        updateNetworkCapture(
+            headers = payloadCapture?.get("recordHeaders") == true,
+            body = payloadCapture?.get("recordBody") == true,
+        )
+    }
+
+    private fun updateNetworkCapture(
+        timing: Boolean? = null,
+        headers: Boolean? = null,
+        body: Boolean? = null,
+    ) {
+        synchronized(networkCaptureLock) {
+            val headersWereOn = captureNetworkTiming && sessionRecordingNetworkHeaders
+            val bodyWasOn = captureNetworkTiming && sessionRecordingNetworkBody
+            timing?.let { captureNetworkTiming = it }
+            headers?.let { sessionRecordingNetworkHeaders = it }
+            body?.let { sessionRecordingNetworkBody = it }
+            if (headersWereOn && !(captureNetworkTiming && sessionRecordingNetworkHeaders)) {
+                networkHeadersDisableGeneration++
+            }
+            if (bodyWasOn && !(captureNetworkTiming && sessionRecordingNetworkBody)) {
+                networkBodyDisableGeneration++
+            }
+        }
     }
 
     private fun applySessionRecordingSettings(sessionRecording: Map<String, Any?>) {
@@ -805,7 +843,7 @@ public class PostHogRemoteConfig(
         }
 
     private fun processCapturePerformanceConfig(capturePerformance: Any?) {
-        captureNetworkTiming = isNetworkTimingOn(capturePerformance)
+        updateNetworkCapture(timing = isNetworkTimingOn(capturePerformance))
         // A missing cache entry reads as off, so dropping an invalid value keeps it off after a relaunch.
         when (capturePerformance) {
             is Boolean, is Map<*, *> -> config.cachePreferences?.setValue(CAPTURE_PERFORMANCE, capturePerformance)
@@ -815,7 +853,7 @@ public class PostHogRemoteConfig(
 
     private fun preloadCapturePerformanceConfig() {
         synchronized(remoteConfigLock) {
-            captureNetworkTiming = isNetworkTimingOn(config.cachePreferences?.getValue(CAPTURE_PERFORMANCE))
+            updateNetworkCapture(timing = isNetworkTimingOn(config.cachePreferences?.getValue(CAPTURE_PERFORMANCE)))
         }
     }
 

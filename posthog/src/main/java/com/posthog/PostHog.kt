@@ -3868,6 +3868,9 @@ public class PostHog private constructor(
             captureNetworkBodyRemotely = enabledAndOptedIn && remote?.isSessionRecordingNetworkBodyEnabled() == true,
             reconcile = reconcile,
             observedTransitionEpoch = observedEpoch,
+            // Read after the switches above, so a switch-off in between is never missed.
+            headersDisableGeneration = remote?.networkHeadersDisableGeneration ?: 0L,
+            bodyDisableGeneration = remote?.networkBodyDisableGeneration ?: 0L,
         )
     }
 
@@ -3905,6 +3908,8 @@ public class PostHog private constructor(
         replayActivationGenerationAtStart: Long? = null,
         stopGenerationAtStart: Long? = null,
         networkLifecycleGenerationAtStart: Long? = null,
+        headersDisableGenerationAtStart: Long? = null,
+        bodyDisableGenerationAtStart: Long? = null,
     ): Boolean {
         return try {
             if (!isEnabled() || isOptOut()) {
@@ -3952,11 +3957,21 @@ public class PostHog private constructor(
                 return false
             }
             val sanitizedItem = requestItem.toMutableMap()
-            if (startState != PostHogWrapperNetworkStartState.ACTIVE || !mirror.captureNetworkHeadersRemotely) {
+            val headersDisabledSinceStart =
+                headersDisableGenerationAtStart != null && headersDisableGenerationAtStart != mirror.headersDisableGeneration
+            val bodyDisabledSinceStart =
+                bodyDisableGenerationAtStart != null && bodyDisableGenerationAtStart != mirror.bodyDisableGeneration
+            if (startState != PostHogWrapperNetworkStartState.ACTIVE ||
+                !mirror.captureNetworkHeadersRemotely ||
+                headersDisabledSinceStart
+            ) {
                 sanitizedItem.remove("requestHeaders")
                 sanitizedItem.remove("responseHeaders")
             }
-            if (startState != PostHogWrapperNetworkStartState.ACTIVE || !mirror.captureNetworkBodyRemotely) {
+            if (startState != PostHogWrapperNetworkStartState.ACTIVE ||
+                !mirror.captureNetworkBodyRemotely ||
+                bodyDisabledSinceStart
+            ) {
                 sanitizedItem.remove("requestBody")
                 sanitizedItem.remove("responseBody")
             }
@@ -4455,6 +4470,8 @@ public class PostHog private constructor(
             replayActivationGenerationAtStart: Long? = null,
             stopGenerationAtStart: Long? = null,
             networkLifecycleGenerationAtStart: Long? = null,
+            headersDisableGenerationAtStart: Long? = null,
+            bodyDisableGenerationAtStart: Long? = null,
         ): Boolean =
             (shared as? PostHog)?.captureWrapperNetworkReplayRecord(
                 requestItem = requestItem,
@@ -4463,6 +4480,8 @@ public class PostHog private constructor(
                 replayActivationGenerationAtStart = replayActivationGenerationAtStart,
                 stopGenerationAtStart = stopGenerationAtStart,
                 networkLifecycleGenerationAtStart = networkLifecycleGenerationAtStart,
+                headersDisableGenerationAtStart = headersDisableGenerationAtStart,
+                bodyDisableGenerationAtStart = bodyDisableGenerationAtStart,
             ) == true
 
         internal fun sharedInstance(): PostHogInterface = shared
